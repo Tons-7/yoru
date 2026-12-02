@@ -414,9 +414,6 @@ func (s *Store) SavePlaybackFinished(ctx context.Context, p PlaybackState) (bool
 		return false, false, err
 	}
 	defer tx.Rollback()
-	if err := ensureAnime(ctx, tx, p.AnimeID); err != nil {
-		return false, false, err
-	}
 
 	var (
 		position, duration, played float64
@@ -429,6 +426,9 @@ func (s *Store) SavePlaybackFinished(ctx context.Context, p PlaybackState) (bool
 		p.AnimeID, p.EpKey).Scan(&position, &duration, &played, &flag)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		if err := ensureAnime(ctx, tx, p.AnimeID); err != nil {
+			return false, false, err
+		}
 	case err != nil:
 		return false, false, err
 	default:

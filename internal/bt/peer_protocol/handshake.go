@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math/bits"
@@ -117,6 +118,7 @@ func Handshake(
 	ih *metainfo.Hash,
 	peerID [20]byte,
 	extensions PeerExtensionBits,
+	serves func(metainfo.Hash) bool,
 ) (
 	res HandshakeResult, err error,
 ) {
@@ -169,9 +171,14 @@ func Handshake(
 	panicif.NotEq(len(b), 0)
 
 	if ih == nil {
+		if serves != nil && !serves(res.Hash) {
+			return res, ErrNotServed
+		}
 		post(res.Hash[:])
 		post(peerID[:])
 	}
 
 	return
 }
+
+var ErrNotServed = errors.New("peer asked for a torrent that isn't loaded")

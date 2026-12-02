@@ -392,6 +392,22 @@ const runningMarker = "engine.running"
 
 var janitorEvery = 5 * time.Second
 
+func (e *Engine) expireInspectedLocked(now time.Time) (looking []*bt.Torrent) {
+	for hash, in := range e.inspected {
+		if !now.After(in.expires) {
+			looking = append(looking, in.t)
+			continue
+		}
+		delete(e.inspected, hash)
+		if _, managed := e.byHash[hash]; !managed {
+			in.t.Drop()
+			delete(e.known, hash)
+			e.names.forget(hash)
+		}
+	}
+	return looking
+}
+
 func (e *Engine) janitor() {
 	tick := time.NewTicker(janitorEvery)
 	defer tick.Stop()
@@ -407,19 +423,7 @@ func (e *Engine) janitor() {
 			continue
 		}
 		now := time.Now()
-		var looking []*bt.Torrent
-		for hash, in := range e.inspected {
-			if now.After(in.expires) {
-				delete(e.inspected, hash)
-				if _, managed := e.byHash[hash]; !managed {
-					in.t.Drop()
-					delete(e.known, hash)
-					e.names.forget(hash)
-				}
-				continue
-			}
-			looking = append(looking, in.t)
-		}
+		looking := e.expireInspectedLocked(now)
 		entries := make([]*entry, 0, len(e.byID))
 		for _, en := range e.byID {
 			entries = append(entries, en)

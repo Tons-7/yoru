@@ -33,7 +33,7 @@ func TestAMyAnimeListLinkFindsItsShow(t *testing.T) {
 			t.Errorf("MAL %s: %d %v, want %d with id %v", tt.mal, code, body, tt.code, tt.id)
 		}
 	}
-	if calls := h.calls; calls != 2 {
+	if calls := h.calls(); calls != 2 {
 		t.Errorf("AniList was asked %d times, want 2: the catalogue answers 1234 itself", calls)
 	}
 }

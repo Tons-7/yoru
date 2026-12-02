@@ -5,7 +5,7 @@ import (
 	"errors"
 	"io"
 	"log"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"time"
@@ -227,7 +227,7 @@ func (s *Socket) newConnID(remoteAddr resolvedAddrStr) (id uint16) {
 	var idsBack [0x10000]int
 	ids := idsBack[:]
 	for len(ids) != 0 {
-		i := rand.Intn(len(ids))
+		i := rand.IntN(len(ids))
 		id = uint16(ids[i])
 		if id == 0 {
 			id = uint16(i)

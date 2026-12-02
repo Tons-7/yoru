@@ -45,6 +45,46 @@ func TestADownloadThatKeepsUpIsLeftToFinish(t *testing.T) {
 	}
 }
 
+func TestLiveKeysAreLowerCase(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"torrents": []map[string]any{
+			{"id": 3, "info_hash": "ABCDEF"}, {"id": 4, "info_hash": ""}, {"id": 5, "info_hash": "012345"},
+		}})
+	}))
+	defer srv.Close()
+	live, err := NewClient(srv.URL).Live(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(live) != 2 || live["abcdef"] != 3 || live["012345"] != 5 {
+		t.Fatalf("live = %v", live)
+	}
+}
+
+func TestAwaitRidesOutFailingPolls(t *testing.T) {
+	old := AwaitPoll
+	AwaitPoll = 10 * time.Millisecond
+	t.Cleanup(func() { AwaitPoll = old })
+	polls, broken := 0, 3
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if polls++; polls <= broken {
+			http.Error(w, "engine restarting", http.StatusServiceUnavailable)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"state": "live", "progress_bytes": 5, "total_bytes": 5, "finished": true})
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL)
+	if err := c.AwaitPaced(t.Context(), 1, time.Minute, Pace{}); err != nil {
+		t.Fatalf("three failed polls ended the wait: %v", err)
+	}
+	polls, broken = 0, 1<<30
+	var stall *StallError
+	if err := c.AwaitPaced(t.Context(), 1, 60*time.Millisecond, Pace{}); !errors.As(err, &stall) || stall.Cause == "" {
+		t.Fatalf("got %v, want a stall that says why", err)
+	}
+}
+
 func TestNoPaceMeansNoSlowError(t *testing.T) {
 	c := progressing(t, 10<<10, 4<<10)
 	if err := c.AwaitPaced(context.Background(), 1, time.Minute, Pace{}); err != nil {

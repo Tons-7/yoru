@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"runtime/pprof"
 	"strings"
@@ -211,7 +211,7 @@ func (ws *webseedPeer) sliceProcessor(webseedRequest *webseedRequest) {
 		ws.slogger().Log(context.TODO(), level, "webseed request error", "err", err)
 		select {
 		case <-ws.peer.closed.Done():
-		case <-time.After(time.Duration(rand.Int63n(int64(10 * time.Second)))):
+		case <-time.After(rand.N(10 * time.Second)):
 		}
 	}
 	ws.slogger().Debug("webseed request ended")

@@ -193,8 +193,8 @@ func (s *Store) CorpusRecord(ctx context.Context, animeID int) (CorpusRecord, er
 	rec.MalID = deref(malID)
 	rec.Episodes = deref(episodes)
 	rec.Year = deref(year)
-	rec.Kind = derefString(kind)
-	rec.Season = derefString(season)
+	rec.Kind = deref(kind)
+	rec.Season = deref(season)
 
 	rows, err := s.r.QueryContext(ctx,
 		`SELECT text, kind FROM title WHERE anime_id = ? ORDER BY kind = 'primary' DESC`, animeID)
@@ -217,13 +217,6 @@ func (s *Store) CorpusRecord(ctx context.Context, animeID int) (CorpusRecord, er
 		rec.Primary = rec.Titles[0]
 	}
 	return rec, rows.Err()
-}
-
-func derefString(v *string) string {
-	if v == nil {
-		return ""
-	}
-	return *v
 }
 
 func (s *Store) CorpusStats(ctx context.Context) (CorpusStats, error) {

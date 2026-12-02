@@ -77,6 +77,14 @@ func TestFlyHighInstallsItsFilesIntoItsOwnFolder(t *testing.T) {
 	if err := m.install(context.Background(), &spec); err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Errorf("a swapped archive installed: %v", err)
 	}
+	for _, f := range FlyHighFiles {
+		if got, err := os.ReadFile(filepath.Join(bin, FlyHighDir, f)); err != nil || string(got) != f {
+			t.Errorf("after the refused install, %s: %q %v", f, got, err)
+		}
+	}
+	if raw, _ := os.ReadFile(filepath.Join(bin, "versions.json")); !strings.Contains(string(raw), `"flyhigh": "9"`) {
+		t.Errorf("after the refused install, versions.json = %s", raw)
+	}
 }
 
 func TestInstallsFinishingTogetherKeepEachOthersVersions(t *testing.T) {

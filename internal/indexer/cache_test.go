@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -65,27 +67,23 @@ func TestFailuresAreNotCached(t *testing.T) {
 }
 
 func TestConcurrentIdenticalSearchesShareOneRequest(t *testing.T) {
-	inner := &slowSource{release: make(chan struct{})}
-	c := NewCached(inner)
-	ctx := context.Background()
-
-	done := make(chan struct{}, 2)
-	for range 2 {
-		go func() {
-			c.Search(ctx, Query{Text: "Frieren 01"})
-			done <- struct{}{}
-		}()
-	}
-	for inner.started.Load() == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	time.Sleep(50 * time.Millisecond)
-	close(inner.release)
-	<-done
-	<-done
-	if n := inner.calls.Load(); n != 1 {
-		t.Fatalf("%d searches went out, want 1", n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		inner := &slowSource{release: make(chan struct{})}
+		c := NewCached(inner)
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() { c.Search(t.Context(), Query{Text: "Frieren 01"}) })
+		}
+		synctest.Wait()
+		if n := inner.started.Load(); n != 1 {
+			t.Errorf("%d searches out while both askers wait, want 1", n)
+		}
+		close(inner.release)
+		wg.Wait()
+		if n := inner.calls.Load(); n != 1 {
+			t.Errorf("%d searches went out, want 1", n)
+		}
+	})
 }
 
 func TestLeavingAskerDoesNotFailTheOthers(t *testing.T) {

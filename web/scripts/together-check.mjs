@@ -77,6 +77,10 @@ try {
   check(await until(async () => (await (await fetch(`${BASE}/api/profile`)).json()).name === 'Tons'), 'the name given is remembered as the Yoru name')
 
   check(typeof room.link === 'string' && room.link.includes('/together/'), 'the host opens a room with a link to share', room.link)
+  if (process.env.YORU_TOGETHER_LOCAL === 'room') {
+    const door = new URL(room.link).origin
+    check(door !== BASE && (await fetch(`${door}/api/prefs`)).status === 404, 'on a port that serves the room alone', door)
+  }
   check(await until(() => host.getByRole('button', { name: 'Copy link' }).isVisible()), 'the room shows, with the invite')
   await shot(host, 'host-alone')
 

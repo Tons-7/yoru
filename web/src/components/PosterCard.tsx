@@ -141,7 +141,7 @@ export function PosterCard({
             to={`/watch/${anime.id}/${nextEpisode}`}
             aria-label={`Play episode ${nextEpisode} of ${anime.title}`}
             className={cx(
-              'tap pointer-events-auto absolute left-2 flex h-8 items-center gap-1 rounded-full bg-base-950/80 pr-3 pl-2 text-xs font-semibold text-white shadow-md ring-1 ring-white/15 backdrop-blur-sm transition-colors hover:bg-accent-500',
+              'tap pointer-events-auto absolute left-2 flex h-8 items-center gap-1 rounded-full bg-base-950/80 pr-3 pl-2 text-xs font-semibold text-white shadow-md ring-1 ring-white/15 backdrop-blur-sm transition-colors hover:bg-accent-500 hover:text-on-accent',
               typeof anime.percent === 'number' && anime.percent > 0 ? 'bottom-6' : 'bottom-2',
             )}
           >

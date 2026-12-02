@@ -52,7 +52,7 @@ func (s *Server) appStartup(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, "start at sign-in", err)
 		return
 	}
-	send(w, http.StatusOK, map[string]any{"on": on, "tray": tray.Available})
+	send(w, http.StatusOK, map[string]any{"on": on, "tray": tray.Available, "awakeProblem": s.awakeProblem()})
 }
 
 type watching struct {

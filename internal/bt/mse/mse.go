@@ -524,16 +524,6 @@ func (h *handshake) Do(ctx context.Context) (ret io.ReadWriter, method CryptoMet
 	return
 }
 
-func InitiateHandshake(
-	rw io.ReadWriter,
-	skey, initialPayload []byte,
-	cryptoProvides CryptoMethod,
-) (
-	ret io.ReadWriter, method CryptoMethod, err error,
-) {
-	return InitiateHandshakeContext(context.TODO(), rw, skey, initialPayload, cryptoProvides)
-}
-
 func InitiateHandshakeContext(
 	ctx context.Context,
 	rw io.ReadWriter,

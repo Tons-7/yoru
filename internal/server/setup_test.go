@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -66,7 +67,7 @@ func TestShowFolderOpensOnlyYorusOwnFolders(t *testing.T) {
 func TestPickingAFolderAnswersThePathOrThatNoneWasPicked(t *testing.T) {
 	answer, fails := "", error(nil)
 	var asked []string
-	pickFolder = func(title, start string) (string, error) {
+	pickFolder = func(_ context.Context, title, start string) (string, error) {
 		asked = append(asked, title+"|"+start)
 		return answer, fails
 	}

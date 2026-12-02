@@ -102,7 +102,7 @@ export function RoomBubble({ hidden = false }: { hidden?: boolean }) {
               )}
             </span>
             {unread > 0 && (
-              <span className="absolute -top-1 -right-1 grid h-5 min-w-5 place-items-center rounded-full bg-accent-500 px-1 text-[11px] font-semibold text-white ring-2 ring-base-950">
+              <span className="absolute -top-1 -right-1 grid h-5 min-w-5 place-items-center rounded-full bg-accent-500 px-1 text-[11px] font-semibold text-on-accent ring-2 ring-base-950">
                 {unread > 9 ? '9+' : unread}
               </span>
             )}

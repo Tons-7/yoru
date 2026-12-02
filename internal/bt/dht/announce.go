@@ -23,7 +23,6 @@ type Announce struct {
 	infoHash int160.T
 
 	announcePeerOpts *AnnouncePeerOpts
-	scrape           bool
 	peerAnnounced    chansync.SetOnce
 
 	traversal *traversal.Operation
@@ -44,12 +43,6 @@ func (a *Announce) TraversalStats() TraversalStats {
 }
 
 type AnnounceOpt func(a *Announce)
-
-func Scrape() AnnounceOpt {
-	return func(a *Announce) {
-		a.scrape = true
-	}
-}
 
 type AnnouncePeerOpts struct {
 	Port        int
@@ -145,7 +138,7 @@ func (a *Announce) announcePeer(peer dhtutil.Elem) error {
 }
 
 func (a *Announce) getPeers(ctx context.Context, addr krpc.NodeAddr) traversal.QueryResult {
-	res := a.server.GetPeers(ctx, NewAddr(addr.UDP()), a.infoHash, a.scrape, QueryRateLimiting{})
+	res := a.server.GetPeers(ctx, NewAddr(addr.UDP()), a.infoHash, false, QueryRateLimiting{})
 	if r := res.Reply.R; r != nil {
 		peersValues := PeersValues{
 			Peers: replyPeers(addr, r.Values),
@@ -157,7 +150,7 @@ func (a *Announce) getPeers(ctx context.Context, addr krpc.NodeAddr) traversal.Q
 		}
 		select {
 		case a.Peers <- peersValues:
-		case <-a.traversal.Stopped():
+		case <-a.traversal.Stopping():
 		}
 	}
 	return res.TraversalQueryResult(addr)

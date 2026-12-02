@@ -12,67 +12,6 @@ import (
 	pp "yoru/internal/bt/peer_protocol"
 )
 
-func keysAsSlice(m map[Request]struct{}) (sl []Request) {
-	for k := range m {
-		sl = append(sl, k)
-	}
-	return
-}
-
-func makeTypicalRequests() map[Request]struct{} {
-	m := make(map[Request]struct{})
-	for p := range pp.Integer(4) {
-		for c := range pp.Integer(16) {
-			m[Request{Index: p, ChunkSpec: ChunkSpec{Begin: c * defaultChunkSize, Length: defaultChunkSize}}] = struct{}{}
-		}
-	}
-	return m
-}
-
-func TestLogExampleRequestMapOrdering(t *testing.T) {
-	for k := range makeTypicalRequests() {
-		t.Log(k)
-	}
-}
-
-func TestRequestMapOrderingPersistent(t *testing.T) {
-	m := makeTypicalRequests()
-	qt.Assert(t, qt.ContentEquals(keysAsSlice(m), keysAsSlice(m)))
-}
-
-func TestRequestMapOrderAcrossInstances(t *testing.T) {
-	qt.Assert(t, qt.ContentEquals(keysAsSlice(makeTypicalRequests()), keysAsSlice(makeTypicalRequests())))
-}
-
-func TestForLoopRepeatItem(t *testing.T) {
-	t.Run("ExplicitLoopVar", func(t *testing.T) {
-		once := false
-		var seen []int
-		for i := 0; i < 4; i++ {
-			seen = append(seen, i)
-			if !once && i == 2 {
-				once = true
-				i--
-				continue
-			}
-		}
-		qt.Assert(t, qt.DeepEquals(seen, []int{0, 1, 2, 2, 3}))
-	})
-	t.Run("Range", func(t *testing.T) {
-		once := false
-		var seen []int
-		for i := range 4 {
-			seen = append(seen, i)
-			if !once && i == 2 {
-				once = true
-				i--
-				continue
-			}
-		}
-		qt.Assert(t, qt.DeepEquals(seen, []int{0, 1, 2, 3}))
-	})
-}
-
 func TestJumpQueueSkipsWhatItCancelled(t *testing.T) {
 	cl := newTestingClient(t)
 	tor := cl.newTorrentForTesting()

@@ -53,6 +53,12 @@ func downloadsHarness(t *testing.T) (*harness, *recordingEngine) {
 		eng.mu.Unlock()
 		fmt.Fprint(w, "{}")
 	})
+	mux.HandleFunc("POST /torrents/{id}/files/{file}/{action}", func(w http.ResponseWriter, r *http.Request) {
+		eng.mu.Lock()
+		eng.actions = append(eng.actions, r.PathValue("action")+" "+r.PathValue("file"))
+		eng.mu.Unlock()
+		fmt.Fprint(w, "{}")
+	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 

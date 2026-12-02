@@ -108,21 +108,6 @@ func (t *Tunnel) Open(ctx context.Context, target string) (string, error) {
 	}
 }
 
-func (t *Tunnel) URL() string {
-	t.mu.Lock()
-	r := t.run
-	t.mu.Unlock()
-	if r == nil || r.over() {
-		return ""
-	}
-	select {
-	case <-r.ready:
-		return r.url
-	default:
-		return ""
-	}
-}
-
 func (t *Tunnel) Close() {
 	t.mu.Lock()
 	r := t.run

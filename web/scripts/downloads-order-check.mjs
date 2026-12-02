@@ -28,6 +28,7 @@ page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
 const calls = []
 await page.route('**/api/download/queue', (route) => route.fulfill({ json: { items: queued, waiting: {}, paused: false } }))
 await page.route('**/api/downloads', (route) => route.fulfill({ json: { items, count: items.length } }))
+await page.route('**/api/episodes/downloads', (route) => route.fulfill({ json: { shows: {} } }))
 await page.route(/\/api\/download\/queue\/(arrange|now)$/, async (route) => {
   const body = route.request().postData()
   calls.push(`${route.request().url().split('/').pop()} ${body}`)
@@ -45,16 +46,18 @@ await page.route(/\/api\/download\/queue\/(arrange|now)$/, async (route) => {
 await page.goto(`${BASE}/downloads`, { waitUntil: 'domcontentloaded' })
 const main = page.locator('main')
 await main.getByText('Waiting', { exact: true }).waitFor({ timeout: 10_000 })
+await main.locator('li li').getByText('10', { exact: true }).waitFor({ timeout: 10_000 })
 await page.waitForTimeout(300)
 
 const waitingText = await main.innerText()
 const at = (label) => waitingText.indexOf(label)
-check(at('episode 9') < at('episode 6') && at('episode 6') < at('episode 10') && at('episode 10') < at('episode 7') && at('episode 7') < at('episode 11'),
+check(at('Episode 9') > 0 && at('Episode 9') < at('Episode 6') && at('Episode 6') < at('Episode 10') && at('Episode 10') < at('Episode 7') && at('Episode 7') < at('Episode 11'),
   'started and not-started episodes wait in one line, in queue order')
-check(/Paused · 3rd in line/.test(waitingText), 'a paused episode that never started says where it waits')
-check(/Paused · 25%/.test(waitingText), 'a started episode paused in line keeps its progress')
+check((waitingText.match(/Princess Principal/g) ?? []).length === 1, 'one show waiting says its name once', String((waitingText.match(/Princess Principal/g) ?? []).length))
 
-const rowOf = (ep) => main.locator('li', { hasText: `episode ${ep}` }).first()
+const rowOf = (ep) => main.locator('li li', { hasText: new RegExp(`Episode ${ep}(?!\\d)`) }).first()
+check(/^\s*3\s+10\s+Episode 10\s+Paused\s*$/.test(await rowOf(10).innerText()), 'a paused episode that never started says so, with its place on the handle', (await rowOf(10).innerText()).replace(/\n/g, ' | '))
+check(/Paused · 25%/.test(waitingText), 'a started episode paused in line keeps its progress')
 await rowOf(9).getByRole('button', { name: /More for Princess Principal episode 9/ }).click()
 check(await page.getByRole('menuitem', { name: 'Move up' }).isDisabled(), 'the first in line cannot move up')
 await page.getByRole('menuitem', { name: 'Move down' }).click()
@@ -84,10 +87,10 @@ await page.waitForTimeout(400)
 check(calls.some((c) => c.includes('"epKey":"11"') && c.includes('"before"') && c.includes('"target":{"animeId":1,"epKey":"9"}')),
   'dragging episode 11 onto 9 puts it before 9', calls.filter((c) => c.includes('"11"')).join(' | '))
 const after = await main.innerText()
-check(after.indexOf('episode 11') < after.indexOf('episode 9'), 'the list moves at once, before the server answers')
+check(after.indexOf('Episode 11') < after.indexOf('Episode 9'), 'the list moves at once, before the server answers')
 await page.waitForTimeout(2500)
 const settled = await main.innerText()
-check(settled.indexOf('episode 11') < settled.indexOf('episode 9'), 'and stays there once the server has answered')
+check(settled.indexOf('Episode 11') < settled.indexOf('Episode 9'), 'and stays there once the server has answered')
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

@@ -66,7 +66,7 @@ const sdk = () =>
 
 export const castImpossible = appleTouchDevice
 
-export function castSupported(): boolean {
+function castSupported(): boolean {
   return window.isSecureContext && !castImpossible()
 }
 

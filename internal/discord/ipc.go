@@ -30,9 +30,17 @@ type conn struct {
 }
 
 func dial() (*conn, error) {
+	c, err := connect(openPipe)
+	if err == nil {
+		go c.drain()
+	}
+	return c, err
+}
+
+func connect(open func(int) (io.ReadWriteCloser, error)) (*conn, error) {
 	var last error
 	for i := range 10 {
-		rw, err := openPipe(i)
+		rw, err := open(i)
 		if err != nil {
 			last = err
 			continue
@@ -43,7 +51,6 @@ func dial() (*conn, error) {
 			last = err
 			continue
 		}
-		go c.drain()
 		return c, nil
 	}
 	return nil, fmt.Errorf("discord isn't running: %w", last)

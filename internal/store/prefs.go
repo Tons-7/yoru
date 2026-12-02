@@ -71,6 +71,9 @@ var Defaults = map[string]string{
 
 	"display.titles": TitleEnglish,
 
+	"display.theme": "blurple",
+	"display.black": "false",
+
 	"home.hidden": `[]`,
 
 	"home.adult_picks": "false",
@@ -156,6 +159,7 @@ var (
 	AutoDeletes  = []string{"off", "now", "keep2"}
 	Players      = []string{"mpv", "vlc", "browser"}
 	TitleModes   = []string{TitleRomaji, TitleEnglish}
+	Themes       = []string{"blurple", "violet", "moon", "sakura", "tide", "mono"}
 )
 
 type Prefs struct {
@@ -542,15 +546,8 @@ ORDER BY u.pinned DESC, u.updated_at DESC
 LIMIT ? OFFSET ?`
 
 func (s *Store) Bookmarks(ctx context.Context, p Paging) (Page[LibraryItem], error) {
-	items, err := s.libraryRows(ctx, bookmarkQuery, p.PerPage+1, p.Offset())
-	if err != nil {
-		return Page[LibraryItem]{}, err
-	}
-	total, err := s.countRows(ctx, `SELECT count(*)`+favouritesFrom+`WHERE `+favouritesWhere)
-	if err != nil {
-		return Page[LibraryItem]{}, err
-	}
-	return NewPage(items, p, total), nil
+	return s.libraryPage(ctx, p, bookmarkQuery, []any{p.PerPage + 1, p.Offset()},
+		`SELECT count(*)`+favouritesFrom+`WHERE `+favouritesWhere, nil)
 }
 
 const recentQuery = `
@@ -565,13 +562,6 @@ ORDER BY max(p2.last_played_at) DESC
 LIMIT ? OFFSET ?`
 
 func (s *Store) RecentlyWatched(ctx context.Context, p Paging) (Page[LibraryItem], error) {
-	items, err := s.libraryRows(ctx, recentQuery, p.PerPage+1, p.Offset())
-	if err != nil {
-		return Page[LibraryItem]{}, err
-	}
-	total, err := s.countRows(ctx, `SELECT count(DISTINCT anime_id) FROM playback WHERE last_played_at > 0`)
-	if err != nil {
-		return Page[LibraryItem]{}, err
-	}
-	return NewPage(items, p, total), nil
+	return s.libraryPage(ctx, p, recentQuery, []any{p.PerPage + 1, p.Offset()},
+		`SELECT count(DISTINCT anime_id) FROM playback WHERE last_played_at > 0`, nil)
 }

@@ -23,6 +23,15 @@ func (s *Server) alertShows(w http.ResponseWriter, r *http.Request) {
 	enabled := global.String("notify.enabled") != "false"
 	now := time.Now().Unix()
 	upcoming := func(a store.AlertShow) bool { return a.NextAiringAt > now }
+	airingDue := false
+	for _, a := range shows {
+		if s.importer == nil || a.NextAiringAt == 0 || upcoming(a) || !s.store.AiringDue(r.Context(), a.AnimeID) {
+			continue
+		}
+		airingDue = true
+		_, at, _, _ := s.importer.Kept(r.Context(), a.AnimeID)
+		s.refreshShow(r.Context(), a.AnimeID, at)
+	}
 	slices.SortStableFunc(shows, func(a, b store.AlertShow) int {
 		switch {
 		case upcoming(a) && upcoming(b):
@@ -34,7 +43,7 @@ func (s *Server) alertShows(w http.ResponseWriter, r *http.Request) {
 		}
 		return cmp.Compare(a.Title, b.Title)
 	})
-	send(w, http.StatusOK, map[string]any{"enabled": enabled, "shows": shows})
+	send(w, http.StatusOK, map[string]any{"enabled": enabled, "shows": shows, "airingDue": airingDue})
 }
 
 type notificationView struct {

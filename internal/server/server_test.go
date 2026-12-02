@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"yoru/internal/anilist"
@@ -26,8 +27,10 @@ type harness struct {
 	store   *store.Store
 	db      *db.DB
 	indexer *stubIndexer
-	calls   int
+	asked   atomic.Int32
 }
+
+func (h *harness) calls() int { return int(h.asked.Load()) }
 
 func newHarness(t *testing.T, cfg config.Config, upstream http.HandlerFunc, extra ...func(*Deps)) *harness {
 	t.Helper()
@@ -46,7 +49,7 @@ func newHarness(t *testing.T, cfg config.Config, upstream http.HandlerFunc, extr
 		upstream = func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"data":{}}`) }
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h.calls++
+		h.asked.Add(1)
 		upstream(w, r)
 	}))
 	t.Cleanup(srv.Close)
@@ -134,8 +137,8 @@ func TestSearchSkipsUpstreamForShortQueries(t *testing.T) {
 			t.Fatalf("%q returned %d results", q, len(got))
 		}
 	}
-	if h.calls != 0 {
-		t.Fatalf("%d upstream calls made for short queries", h.calls)
+	if h.calls() != 0 {
+		t.Fatalf("%d upstream calls made for short queries", h.calls())
 	}
 }
 

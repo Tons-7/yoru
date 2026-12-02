@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -28,9 +29,8 @@ import (
 	"github.com/anacrolix/missinggo/v2"
 	"github.com/anacrolix/missinggo/v2/bitmap"
 	"github.com/anacrolix/missinggo/v2/panicif"
-	"github.com/cespare/xxhash"
+	"github.com/cespare/xxhash/v2"
 	"github.com/dustin/go-humanize"
-	gbtree "github.com/google/btree"
 	"golang.org/x/time/rate"
 	"yoru/internal/bt/dht"
 	"yoru/internal/bt/dht/krpc"
@@ -92,6 +92,8 @@ type Client struct {
 	defaultLocalLtepProtocolMap LocalLtepProtocolMap
 
 	upnpMappings []*upnpMapping
+	mappedPort   atomic.Int32
+	readerDials  *rate.Limiter
 
 	clientWebseedState
 
@@ -252,6 +254,8 @@ func (cl *Client) init(cfg *ClientConfig) {
 	cfg.MetainfoSourcesClient = cmp.Or(cfg.MetainfoSourcesClient, cl.httpClient)
 	cl.defaultLocalLtepProtocolMap = makeBuiltinLtepProtocols(!cfg.DisablePEX)
 	g.MakeMap(&cl.numWebSeedRequests)
+
+	cl.readerDials = rate.NewLimiter(cfg.DialRateLimiter.Limit(), cfg.DialRateLimiter.Burst())
 
 	go cl.acceptLimitClearer()
 
@@ -508,6 +512,24 @@ func (cl *Client) rejectAccepted(conn net.Conn) error {
 	return nil
 }
 
+func (cl *Client) noteAcceptedHolepunch(addr netip.AddrPort) {
+	cl.rLock()
+	known := g.MapContains(cl.undialableWithoutHolepunch, addr) ||
+		g.MapContains(cl.undialableWithoutHolepunchDialedAfterHolepunchConnect, addr)
+	cl.rUnlock()
+	if !known {
+		return
+	}
+	cl.lock()
+	defer cl.unlock()
+	if g.MapContains(cl.undialableWithoutHolepunch, addr) {
+		setAdd(&cl.accepted, addr)
+	}
+	if g.MapContains(cl.undialableWithoutHolepunchDialedAfterHolepunchConnect, addr) {
+		setAdd(&cl.probablyOnlyConnectedDueToHolepunch, addr)
+	}
+}
+
 func (cl *Client) acceptConnections(l Listener) {
 	var acceptBackoff time.Duration
 	for {
@@ -515,17 +537,7 @@ func (cl *Client) acceptConnections(l Listener) {
 		if err == nil {
 			holepunchAddr, holepunchErr := addrPortFromPeerRemoteAddr(conn.RemoteAddr())
 			if holepunchErr == nil {
-				cl.lock()
-				if g.MapContains(cl.undialableWithoutHolepunch, holepunchAddr) {
-					setAdd(&cl.accepted, holepunchAddr)
-				}
-				if g.MapContains(
-					cl.undialableWithoutHolepunchDialedAfterHolepunchConnect,
-					holepunchAddr,
-				) {
-					setAdd(&cl.probablyOnlyConnectedDueToHolepunch, holepunchAddr)
-				}
-				cl.unlock()
+				cl.noteAcceptedHolepunch(holepunchAddr)
 			}
 		}
 		cl.rLock()
@@ -708,14 +720,40 @@ func doProtocolHandshakeOnDialResult(
 	return c, err
 }
 
+func (cl *Client) dialLimiter(t *Torrent) *rate.Limiter {
+	cl.rLock()
+	defer cl.rUnlock()
+	if len(t.readers) > 0 {
+		return cl.readerDials
+	}
+	return cl.config.DialRateLimiter
+}
+
+func (cl *Client) waitToDial(t *Torrent, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-t.closed.Done():
+	case <-cl.closed.Done():
+	}
+	if cl.closed.IsSet() {
+		return errors.New("client closed")
+	}
+	return t.getClosedErr()
+}
+
 func (cl *Client) dialAndCompleteHandshake(opts outgoingConnOpts) (c *PeerConn, err error) {
 	if !opts.receivedHolepunchConnect {
-		dialReservation := cl.config.DialRateLimiter.Reserve()
+		dialReservation := cl.dialLimiter(opts.t).Reserve()
 		if !dialReservation.OK() {
 			err = errors.New("can't make dial limit reservation")
 			return
 		}
-		time.Sleep(dialReservation.Delay())
+		if err = cl.waitToDial(opts.t, dialReservation.Delay()); err != nil {
+			dialReservation.Cancel()
+			return
+		}
 	}
 	addr := opts.peerInfo.Addr
 	dialPool := dialPool{
@@ -773,7 +811,6 @@ func (cl *Client) dialAndCompleteHandshake(opts outgoingConnOpts) (c *PeerConn, 
 		"error doing protocol handshake with header obfuscation %v",
 		obfuscatedHeaderFirst,
 	)
-	firstDialResult.Conn.Close()
 	if headerObfuscationPolicy.RequirePreferred {
 		return
 	}
@@ -800,7 +837,6 @@ func (cl *Client) dialAndCompleteHandshake(opts outgoingConnOpts) (c *PeerConn, 
 		"error doing protocol handshake with header obfuscation %v",
 		!obfuscatedHeaderFirst,
 	)
-	secondDialResult.Conn.Close()
 	return
 }
 
@@ -842,6 +878,9 @@ func (cl *Client) outgoingConnection(
 }
 
 func (cl *Client) incomingPeerPort() int {
+	if mapped := cl.mappedPort.Load(); mapped > 0 {
+		return int(mapped)
+	}
 	return cl.LocalPort()
 }
 
@@ -938,8 +977,15 @@ func (cl *Client) receiveHandshakes(c *PeerConn) (t *Torrent, err error) {
 	return
 }
 
+func (cl *Client) serves(ih metainfo.Hash) bool {
+	cl.rLock()
+	defer cl.rUnlock()
+	_, ok := cl.torrentsByShortHash[ih]
+	return ok
+}
+
 func (cl *Client) connBtHandshake(ctx context.Context, c *PeerConn, ih *metainfo.Hash, reservedBits PeerExtensionBits) (ret metainfo.Hash, err error) {
-	res, err := pp.Handshake(ctx, c.rw(), ih, cl.peerID, reservedBits)
+	res, err := pp.Handshake(ctx, c.rw(), ih, cl.peerID, reservedBits, cl.serves)
 	if err != nil {
 		return
 	}
@@ -1114,8 +1160,11 @@ func (cl *Client) gotMetadataExtensionMsg(payload []byte, t *Torrent, c *PeerCon
 		if begin < 0 || begin >= len(payload) {
 			return fmt.Errorf("data has bad offset in payload: %d", begin)
 		}
-		t.saveMetadataPiece(piece, payload[begin:])
 		c.lastUsefulChunkReceived = time.Now()
+		if t.metadataApart {
+			return c.saveOwnMetadata(piece, payload[begin:])
+		}
+		t.saveMetadataPiece(piece, payload[begin:])
 		err = t.maybeCompleteMetadata()
 		if err != nil {
 			t.logger.WithDefaultLevel(log.Warning).Printf("error completing metadata: %v", err)
@@ -1191,13 +1240,10 @@ func (cl *Client) newTorrentOpt(opts AddTorrentOpts) (t *Torrent) {
 		cl:         cl,
 		infoHash:   v1InfoHash,
 		infoHashV2: opts.InfoHashV2,
-		peers: prioritizedPeers{
-			om: gbtree.New(32),
-			getPrio: func(p PeerInfo) peerPriority {
-				ipPort := p.addr()
-				return bep40PriorityIgnoreError(cl.publicAddr(ipPort.IP), ipPort)
-			},
-		},
+		peers: newPrioritizedPeers(func(p PeerInfo) peerPriority {
+			ipPort := p.addr()
+			return bep40PriorityIgnoreError(cl.publicAddr(ipPort.IP), ipPort)
+		}),
 		conns: make(map[*PeerConn]struct{}, 2*cl.config.EstablishedConnsPerTorrent),
 
 		storageOpener:       storageClient,
@@ -1552,14 +1598,6 @@ func (cl *Client) onDHTAnnouncePeer(ih metainfo.Hash, ip net.IP, port int, portO
 	}})
 }
 
-func (cl *Client) eachListener(f func(Listener) bool) {
-	for _, s := range cl.listeners {
-		if !f(s) {
-			break
-		}
-	}
-}
-
 func (cl *Client) findListener(f func(Listener) bool) (ret Listener) {
 	for i := 0; i < len(cl.listeners); i += 1 {
 		if ret = cl.listeners[i]; f(ret) {
@@ -1604,6 +1642,9 @@ func (cl *Client) ListenAddrs() (ret []net.Addr) {
 }
 
 func (cl *Client) onBadAccept(addr PeerRemoteAddr) {
+	if cl.config.DisableAcceptRateLimiting {
+		return
+	}
 	ipa, ok := tryIpPortFromNetAddr(addr)
 	if !ok {
 		return

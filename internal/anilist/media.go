@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -262,18 +263,24 @@ func (c *Client) MediaByIDs(ctx context.Context, ids []int) ([]Media, error) {
 
 	var out page
 	err := c.Query(ctx, byIDsQuery, map[string]any{"ids": ids}, &out)
-	if err != nil || !missingAny(ids, out.Page.Media) || !c.Authenticated() {
+	if err != nil || !c.Authenticated() {
 		return out.Page.Media, err
+	}
+	hidden := slices.DeleteFunc(notIn(ids, out.Page.Media), c.gone.has)
+	if len(hidden) == 0 {
+		return out.Page.Media, nil
 	}
 
 	var anon page
-	if err := c.queryAnonymous(ctx, byIDsQuery, map[string]any{"ids": ids}, &anon); err != nil {
+	if err := c.queryAnonymous(ctx, byIDsQuery, map[string]any{"ids": hidden}, &anon); err != nil {
 		return out.Page.Media, fmt.Errorf("%w: %v", ErrIncomplete, err)
 	}
-	if len(anon.Page.Media) > len(out.Page.Media) {
-		return anon.Page.Media, nil
+	if !UsedSaved(ctx) {
+		for _, id := range notIn(hidden, anon.Page.Media) {
+			c.gone.note(id)
+		}
 	}
-	return out.Page.Media, nil
+	return append(out.Page.Media, anon.Page.Media...), nil
 }
 
 type Recommended struct {
@@ -283,28 +290,33 @@ type Recommended struct {
 
 const missingFor = 24 * time.Hour
 
-func (c *Client) knownMissing(id int) bool {
-	c.missingMu.Lock()
-	defer c.missingMu.Unlock()
-	at, ok := c.missing[id]
+type missingIDs struct {
+	mu sync.Mutex
+	at map[int]time.Time
+}
+
+func (m *missingIDs) has(id int) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	at, ok := m.at[id]
 	if ok && time.Since(at) > missingFor {
-		delete(c.missing, id)
+		delete(m.at, id)
 		return false
 	}
 	return ok
 }
 
-func (c *Client) noteMissing(id int) {
-	c.missingMu.Lock()
-	defer c.missingMu.Unlock()
-	if c.missing == nil {
-		c.missing = map[int]time.Time{}
+func (m *missingIDs) note(id int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.at == nil {
+		m.at = map[int]time.Time{}
 	}
-	c.missing[id] = time.Now()
+	m.at[id] = time.Now()
 }
 
 func (c *Client) Recommendations(ctx context.Context, ids []int, per int) ([]Recommended, error) {
-	ids = slices.DeleteFunc(slices.Clone(ids), c.knownMissing)
+	ids = slices.DeleteFunc(slices.Clone(ids), c.notFound.has)
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -314,14 +326,14 @@ func (c *Client) Recommendations(ctx context.Context, ids []int, per int) ([]Rec
 		return recs, err
 	}
 	if len(ids) < 2 {
-		c.noteMissing(ids[0])
+		c.notFound.note(ids[0])
 		return recs, err
 	}
 	recs = nil
 	for _, id := range ids {
 		one, err := c.recommendations(ctx, []int{id}, per)
 		if errs, ok := errors.AsType[Errors](err); ok && errs.NotFound() {
-			c.noteMissing(id)
+			c.notFound.note(id)
 			continue
 		}
 		if err != nil {
@@ -393,17 +405,12 @@ func (c *Client) IDForMal(ctx context.Context, malID int) (int, error) {
 
 var ErrIncomplete = errors.New("anilist: some titles could not be checked")
 
-func missingAny(ids []int, got []Media) bool {
-	have := make(map[int]struct{}, len(got))
+func notIn(ids []int, got []Media) []int {
+	have := make(map[int]bool, len(got))
 	for _, m := range got {
-		have[m.ID] = struct{}{}
+		have[m.ID] = true
 	}
-	for _, id := range ids {
-		if _, ok := have[id]; !ok {
-			return true
-		}
-	}
-	return false
+	return slices.DeleteFunc(slices.Clone(ids), func(id int) bool { return have[id] })
 }
 
 type StreamingEpisode struct {

@@ -2,12 +2,9 @@ package bt
 
 import (
 	"context"
-	"io"
-	"runtime"
 	"testing"
 
 	g "github.com/anacrolix/generics"
-	"github.com/davecgh/go-spew/spew"
 	"github.com/go-quicktest/qt"
 
 	requestStrategy "yoru/internal/bt/internal/request-strategy"
@@ -23,12 +20,7 @@ func makeRequestStrategyPiece(t requestStrategy.Torrent) requestStrategy.Piece {
 func TestRequestStrategyPieceDoesntAlloc(t *testing.T) {
 	akshalTorrent := &Torrent{pieces: make([]Piece, 1)}
 	rst := requestStrategyTorrent{akshalTorrent}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	p := makeRequestStrategyPiece(rst)
-	runtime.ReadMemStats(&after)
-	qt.Assert(t, qt.Equals(before.HeapAlloc, after.HeapAlloc))
-	spew.Fdump(io.Discard, p)
+	qt.Assert(t, qt.Equals(testing.AllocsPerRun(100, func() { makeRequestStrategyPiece(rst) }), 0))
 }
 
 type storagePiece struct {

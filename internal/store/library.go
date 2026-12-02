@@ -476,16 +476,26 @@ func (s *Store) Library(ctx context.Context, f LibraryFilter, p Paging) (Page[Li
 	if q := strings.TrimSpace(f.Query); q != "" {
 		like = "%" + escapeLike(q) + "%"
 	}
-	items, err := s.libraryRows(ctx, libraryQuery(f.Sort, f.Favourite, s.TitleMode(ctx, 0)),
-		append([]any{f.Status, like, p.PerPage + 1, p.Offset()}, f.extras()...)...)
+	return s.libraryPage(ctx, p,
+		libraryQuery(f.Sort, f.Favourite, s.TitleMode(ctx, 0)),
+		append([]any{f.Status, like, p.PerPage + 1, p.Offset()}, f.extras()...),
+		`SELECT count(*)`+libraryFrom(f.Favourite)+libraryFilterWhere(f.Favourite),
+		append([]any{f.Status, like, 0, 0}, f.extras()...))
+}
+
+func (s *Store) libraryPage(ctx context.Context, p Paging, query string, args []any, count string, countArgs []any) (Page[LibraryItem], error) {
+	mode := s.TitleMode(ctx, 0)
+	tx, err := s.r.BeginTx(ctx, nil)
 	if err != nil {
 		return Page[LibraryItem]{}, err
 	}
-
-	total, err := s.countRows(ctx,
-		`SELECT count(*)`+libraryFrom(f.Favourite)+libraryFilterWhere(f.Favourite),
-		append([]any{f.Status, like, 0, 0}, f.extras()...)...)
+	defer tx.Rollback()
+	items, err := libraryRows(ctx, tx, mode, query, args...)
 	if err != nil {
+		return Page[LibraryItem]{}, err
+	}
+	var total int
+	if err := tx.QueryRowContext(ctx, count, countArgs...).Scan(&total); err != nil {
 		return Page[LibraryItem]{}, err
 	}
 	return NewPage(items, p, total), nil
@@ -536,28 +546,11 @@ func (s *Store) statusCounts(ctx context.Context, query string, into map[string]
 
 func (s *Store) ContinueWatching(ctx context.Context, p Paging) (Page[LibraryItem], error) {
 	threshold := s.watchedThreshold(ctx)
-	items, err := s.libraryRows(ctx, continueQuery, threshold, p.PerPage+1, p.Offset())
-	if err != nil {
-		return Page[LibraryItem]{}, err
-	}
-
-	total, err := s.countRows(ctx, continueCountQuery, threshold)
-	if err != nil {
-		return Page[LibraryItem]{}, err
-	}
-	return NewPage(items, p, total), nil
+	return s.libraryPage(ctx, p, continueQuery, []any{threshold, p.PerPage + 1, p.Offset()}, continueCountQuery, []any{threshold})
 }
 
-func (s *Store) countRows(ctx context.Context, query string, args ...any) (int, error) {
-	var n int
-	err := s.r.QueryRowContext(ctx, query, args...).Scan(&n)
-	return n, err
-}
-
-func (s *Store) libraryRows(ctx context.Context, query string, args ...any) ([]LibraryItem, error) {
-	mode := s.TitleMode(ctx, 0)
-
-	rows, err := s.r.QueryContext(ctx, query, args...)
+func libraryRows(ctx context.Context, tx *sql.Tx, mode string, query string, args ...any) ([]LibraryItem, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

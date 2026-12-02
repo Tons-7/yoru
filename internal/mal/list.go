@@ -96,6 +96,8 @@ type listPage struct {
 	} `json:"paging"`
 }
 
+const maxPages = 50
+
 func (c *Client) List(ctx context.Context) ([]Entry, error) {
 	q := url.Values{
 		"fields": {"list_status{status,score,num_episodes_watched,is_rewatching,num_times_rewatched,updated_at},num_episodes"},
@@ -105,7 +107,10 @@ func (c *Client) List(ctx context.Context) ([]Entry, error) {
 	next := c.api + "/users/@me/animelist?" + q.Encode()
 
 	var out []Entry
-	for pages := 0; next != "" && pages < 50; pages++ {
+	for pages := 0; next != ""; pages++ {
+		if pages == maxPages {
+			return out, fmt.Errorf("mal: the list has more than %d pages", maxPages)
+		}
 		var page listPage
 		if err := c.get(ctx, next, &page); err != nil {
 			return out, err

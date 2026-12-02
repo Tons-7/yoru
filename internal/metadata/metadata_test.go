@@ -5,18 +5,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 )
 
 func testClient(t *testing.T, name string, h http.HandlerFunc) *Client {
 	t.Helper()
-	srv := httptest.NewServer(h)
-	t.Cleanup(srv.Close)
-
 	c := New()
-	c.SetURL(name, srv.URL)
+	c.SetURL(name, serve(t, h))
 	return c
 }
 

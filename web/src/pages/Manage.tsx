@@ -10,6 +10,7 @@ import { bytes, cx, playLabel, relativeTime, speed } from '../lib/format'
 import {
   refreshDownloads,
   useAccess,
+  useDownloadEpisodes,
   useDownloadQueue,
   useDownloads,
   useBetterCopies,
@@ -29,8 +30,11 @@ import { BetterCopyOffer } from '../components/BetterCopy'
 import { BottomSheet } from '../components/BottomSheet'
 import {
   CheckBox,
+  ChevronGlyph,
   CrossGlyph,
   DownloadIcon,
+  EpisodeArt,
+  type EpisodeLook,
   FreeRow,
   iconButton,
   PanelCard,
@@ -61,7 +65,7 @@ import {
   Skeleton,
   TextInput,
 } from '../components/ui'
-import { useClampPage, useDebounced } from '../lib/hooks'
+import { useClampPage, useDebounced, useMediaQuery } from '../lib/hooks'
 import { buttonClass } from '../lib/ui'
 import { toast } from '../lib/toast'
 import { ReleasePicker } from '../components/ReleasePicker'
@@ -78,6 +82,7 @@ import {
   useSort,
   type Side,
 } from '../lib/shelf'
+import { conceal, reveal, useRevealed } from '../lib/spoilers'
 import { removeWithUndo, useHiddenKeys, type Removal } from '../lib/undo'
 import { DeviceFreeUp, DeviceList, DeviceSettings, DeviceStorage } from './Saved'
 import { NotificationsView } from '../components/NotificationsView'
@@ -154,8 +159,11 @@ function inDroppedOrder(line: DownloadSections['line'], order: string[]): Downlo
     .map(({ x }) => x)
 }
 
-function LineSlot({ id, children }: { id: string; children: (s: Sortable) => ReactNode }) {
-  const { setNodeRef, attributes, listeners, transform, transition, isDragging } = useSortable({ id })
+function LineSlot({ id, still = false, children }: { id: string; still?: boolean; children: (s: Sortable) => ReactNode }) {
+  const { setNodeRef, attributes, listeners, transform, transition, isDragging } = useSortable({
+    id,
+    disabled: { draggable: still, droppable: still },
+  })
   return children({
     ref: setNodeRef,
     style: { transform: CSS.Transform.toString(transform), transition, position: 'relative', zIndex: isDragging ? 10 : undefined },
@@ -171,7 +179,7 @@ function Handle({ sortable, position }: { sortable: Sortable; position?: number 
       {...sortable.handle}
       aria-label={`Drag to reorder${position ? `, ${ordinal(position)} in line` : ''}`}
       title="Drag to change its place in line"
-      className="tap relative flex h-7 min-w-7 shrink-0 cursor-grab touch-none items-center justify-center gap-0.5 self-center rounded-md bg-white/5 px-1 text-xs tabular-nums text-base-400 hover:text-base-200 active:cursor-grabbing"
+      className="tap relative flex h-7 min-w-9 shrink-0 cursor-grab touch-none items-center justify-center gap-0.5 self-center rounded-md bg-white/5 px-1 text-xs tabular-nums text-base-400 hover:text-base-200 active:cursor-grabbing"
     >
       <GripGlyph />
       {position}
@@ -591,6 +599,7 @@ function PcList({ host }: { host: boolean }) {
       if (!next.delete(key)) next.add(key)
       return next
     })
+  const [folded, setFolded] = useState<ReadonlySet<string>>(new Set())
   const [sort, setSort] = useSort()
   const [selecting, setSelecting] = useState(false)
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set())
@@ -604,6 +613,18 @@ function PcList({ host }: { host: boolean }) {
   const onDevice = new Set(here.saved.map((e) => e.key))
   const savingHere = new Set(here.jobs.map((j) => savedKey(j.animeId, j.episode)))
   const holds = useReleaseHolds()
+  const facts = useDownloadEpisodes(
+    [
+      ...new Set([
+        ...[...sections.active, ...sections.held, ...sections.finished].flatMap((d) => d.episodes.map((e) => `${d.animeId}-${e}`)),
+        ...(queue.data?.items ?? []).map((q) => `${q.animeId}-${q.epKey}`),
+        ...(holds.data?.items ?? []).map((h) => `${h.animeId}-${h.episode}`),
+      ]),
+    ]
+      .sort()
+      .join(),
+  )
+  const isRevealed = useRevealed()
   const better = useBetterCopies()
   const removeLater = useRemoveLater()
   const takeNow = useMutation({
@@ -791,14 +812,42 @@ function PcList({ host }: { host: boolean }) {
   const line = dropped ? inDroppedOrder(sections.line, dropped) : sections.line
   const waiting = line.length
   const lineIds = line.flatMap((x) => (x.q ? [lineId(x.q)] : []))
+  const waitingRows = inRuns(
+    line.map((x, i): LineRow => (x.d ? { d: x.d, entry: x.q, position: i + 1 } : { q: x.q, position: i + 1 })),
+    'waiting',
+  )
+  const failedRows = inRuns(
+    failed.map((q) => ({ q })),
+    'failed',
+  )
+  const isFolded = (r: Run) => r.rows.every((x) => folded.has(foldKey(r.section, x)))
+  const toggleRun = (r: Run) => {
+    const shut = isFolded(r)
+    const here = [...waitingRows, ...failedRows].flatMap((x) => ('run' in x ? x.rows.map((y) => foldKey(x.section, y)) : []))
+    const next = new Set(here.filter((key) => folded.has(key)))
+    for (const x of r.rows) {
+      if (shut) next.delete(foldKey(r.section, x))
+      else next.add(foldKey(r.section, x))
+    }
+    setFolded(next)
+  }
+  const dropRuns = new Map<string, string[]>()
+  const dropIds = waitingRows.flatMap((r) => {
+    const ids = rowLineIds('run' in r ? r.rows : [r])
+    if (!('run' in r) || !isFolded(r) || ids.length === 0) return ids
+    dropRuns.set(r.run, ids)
+    return [r.run]
+  })
   const onDragEnd = ({ active: dragged, over }: DragEndEvent) => {
     if (!over || dragged.id === over.id) return
-    const from = line.find((x) => x.q && lineId(x.q) === dragged.id)?.q
-    const to = line.find((x) => x.q && lineId(x.q) === over.id)?.q
-    if (!from || !to) return
     const fromAt = lineIds.indexOf(String(dragged.id))
-    const toAt = lineIds.indexOf(String(over.id))
-    const after = toAt > fromAt
+    const onto = dropRuns.get(String(over.id)) ?? [String(over.id)]
+    const after = lineIds.indexOf(onto[0]) > fromAt
+    const target = after ? onto[onto.length - 1] : onto[0]
+    const toAt = lineIds.indexOf(target)
+    const from = line.find((x) => x.q && lineId(x.q) === dragged.id)?.q
+    const to = line.find((x) => x.q && lineId(x.q) === target)?.q
+    if (!from || !to) return
     const drop = ++drops.current
     setDropped(arrayMove(lineIds, fromAt, toAt))
     arrange.mutate({
@@ -830,11 +879,11 @@ function PcList({ host }: { host: boolean }) {
     ...searching.map((q) => ({ q })),
     ...active.map((d) => ({ d })),
     ...(waiting > 0 ? [{ group: 'Waiting', meta: String(waiting) }] : []),
-    ...line.map((x, i): Row => (x.d ? { d: x.d, position: i + 1 } : { q: x.q, position: i + 1 })),
+    ...waitingRows,
     ...(holdItems.length > 0 ? [{ group: 'Held for a better release', meta: String(holdItems.length) }] : []),
     ...holdItems.map((hold) => ({ hold })),
     ...(failed.length > 0 ? [{ group: 'Failed' }] : []),
-    ...failed.map((q) => ({ q })),
+    ...failedRows,
     ...(offers.length > 0 ? [{ group: 'Better copies', meta: "SeaDex's best for what you kept" }] : []),
     ...offers.map((offer) => ({ offer })),
     ...(finished.length > 0 ? [{ tools: true as const }] : []),
@@ -893,6 +942,26 @@ function PcList({ host }: { host: boolean }) {
     arrange: (animeId, epKey, action) =>
       action === 'now' ? now.mutate({ animeId, epKey }) : arrange.mutate({ animeId, epKey, action }),
     lineLength: line.reduce((n, x, i) => (x.q || x.d?.queued ? i + 1 : n), 0),
+    look: (animeId, epKey) => {
+      if (!animeId || !epKey) return undefined
+      const show = facts.data?.shows[animeId]
+      const e = show?.episodes[epKey]
+      const number = e?.number ?? Number(epKey)
+      const title = e?.titleEn || e?.titleJa
+      const spoiler = !!e?.spoiler && !!(title || e.still)
+      const hidden = spoiler && !isRevealed(animeId, number)
+      return {
+        number,
+        loading: facts.isPending || (facts.isPlaceholderData && !show),
+        stills: !!show?.stills,
+        still: e?.still,
+        title: hidden ? undefined : title,
+        hidden,
+        spoiler,
+        watched: !!e?.watched,
+        percent: e?.position && e.duration && !e.watched ? (e.position / e.duration) * 100 : 0,
+      }
+    },
     selecting: selecting ? { picked, toggle } : undefined,
     queueHeld: (d) => d.episodes.some((e) => waitingKeys.has(`${d.animeId}-${e}`)),
     changeRelease: (animeId, episode, current) => setPicking({ animeId, episode, current }),
@@ -930,6 +999,43 @@ function PcList({ host }: { host: boolean }) {
       : undefined,
   }
   const notice = cx(card, 'flex items-center justify-between gap-3 px-4 py-3 text-sm text-base-200')
+
+  const episodeRow = (r: LineRow, nested = false) => {
+    if ('d' in r) {
+      const { d, entry, position } = r
+      const row = (sortable?: Sortable) => (
+        <DownloadRow d={d} position={position} actions={actions} nested={nested} sortable={sortable} />
+      )
+      return entry ? (
+        <LineSlot key={d.key} id={lineId(entry)}>
+          {row}
+        </LineSlot>
+      ) : (
+        <Fragment key={d.key}>{row()}</Fragment>
+      )
+    }
+    const { q, position } = r
+    const row = (sortable?: Sortable) => (
+      <QueueRow
+        q={q}
+        position={position}
+        actions={actions}
+        nested={nested}
+        onNow={() => now.mutate(q)}
+        onRetry={() => requeue.mutate(q)}
+        onRemove={() => dequeue.mutate(q)}
+        onChangeRelease={() => actions.changeRelease(q.animeId, q.episode, q.infoHash)}
+        sortable={sortable}
+      />
+    )
+    return position != null && lineIds.includes(lineId(q)) ? (
+      <LineSlot key={lineId(q)} id={lineId(q)}>
+        {row}
+      </LineSlot>
+    ) : (
+      <Fragment key={lineId(q)}>{row()}</Fragment>
+    )
+  }
 
   return (
     <div className="space-y-4">
@@ -993,7 +1099,7 @@ function PcList({ host }: { host: boolean }) {
           onDragEnd={onDragEnd}
           accessibility={{ container: document.body }}
         >
-        <SortableContext items={lineIds} strategy={verticalListSortingStrategy}>
+        <SortableContext items={dropIds} strategy={verticalListSortingStrategy}>
         <ul className="space-y-2">
           {rows.map((r) => {
             if ('tools' in r)
@@ -1030,7 +1136,6 @@ function PcList({ host }: { host: boolean }) {
             if ('offer' in r)
               return (
                 <li key={`offer-${r.offer.animeId}`} className={cx(card, 'flex items-center gap-3 p-3')}>
-                  <Gutter />
                   <Poster src={r.offer.cover} />
                   <BetterCopyOffer offer={r.offer} className="min-w-0 flex-1" />
                 </li>
@@ -1040,30 +1145,21 @@ function PcList({ host }: { host: boolean }) {
                 <HoldRow
                   key={`hold-${r.hold.animeId}-${r.hold.episode}`}
                   hold={r.hold}
+                  actions={actions}
                   pending={takeNow.isPending && takeNow.variables?.animeId === r.hold.animeId && takeNow.variables?.episode === r.hold.episode}
                   onNow={() => takeNow.mutate(r.hold)}
                 />
               )
-            if ('q' in r) {
-              const q = r.q
-              const row = (sortable?: Sortable) => (
-                <QueueRow
-                  q={q}
-                  position={r.position}
-                  actions={actions}
-                  onNow={() => now.mutate(q)}
-                  onRetry={() => requeue.mutate(q)}
-                  onRemove={() => dequeue.mutate(q)}
-                  onChangeRelease={() => actions.changeRelease(q.animeId, q.episode, q.infoHash)}
-                  sortable={sortable}
-                />
-              )
-              return r.position != null && lineIds.includes(lineId(q)) ? (
-                <LineSlot key={lineId(q)} id={lineId(q)}>
-                  {row}
+            if ('run' in r) {
+              const open = !isFolded(r)
+              return (
+                <LineSlot key={r.run} id={r.run} still={open || !dropRuns.has(r.run)}>
+                  {(sortable) => (
+                    <RunCard run={r} open={open} onToggle={() => toggleRun(r)} sortable={sortable}>
+                      {r.rows.map((x) => episodeRow(x, true))}
+                    </RunCard>
+                  )}
                 </LineSlot>
-              ) : (
-                <Fragment key={lineId(q)}>{row()}</Fragment>
               )
             }
             if ('show' in r) {
@@ -1079,14 +1175,7 @@ function PcList({ host }: { host: boolean }) {
                 />
               )
             }
-            const d = r.d
-            return d.queued && r.position != null && lineIds.includes(lineId(d.queued)) ? (
-              <LineSlot key={d.key} id={lineId(d.queued)}>
-                {(sortable) => <DownloadRow d={d} position={r.position} actions={actions} sortable={sortable} />}
-              </LineSlot>
-            ) : (
-              <DownloadRow key={d.key} d={d} position={r.position} actions={actions} />
-            )
+            return episodeRow(r)
           })}
         </ul>
         </SortableContext>
@@ -1125,27 +1214,213 @@ function PcList({ host }: { host: boolean }) {
   )
 }
 
+type LineRow = { d: EpisodeRow; entry?: Queued; position?: number } | { q: Queued; position?: number }
+
 type Row =
   | { tools: true }
   | { group: string; meta?: string; note?: string; change?: string; pace?: true }
-  | { d: EpisodeRow; position?: number }
-  | { q: Queued; position?: number }
+  | LineRow
+  | Run
   | { show: Show; section: string }
   | { hold: ReleaseHold }
   | { offer: BetterCopy }
 
-function HoldRow({ hold, pending, onNow }: { hold: ReleaseHold; pending: boolean; onNow: () => void }) {
+interface Run {
+  run: string
+  section: 'waiting' | 'failed'
+  animeId: number
+  title?: string
+  cover?: string | null
+  rows: LineRow[]
+}
+
+const rowShow = (r: LineRow) => ('d' in r ? r.d : r.q)
+
+const rowLineIds = (rows: LineRow[]) =>
+  rows.flatMap((r) => {
+    const q = 'q' in r ? r.q : r.entry
+    return q ? [lineId(q)] : []
+  })
+
+const foldKey = (section: Run['section'], r: LineRow) =>
+  'q' in r ? `${section}:${r.q.animeId}-${r.q.epKey}` : `${section}:${r.d.animeId}-${r.d.episodes[0] ?? r.d.key}`
+
+function inRuns(rows: LineRow[], section: Run['section']): (LineRow | Run)[] {
+  const runs: LineRow[][] = []
+  for (const r of rows) {
+    const last = runs.at(-1)
+    const id = rowShow(r).animeId
+    if (last && id && rowShow(last[0]).animeId === id) last.push(r)
+    else runs.push([r])
+  }
+  const seen = new Map<number, number>()
+  return runs.flatMap((run): (LineRow | Run)[] => {
+    const { animeId, title, cover } = rowShow(run[0])
+    if (!animeId || run.length < 2) return run
+    const nth = (seen.get(animeId) ?? 0) + 1
+    seen.set(animeId, nth)
+    return [{ run: `${section}-${animeId}-${nth}`, section, animeId, title, cover, rows: run }]
+  })
+}
+
+function RunCard({
+  run: { section, animeId, title, cover, rows },
+  open,
+  onToggle,
+  sortable,
+  children,
+}: {
+  run: Run
+  open: boolean
+  onToggle: () => void
+  sortable?: Sortable
+  children: ReactNode
+}) {
+  const name = title ?? `Anime ${animeId}`
+  const from = rows[0].position
+  const to = rows[rows.length - 1].position
+  const place = !open && from != null && to != null ? ` · ${from} to ${to} in line` : ''
+  return (
+    <li ref={sortable?.ref} style={sortable?.style} className={card}>
+      <div className="flex items-center gap-3 p-3">
+        <Link to={`/anime/${animeId}`} aria-label={name} className="shrink-0">
+          <Poster src={cover} />
+        </Link>
+        <button type="button" onClick={onToggle} aria-expanded={open} className="min-w-0 flex-1 text-left">
+          <span className="line-clamp-6 font-semibold text-base-100 max-sm:text-sm sm:line-clamp-3">{name}</span>
+          <span className="mt-0.5 block text-sm text-base-400 tabular-nums">
+            {episodeCount(rows.length)}
+            {place}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-expanded={open}
+          aria-label={`${open ? 'Hide' : 'Show'} ${section} episodes of ${name}`}
+          className={iconButton}
+        >
+          <ChevronGlyph open={open} />
+        </button>
+      </div>
+      {open && <ul aria-label={name}>{children}</ul>}
+    </li>
+  )
+}
+
+function ShowName({ animeId, children }: { animeId?: number; children: ReactNode }) {
+  const look = 'line-clamp-6 text-sm font-semibold text-base-100 sm:line-clamp-3'
+  return animeId ? (
+    <Link to={`/anime/${animeId}`} className={cx(look, 'hover:underline')}>
+      {children}
+    </Link>
+  ) : (
+    <p className={look}>{children}</p>
+  )
+}
+
+function EpisodeName({ label, animeId, look }: { label: string; animeId?: number; look?: EpisodeLook }) {
+  return (
+    <p className={cx('text-sm text-base-100', !look?.hidden && 'line-clamp-2')}>
+      {look?.title || look?.hidden ? <span className="font-medium">{label}</span> : label}
+      {look?.title && <span className="text-base-300"> · {look.title}</span>}
+      {look?.hidden && animeId && (
+        <>
+          <span className="text-base-400"> · </span>
+          <button
+            type="button"
+            onClick={() => reveal(animeId, look.number)}
+            title="Show the title and picture"
+            className="tap relative text-base-400 underline decoration-dotted underline-offset-2 hover:text-base-100"
+          >
+            Title hidden
+          </button>
+        </>
+      )}
+    </p>
+  )
+}
+
+function RowArt({
+  animeId,
+  epKey,
+  look,
+  cover,
+  nested = false,
+  big = false,
+  play,
+  name,
+}: {
+  animeId?: number
+  epKey?: string
+  look?: EpisodeLook
+  cover?: string | null
+  nested?: boolean
+  big?: boolean
+  play?: string
+  name: string
+}) {
+  if (!animeId || !epKey || !look) return <Poster src={cover} />
+  const art = <EpisodeArt number={epKey} look={look} cover={cover} nested={nested} big={big} playable={!!play} />
+  if (play)
+    return (
+      <Link
+        to={play}
+        aria-label={`Play ${name}`}
+        className="shrink-0 rounded-poster outline-none focus-visible:ring-2 focus-visible:ring-accent-400"
+      >
+        {art}
+      </Link>
+    )
+  if (look.hidden && look.still)
+    return (
+      <button
+        type="button"
+        onClick={() => reveal(animeId, look.number)}
+        aria-label={`Show the title and picture of ${name}`}
+        title="Show the title and picture"
+        className="shrink-0 rounded-poster outline-none focus-visible:ring-2 focus-visible:ring-accent-400"
+      >
+        {art}
+      </button>
+    )
+  return art
+}
+
+function spoilerItem(animeId: number | undefined, look: EpisodeLook | undefined): MoreItem | null {
+  if (!animeId || !look?.spoiler) return null
+  return look.hidden
+    ? { label: 'Show title and picture', run: () => reveal(animeId, look.number) }
+    : { label: 'Hide title and picture', run: () => conceal(animeId, look.number) }
+}
+
+function HoldRow({
+  hold,
+  actions,
+  pending,
+  onNow,
+}: {
+  hold: ReleaseHold
+  actions: RowActions
+  pending: boolean
+  onNow: () => void
+}) {
   const now = useNow()
+  const look = actions.look(hold.animeId, String(hold.episode))
+  const title = hold.title || `Anime ${hold.animeId}`
   return (
     <li className={cx(card, 'p-3')}>
       <div className="flex items-center gap-3 max-sm:flex-wrap">
-        <Gutter />
-        <Poster src={hold.cover} />
+        <RowArt
+          animeId={hold.animeId}
+          epKey={String(hold.episode)}
+          look={look}
+          cover={hold.cover}
+          name={`${title} episode ${hold.episode}`}
+        />
         <div className="min-w-0 flex-1">
-          <Link to={`/anime/${hold.animeId}`} className="block truncate text-sm font-medium text-base-100 hover:underline">
-            {hold.title || `Anime ${hold.animeId}`}
-            <span className="ml-1.5 font-normal text-base-400">episode {hold.episode}</span>
-          </Link>
+          <ShowName animeId={hold.animeId}>{title}</ShowName>
+          <EpisodeName label={`Episode ${hold.episode}`} animeId={hold.animeId} look={look} />
           <p className="text-[13px] text-base-400">
             Waiting for {hold.wants} · takes the best there is{' '}
             {hold.until * 1000 > now ? relativeTime(hold.until) : 'at the next check'}
@@ -1207,6 +1482,7 @@ interface RowActions {
   pauseResume: (d: EpisodeRow) => void
   arrange: (animeId: number, epKey: string, action: 'now' | 'up' | 'down' | 'bottom' | 'pause' | 'resume') => void
   lineLength: number
+  look: (animeId: number | undefined, epKey: string | undefined) => EpisodeLook | undefined
   toDevice?: { state: (d: Download) => 'none' | 'saving' | 'saved'; save: (ds: Download[]) => void }
 }
 
@@ -1296,6 +1572,10 @@ function ShowRows({
 
   const playing = show.items.some((d) => d.pinned)
   const roomy = playing || !!savedHere || actions.confirming === confirmKey
+  const watched = show.items.reduce(
+    (n, d) => n + d.episodes.filter((e) => actions.look(show.animeId, e)?.watched).length,
+    0,
+  )
 
   return (
     <li className={cx(card, 'overflow-hidden')}>
@@ -1308,27 +1588,18 @@ function ShowRows({
             label={`Select every download of ${name}`}
           />
         ) : null}
-        <button
-          onClick={onToggle}
-          aria-expanded={open}
-          aria-label={`${open ? 'Hide' : 'Show'} downloads of ${name}`}
-          className="tap relative grid size-7 shrink-0 place-items-center rounded-md text-base-400 hover:bg-base-800 hover:text-white"
-        >
-          <svg viewBox="0 0 24 24" className={cx('size-4 transition-transform', open && 'rotate-90')} aria-hidden>
-            <path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
-        <Link to={`/anime/${show.animeId}`} className="shrink-0">
+        <Link to={`/anime/${show.animeId}`} aria-label={name} className="shrink-0">
           <Poster src={show.cover} />
         </Link>
         <button onClick={onToggle} aria-expanded={open} className="min-w-0 flex-1 text-left">
-          <p className="truncate font-semibold text-base-100">{name}</p>
-          <p className="mt-0.5 text-sm text-base-400 tabular-nums">
+          <span className="line-clamp-6 font-semibold text-base-100 max-sm:text-sm sm:line-clamp-3">{name}</span>
+          <span className="mt-0.5 block text-sm text-base-400 tabular-nums">
             {episodes} episodes · {bytes(size)}
-          </p>
+            {watched > 0 && ` · ${watched} watched`}
+          </span>
         </button>
         {!select && (
-          <div className={roomy ? rail : inlineRail}>
+          <div className={roomy ? cx(rail, 'max-sm:order-1') : inlineRail}>
             {playing && <Badge tone="accent">Playing</Badge>}
             {savedHere && <Badge tone="success">On this {actions.word}</Badge>}
             <button
@@ -1336,7 +1607,7 @@ function ShowRows({
               aria-pressed={allKept}
               aria-label="Keep all"
               title={allKept ? 'All kept. Click to stop keeping them' : 'Keep every episode until you remove it'}
-              className={keepButton(allKept)}
+              className={cx(keepButton(allKept), 'max-sm:hidden')}
             >
               <KeepGlyph filled={allKept} />
             </button>
@@ -1351,6 +1622,14 @@ function ShowRows({
             )}
           </div>
         )}
+        <button
+          onClick={onToggle}
+          aria-expanded={open}
+          aria-label={`${open ? 'Hide' : 'Show'} downloads of ${name}`}
+          className={iconButton}
+        >
+          <ChevronGlyph open={open} />
+        </button>
       </div>
       {open && (
         <ul>
@@ -1430,8 +1709,11 @@ function DownloadRow({
   const name = `${d.title ?? d.name}${numbers ? ` episode${numbers}` : ''}`
   const onPhone = !unfinished && actions.toDevice?.state(d) === 'saved'
   const onHost = useAccess().data?.host === true
+  const one = d.episodes.length === 1 ? d.episodes[0] : undefined
+  const look = actions.look(d.animeId, one)
+  const play = d.animeId && first > 0 ? `/watch/${d.animeId}/${first}` : undefined
   const items = [
-    !!d.animeId && first > 0 && { label: 'Play', to: `/watch/${d.animeId}/${first}` },
+    !!play && { label: 'Play', to: play },
     onHost && d.bytesOnDisk > 0 && {
       label: 'Show in folder',
       run: () =>
@@ -1444,6 +1726,7 @@ function DownloadRow({
       run: () => actions.changeRelease(d.animeId!, first, d.infoHash),
     },
     deviceItem([d], actions),
+    spoilerItem(d.animeId, look),
     ...(d.queued && d.animeId ? lineItems(d.animeId, d.queued.epKey, position, actions, true) : []),
     { label: d.kept ? 'Stop keeping' : 'Keep', run: () => actions.keep([d]), divider: !!d.queued && position != null },
     !d.pinned && {
@@ -1455,15 +1738,69 @@ function DownloadRow({
   ].filter((item): item is MoreItem => !!item)
 
   const roomy = unfinished || d.pinned || onPhone
+  const choosing = !!actions.selecting && !unfinished
+  const art = (to?: string) =>
+    nested && !one ? null : (
+      <RowArt animeId={d.animeId} epKey={one} look={look} cover={d.cover} nested={nested} big={unfinished} play={to} name={name} />
+    )
+  const seen = look?.watched ? 'Watched' : look && look.percent > 0 ? `${Math.max(1, Math.round(look.percent))}% watched` : ''
+  const text = (
+    <div className="min-w-0 flex-1">
+      {!nested && <ShowName animeId={d.animeId}>{d.title ?? d.name}</ShowName>}
+      {numbers ? (
+        <EpisodeName label={`Episode${numbers}`} animeId={d.animeId} look={look} />
+      ) : (
+        nested && <p className="line-clamp-2 text-sm text-base-100">{d.name}</p>
+      )}
+      {facts.length === 0 && d.title && (numbers || !nested) && <p className="truncate text-xs text-base-500">{d.name}</p>}
+      {chosen && (
+        <p className="truncate text-[13px] text-accent-300" title={chosen.release}>
+          Changing to: {chosen.release}
+        </p>
+      )}
+      {retry && (
+        <p className="text-[13px] [overflow-wrap:anywhere] text-amber-300">
+          {retry} · {d.queued?.error}
+        </p>
+      )}
+      {d.warning && unfinished && <DiskProblem d={d} host={actions.host} />}
+      {unfinished ? (
+        <>
+          <p className="mt-1 text-[13px] font-medium text-base-100 tabular-nums">
+            {progressWords(d, held, d.paused ? undefined : d.mbps)}
+          </p>
+          <p className="text-[13px] text-base-400 tabular-nums">
+            {[
+              `${bytes(d.bytesOnDisk)} of ${bytes(d.totalBytes)}`,
+              !d.paused && d.mbps ? speed(d.mbps, unit) : '',
+              !d.paused && d.peers ? `${d.peers} ${d.peers === 1 ? 'peer' : 'peers'}` : '',
+              ...facts,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </p>
+        </>
+      ) : (
+        <p className="mt-0.5 text-[13px] text-base-400 tabular-nums">
+          {seen && <span className={look?.watched ? 'text-emerald-300' : 'text-accent-300'}>{seen} · </span>}
+          {[...facts, bytes(d.bytesOnDisk)].join(' · ')}
+        </p>
+      )}
+    </div>
+  )
 
   return (
     <li
       ref={sortable?.ref}
       style={sortable?.style}
-      className={cx('p-3', nested ? 'border-t border-line bg-base-950/30' : card, sortable?.dragging && 'shadow-panel')}
+      className={cx(
+        'p-3',
+        nested ? cx('border-t border-line last:rounded-b-card', sortable?.dragging ? 'bg-base-800' : 'bg-base-950/30') : card,
+        sortable?.dragging && 'shadow-panel',
+      )}
     >
-      <div className={cx('flex items-start gap-3', roomy && 'max-sm:flex-wrap')}>
-        {actions.selecting && !unfinished ? (
+      <div className={cx('flex gap-3', unfinished && !nested ? 'items-start' : 'items-center', roomy && 'max-sm:flex-wrap')}>
+        {choosing ? (
           <span className="self-center">
             <CheckBox
               checked={!!select && select.picked.has(d.key)}
@@ -1475,62 +1812,24 @@ function DownloadRow({
         ) : sortable ? (
           <Handle sortable={sortable} position={position} />
         ) : (
-          <Gutter>{position}</Gutter>
+          position != null && <Place>{position}</Place>
         )}
-        {!nested &&
-          (d.animeId ? (
-            <Link to={`/anime/${d.animeId}`} tabIndex={-1} aria-hidden className="shrink-0">
-              <Poster src={d.cover} />
-            </Link>
-          ) : (
-            <span className="shrink-0">
-              <Poster src={d.cover} />
-            </span>
-          ))}
-        <div className="min-w-0 flex-1">
-          {nested ? (
-            <p className="truncate text-sm font-medium text-base-100">{numbers ? `Episode${numbers}` : d.name}</p>
-          ) : (
-            <p className="truncate text-sm font-medium text-base-100">
-              {d.title ?? d.name}
-              {numbers && <span className="ml-1.5 font-normal text-base-400">episode{numbers}</span>}
-            </p>
-          )}
-          {facts.length === 0 && d.title && (numbers || !nested) && (
-            <p className="truncate text-xs text-base-500">{d.name}</p>
-          )}
-          {facts.length > 0 && unfinished && (
-            <p className="truncate text-[13px] text-base-400">{facts.join(' · ')}</p>
-          )}
-          {chosen && (
-            <p className="truncate text-[13px] text-accent-300" title={chosen.release}>
-              Changing to: {chosen.release}
-            </p>
-          )}
-          {retry && (
-            <p className="truncate text-[13px] text-amber-300">
-              {retry} · {d.queued?.error}
-            </p>
-          )}
-          {d.warning && unfinished && <DiskProblem d={d} host={actions.host} />}
-          {unfinished ? (
-            <>
-              <p className="mt-0.5 text-[13px] font-medium text-base-100 tabular-nums">
-                {progressWords(d, held, d.paused ? undefined : d.mbps)}
-              </p>
-              <p className="text-xs text-base-400 tabular-nums">
-                {`${bytes(d.bytesOnDisk)} of ${bytes(d.totalBytes)}`}
-                {!d.paused && d.mbps ? ` · ${speed(d.mbps, unit)}` : ''}
-                {!d.paused && d.peers ? ` · ${d.peers} ${d.peers === 1 ? 'peer' : 'peers'}` : ''}
-              </p>
-            </>
-          ) : (
-            <p className="mt-0.5 truncate text-[13px] text-base-400 tabular-nums">
-              {[...facts, bytes(d.bytesOnDisk)].join(' · ')}
-            </p>
-          )}
-        </div>
-        {!(actions.selecting && !unfinished) && (
+        {nested && !unfinished && !choosing && play && !look?.hidden ? (
+          <Link
+            to={play}
+            aria-label={`Play ${name}`}
+            className="flex min-w-0 flex-1 items-center gap-3 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-accent-400"
+          >
+            {one && look && <EpisodeArt number={one} look={look} nested playable />}
+            {text}
+          </Link>
+        ) : (
+          <>
+            {art(choosing ? undefined : play)}
+            {text}
+          </>
+        )}
+        {!choosing && (
           <div className={roomy ? rail : inlineRail}>
             {d.pinned && <Badge tone="accent">Playing</Badge>}
             {onPhone && <Badge tone="success">On this {actions.word}</Badge>}
@@ -1577,14 +1876,9 @@ function DownloadRow({
   )
 }
 
-function Gutter({ children }: { children?: ReactNode }) {
+function Place({ children }: { children: ReactNode }) {
   return (
-    <span
-      className={cx(
-        'grid h-7 min-w-7 shrink-0 place-items-center self-center rounded-md px-1 text-xs tabular-nums text-base-400',
-        children != null ? 'bg-white/5' : 'max-sm:hidden',
-      )}
-    >
+    <span className="grid h-7 min-w-9 shrink-0 place-items-center self-center rounded-md bg-white/5 px-1 text-xs text-base-400 tabular-nums">
       {children}
     </span>
   )
@@ -1632,6 +1926,7 @@ function QueueRow({
   q,
   position,
   actions,
+  nested = false,
   onNow,
   onRetry,
   onRemove,
@@ -1641,6 +1936,7 @@ function QueueRow({
   q: Queued
   position?: number
   actions: RowActions
+  nested?: boolean
   onNow: () => void
   onRetry: () => void
   onRemove: () => void
@@ -1649,20 +1945,49 @@ function QueueRow({
 }) {
   const key = `q-${q.animeId}-${q.epKey}`
   const got = q.torrent
+  const wide = useMediaQuery('(min-width: 40rem)')
+  const look = actions.look(q.animeId, q.epKey)
+  const title = q.title ?? `Anime ${q.animeId}`
+  const name = `${title} episode ${q.episode}`
+  const failed = q.state === 'failed'
+  const confirming = !!got && actions.confirming === key
+  const inLine = position != null && (q.state === 'pending' || q.state === 'paused')
+  const askRemove = got ? () => actions.confirm(key) : onRemove
+  const items = [
+    ...(wide
+      ? []
+      : [
+          { label: 'Change release', run: onChangeRelease },
+          !failed && q.state !== 'active' && { label: 'Download now', run: onNow },
+        ]),
+    inLine && {
+      label: q.state === 'paused' ? 'Resume' : 'Pause',
+      run: () => actions.arrange(q.animeId, q.epKey, q.state === 'paused' ? 'resume' : 'pause'),
+    },
+    spoilerItem(q.animeId, look),
+    ...(inLine ? lineItems(q.animeId, q.epKey, position, actions) : []),
+    !wide && { label: 'Remove from queue', danger: true, divider: true, run: askRemove },
+  ].filter((item): item is MoreItem => !!item)
   return (
-    <li ref={sortable?.ref} style={sortable?.style} className={cx(card, 'group p-3', sortable?.dragging && 'shadow-panel')}>
-      <div className="flex items-center gap-3 max-sm:flex-wrap">
-        {sortable ? <Handle sortable={sortable} position={position} /> : <Gutter>{position}</Gutter>}
-        <Poster src={q.cover} />
+    <li
+      ref={sortable?.ref}
+      style={sortable?.style}
+      className={cx(
+        'group p-3',
+        nested ? cx('border-t border-line last:rounded-b-card', sortable?.dragging ? 'bg-base-800' : 'bg-base-950/30') : card,
+        sortable?.dragging && 'shadow-panel',
+      )}
+    >
+      <div className={cx('flex items-center gap-3', (failed || confirming) && 'max-sm:flex-wrap')}>
+        {sortable ? <Handle sortable={sortable} position={position} /> : position != null && <Place>{position}</Place>}
+        <RowArt animeId={q.animeId} epKey={q.epKey} look={look} cover={q.cover} nested={nested} name={name} />
 
         <div className="min-w-0 flex-1">
-          <Link to={`/anime/${q.animeId}`} className="block truncate text-sm font-medium text-base-100 hover:underline">
-            {q.title ?? `Anime ${q.animeId}`}
-            <span className="ml-1.5 font-normal text-base-400">episode {q.episode}</span>
-          </Link>
-          {q.error && q.state === 'failed' && <p className="truncate text-[13px] text-red-300">{q.error}</p>}
+          {!nested && <ShowName animeId={q.animeId}>{title}</ShowName>}
+          <EpisodeName label={`Episode ${q.episode}`} animeId={q.animeId} look={look} />
+          {q.error && failed && <p className="text-[13px] [overflow-wrap:anywhere] text-red-300">{q.error}</p>}
           {q.retryAt && (
-            <p className="truncate text-[13px] text-amber-300">
+            <p className="text-[13px] [overflow-wrap:anywhere] text-amber-300">
               {retryNote(q)} · {q.error}
             </p>
           )}
@@ -1676,14 +2001,8 @@ function QueueRow({
             </p>
           ) : q.state === 'active' ? (
             <p className="text-[13px] text-base-400">Finding a release…</p>
-          ) : q.state === 'paused' && position != null ? (
-            <p className="text-[13px] text-base-400">Paused · {ordinal(position)} in line</p>
           ) : (
-            q.state === 'pending' &&
-            !q.retryAt &&
-            position != null && (
-              <p className="text-[13px] text-base-400">{position > 1 ? `Waiting · ${ordinal(position)} in line` : 'Next in line'}</p>
-            )
+            q.state === 'paused' && <p className="text-[13px] text-base-400">Paused</p>
           )}
           {got && (
             <p className="mt-0.5 text-[13px] text-base-400 tabular-nums">
@@ -1693,30 +2012,35 @@ function QueueRow({
           )}
         </div>
 
-        <div className={rail}>
-          <button
-            onClick={onChangeRelease}
-            aria-label={`Change release for episode ${q.episode}`}
-            title="Change release: pick the one to download instead of what the search finds"
-            className={iconButton}
-          >
-            <SwapGlyph />
-          </button>
-          {q.state === 'active' ? null : q.state === 'failed' ? (
+        <div className={failed || confirming ? rail : inlineRail}>
+          {wide && (
+            <button
+              onClick={onChangeRelease}
+              aria-label={`Change release for episode ${q.episode}`}
+              title="Change release: pick the one to download instead of what the search finds"
+              className={iconButton}
+            >
+              <SwapGlyph />
+            </button>
+          )}
+          {failed ? (
             <button onClick={onRetry} aria-label="Try again" title="Try again" className={iconButton}>
               <RetryGlyph />
             </button>
           ) : (
-            <button
-              onClick={onNow}
-              aria-label="Download now"
-              title="Download now, alongside whatever is already downloading"
-              className={iconButton}
-            >
-              <FrontGlyph />
-            </button>
+            wide &&
+            q.state !== 'active' && (
+              <button
+                onClick={onNow}
+                aria-label="Download now"
+                title="Download now, alongside whatever is already downloading"
+                className={iconButton}
+              >
+                <FrontGlyph />
+              </button>
+            )
           )}
-          {got && actions.confirming === key ? (
+          {confirming ? (
             <ConfirmDelete
               label={`Delete ${bytes(got.bytesOnDisk)}`}
               actions={actions}
@@ -1726,28 +2050,19 @@ function QueueRow({
               }}
             />
           ) : (
-            <button
-              onClick={got ? () => actions.confirm(key) : onRemove}
-              aria-label="Remove from queue"
-              title={got ? 'Remove from the queue and delete what it got' : 'Remove from the queue'}
-              className={deleteButton}
-            >
-              <CrossGlyph />
-            </button>
+            wide && (
+              <button
+                onClick={askRemove}
+                aria-label="Remove from queue"
+                title={got ? 'Remove from the queue and delete what it got' : 'Remove from the queue'}
+                className={deleteButton}
+              >
+                <CrossGlyph />
+              </button>
+            )
           )}
-          {position != null && (q.state === 'pending' || q.state === 'paused') && (
-            <MoreMenu
-              label={`More for ${q.title ?? `Anime ${q.animeId}`} episode ${q.episode}`}
-              title={`${q.title ?? `Anime ${q.animeId}`} · Episode ${q.episode}`}
-              className={menuClass}
-              items={[
-                {
-                  label: q.state === 'paused' ? 'Resume' : 'Pause',
-                  run: () => actions.arrange(q.animeId, q.epKey, q.state === 'paused' ? 'resume' : 'pause'),
-                },
-                ...lineItems(q.animeId, q.epKey, position, actions),
-              ]}
-            />
+          {items.length > 0 && (
+            <MoreMenu label={`More for ${name}`} title={`${title} · Episode ${q.episode}`} className={menuClass} items={items} />
           )}
         </div>
       </div>
@@ -1931,7 +2246,6 @@ function PcSettings() {
   const effective = prefs.data?.effective
   const mode = effective?.['cache.autodelete'] || 'off'
   const budget = effective?.['cache.budget_bytes'] ?? ''
-  const keptGo = mode !== 'off' && effective?.['cache.autodelete_downloads'] === 'true'
   const passing = sizeOf(sections.finished.filter((d) => !d.kept))
   const budgets = budget && !BUDGETS.includes(budget) ? [...BUDGETS, budget].sort((a, b) => Number(a) - Number(b)) : BUDGETS
   const set = (key: string, value: string) => setPref.mutate({ key, value })
@@ -1945,8 +2259,8 @@ function PcSettings() {
           onChange={(v) => set('cache.autodelete', v)}
           options={[
             { value: 'off', label: 'Off' },
-            { value: 'now', label: 'Right after watching' },
-            { value: 'keep2', label: 'Once two more are watched' },
+            { value: 'now', label: 'Right away' },
+            { value: 'keep2', label: 'After two more', note: 'Once two more are watched' },
           ]}
         />
       </div>
@@ -1964,12 +2278,9 @@ function PcSettings() {
           {budget ? `${bytes(passing)} in use of ${bytes(Number(budget))}` : `${bytes(passing)} in use`}
         </span>
       </div>
-      <p className="text-[13px] text-base-400">
-        {keptGo ? 'Kept episodes are deleted too, once watched. ' : 'Kept episodes stay until you remove them. '}
-        <Link to="/downloads?on=pc&free=1" className="font-medium text-accent-300 hover:underline">
-          More in Settings
-        </Link>
-      </p>
+      <Link to="/settings?tab=Storage" className="tap relative inline-block text-[13px] font-medium text-accent-300 hover:underline">
+        More in Settings
+      </Link>
     </PanelCard>
   )
 }

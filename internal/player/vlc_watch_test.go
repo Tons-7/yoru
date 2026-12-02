@@ -147,12 +147,22 @@ func TestVLCClosedByTheViewerReportsWhereItWas(t *testing.T) {
 	v.cmd = cmd
 	go v.watch(cmd, control{port: srv.Listener.Addr().(*net.TCPAddr).Port, password: "pw"}, Options{}, events)
 
+	t.Cleanup(func() { cmd.Process.Kill() })
 	var exit Event
-	for e := range events {
-		if e.Kind == EventPosition {
-			cmd.Process.Kill()
+	limit := time.After(20 * time.Second)
+	for open := true; open; {
+		select {
+		case e, ok := <-events:
+			if open = ok; !ok {
+				break
+			}
+			if e.Kind == EventPosition {
+				cmd.Process.Kill()
+			}
+			exit = e
+		case <-limit:
+			t.Fatalf("still waiting for the exit after %+v", exit)
 		}
-		exit = e
 	}
 	if exit.Kind != EventExit || exit.Position != 25 || exit.Duration != 100 {
 		t.Fatalf("last event = %+v, want an exit at 25 of 100", exit)
@@ -177,6 +187,22 @@ func TestVLCAutoSkipSeeksPastTheOpeningOnce(t *testing.T) {
 		t.Fatalf("seeks = %v, want one to 40", fake.seeks)
 	}
 }
+
+func TestVLCSkipsPastAFractionalEnd(t *testing.T) {
+	opts := Options{AutoSkip: true, SkipRanges: []SkipRange{{Kind: "op", Start: 10, End: 40.2}}}
+	_, fake, _ := watched(t, opts,
+		vlcStatus{State: "playing", Time: 12, Length: 100},
+		vlcStatus{State: "playing", Time: 41, Length: 100},
+		vlcStatus{State: "stopped"},
+	)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.seeks) != 1 || fake.seeks[0] != "41" {
+		t.Fatalf("seeks = %v, want one to 41, past the end", fake.seeks)
+	}
+}
+
+func discardLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
 func TestVLCSkippedEndingIsTheEnd(t *testing.T) {
 	got, fake, _ := watched(t, Options{AutoSkip: true, SkipRanges: []SkipRange{{Kind: "ed", Start: 1290, End: 1419}}},

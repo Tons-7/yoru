@@ -56,11 +56,16 @@ type seadexPage struct {
 	} `json:"items"`
 }
 
+const seadexPages = 200
+
 func (c *Client) SeaDex(ctx context.Context) ([]SeaDexRelease, error) {
 	const perPage = 500
 
 	var out []SeaDexRelease
-	for page := 1; page <= 20; page++ {
+	for page := 1; ; page++ {
+		if page > seadexPages {
+			return nil, fmt.Errorf("seadex has more than %d pages", seadexPages)
+		}
 		params := url.Values{
 			"page":    {strconv.Itoa(page)},
 			"perPage": {strconv.Itoa(perPage)},

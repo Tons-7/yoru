@@ -2,9 +2,12 @@ package metadata
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -29,6 +32,49 @@ func TestSeaDexKeepsNotesComparisonsAndFiles(t *testing.T) {
 	}
 	if len(r.Files) != 1 || r.Files[0].Length != 939320882 {
 		t.Errorf("files = %+v", r.Files)
+	}
+}
+
+func TestSeaDexIsWholeOrNothing(t *testing.T) {
+	const hash = "7a6e38b4b036a71c101583eb4847f93ea92a5856"
+	total, asked := 30, 0
+	c := testClient(t, "seadex", func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		fmt.Fprintf(w, `{"page":%d,"totalPages":%d,"items":[{"alID":%d,"expand":{"trs":[{"infoHash":%q}]}},{"alID":0,"expand":{"trs":[{"infoHash":%q}]}}]}`,
+			asked, total, asked, hash, hash)
+	})
+	if got, err := c.SeaDex(t.Context()); err != nil || len(got) != 30 || asked != 30 {
+		t.Errorf("%d releases after %d pages, %v; want all 30", len(got), asked, err)
+	}
+	total, asked = seadexPages+1, 0
+	if got, err := c.SeaDex(t.Context()); err == nil || got != nil || asked != seadexPages {
+		t.Errorf("%d releases after %d pages, %v; want an error rather than a part", len(got), asked, err)
+	}
+	empty := testClient(t, "seadex", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"items":[]}`) })
+	if _, err := empty.SeaDex(t.Context()); err == nil {
+		t.Error("an empty database was taken as an answer")
+	}
+}
+
+func TestWhichHashesAndTagsAreUsable(t *testing.T) {
+	const hash = "7a6e38b4b036a71c101583eb4847f93ea92a5856"
+	for raw, want := range map[string]string{
+		hash: hash, " " + strings.ToUpper(hash) + "\n": hash, "<redacted>": "", "": "", hash[1:]: "", "g" + hash[1:]: "", hash + "0": "",
+	} {
+		if got := usableHash(raw); got != want {
+			t.Errorf("%q: %q, want %q", raw, got, want)
+		}
+	}
+	for raw, want := range map[string][]string{
+		`["a","",3,"b"]`: {"a", "b"}, `"a, b ,,c"`: {"a", "b", "c"}, `""`: nil, `null`: nil, `7`: nil, `[]`: {},
+	} {
+		var v any
+		if err := json.Unmarshal([]byte(raw), &v); err != nil {
+			t.Fatal(err)
+		}
+		if got := toTags(v); !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", raw, got, want)
+		}
 	}
 }
 

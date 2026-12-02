@@ -5,7 +5,6 @@ import (
 	"os"
 	"testing"
 
-	_ "github.com/anacrolix/envpprof"
 	analog "github.com/anacrolix/log"
 )
 

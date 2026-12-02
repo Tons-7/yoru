@@ -26,8 +26,7 @@ type TorrentImpl struct {
 	Close         func() error
 	Capacity      TorrentCapacity
 
-	NewReader      func() TorrentReader
-	NewPieceReader func(p Piece) PieceReader
+	NewReader func() TorrentReader
 }
 
 type PieceImpl interface {

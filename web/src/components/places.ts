@@ -43,7 +43,7 @@ export interface Parent {
   to?: string
 }
 
-export const SETTINGS_CATEGORIES: Record<string, string> = {
+const SETTINGS_CATEGORIES: Record<string, string> = {
   New: 'New since your update',
   Playback: 'Playback',
   Language: 'Language and display',

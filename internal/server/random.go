@@ -254,22 +254,29 @@ const (
 type showRefreshes struct {
 	flight singleflight.Group
 	mu     sync.Mutex
-	missed map[int]time.Time
+	missed map[int]missedRefresh
 }
 
-func (r *showRefreshes) justMissed(id int, within time.Duration) bool {
+type missedRefresh struct {
+	at     time.Time
+	failed bool
+}
+
+func (r *showRefreshes) justMissed(id int, within time.Duration) (missed, failed bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return time.Since(r.missed[id]) < within
+	m := r.missed[id]
+	missed = time.Since(m.at) < within
+	return missed, missed && m.failed
 }
 
-func (r *showRefreshes) miss(id int) {
+func (r *showRefreshes) miss(id int, failed bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.missed == nil || len(r.missed) > 500 {
-		r.missed = map[int]time.Time{}
+		r.missed = map[int]missedRefresh{}
 	}
-	r.missed[id] = time.Now()
+	r.missed[id] = missedRefresh{time.Now(), failed}
 }
 
 func (s *Server) refreshShow(ctx context.Context, id int, at time.Time) {
@@ -281,18 +288,22 @@ func (s *Server) refreshShow(ctx context.Context, id int, at time.Time) {
 	if s.store.AiringDue(ctx, id) {
 		again = showAiredAgain
 	}
-	if s.showRefresh.justMissed(id, again) {
+	if missed, failed := s.showRefresh.justMissed(id, again); missed {
+		if failed {
+			anilist.NoteSaved(ctx, at)
+		}
 		return
 	}
 	anilist.NoteRefreshing(ctx)
 	go s.showRefresh.flight.Do(strconv.Itoa(id), func() (any, error) {
 		behind, cancel := context.WithTimeout(anilist.Fresh(anilist.Background(context.Background())), showRefreshWait)
 		defer cancel()
-		if _, err := s.importer.Hydrate(behind, []int{id}); err != nil {
+		_, err := s.importer.Hydrate(behind, []int{id})
+		if err != nil {
 			s.log.Debug("refresh a saved show", "anime", id, "err", err)
 		}
 		if _, _, fresh, _ := s.importer.Kept(behind, id); !fresh && !s.anilist.Down() {
-			s.showRefresh.miss(id)
+			s.showRefresh.miss(id, err != nil)
 		}
 		return nil, nil
 	})

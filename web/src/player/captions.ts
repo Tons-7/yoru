@@ -11,7 +11,7 @@ const time = (t: string) => {
   return Number(h) * 3600 + Number(m) * 60 + Number(s)
 }
 
-export function assCues(ass: string): Cue[] {
+function assCues(ass: string): Cue[] {
   const out: Cue[] = []
   let format: string[] = []
   let events = false

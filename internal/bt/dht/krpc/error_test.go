@@ -7,8 +7,13 @@ import (
 	"yoru/internal/bt/bencode"
 )
 
-func TestUnmarshalBadError(t *testing.T) {
+func TestUnmarshalShortError(t *testing.T) {
 	var e Error
-	err := bencode.Unmarshal([]byte(`l5:helloe`), &e)
-	require.Error(t, err)
+	require.NoError(t, bencode.Unmarshal([]byte(`l5:helloe`), &e))
+	require.Equal(t, Error{Msg: "hello"}, e)
+	require.NoError(t, bencode.Unmarshal([]byte(`le`), &e))
+	e = Error{}
+	require.NoError(t, bencode.Unmarshal([]byte(`li203e5:helloe`), &e))
+	require.Equal(t, Error{Code: 203, Msg: "hello"}, e)
+	require.Error(t, bencode.Unmarshal([]byte(`i5e`), &e))
 }

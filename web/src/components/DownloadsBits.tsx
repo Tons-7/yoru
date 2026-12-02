@@ -73,6 +73,98 @@ export function Poster({ src, small = false }: { src?: string | null; small?: bo
   )
 }
 
+export interface EpisodeLook {
+  number: number
+  loading: boolean
+  stills: boolean
+  still?: string
+  title?: string
+  hidden: boolean
+  spoiler: boolean
+  watched: boolean
+  percent: number
+}
+
+export function EpisodeArt({
+  number,
+  look,
+  cover,
+  nested = false,
+  big = false,
+  playable = false,
+}: {
+  number: string
+  look: EpisodeLook
+  cover?: string | null
+  nested?: boolean
+  big?: boolean
+  playable?: boolean
+}) {
+  const play = playable && (
+    <span className="absolute inset-0 grid place-items-center">
+      <span className="grid size-7 place-items-center rounded-full bg-base-950/70 text-white">
+        <PlayGlyph />
+      </span>
+    </span>
+  )
+  if (!look.loading && !look.stills) {
+    if (!nested)
+      return (
+        <span className="relative block shrink-0">
+          <Poster src={cover} />
+          {play}
+        </span>
+      )
+    return (
+      <span
+        className={cx(
+          'grid size-11 shrink-0 place-items-center rounded-poster font-bold tabular-nums',
+          number.length <= 2 ? 'text-xl' : number.length === 3 ? 'text-base' : 'text-sm',
+          look.watched ? 'bg-emerald-400/15 text-emerald-300' : 'bg-base-800 text-base-300',
+        )}
+      >
+        {number}
+      </span>
+    )
+  }
+  return (
+    <span
+      className={cx(
+        'relative block aspect-video shrink-0 overflow-hidden rounded-poster bg-base-800',
+        nested ? 'w-20 sm:w-28' : big ? 'w-24 sm:w-40' : 'w-24 sm:w-32',
+      )}
+    >
+      {look.still ? (
+        <img
+          src={look.still}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          className={cx('size-full object-cover', look.hidden && 'scale-125 blur-xl', look.watched && 'opacity-60')}
+        />
+      ) : (
+        !look.loading && (
+          <span
+            className={cx(
+              'grid size-full place-items-center font-bold tabular-nums',
+              number.length <= 2 ? 'text-xl' : 'text-base',
+              look.watched ? 'text-emerald-300' : 'text-base-400',
+            )}
+          >
+            {number}
+          </span>
+        )
+      )}
+      {look.still && play}
+      {look.percent > 0 && look.percent < 100 && (
+        <span className="absolute inset-x-0 bottom-0 h-1 bg-base-950/60">
+          <span className="block h-full bg-accent-500" style={{ width: `${look.percent}%` }} />
+        </span>
+      )}
+    </span>
+  )
+}
+
 export function CheckBox({
   checked,
   onChange,
@@ -96,7 +188,7 @@ export function CheckBox({
     >
       <span
         className={cx(
-          'grid size-6 place-items-center rounded-md text-white ring-2 transition-colors ring-inset',
+          'grid size-6 place-items-center rounded-md text-on-accent ring-2 transition-colors ring-inset',
           checked ? 'bg-accent-500 ring-accent-500' : 'ring-base-600',
         )}
       >
@@ -271,7 +363,7 @@ export function FreeRow({
   return (
     <li className="flex flex-wrap items-center gap-x-3 gap-y-2 py-2.5">
       <div className="min-w-0 flex-1">
-        <p className="truncate text-sm text-base-100">{title}</p>
+        <p className="text-sm text-base-100">{title}</p>
         <p className="text-[13px] text-base-400 tabular-nums">{detail}</p>
       </div>
       <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">{action}</div>

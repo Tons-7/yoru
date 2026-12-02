@@ -512,10 +512,18 @@ func whatsNew(all []Notes, current, from string) []Notes {
 }
 
 func (u *Updater) Started(ctx context.Context) {
-	if u.store == nil || Version == "dev" {
+	if u.store == nil {
 		return
 	}
 	last, _ := u.store.Setting(ctx, "update.version")
+	if Version == "dev" {
+		if last != Version {
+			if err := u.store.SetSetting(ctx, "update.version", Version); err != nil {
+				u.log.Warn("remember the running version", "err", err)
+			}
+		}
+		return
+	}
 	if last == Version {
 		from, _ := u.store.Setting(ctx, "update.previous")
 		u.set(func(s *Status) { s.UpdatedFrom = from })
@@ -849,6 +857,11 @@ func (u *Updater) install(version string) error {
 	}
 	u.forgetStaged()
 	return nil
+}
+
+func HasPrevious(exe string) bool {
+	_, err := os.Stat(exe + ".old")
+	return err == nil
 }
 
 func Rollback(exe string) error {

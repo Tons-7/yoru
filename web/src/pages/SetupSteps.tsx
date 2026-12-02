@@ -129,7 +129,7 @@ export function Essentials({ guide, setup, back, next }: StepProps) {
                       aria-hidden
                       className={cx(
                         mark,
-                        'border-2 border-base-600 text-transparent transition-colors peer-checked:border-accent-500 peer-checked:bg-accent-500 peer-checked:text-white peer-focus-visible:ring-2 peer-focus-visible:ring-white peer-disabled:opacity-50',
+                        'border-2 border-base-600 text-transparent transition-colors peer-checked:border-accent-500 peer-checked:bg-accent-500 peer-checked:text-on-accent peer-focus-visible:ring-2 peer-focus-visible:ring-white peer-disabled:opacity-50',
                       )}
                     >
                       <Tick className="size-3.5" />

@@ -190,12 +190,12 @@ func newMAL(ctx context.Context, cfg config.Config, st *store.Store, log *slog.L
 
 func main() {
 	update.WaitFor(os.Args[1:], time.Minute)
-	out := &logSink{}
+	out := &logSink{earlyDir: config.DefaultDataDir()}
 	log := slog.New(slog.NewTextHandler(out, nil))
 	slog.SetDefault(log)
 	if err := run(log, out); err != nil {
 		log.Error("fatal", "err", err)
-		out.keepEarly(config.DefaultDataDir())
+		out.keepEarly()
 		proc.Alert("Yoru could not start", err.Error())
 		os.Exit(1)
 	}
@@ -207,9 +207,13 @@ type logSink struct {
 	early  bytes.Buffer
 	closed bool
 	wrote  int64
+
+	earlyDir string
 }
 
 const logFileLimit = 32 << 20
+
+const handoverLockWait = 3 * time.Minute
 
 func (s *logSink) rotate() {
 	path := s.file.Name()
@@ -262,13 +266,13 @@ func (s *logSink) open(dir string) {
 	debug.SetCrashOutput(f, debug.CrashOptions{})
 }
 
-func (s *logSink) keepEarly(dir string) {
+func (s *logSink) keepEarly() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.file != nil || s.closed || s.early.Len() == 0 || os.MkdirAll(dir, 0o755) != nil {
+	if s.file != nil || s.closed || s.early.Len() == 0 || s.earlyDir == "" || os.MkdirAll(s.earlyDir, 0o755) != nil {
 		return
 	}
-	f, err := os.OpenFile(filepath.Join(dir, config.Name+".log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(filepath.Join(s.earlyDir, config.Name+".log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
 	if err != nil {
 		return
 	}
@@ -289,7 +293,7 @@ func run(log *slog.Logger, out *logSink) error {
 	serving, locked := false, false
 	if exe != "" && update.Handover(os.Args[1:]) {
 		defer func() {
-			if serving || !locked {
+			if serving || !locked || !update.HasPrevious(exe) {
 				return
 			}
 			if err := update.Rollback(exe); err != nil {
@@ -310,6 +314,7 @@ func run(log *slog.Logger, out *logSink) error {
 	if err != nil {
 		return err
 	}
+	out.earlyDir = cfg.DataDir()
 
 	showRunning := func(wait time.Duration) error {
 		deadline := time.Now().Add(wait)
@@ -332,7 +337,16 @@ func run(log *slog.Logger, out *logSink) error {
 		return nil
 	}
 	unlock, err := proc.Lock(cfg.LockPath())
+	for deadline := time.Now().Add(handoverLockWait); err != nil && update.Handover(os.Args[1:]) && time.Now().Before(deadline); {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+		unlock, err = proc.Lock(cfg.LockPath())
+	}
 	if err != nil {
+		out.earlyDir = ""
 		return showRunning(time.Minute)
 	}
 	locked = true
@@ -385,6 +399,8 @@ func run(log *slog.Logger, out *logSink) error {
 	log.Info("database ready", "path", cfg.DatabasePath())
 
 	st := store.New(conn)
+	finishMove := func() {}
+	defer func() { finishMove() }()
 	go st.PruneOldAnswers(ctx)
 	var alOpts []anilist.Option
 	if override := config.Env("ANILIST_API"); override != "" {
@@ -737,6 +753,11 @@ func run(log *slog.Logger, out *logSink) error {
 		Log:        log,
 	})
 	go streams.Reap(ctx)
+	finishMove = func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		api.FinishMove(ctx)
+	}
 
 	scheduler.Add(jobs.Job{
 		Name: "corpus", Every: 24 * time.Hour, OnStart: true,
@@ -806,6 +827,7 @@ func run(log *slog.Logger, out *logSink) error {
 		}
 		shutdown, cancel := context.WithTimeout(context.Background(), wait)
 		defer cancel()
+		binder.stop()
 		if srv.Shutdown(shutdown) != nil {
 			srv.Close()
 		}
@@ -841,40 +863,39 @@ func run(log *slog.Logger, out *logSink) error {
 		}
 	}
 
-	if windowWanted() {
-		icon, err := tray.Start(tray.Options{
-			Tip:  "Yoru",
-			Open: func() { window.Show(ctx, cfg.LocalURL()) },
-			Exit: func() {
-				log.Info("exit chosen in the tray")
-				cancel()
-			},
-			Ending: func() {
-				log.Info("Windows is ending the session; stopping")
-				ending.Store(true)
-				cancel()
-				saved := make(chan struct{})
-				go func() {
-					torrentEngine.Stop()
-					close(saved)
-				}()
-				select {
-				case <-saved:
-				case <-time.After(3 * time.Second):
-				}
-				select {
-				case <-stopped:
-				case <-time.After(time.Second):
-				}
-			},
-		})
-		if err != nil {
-			log.Warn("tray icon", "err", err)
-		}
-		defer icon.Close()
-		if !startedInTray() || err != nil {
-			go window.Open(ctx, cfg.LocalURL())
-		}
+	icon, err := tray.Start(tray.Options{
+		Tip:    "Yoru",
+		Hidden: !windowWanted(),
+		Open:   func() { window.Show(ctx, cfg.LocalURL()) },
+		Exit: func() {
+			log.Info("exit chosen in the tray")
+			cancel()
+		},
+		Ending: func() {
+			log.Info("Windows is ending the session; stopping")
+			ending.Store(true)
+			cancel()
+			saved := make(chan struct{})
+			go func() {
+				torrentEngine.Stop()
+				close(saved)
+			}()
+			select {
+			case <-saved:
+			case <-time.After(3 * time.Second):
+			}
+			select {
+			case <-stopped:
+			case <-time.After(time.Second):
+			}
+		},
+	})
+	if err != nil {
+		log.Warn("tray icon", "err", err)
+	}
+	defer icon.Close()
+	if windowWanted() && (!startedInTray() || err != nil) {
+		go window.Open(ctx, cfg.LocalURL())
 	}
 
 	<-ctx.Done()
@@ -896,6 +917,13 @@ type binder struct {
 	mu      sync.Mutex
 	ln      net.Listener
 	claimed net.Listener
+	stopped bool
+}
+
+func (b *binder) stop() {
+	b.mu.Lock()
+	b.stopped = true
+	b.mu.Unlock()
 }
 
 func (b *binder) bind(addr string) error {
@@ -920,6 +948,11 @@ func (b *binder) bind(addr string) error {
 	}
 
 	b.mu.Lock()
+	if b.stopped {
+		b.mu.Unlock()
+		ln.Close()
+		return http.ErrServerClosed
+	}
 	previous := b.ln
 	b.ln = ln
 	b.mu.Unlock()
@@ -935,7 +968,7 @@ func (b *binder) bind(addr string) error {
 			b.log.Error("serve", "addr", ln.Addr().String(), "err", err)
 			time.Sleep(2 * time.Second)
 			b.mu.Lock()
-			current := b.ln == ln
+			current := b.ln == ln && !b.stopped
 			b.mu.Unlock()
 			if current {
 				if err := b.bind(addr); err != nil {

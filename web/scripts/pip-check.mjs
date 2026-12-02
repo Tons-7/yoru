@@ -23,10 +23,10 @@ await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'load' })
 await page.waitForFunction(() => (document.querySelector('video')?.readyState ?? 0) >= 2, null, { timeout: 120000 })
 
 const supported = await page.evaluate(() => 'documentPictureInPicture' in window)
+check(supported, 'this browser build has picture-in-picture windows')
 if (!supported) {
-  console.log('SKIP document picture-in-picture is not available in this browser build')
   await browser.close()
-  process.exit(0)
+  process.exit(1)
 }
 
 const opened = context.waitForEvent('page', { timeout: 15000 }).catch(() => null)

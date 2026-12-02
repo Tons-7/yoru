@@ -40,6 +40,24 @@ func signInEntry(exe string) string {
 	return fmt.Sprintf("[Desktop Entry]\nType=Application\nName=Yoru\nExec=\"%s\" %s\nX-GNOME-Autostart-enabled=true\n", field, TrayArg)
 }
 
+func entryExe(entry string) string {
+	var exe string
+	if runtime.GOOS == "darwin" {
+		_, rest, _ := strings.Cut(entry, "<array><string>")
+		exe, _, _ = strings.Cut(rest, "</string>")
+		exe = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&").Replace(exe)
+	} else {
+		_, rest, _ := strings.Cut(entry, "\nExec=\"")
+		field, _, _ := strings.Cut(rest, "\" "+TrayArg+"\n")
+		quoted := strings.NewReplacer(`\\`, `\`, `%%`, `%`).Replace(field)
+		exe = strings.NewReplacer(`\\`, `\`, `\"`, `"`, "\\`", "`", `\$`, `$`).Replace(quoted)
+	}
+	if exe == "" || signInEntry(exe) != entry {
+		return ""
+	}
+	return exe
+}
+
 func AtSignIn(exe string) (bool, error) {
 	path, err := signInFile()
 	if err != nil {
@@ -58,10 +76,10 @@ func SetAtSignIn(exe string, on bool) error {
 		return err
 	}
 	if !on {
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
+		if b, err := os.ReadFile(path); errors.Is(err, fs.ErrNotExist) || err == nil && string(b) != signInEntry(exe) && !stale(entryExe(string(b))) {
+			return nil
 		}
-		return nil
+		return os.Remove(path)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err

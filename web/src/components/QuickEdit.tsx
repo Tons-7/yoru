@@ -269,7 +269,7 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
               onClick={() => pickStatus(s)}
               className={cx(
                 'h-9 rounded-full px-3 text-sm font-medium transition-colors pointer-coarse:h-11',
-                item.status === s ? 'bg-accent-500 text-white' : 'bg-base-800 text-base-200 hover:bg-base-700',
+                item.status === s ? 'bg-accent-500 text-on-accent' : 'bg-base-800 text-base-200 hover:bg-base-700',
               )}
             >
               {statusLabel(s)}
@@ -327,7 +327,7 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
   )
 }
 
-export function DotsGlyph() {
+function DotsGlyph() {
   return (
     <svg viewBox="0 0 24 24" className="size-4" fill="currentColor" aria-hidden>
       <circle cx="5" cy="12" r="1.8" />

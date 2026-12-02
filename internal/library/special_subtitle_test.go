@@ -127,11 +127,7 @@ func TestSubtitleWordsAreWhatOnlyTheSpecialsNamesAdd(t *testing.T) {
 		t.Fatalf("subtitles = %v", got)
 	}
 	for _, words := range got {
-		key := words[0]
-		for _, w := range words[1:] {
-			key += " " + w
-		}
-		if !want[key] {
+		if !want[strings.Join(words, " ")] {
 			t.Errorf("unexpected subtitle %v in %v", words, got)
 		}
 	}

@@ -11,20 +11,18 @@ require (
 	github.com/RoaringBitmap/roaring/v2 v2.30.0
 	github.com/anacrolix/btree v0.1.1
 	github.com/anacrolix/chansync v0.8.0
-	github.com/anacrolix/envpprof v1.6.0
 	github.com/anacrolix/generics v0.2.0
 	github.com/anacrolix/log v0.17.1-0.20251118025802-918f1157b7bb
 	github.com/anacrolix/missinggo v1.3.0
 	github.com/anacrolix/missinggo/v2 v2.12.0
 	github.com/anacrolix/multiless v0.4.0
-	github.com/anacrolix/stm v0.6.0
 	github.com/anacrolix/sync v0.6.0
 	github.com/anacrolix/upnp v0.1.4
 	github.com/bahlo/generic-list-go v0.2.0
 	github.com/benbjohnson/immutable v0.4.3
 	github.com/bodgit/sevenzip v1.6.5
 	github.com/caddyserver/certmagic v0.25.6
-	github.com/cespare/xxhash v1.1.0
+	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/davecgh/go-spew v1.1.1
 	github.com/dustin/go-humanize v1.1.0
 	github.com/frankban/quicktest v1.14.6
@@ -35,9 +33,8 @@ require (
 	github.com/libdns/duckdns v0.3.0
 	github.com/multiformats/go-multihash v0.2.3
 	github.com/pressly/goose/v3 v3.30.1
-	github.com/protolambda/ctxlock v0.2.0
 	github.com/stretchr/testify v1.12.1
-	github.com/tidwall/btree v1.8.2
+	github.com/ulikunitz/xz v0.5.17
 	github.com/yeqown/go-qrcode/v2 v2.3.0
 	go.etcd.io/bbolt v1.5.0
 	go.uber.org/zap v1.28.0
@@ -51,6 +48,7 @@ require (
 )
 
 require (
+	github.com/anacrolix/envpprof v1.6.0 // indirect
 	github.com/anacrolix/missinggo/perf v1.0.0 // indirect
 	github.com/andybalholm/brotli v1.3.0 // indirect
 	github.com/bits-and-blooms/bitset v1.26.0 // indirect
@@ -83,7 +81,6 @@ require (
 	github.com/spaolacci/murmur3 v1.1.0 // indirect
 	github.com/spf13/afero v1.15.0 // indirect
 	github.com/stangelandcl/ppmd v0.1.1 // indirect
-	github.com/ulikunitz/xz v0.5.17 // indirect
 	github.com/yeqown/reedsolomon v1.0.0 // indirect
 	github.com/zeebo/blake3 v0.2.4 // indirect
 	go.uber.org/multierr v1.11.0 // indirect

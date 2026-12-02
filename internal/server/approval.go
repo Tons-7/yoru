@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"html"
 	"net/http"
 	"strings"
@@ -28,6 +27,7 @@ const (
 )
 
 type approvals struct {
+	asking sync.Mutex
 	mu     sync.Mutex
 	loaded bool
 	mode   string
@@ -94,10 +94,10 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request) bool {
 
 	navigation := r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/html")
 	name := deviceName(r.UserAgent())
+	a.mu.Unlock()
 	if status == "" && (id != "" || navigation) {
 		status = s.requestAccess(w, r, id, name)
 	}
-	a.mu.Unlock()
 
 	switch {
 	case r.URL.Path == "/api/access/me":
@@ -117,16 +117,24 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request) bool {
 
 func (s *Server) requestAccess(w http.ResponseWriter, r *http.Request, id, name string) string {
 	a := &s.approvals
-	pending := 0
+	a.asking.Lock()
+	defer a.asking.Unlock()
+	a.mu.Lock()
+	before, known := a.status[id]
+	seen, pending := a.seen[id], 0
 	for _, st := range a.status {
 		if st == store.DevicePending {
 			pending++
 		}
 	}
+	a.mu.Unlock()
+	if before == store.DevicePending || before == store.DeviceDenied {
+		return before
+	}
 	if pending >= maxPending {
 		return "full"
 	}
-	if _, known := a.status[id]; !known && s.deniedAddr(r) {
+	if !known && s.deniedAddr(r) {
 		return store.DeviceDenied
 	}
 	addr := clientAddr(r)
@@ -142,7 +150,11 @@ func (s *Server) requestAccess(w http.ResponseWriter, r *http.Request, id, name 
 		s.log.Warn("record access request", "err", err)
 		return "full"
 	}
-	a.status[id] = store.DevicePending
+	a.mu.Lock()
+	if a.status[id] == before && a.seen[id].Equal(seen) {
+		a.status[id] = store.DevicePending
+	}
+	a.mu.Unlock()
 	s.log.Info("device asks for access", "device", name, "addr", addr)
 	return store.DevicePending
 }
@@ -217,8 +229,10 @@ func (s *Server) setApproval(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Mode string `json:"mode"`
 	}
-	if json.NewDecoder(r.Body).Decode(&body) != nil ||
-		(body.Mode != approvalOff && body.Mode != approvalOnce && body.Mode != approvalAlways) {
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.Mode != approvalOff && body.Mode != approvalOnce && body.Mode != approvalAlways {
 		send(w, http.StatusBadRequest, map[string]any{"error": "mode is off, once or always"})
 		return
 	}
@@ -245,8 +259,10 @@ func (s *Server) decideDevice(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Status string `json:"status"`
 	}
-	if json.NewDecoder(r.Body).Decode(&body) != nil ||
-		(body.Status != store.DeviceApproved && body.Status != store.DeviceDenied) {
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.Status != store.DeviceApproved && body.Status != store.DeviceDenied {
 		send(w, http.StatusBadRequest, map[string]any{"error": "status is approved or denied"})
 		return
 	}
@@ -265,6 +281,7 @@ func (s *Server) decideDevice(w http.ResponseWriter, r *http.Request) {
 	if body.Status == store.DeviceDenied {
 		if a.status[id] == store.DeviceApproved {
 			s.grantEpoch.Add(1)
+			s.remote.cutDevice(id)
 		}
 		if err := s.store.DeleteDevicePush(r.Context(), id); err != nil {
 			s.log.Warn("stop a declined device's alerts", "err", err)
@@ -287,6 +304,7 @@ func (s *Server) removeDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.status[id] == store.DeviceApproved {
 		s.grantEpoch.Add(1)
+		s.remote.cutDevice(id)
 	}
 	if err := s.store.DeleteDevicePush(r.Context(), id); err != nil {
 		s.log.Warn("stop a removed device's alerts", "err", err)

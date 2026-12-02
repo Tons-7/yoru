@@ -4,6 +4,7 @@ package tray
 
 type Options struct {
 	Tip    string
+	Hidden bool
 	Open   func()
 	Exit   func()
 	Ending func()

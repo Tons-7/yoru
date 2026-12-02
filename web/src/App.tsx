@@ -4,6 +4,7 @@ import { ErrorBoundary } from './components/ErrorBoundary'
 import { Layout } from './components/Layout'
 import { Centered, LinkButton, Spinner } from './components/ui'
 import { resumeSaving } from './lib/offline'
+import { useTheme } from './lib/theme'
 import { Home } from './pages/Home'
 
 const Anime = lazy(() => import('./pages/Anime').then((m) => ({ default: m.Anime })))
@@ -36,6 +37,11 @@ function Loading() {
   )
 }
 
+function ThemeFollower() {
+  useTheme()
+  return null
+}
+
 const offline = window.location.pathname.startsWith('/saved') && new URLSearchParams(window.location.search).has('offline')
 
 export function App() {
@@ -57,6 +63,7 @@ export function App() {
   }
   return (
     <Suspense fallback={<Loading />}>
+      <ThemeFollower />
       <Routes>
         <Route element={<Layout />}>
           <Route index element={<Home />} />

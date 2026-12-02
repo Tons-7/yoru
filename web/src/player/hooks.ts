@@ -722,7 +722,7 @@ function cueCount(ass: string): number {
 
 const CUE_GAP = 30
 
-export function coverageFrom(ass: string, from: number): number {
+function coverageFrom(ass: string, from: number): number {
   const cues: Array<[number, number]> = []
   for (const m of ass.matchAll(
     /^Dialogue:\s*[^,]*,(\d+):(\d+):(\d+(?:\.\d+)?),(\d+):(\d+):(\d+(?:\.\d+)?)/gm,

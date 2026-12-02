@@ -39,6 +39,13 @@ check(await until(() => visible('Auto next episode')), 'Playback opens first, wi
 check(!(await visible('Download ahead while watching')), 'download ahead is not under Playback')
 check(!(await visible('Show titles as')) && !(await visible('Open Yoru')), 'nor language or how Yoru runs')
 
+const rowOf = (label) => page.locator('[data-row]', { has: page.getByText(label, { exact: true }) })
+const leftOf = (label) => rowOf(label).locator('p').first().evaluate((p) => Math.round(p.getBoundingClientRect().left))
+const lineUnder = (label) => rowOf(label).evaluate((row) => parseFloat(getComputedStyle(row).borderBottomWidth))
+check((await leftOf('Ask if still watching')) === (await leftOf('Auto next episode')), 'a setting that depends on another starts where it does')
+check((await lineUnder('Auto next episode')) === 0 && (await lineUnder('Auto play')) > 0 && (await lineUnder('Ask if still watching')) > 0,
+  'with no line between the two')
+
 const section = (title) => page.locator('section', { has: page.getByRole('heading', { name: title, exact: true }) })
 check(await section('Casting').getByText('Draw subtitles into the picture', { exact: true }).isVisible(),
   'Casting holds its subtitles choice')

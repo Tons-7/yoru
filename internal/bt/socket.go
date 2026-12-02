@@ -71,11 +71,6 @@ func listenTcp(network, address string) (s socket, err error) {
 		KeepAlive:     tcpListenConfig.KeepAlive,
 		Control: func(network, address string, c syscall.RawConn) (err error) {
 			controlErr := c.Control(func(fd uintptr) {
-				err = setSockNoLinger(fd)
-				if err != nil {
-					log.Levelf(log.Debug, "error setting linger socket option on tcp socket: %v", err)
-					err = nil
-				}
 				if dialTcpFromListenPort {
 					err = setReusePortSockOpts(fd)
 				}

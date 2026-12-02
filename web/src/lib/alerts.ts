@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type AlertShow } from './api'
 import { DESKTOP_NOTIFY_KEY, desktopNotifyWanted } from './notifications'
 import { disablePush, enablePush, pushState } from './push'
-import { useSetNotify, type Notification } from './queries'
+import { AIRED_RECHECK, untilNextAiring, useSetNotify, type Notification } from './queries'
 import { toast } from './toast'
 
 export function useAlertSwitch(animeId: number, title: string, onChange?: (on: boolean) => void) {
@@ -34,8 +34,13 @@ export function useAlertSwitch(animeId: number, title: string, onChange?: (on: b
 export function useAlertShows() {
   return useQuery({
     queryKey: ['alert-shows'],
-    queryFn: () => api.get<{ enabled: boolean; shows: AlertShow[] }>('/api/alerts'),
+    queryFn: () => api.get<{ enabled: boolean; shows: AlertShow[]; airingDue?: boolean }>('/api/alerts'),
     staleTime: 60_000,
+    refetchInterval: (q) => {
+      const data = q.state.data
+      if (data?.airingDue) return AIRED_RECHECK
+      return untilNextAiring((data?.shows ?? []).map((s) => s.nextAiringAt), q.state.dataUpdatedAt)
+    },
   })
 }
 

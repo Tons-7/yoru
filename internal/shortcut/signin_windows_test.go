@@ -3,6 +3,7 @@ package shortcut
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/windows/registry"
@@ -18,7 +19,10 @@ func TestAtSignInFollowsTheStartupList(t *testing.T) {
 		registry.DeleteKey(registry.CURRENT_USER, base+`\Approved`)
 		registry.DeleteKey(registry.CURRENT_USER, base)
 	})
-	exe := `C:\Program Files\Yoru\yoru.exe`
+	exe := filepath.Join(t.TempDir(), "yoru.exe")
+	if err := os.WriteFile(exe, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	if on, _ := AtSignIn(exe); on {
 		t.Fatal("on before it was set")
@@ -48,6 +52,12 @@ func TestAtSignInFollowsTheStartupList(t *testing.T) {
 	if on, _ := AtSignIn(exe); !on {
 		t.Error("turning it on again didn't undo Task Manager's Disable")
 	}
+	if err := SetAtSignIn(`D:\elsewhere\yoru.exe`, false); err != nil {
+		t.Fatal(err)
+	}
+	if on, _ := AtSignIn(exe); !on {
+		t.Error("turning it off in another copy removed this one's entry")
+	}
 	if err := SetAtSignIn(exe, false); err != nil {
 		t.Fatal(err)
 	}
@@ -56,5 +66,16 @@ func TestAtSignInFollowsTheStartupList(t *testing.T) {
 	}
 	if err := SetAtSignIn(exe, false); err != nil {
 		t.Errorf("turning it off twice: %v", err)
+	}
+
+	moved := filepath.Join(t.TempDir(), "gone", "yoru.exe")
+	if err := SetAtSignIn(moved, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetAtSignIn(exe, false); err != nil {
+		t.Fatal(err)
+	}
+	if on, _ := AtSignIn(moved); on {
+		t.Error("an entry for a copy that no longer exists stayed behind")
 	}
 }

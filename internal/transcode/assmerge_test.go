@@ -35,6 +35,15 @@ func TestMergeASSUnionsInTimeOrder(t *testing.T) {
 	}
 }
 
+func TestMergeASSKeepsOneOfEachIdenticalLine(t *testing.T) {
+	sign := `Dialogue: 0,0:00:01.00,0:00:02.00,Sign,,0,0,0,,{\blur2}sign` + "\n"
+	glow := `Dialogue: 1,0:00:01.00,0:00:02.00,Sign,,0,0,0,,{\blur2}sign` + "\n"
+	_, events := splitASS(mergeASS(mergeHead+sign+sign+glow, mergeHead+sign))
+	if len(events) != 2 || !strings.HasPrefix(events[0], "Dialogue: 0,") || !strings.HasPrefix(events[1], "Dialogue: 1,") {
+		t.Errorf("events = %q, want each distinct layer once", events)
+	}
+}
+
 func TestMergeASSIntoNothingIsTheRead(t *testing.T) {
 	if got := mergeASS("", mergeHead); got != mergeHead {
 		t.Errorf("got %q", got)

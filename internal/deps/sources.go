@@ -73,8 +73,7 @@ func resolveFfmpeg(ctx context.Context, m *Manager) (Release, error) {
 }
 
 func resolveFfmpegWindows(ctx context.Context, m *Manager) (Release, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://www.gyan.dev/ffmpeg/builds/release-version", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.gyan+"/release-version", nil)
 	if err != nil {
 		return Release{}, err
 	}
@@ -93,11 +92,8 @@ func resolveFfmpegWindows(ctx context.Context, m *Manager) (Release, error) {
 	if err != nil {
 		return Release{}, err
 	}
-	const url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
+	url := m.gyan + "/ffmpeg-release-full.7z"
 	sum := m.sumForInstall(ctx, url+".sha256", 64)
-	if sum == "" && ctx.Value(versionOnlyKey{}) == nil {
-		m.log.Warn("ffmpeg checksum unavailable; installing unverified")
-	}
 	return Release{
 		Version: strings.TrimSpace(string(raw)),
 		URL:     url,
@@ -157,10 +153,12 @@ func resolveMpv(ctx context.Context, m *Manager) (Release, error) {
 	if runtime.GOOS != "windows" {
 		return Release{}, manualInstall("mpv")
 	}
+	return mpvBuild(ctx, m)
+}
 
+func mpvBuild(ctx context.Context, m *Manager) (Release, error) {
 	var release ghRelease
-	if err := m.getJSON(ctx,
-		"https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest", &release); err != nil {
+	if err := m.getJSON(ctx, m.github+"/repos/shinchiro/mpv-winbuild-cmake/releases/latest", &release); err != nil {
 		return Release{}, err
 	}
 
@@ -176,8 +174,8 @@ func resolveMpv(ctx context.Context, m *Manager) (Release, error) {
 }
 
 const (
-	FlyHighVersion = "0.5.2-yoru.1"
-	flyhighDigest  = "52da93878253e2180840cfd30140748b1d9ca5d873f735ea5e0a5aecfc553aad"
+	FlyHighVersion = "0.6.0-yoru.1"
+	flyhighDigest  = "c55fee01f7e5cef5c2592e4883dc3b664d4a11594c9849a31fa1f00ed9e791c4"
 	FlyHighDir     = "flyhigh"
 )
 
@@ -226,8 +224,7 @@ var anime4kSums = map[string]string{"v4.0.1": "139cd282086457c5adc79caf7b75b8b82
 
 func resolveAnime4K(ctx context.Context, m *Manager) (Release, error) {
 	var release ghRelease
-	if err := m.getJSON(ctx,
-		"https://api.github.com/repos/bloc97/Anime4K/releases/latest", &release); err != nil {
+	if err := m.getJSON(ctx, m.github+"/repos/bloc97/Anime4K/releases/latest", &release); err != nil {
 		return Release{}, err
 	}
 

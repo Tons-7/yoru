@@ -4,6 +4,7 @@ import { readKey, writeKey } from '../lib/storage'
 import { api } from '../lib/api'
 import {
   claimCanvas,
+  loadedSmoothDevice,
   ownsCanvas,
   prepareSmooth,
   presentSmooth,
@@ -17,7 +18,7 @@ import {
   type SmoothState,
 } from './smooth'
 
-export function webgpuAvailable(): boolean {
+function webgpuAvailable(): boolean {
   return typeof navigator !== 'undefined' && 'gpu' in navigator
 }
 
@@ -134,7 +135,7 @@ function takeSpare(): Promise<GPUDevice | null> {
   return held.device.then((device) => (device && !held.lost ? device : null))
 }
 
-export function releaseSpare() {
+function releaseSpare() {
   void takeSpare().then((device) => device?.destroy())
 }
 
@@ -164,14 +165,8 @@ function compilingAside(device: GPUDevice): GPUDevice {
   })
 }
 
-function warmUp(lib: Lib, device: GPUDevice, mode: Mode, tier: UpscaleTier) {
-  const key = `${mode}/${tier}`
-  const done = warmed.get(device) ?? new Set<string>()
-  if (done.has(key)) return
-  done.add(key)
-  warmed.set(device, done)
-  const native = { width: 320, height: 180 }
-  const target = { width: 480, height: 270 }
+function warmChain(lib: Lib, device: GPUDevice, mode: Mode, tier: UpscaleTier, native: Size, target: Size): Promise<unknown> {
+  const from = heldWarm.length
   const scratch = recording(device)
   const input = scratch.device.createTexture({
     size: [native.width, native.height, 1],
@@ -180,18 +175,28 @@ function warmUp(lib: Lib, device: GPUDevice, mode: Mode, tier: UpscaleTier) {
   })
   try {
     chain(lib, compilingAside(scratch.device), input, native, target, mode, tier)
-  } catch {
-    done.delete(key)
   } finally {
     scratch.release()
   }
+  heldWarm.push(device.createRenderPipelineAsync(presentPipeline(device).descriptor).catch(() => null))
+  return Promise.all(heldWarm.slice(from))
 }
 
-export function prepareAnime4K(mode: string, tier: UpscaleTier, shared: boolean) {
-  if (!webgpuAvailable()) return
-  const picked = pickMode(mode)
-  if (shared) releaseSpare()
-  if (!shared && !spare) {
+function warmUp(lib: Lib, device: GPUDevice, mode: Mode, tier: UpscaleTier) {
+  const key = `${mode}/${tier}`
+  const done = warmed.get(device) ?? new Set<string>()
+  if (done.has(key)) return
+  done.add(key)
+  warmed.set(device, done)
+  try {
+    void warmChain(lib, device, mode, tier, { width: 320, height: 180 }, { width: 480, height: 270 })
+  } catch {
+    done.delete(key)
+  }
+}
+
+function spareDevice(): Promise<GPUDevice | null> {
+  if (!spare) {
     const held: { device: Promise<GPUDevice | null>; lost: boolean; timer: number } = {
       device: newDevice().catch(() => null),
       lost: false,
@@ -200,10 +205,40 @@ export function prepareAnime4K(mode: string, tier: UpscaleTier, shared: boolean)
     void held.device.then((device) => device?.lost.then(() => (held.lost = true)))
     spare = held
   }
-  const device = shared ? smoothDevice() : (spare?.device ?? Promise.resolve(null))
+  return spare.device
+}
+
+async function readyToSwitch(mode: Mode, tier: UpscaleTier, native: Size, target: Size) {
+  const lib = await import('anime4k-webgpu')
+  const device = loadedSmoothDevice() ?? (await spareDevice())
+  if (device) await warmChain(lib, device, mode, tier, native, target)
+}
+
+function prepareAnime4K(mode: string, tier: UpscaleTier, shared: boolean) {
+  if (!webgpuAvailable()) return
+  const picked = pickMode(mode)
+  if (shared) releaseSpare()
+  const device = shared ? smoothDevice() : spareDevice()
   void Promise.all([import('anime4k-webgpu'), device])
     .then(([lib, gpu]) => gpu && warmUp(lib, gpu, picked, tier))
     .catch(() => {})
+}
+
+function presentPipeline(device: GPUDevice) {
+  const layout = device.createBindGroupLayout({
+    entries: [
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+    ],
+  })
+  const shader = device.createShaderModule({ code: PRESENT })
+  const descriptor: GPURenderPipelineDescriptor = {
+    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+    vertex: { module: shader, entryPoint: 'vert_main' },
+    fragment: { module: shader, entryPoint: 'main', targets: [{ format: navigator.gpu.getPreferredCanvasFormat() }] },
+    primitive: { topology: 'triangle-list' },
+  }
+  return { layout, descriptor }
 }
 
 async function present(
@@ -211,20 +246,25 @@ async function present(
   canvas: HTMLCanvasElement,
   build: (device: GPUDevice, input: GPUTexture) => Anime4KPipeline[],
 ) {
-  const device = (await takeSpare()) ?? (await newDevice())
+  const borrowed = loadedSmoothDevice()
+  const device = borrowed ?? (await takeSpare()) ?? (await newDevice())
+  const made = borrowed ? recording(borrowed) : null
+  const release = () => (made ? made.release() : device.destroy())
   try {
-    return presentOn(device, video, canvas, build)
+    return presentOn(device, made?.device ?? device, video, canvas, build, release)
   } catch (err) {
-    device.destroy()
+    release()
     throw err
   }
 }
 
 function presentOn(
   device: GPUDevice,
+  resources: GPUDevice,
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
   build: (device: GPUDevice, input: GPUTexture) => Anime4KPipeline[],
+  release: () => void,
 ) {
   const context = canvas.getContext('webgpu')
   if (!context) throw new Error('no WebGPU canvas context')
@@ -233,25 +273,14 @@ function presentOn(
   const token = claimCanvas(canvas)
 
   const { videoWidth: width, videoHeight: height } = video
-  const input = device.createTexture({
+  const input = resources.createTexture({
     size: [width, height, 1],
     format: 'rgba16float',
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
   })
-  const pipelines = build(device, input)
-  const layout = device.createBindGroupLayout({
-    entries: [
-      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: {} },
-    ],
-  })
-  const shader = device.createShaderModule({ code: PRESENT })
-  const pipeline = device.createRenderPipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-    vertex: { module: shader, entryPoint: 'vert_main' },
-    fragment: { module: shader, entryPoint: 'main', targets: [{ format }] },
-    primitive: { topology: 'triangle-list' },
-  })
+  const pipelines = build(resources, input)
+  const { layout, descriptor } = presentPipeline(device)
+  const pipeline = device.createRenderPipeline(descriptor)
   const group = device.createBindGroup({
     layout,
     entries: [
@@ -299,7 +328,7 @@ function presentOn(
       stopped = true
       video.cancelVideoFrameCallback(handle)
       if (ownsCanvas(canvas, token)) context.unconfigure()
-      device.destroy()
+      release()
     },
   }
 }
@@ -393,6 +422,16 @@ export function useAnime4K({
       if (cancelled) return
 
       let build: ((gpu: GPUDevice, inputTexture: GPUTexture, shared?: boolean) => Anime4KPipeline[]) | undefined
+      let sizes: { native: Size; target: Size } | undefined
+      let switching = false
+      const switchWhenReady = (next: AutoTier, go: () => void) => {
+        if (switching || cancelled) return
+        switching = true
+        const warm = sizes && next !== 'off' ? readyToSwitch(pickMode(mode), next, sizes.native, sizes.target) : Promise.resolve()
+        void warm.catch(() => {}).finally(() => {
+          if (!cancelled) go()
+        })
+      }
       if (lib) {
         const native = { width: video.videoWidth, height: video.videoHeight }
         const fit = Math.min(
@@ -403,6 +442,7 @@ export function useAnime4K({
         const target = { width: Math.round(native.width * scale) & ~1, height: Math.round(native.height * scale) & ~1 }
         canvas.setAttribute('width', String(target.width))
         canvas.setAttribute('height', String(target.height))
+        sizes = { native, target }
 
         const picked = pickMode(mode)
         build = (gpu, inputTexture, shared) => {
@@ -415,7 +455,11 @@ export function useAnime4K({
           }
           const pipelines = chain(lib, gpu, inputTexture, native, target, picked, tier)
           heldWarm.length = 0
-          if (!shared) timeFrames(gpu, pipelines[pipelines.length - 1], () => !cancelled && slow())
+          if (!shared) {
+            timeFrames(gpu, pipelines[pipelines.length - 1], () => {
+              if (upscaleSteps()) switchWhenReady(lowerTier(tier), slow)
+            })
+          }
           return pipelines
         }
       }
@@ -430,7 +474,8 @@ export function useAnime4K({
             build,
             onSlow: () => {
               if (cancelled) return
-              if (build && upscaleSteps()) slow()
+              if (build && upscaleSteps()) switchWhenReady(lowerTier(tier), slow)
+              else if (build) switchWhenReady(tier, smoothSlow)
               else smoothSlow()
             },
             onLost: () => {

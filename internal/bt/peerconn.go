@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -48,10 +49,14 @@ const maxDhtPingsPerPeer = 3
 type PeerConn struct {
 	Peer
 
+	ownMetadata       []byte
+	ownMetadataHave   []bool
 	holepunchConnects *rate.Limiter
-	gaveMetadataSize  bool
-	pingedDhtPort     int
-	dhtPings          int
+
+	holepunchRendezvous *rate.Limiter
+	gaveMetadataSize    bool
+	pingedDhtPort       int
+	dhtPings            int
 
 	metadataRequests   []bool
 	sentHaves          bitmap.Bitmap
@@ -365,6 +370,9 @@ func (cn *PeerConn) fillWriteBuffer() {
 		return
 	}
 	cn.requestMissingHashes()
+	if cn.messageWriter.writeBuffer.Len() > writeBufferLowWaterLen {
+		return
+	}
 	cn.maybeUpdateActualRequestState()
 	if cn.pex.IsEnabled() {
 		if flow := cn.pex.Share(cn.write); !flow {
@@ -519,6 +527,29 @@ func (cn *PeerConn) peerSentHaveNone() error {
 	return nil
 }
 
+func (c *PeerConn) saveOwnMetadata(index int, data []byte) error {
+	t := c.t
+	if t.haveInfo() {
+		return nil
+	}
+	if len(c.ownMetadata) != t.metadataSize() {
+		c.ownMetadata = make([]byte, t.metadataSize())
+		c.ownMetadataHave = make([]bool, t.metadataPieceCount())
+	}
+	copy(c.ownMetadata[(1<<14)*index:], data)
+	c.ownMetadataHave[index] = true
+	if slices.Contains(c.ownMetadataHave, false) {
+		return nil
+	}
+	b := c.ownMetadata
+	c.ownMetadata, c.ownMetadataHave = nil, nil
+	if !t.infoBytesMatchAHash(b) {
+		t.cl.banPeerIP(c.remoteIp())
+		return errors.New("peer's metadata matches no expected infohash")
+	}
+	return t.setInfoBytesLocked(b)
+}
+
 func (c *PeerConn) requestPendingMetadata() {
 	if c.t.haveInfo() {
 		return
@@ -528,7 +559,11 @@ func (c *PeerConn) requestPendingMetadata() {
 	}
 	var pending []int
 	for index := 0; index < c.t.metadataPieceCount(); index++ {
-		if !c.t.haveMetadataPiece(index) && !c.requestedMetadataPiece(index) {
+		have := c.t.haveMetadataPiece(index)
+		if c.t.metadataApart {
+			have = index < len(c.ownMetadataHave) && c.ownMetadataHave[index]
+		}
+		if !have && !c.requestedMetadataPiece(index) {
 			pending = append(pending, index)
 		}
 	}
@@ -958,7 +993,7 @@ func (c *PeerConn) mainReadLoop() (err error) {
 			err = c.peerSentHaveNone()
 		case pp.Reject:
 			req := newRequestFromMessage(&msg)
-			if !c.remoteRejectedRequest(c.t.requestIndexFromRequest(req)) {
+			if c.t.checkValidReceiveChunk(req) != nil || !c.remoteRejectedRequest(c.t.requestIndexFromRequest(req)) {
 				err = fmt.Errorf("received invalid reject for request %v", req)
 				c.protocolLogger.Levelf(log.Debug, "%v", err)
 			}
@@ -1251,6 +1286,13 @@ func (pc *PeerConn) allowHolepunchConnect() bool {
 	return pc.holepunchConnects == nil || pc.holepunchConnects.Allow()
 }
 
+func (pc *PeerConn) allowHolepunchRendezvous() bool {
+	if pc.holepunchRendezvous == nil {
+		pc.holepunchRendezvous = rate.NewLimiter(rate.Every(10*time.Second), 5)
+	}
+	return pc.holepunchRendezvous.Allow()
+}
+
 func (pc *PeerConn) remoteDialAddrPort() (netip.AddrPort, error) {
 	dialAddr := pc.dialAddr()
 	return addrPortFromPeerRemoteAddr(dialAddr)
@@ -1293,7 +1335,9 @@ func makeBuiltinLtepProtocols(pex bool) LocalLtepProtocolMap {
 }
 
 func (c *PeerConn) addBuiltinLtepProtocols() {
-	c.LocalLtepProtocolMap = &c.t.cl.defaultLocalLtepProtocolMap
+	local := c.t.cl.defaultLocalLtepProtocolMap
+	local.Index = slices.Clone(local.Index)
+	c.LocalLtepProtocolMap = &local
 }
 
 func (pc *PeerConn) WriteExtendedMessage(extName pp.ExtensionName, payload []byte) error {

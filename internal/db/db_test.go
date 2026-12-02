@@ -149,6 +149,8 @@ func TestMigrateCreatesSchema(t *testing.T) {
 		"anime", "anime_fts", "episode", "filler", "skip_time", "list_entry",
 		"playback", "torrent", "torrent_file", "cache_entry",
 		"seadex", "follow", "setting", "http_cache",
+		"download_queue", "up_next", "airing_delay", "push_subscription", "episode_score", "franchise",
+		"tracker_push", "watch_time", "release_wait", "notified_release", "dead_anime",
 	}
 	for _, table := range want {
 		var name string
@@ -224,6 +226,25 @@ func TestAnUpdateKeepsACopyOfTheDatabaseUntilTheNextCleanStart(t *testing.T) {
 	}
 	if _, err := os.Stat(snapshot); !os.IsNotExist(err) {
 		t.Errorf("the copy outlived a clean start: %v", err)
+	}
+}
+
+func TestMigrationReportsADanglingReference(t *testing.T) {
+	conn := open(t)
+	if err := conn.MigrateTo(30); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`PRAGMA foreign_keys = OFF`,
+		`INSERT INTO follow (anime_id, created_at) VALUES (999, 1)`,
+		`PRAGMA foreign_keys = ON`,
+	} {
+		if _, err := conn.W.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := conn.Migrate(); err == nil || !strings.Contains(err.Error(), "dangling foreign key in follow") {
+		t.Fatalf("err = %v, want the dangling row named", err)
 	}
 }
 

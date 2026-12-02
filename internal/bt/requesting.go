@@ -40,6 +40,7 @@ type desiredPeerRequests struct {
 	peer           *PeerConn
 	pieceStates    []g.Option[requestStrategy.PieceRequestOrderState]
 	readerAt       []RequestIndex
+	webseeding     bool
 }
 
 func (p *desiredPeerRequests) readFrom(piece pieceIndex) (RequestIndex, bool) {
@@ -109,7 +110,7 @@ func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex
 		}
 		ml = ml.CmpInt64(rightLast.Sub(leftLast).Nanoseconds())
 	}
-	if t.hasActiveWebseedRequests() {
+	if p.webseeding {
 		ml = ml.Cmp(-cmp.Compare(leftRequest, rightRequest))
 	} else {
 		ml = ml.Int(
@@ -156,6 +157,7 @@ func (p *PeerConn) getDesiredRequestState() (desired desiredRequestState) {
 		pieceStates:    t.requestPieceStates,
 		requestIndexes: t.requestIndexes,
 		readerAt:       t.readerRequests(),
+		webseeding:     t.hasActiveWebseedRequests(),
 	}
 	clear(requestHeap.pieceStates)
 	t.logPieceRequestOrder()
@@ -261,11 +263,12 @@ func (p *PeerConn) applyRequestState(next desiredRequestState) {
 	heap.Init(requestHeap)
 
 	t := p.t
-	cancels := 0
+	var jumped map[RequestIndex]struct{}
 	if requestHeap.Len() > 0 && p.needRequestUpdate != peerUpdateRequestsRemoteRejectReason &&
 		p.needRequestUpdate != peerUpdateRequestsPeerCancelReason && p.needRequestUpdate != peerUpdateRequestsCancelAnsweredReason {
-		cancels = p.jumpQueue(&next.Requests, next.Requests.requestIndexes[0])
+		jumped = p.jumpQueue(&next.Requests, next.Requests.requestIndexes[0])
 	}
+	cancels := len(jumped)
 	originalRequestCount := current.Requests.GetCardinality()
 	for {
 		if requestHeap.Len() == 0 {
@@ -288,7 +291,7 @@ func (p *PeerConn) applyRequestState(next desiredRequestState) {
 		if p.needRequestUpdate == peerUpdateRequestsRemoteRejectReason {
 			continue
 		}
-		if cancels > 0 && current.Cancelled.Contains(req) {
+		if _, ok := jumped[req]; ok {
 			continue
 		}
 
@@ -324,23 +327,26 @@ func (p *desiredPeerRequests) isNow(r RequestIndex) bool {
 	return p.pieceStates[p.peer.t.pieceIndexOfRequestIndex(r)].UnwrapPtr().Priority == PiecePriorityNow
 }
 
-func (p *PeerConn) jumpQueue(next *desiredPeerRequests, top RequestIndex) (cancels int) {
+func (p *PeerConn) jumpQueue(next *desiredPeerRequests, top RequestIndex) (cancelled map[RequestIndex]struct{}) {
 	t := p.t
 	piece := t.pieceIndexOfRequestIndex(top)
 	if !next.isNow(top) || p.peerChoking && !p.peerAllowedFast.Contains(piece) {
-		return 0
+		return nil
 	}
 	if holder := t.requestingPeer(top); !t.pieceHasUnrequestedChunks(piece) &&
 		(holder == nil || holder == p || holder.queue.rate <= 0 || p.queue.rate <= 2*holder.queue.rate) {
-		return 0
+		return nil
 	}
 	budget := maxLocalToRemoteRequests / 2
 	p.requestState.Requests.IterateSnapshotDescending(func(r RequestIndex) bool {
 		if t.piece(t.pieceIndexOfRequestIndex(r)).purePriority() < PiecePriorityNow {
 			p.cancel(r)
-			cancels++
+			if cancelled == nil {
+				cancelled = make(map[RequestIndex]struct{})
+			}
+			cancelled[r] = struct{}{}
 		}
-		return cancels < budget
+		return len(cancelled) < budget
 	})
-	return cancels
+	return cancelled
 }

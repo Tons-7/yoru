@@ -478,7 +478,7 @@ function PlayNext({ upNext, entry }: { upNext: Exclude<UpNext, { kind: 'done' }>
       to={`/watch/${entry.animeId}/${upNext.episode}`}
       aria-label={label}
       title={label}
-      className={cx(look, 'press bg-accent-500 text-white transition-colors hover:bg-accent-600')}
+      className={cx(look, 'press bg-accent-500 text-on-accent transition-colors hover:bg-accent-600')}
     >
       <PlayIcon />
     </Link>

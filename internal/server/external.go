@@ -65,8 +65,7 @@ func (s *Server) externalLink(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Source string `json:"source"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+	if !decode(w, r, &body) {
 		return
 	}
 	var name string

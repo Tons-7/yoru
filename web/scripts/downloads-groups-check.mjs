@@ -9,6 +9,15 @@ const check = (ok, label, detail = '') => {
   if (!ok) failures++
 }
 
+const settled = (what, wait) =>
+  wait.then(
+    () => true,
+    (e) => {
+      console.log(`     ${what} never came: ${e.message.split('\n')[0]}`)
+      return false
+    },
+  )
+
 const GB = 1 << 30
 const download = (infoHash, animeId, title, episodes, more = {}) => ({
   infoHash, animeId, title, name: `[Group] ${title} - ${episodes.join('-')} [1080p].mkv`,
@@ -89,7 +98,7 @@ const sectionOf = (title) =>
 check((await toggle('Show One').count()) === 1, 'the two downloads of a show not kept are one group')
 check((await sectionOf('Show One')) === 'Not kept', 'under Not kept')
 check((await toggle('Show One Season 2').count()) === 1 && (await sectionOf('Show One Season 2')) === 'Kept', 'its kept second season is a group of its own, under Kept')
-check((await list.locator('li', { hasText: /^Show One\s*episode 1/ }).count()) === 1, 'the kept episode of the first season is a plain row under Kept')
+check((await list.locator('li', { hasText: /^Show One\s*Episode 1/ }).count()) === 1, 'the kept episode of the first season is a plain row under Kept')
 check((await toggle('Lone Film').count()) === 0, 'a show with one download stays a plain row')
 check((await toggle('Still Coming').count()) === 0, 'unfinished downloads are not grouped')
 check((await list.locator('li', { hasText: 'Still Coming' }).count()) === 2, 'each unfinished download keeps its own row')
@@ -99,19 +108,20 @@ check(/3 episodes/.test(await rowOf('Show One Season 2').innerText()), 'a pack c
 check((await rowOf('Show One Season 2').getByRole('button', { name: 'Keep all' }).getAttribute('aria-pressed')) === 'true', 'a kept group shows its Keep all pressed')
 check(!/Downloaded|Cached/.test(await list.innerText()), 'no Downloaded or Cached words: the sections say it')
 
-check((await page.getByText(/^Episode \d/).count()) === 0, 'groups start collapsed')
+const inShowOne = () => rowOf('Show One').getByText(/^Episode \d/)
+check((await inShowOne().count()) === 0, 'groups start collapsed')
 await toggle('Show One').click()
-const listed = await page.getByText(/^Episode \d/).allInnerTexts()
+const listed = await inShowOne().allInnerTexts()
 check(listed.join(',') === 'Episode 2,Episode 3', 'an opened group lists its episodes in order', listed.join(','))
 await page.screenshot({ path: `${SHOTS}/downloads-groups.png` })
 await toggle('Show One').click()
-check((await page.getByText(/^Episode \d/).count()) === 0, 'and closes again')
+check((await inShowOne().count()) === 0, 'and closes again')
 
 await rowOf('Show One').getByRole('button', { name: 'Keep all' }).click()
-await page.getByText(/^Kept 2 episodes\./).waitFor({ timeout: 8000 }).catch(() => {})
+await settled('the Kept message', page.getByText(/^Kept 2 episodes\./).waitFor({ timeout: 8000 }))
 check(calls.toSorted().join(' | ') === 'POST a2 keep | POST a3 keep', 'keep all keeps the rest', calls.join(' | '))
 check(await page.getByRole('button', { name: 'Undo' }).isVisible(), 'keeping says so, with Undo')
-await page.waitForFunction(() => /3 episodes/.test(document.querySelector('[aria-label$="downloads of Show One"]')?.closest('li')?.textContent ?? ''), null, { timeout: 8000 }).catch(() => {})
+await settled('the group of three', page.waitForFunction(() => /3 episodes/.test(document.querySelector('[aria-label$="downloads of Show One"]')?.closest('li')?.textContent ?? ''), null, { timeout: 8000 }))
 check(/3 episodes/.test(await rowOf('Show One').innerText()) && (await sectionOf('Show One')) === 'Kept', 'the whole show is then one group under Kept')
 
 calls.length = 0
@@ -121,7 +131,7 @@ check(calls.length === 0, 'removing a group asks first')
 const confirm = rowOf('Show One').getByRole('button', { name: /^Remove 2 episodes · 2(\.0)? GB/i })
 check((await confirm.count()) === 1, 'the confirmation states what it frees, without the one playing')
 await confirm.click()
-await page.waitForFunction(() => !document.querySelector('[aria-label^="Show downloads of Show One"]:not([aria-label$="Season 2"])'), null, { timeout: 8000 }).catch(() => {})
+await settled('the plain row', page.waitForFunction(() => !document.querySelector('[aria-label^="Show downloads of Show One"]:not([aria-label$="Season 2"])'), null, { timeout: 8000 }))
 check(calls.toSorted().join(' | ') === 'DELETE a1 | DELETE a3', 'only the ones not playing are deleted', calls.join(' | '))
 check((await toggle('Show One').count()) === 0, 'one download left: the show is a plain row again')
 check((await toggle('Show One Season 2').count()) === 1, 'the other season is untouched')
@@ -154,7 +164,7 @@ check(queueCalls.join(' | ') === 'pause', 'pause all pauses the queue, not one d
 check((await page.getByRole('button', { name: 'Resume downloads' }).count()) === 1, 'the button turns into resume')
 await page.screenshot({ path: `${SHOTS}/downloads-paused.png` })
 await notice.getByRole('button', { name: 'Resume' }).click()
-await notice.waitFor({ state: 'detached', timeout: 8000 }).catch(() => {})
+await settled('the end of the paused notice', notice.waitFor({ state: 'detached', timeout: 8000 }))
 check(queueCalls.join(' | ') === 'pause | resume' && (await notice.count()) === 0, 'resume starts it again', queueCalls.join(' | '))
 
 queueCalls.length = 0
@@ -168,7 +178,7 @@ await failed.getByRole('button', { name: 'Try again' }).click()
 await page.waitForTimeout(500)
 check(queueCalls.length === 1 && /^retry .*"animeId":9.*"episode":3/.test(queueCalls[0]), 'try again queues that episode again', queueCalls.join(' | '))
 
-const dead7 = page.locator('li', { hasText: /Dead Swarm\s*episode 7/ })
+const dead7 = page.locator('li', { hasText: /Dead Swarm\s*Episode 7/ })
 check((await dead7.count()) === 1, 'a failed download is one row', `${await dead7.count()} rows`)
 const dead7Text = (await dead7.first().innerText()).replace(/\n/g, ' | ')
 check(/87%/.test(dead7Text) && /gave up after 3 tries/.test(dead7Text) && !/Paused/.test(dead7Text), 'it shows what it got and why it stopped', dead7Text)
@@ -182,7 +192,7 @@ await dead7.getByRole('button', { name: /^Delete / }).click()
 await page.waitForTimeout(500)
 check(queueCalls.join(' | ') === 'cancel 5 7' && calls.join(' | ') === 'DELETE e7', 'then takes the entry and the bytes', `${queueCalls.join(' | ')} / ${calls.join(' | ')}`)
 
-const dead8 = page.locator('li', { hasText: /Dead Swarm\s*episode 8/ })
+const dead8 = page.locator('li', { hasText: /Dead Swarm\s*Episode 8/ })
 const dead8Text = (await dead8.first().innerText()).replace(/\n/g, ' | ')
 check((await dead8.count()) === 1 && /tries again at \d/.test(dead8Text) && /the seeders never answered/.test(dead8Text) && !/Paused/.test(dead8Text),
   'a download waiting for a later try says when and why', dead8Text)
@@ -212,7 +222,7 @@ await page.setViewportSize({ width: 390, height: 800 })
 await page.waitForTimeout(300)
 const phone = await page.evaluate(() => ({
   overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-  keep: [...document.querySelectorAll('ul.space-y-2 button[aria-label^="Keep "]')].map((b) => {
+  keep: [...document.querySelectorAll('ul.space-y-2 button[aria-label^="Keep "]:not([aria-label="Keep all"])')].map((b) => {
     const r = b.getBoundingClientRect()
     return r.width > 0 && r.right <= innerWidth && r.left >= 0
   }),

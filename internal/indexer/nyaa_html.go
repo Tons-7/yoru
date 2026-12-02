@@ -63,6 +63,7 @@ func (n *Nyaa) searchHTML(ctx context.Context, q Query) ([]Torrent, error) {
 	rows := findRows(doc)
 	for _, row := range rows {
 		if t, ok := parseRow(row); ok {
+			t.Indexer = n.Name()
 			out = append(out, t)
 			if q.Limit > 0 && len(out) >= q.Limit {
 				break
@@ -126,7 +127,7 @@ func parseRow(row *html.Node) (Torrent, bool) {
 		return Torrent{}, false
 	}
 
-	t := Torrent{Indexer: "nyaa"}
+	var t Torrent
 	t.Category = strings.TrimSpace(attr(findFirst(cells[0], "a"), "title"))
 
 	for _, a := range descendants(cells[1], "a") {

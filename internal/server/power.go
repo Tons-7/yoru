@@ -12,7 +12,15 @@ const (
 	awakeLinger = 2 * time.Minute
 )
 
+func (s *Server) awakeProblem() string {
+	if k := s.awake.Load(); k != nil {
+		return k.Problem()
+	}
+	return ""
+}
+
 func (s *Server) KeepAwake(ctx context.Context, k *power.Keeper) {
+	s.awake.Store(k)
 	tick := time.NewTicker(awakeCheck)
 	defer tick.Stop()
 	var busyAt time.Time

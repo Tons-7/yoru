@@ -51,14 +51,14 @@ func TestFolderSettingsResolveAgainstTheExe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for got, want := range map[string]string{
-		cfg.CacheDir:  filepath.Join(dir, "store"),
-		cfg.BinDir:    abs,
-		cfg.DataDir(): filepath.Join(dir, "data"),
-		cfg.VLCPath(): `E:\VideoLAN\VLC`,
+	for _, c := range [][2]string{
+		{cfg.CacheDir, filepath.Join(dir, "store")},
+		{cfg.BinDir, abs},
+		{cfg.DataDir(), filepath.Join(dir, "data")},
+		{cfg.VLCPath(), `E:\VideoLAN\VLC`},
 	} {
-		if got != want {
-			t.Errorf("got %s, want %s", got, want)
+		if c[0] != c[1] {
+			t.Errorf("got %s, want %s", c[0], c[1])
 		}
 	}
 }
@@ -79,14 +79,14 @@ func TestTemplateSettingsAreNotInsideATable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for got, want := range map[string]string{
-		cfg.DataDir(): filepath.Join(dir, "data"),
-		cfg.CacheDir:  filepath.Join(dir, "store"),
-		cfg.BinDir:    filepath.Join(dir, "tools"),
-		cfg.VLCPath(): `E:\VLC`,
+	for _, c := range [][2]string{
+		{cfg.DataDir(), filepath.Join(dir, "data")},
+		{cfg.CacheDir, filepath.Join(dir, "store")},
+		{cfg.BinDir, filepath.Join(dir, "tools")},
+		{cfg.VLCPath(), `E:\VLC`},
 	} {
-		if got != want {
-			t.Errorf("got %s, want %s", got, want)
+		if c[0] != c[1] {
+			t.Errorf("got %s, want %s", c[0], c[1])
 		}
 	}
 }

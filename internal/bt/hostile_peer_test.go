@@ -2,10 +2,13 @@ package bt
 
 import (
 	"bytes"
+	"fmt"
 	"math"
+	"net"
 	"net/netip"
 	"os"
 	"testing"
+	"weak"
 
 	"github.com/go-quicktest/qt"
 
@@ -87,7 +90,50 @@ func TestHolepunchFromPeerThatNeverAdvertisedIt(t *testing.T) {
 			return
 		}
 	}
-	t.Skip("ut_holepunch not in the local extension map")
+	t.Fatal("ut_holepunch is not in the local extension map")
+}
+
+func TestRejectOfARequestNeverMade(t *testing.T) {
+	_, tor, pc := hostilePeer(t, true)
+	tor.cl.lock()
+	defer tor.cl.unlock()
+	for _, r := range []Request{
+		{Index: math.MaxUint32, ChunkSpec: ChunkSpec{Begin: 0, Length: 2}},
+		{Index: 0, ChunkSpec: ChunkSpec{Begin: 1, Length: 2}},
+		{Index: 0, ChunkSpec: ChunkSpec{Begin: math.MaxUint32, Length: 2}},
+	} {
+		qt.Check(t, qt.IsNotNil(tor.checkValidReceiveChunk(r)), qt.Commentf("%+v", r))
+	}
+	pc.requestState.Requests.Add(0)
+	pc.validReceiveChunks = map[RequestIndex]int{0: 1}
+	tor.requestState[0] = requestState{peer: weak.Make(pc)}
+	qt.Check(t, qt.IsFalse(pc.remoteRejectedRequest(1)))
+	qt.Check(t, qt.IsTrue(pc.requestState.Requests.Contains(0)))
+	qt.Check(t, qt.IsTrue(pc.remoteRejectedRequest(0)))
+	qt.Check(t, qt.IsTrue(pc.requestState.Requests.IsEmpty()))
+}
+
+func TestPeerWhoseMetadataIsWrongIsBanned(t *testing.T) {
+	cl, tor, pc := hostilePeer(t, false)
+	liar := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 6881}
+	pc.RemoteAddr = liar
+	tor.conns[pc] = struct{}{}
+	cl.lock()
+	defer cl.unlock()
+	qt.Assert(t, qt.IsNil(tor.setMetadataSize(1<<14+10)))
+	pc.PeerExtensionIDs = map[pp.ExtensionName]pp.ExtensionNumber{}
+	send := func(i, n int) error {
+		pc.metadataRequests = []bool{true, true}
+		return cl.gotMetadataExtensionMsg(fmt.Appendf(nil, "d8:msg_typei1e5:piecei%dee%s", i, bytes.Repeat([]byte{7}, n)), tor, pc)
+	}
+	qt.Check(t, qt.IsNil(send(0, 1<<14)))
+	qt.Check(t, qt.IsNotNil(send(1, 10)))
+	qt.Check(t, qt.IsTrue(tor.metadataApart))
+	qt.Check(t, qt.IsFalse(cl.badPeerAddr(liar)))
+	qt.Check(t, qt.IsNil(send(0, 1<<14)))
+	delete(tor.conns, pc)
+	qt.Check(t, qt.IsNotNil(send(1, 10)))
+	qt.Check(t, qt.IsTrue(cl.badPeerAddr(liar)))
 }
 
 func TestChunkMustBeTheOneAskedFor(t *testing.T) {

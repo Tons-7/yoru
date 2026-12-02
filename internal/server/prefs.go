@@ -24,6 +24,7 @@ var allowed = map[string][]string{
 	"playback.anime4k_size":    store.Anime4KSizes,
 	"audio.prefer":             store.AudioPrefs,
 	"display.titles":           store.TitleModes,
+	"display.theme":            store.Themes,
 	"notify.releases":          {"sub", "dub", "both"},
 	"cache.autodelete":         store.AutoDeletes,
 	"playback.voice":           sound.Levels,
@@ -109,8 +110,7 @@ func (s *Server) setPref(w http.ResponseWriter, r *http.Request) {
 		Key     string `json:"key"`
 		Value   string `json:"value"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+	if !decode(w, r, &body) {
 		return
 	}
 
@@ -248,7 +248,8 @@ func (s *Server) notifications(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	count, _ := s.store.UnreadCount(r.Context())
-	send(w, http.StatusOK, map[string]any{"items": s.withShows(r, items), "unread": count})
+	checking := s.jobs != nil && s.jobs.Busy("release-watch", "airing-refresh")
+	send(w, http.StatusOK, map[string]any{"items": s.withShows(r, items), "unread": count, "checking": checking})
 }
 
 func (s *Server) markRead(w http.ResponseWriter, r *http.Request) {

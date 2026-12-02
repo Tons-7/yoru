@@ -107,6 +107,10 @@ check(await seen(heading('Where episodes come from')), 'continuing opens the sou
 check(installs.sort().join(',') === 'cloudflared,ffmpeg,flyhigh', 'and starts the three picked downloads', installs.join(','))
 
 check(await seen(page.getByText('Nothing can play without one')), 'the sources step says what is missing')
+await page.getByRole('link', { name: 'Skip this step' }).click()
+check(await seen(heading('Your list and your name')), 'Skip this step goes on to the next one')
+await page.getByRole('link', { name: 'Back', exact: true }).click()
+check(await seen(heading('Where episodes come from')), 'and Back returns to it')
 await page.getByLabel('Site address').fill('https://example.invalid')
 await page.getByRole('button', { name: 'Add', exact: true }).click()
 check(await seen(page.getByText('https://example.invalid')), 'a site is added in place')
@@ -133,6 +137,10 @@ await shot('3-account')
 await page.getByRole('button', { name: 'Continue' }).click()
 
 check(await seen(heading('How you like to watch')), 'then watching')
+await rail.getByRole('link', { name: 'Skip the rest of setup' }).click()
+check(await seen(heading("You're all set")), 'Skip the rest of setup goes straight to the end')
+await rail.getByRole('link', { name: /Watching/ }).click()
+check(await seen(heading('How you like to watch')), 'from where a step can still be opened')
 await page.getByRole('radio', { name: /English dub/ }).check()
 await page.getByRole('switch', { name: 'Skip openings and endings by itself' }).click()
 let dub = ''
@@ -158,6 +166,13 @@ for (let i = 0; i < 20 && budget !== String(40 * 1024 ** 3); i++) {
   budget = await pref('cache.budget_bytes')
 }
 check(budget === String(40 * 1024 ** 3), 'the space choice is saved', budget)
+await page.getByRole('radio', { name: /Delete it once two more are watched/ }).check()
+let after = ''
+for (let i = 0; i < 20 && after !== 'keep2'; i++) {
+  await sleep(250)
+  after = await pref('cache.autodelete')
+}
+check(after === 'keep2', 'and what happens after an episode', after)
 await shot('5-storage')
 await page.getByRole('button', { name: 'Continue' }).click()
 
@@ -181,6 +196,15 @@ const phone = page.getByRole('region', { name: 'Other devices' })
 const reachable = (await api('/api/access')).body?.reachable
 check(await seen(phone), 'the phone card is there')
 check(((await phone.getByAltText('Pairing QR code').count()) === 1) === !!reachable, 'its code shows only while other devices are allowed', `reachable=${reachable}`)
+const asked = []
+await page.route('**/api/access/network', (route) => {
+  asked.push(route.request().postDataJSON())
+  return route.fulfill({ json: {} })
+})
+await phone.getByRole('switch', { name: 'Allow other devices' }).click()
+for (let i = 0; i < 20 && asked.length === 0; i++) await sleep(100)
+check(asked.length === 1 && asked[0].lan === !reachable, 'and its switch asks Yoru to turn them on or off', JSON.stringify(asked))
+await page.unroute('**/api/access/network')
 await shot('7-done')
 
 await rail.getByRole('link', { name: /Watching/ }).click()

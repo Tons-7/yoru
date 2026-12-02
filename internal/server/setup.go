@@ -17,6 +17,7 @@ import (
 	"yoru/internal/deps"
 	"yoru/internal/indexer"
 	"yoru/internal/player"
+	"yoru/internal/proc"
 	"yoru/internal/torrent"
 	"yoru/internal/transcode"
 )
@@ -39,6 +40,7 @@ type Component struct {
 
 func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	versions := s.installedVersions()
+	ffmpeg, ffprobe := s.hasBinary("ffmpeg"), s.hasBinary("ffprobe")
 
 	components := []Component{
 		{
@@ -54,8 +56,8 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 				"browser, on a phone or on a TV. Not needed if you only play in mpv or VLC.",
 			Size:    "420 MB",
 			Role:    "Needed for the built-in player",
-			Present: s.hasBinary("ffmpeg") && s.hasBinary("ffprobe"),
-			Problem: s.halfTranscoder(),
+			Present: ffmpeg && ffprobe,
+			Problem: halfTranscoder(ffmpeg, ffprobe),
 			Version: versions["ffmpeg"],
 		},
 		{
@@ -195,7 +197,7 @@ func (s *Server) pick(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	path, err := pickFolder(body.Title, body.Start)
+	path, err := pickFolder(r.Context(), body.Title, body.Start)
 	switch {
 	case errors.Is(err, config.ErrPickCancelled):
 		send(w, http.StatusOK, map[string]any{"cancelled": true})
@@ -253,8 +255,7 @@ func (s *Server) setDataDir(w http.ResponseWriter, r *http.Request) {
 		Path        string `json:"path"`
 		UseExisting bool   `json:"useExisting"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&body); err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+	if !decode(w, r, &body) {
 		return
 	}
 	path := strings.TrimSpace(body.Path)
@@ -269,6 +270,10 @@ func (s *Server) setDataDir(w http.ResponseWriter, r *http.Request) {
 	}
 	if dir == s.cfg.DataDir() {
 		send(w, http.StatusOK, map[string]any{"dataDir": dir, "copied": false, "restart": false, "same": true})
+		return
+	}
+	if pending := s.movedTo.Load(); pending != nil && *pending == filepath.Join(dir, config.Name+".db") {
+		send(w, http.StatusOK, map[string]any{"dataDir": dir, "copied": true, "restart": s.relaunch != nil})
 		return
 	}
 	existing := ""
@@ -295,10 +300,16 @@ func (s *Server) setDataDir(w http.ResponseWriter, r *http.Request) {
 	probe.Close()
 	os.Remove(probe.Name())
 
+	unlock, err := proc.Lock(filepath.Join(dir, config.Name+".lock"))
+	if err != nil {
+		send(w, http.StatusConflict, map[string]any{"error": "Another Yoru is using that folder."})
+		return
+	}
 	target := filepath.Join(dir, config.Name+".db")
 	copied := false
-	if dir != s.cfg.DataDir() && existing == "" && fileExists(s.cfg.DatabasePath()) {
+	if existing == "" && fileExists(s.cfg.DatabasePath()) {
 		if err := s.store.SnapshotTo(r.Context(), target); err != nil {
+			unlock()
 			os.Remove(target)
 			s.fail(w, "copy database", err)
 			return
@@ -306,9 +317,19 @@ func (s *Server) setDataDir(w http.ResponseWriter, r *http.Request) {
 		copied = true
 	}
 	if err := s.cfg.SetDataDir(path); err != nil {
+		unlock()
 		s.fail(w, "write config", err)
 		return
 	}
+	moving := ""
+	if copied {
+		moving = target
+	} else {
+		unlock()
+		unlock = nil
+	}
+	s.holdMove(unlock)
+	s.movedTo.Store(&moving)
 	if s.relaunch != nil {
 		go func() {
 			time.Sleep(time.Second)
@@ -316,6 +337,33 @@ func (s *Server) setDataDir(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	send(w, http.StatusOK, map[string]any{"dataDir": dir, "copied": copied, "restart": s.relaunch != nil})
+}
+
+func (s *Server) holdMove(unlock func()) {
+	s.moveMu.Lock()
+	defer s.moveMu.Unlock()
+	if s.moveLock != nil {
+		s.moveLock()
+	}
+	s.moveLock = unlock
+}
+
+func (s *Server) FinishMove(ctx context.Context) {
+	defer s.holdMove(nil)
+	target := s.movedTo.Swap(nil)
+	if target == nil || *target == "" {
+		return
+	}
+	tmp := *target + ".last"
+	os.Remove(tmp)
+	err := s.store.SnapshotTo(ctx, tmp)
+	if err == nil {
+		err = os.Rename(tmp, *target)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		s.log.Warn("bring the moved database up to date; it holds what was there when the folder was chosen", "err", err)
+	}
 }
 
 func fileExists(path string) bool {
@@ -414,8 +462,7 @@ func (s *Server) hasBinary(name string) bool {
 	return err == nil
 }
 
-func (s *Server) halfTranscoder() string {
-	ffmpeg, ffprobe := s.hasBinary("ffmpeg"), s.hasBinary("ffprobe")
+func halfTranscoder(ffmpeg, ffprobe bool) string {
 	switch {
 	case ffmpeg && !ffprobe:
 		return "ffmpeg is on this system but ffprobe is not; Yoru needs both. Install fetches a matching pair."

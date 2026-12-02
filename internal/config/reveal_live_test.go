@@ -3,6 +3,7 @@
 package config
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,7 +81,7 @@ func TestThePickerOpensInFrontAndACloseIsACancel(t *testing.T) {
 	}
 	done := make(chan picked, 1)
 	go func() {
-		path, err := PickFolder("Yoru check: choose a folder", t.TempDir())
+		path, err := PickFolder(t.Context(), "Yoru check: choose a folder", t.TempDir())
 		done <- picked{path, err}
 	}()
 	var dialog uintptr
@@ -97,7 +98,7 @@ func TestThePickerOpensInFrontAndACloseIsACancel(t *testing.T) {
 	if dialog == 0 {
 		t.Fatal("no folder window appeared")
 	}
-	if _, err := PickFolder("again", ""); err != ErrPickBusy {
+	if _, err := PickFolder(t.Context(), "again", ""); err != ErrPickBusy {
 		t.Errorf("a second picker while one is open: %v, want busy", err)
 	}
 	postMessage.Call(dialog, wmClose, 0, 0)
@@ -111,6 +112,27 @@ func TestThePickerOpensInFrontAndACloseIsACancel(t *testing.T) {
 	}
 	if !front {
 		t.Error("the folder window opened behind the window in front")
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		path, err := PickFolder(ctx, "Yoru check: the page goes away", t.TempDir())
+		done <- picked{path, err}
+	}()
+	for range 50 {
+		time.Sleep(100 * time.Millisecond)
+		if ownDialog() != 0 {
+			break
+		}
+	}
+	cancel()
+	select {
+	case r := <-done:
+		if r.err != ErrPickCancelled {
+			t.Errorf("the page going away: %q %v, want cancelled", r.path, r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the folder window stayed open after the page went away")
 	}
 }
 
@@ -128,7 +150,7 @@ func TestThePickerReturnsTheFolderChosenInIt(t *testing.T) {
 	}
 	done := make(chan picked, 1)
 	go func() {
-		path, err := PickFolder("Yoru check: choose a folder", filepath.Dir(want))
+		path, err := PickFolder(t.Context(), "Yoru check: choose a folder", filepath.Dir(want))
 		done <- picked{path, err}
 	}()
 	var dialog uintptr

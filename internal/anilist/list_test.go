@@ -133,6 +133,6 @@ func TestSearchClampsLimit(t *testing.T) {
 func decode(t *testing.T, r *http.Request, v any) {
 	t.Helper()
 	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
-		t.Fatal(err)
+		t.Errorf("request body: %v", err)
 	}
 }

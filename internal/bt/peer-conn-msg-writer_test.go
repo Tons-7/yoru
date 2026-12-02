@@ -27,7 +27,7 @@ func runBenchmarkWriteToBuffer(b *testing.B, length int64) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		writer.writeBuffer.Reset()
 		writer.writeToBuffer(msg)
 	}
@@ -56,7 +56,7 @@ func runBenchmarkMarshalBinaryWrite(b *testing.B, length int64) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		writer.writeBuffer.Reset()
 		writer.writeBuffer.Write(msg.MustMarshalBinary())
 	}

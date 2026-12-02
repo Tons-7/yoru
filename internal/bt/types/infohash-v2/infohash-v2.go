@@ -16,9 +16,9 @@ const Size = sha256.Size
 
 type T [Size]byte
 
-var _ fmt.Formatter = (*T)(nil)
+var _ fmt.Formatter = T{}
 
-func (t *T) Format(f fmt.State, c rune) {
+func (t T) Format(f fmt.State, c rune) {
 	f.Write([]byte(t.HexString()))
 }
 
@@ -30,12 +30,12 @@ func (t *T) AsString() string {
 	return string(t[:])
 }
 
-func (t *T) String() string {
+func (t T) String() string {
 	return t.HexString()
 }
 
-func (t *T) HexString() string {
-	return fmt.Sprintf("%x", t[:])
+func (t T) HexString() string {
+	return hex.EncodeToString(t[:])
 }
 
 func (t *T) FromHexString(s string) (err error) {

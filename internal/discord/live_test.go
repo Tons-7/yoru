@@ -14,7 +14,7 @@ func TestLiveDiscord(t *testing.T) {
 	if os.Getenv("YORU_LIVE") == "" {
 		t.Skip("set YORU_LIVE=1 with the Discord app running")
 	}
-	c, err := dialRaw()
+	c, err := connect(openPipe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,8 @@ func TestLiveDiscord(t *testing.T) {
 func aniListCover(t *testing.T, id int) string {
 	t.Helper()
 	body := fmt.Sprintf(`{"query":"{Media(id:%d){coverImage{large}}}"}`, id)
-	res, err := http.Post("https://graphql.anilist.co", "application/json", strings.NewReader(body))
+	client := &http.Client{Timeout: 15 * time.Second}
+	res, err := client.Post("https://graphql.anilist.co", "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,23 +71,4 @@ func aniListCover(t *testing.T, id int) string {
 		t.Fatalf("cover: HTTP %d, %v", res.StatusCode, err)
 	}
 	return out.Data.Media.CoverImage.Large
-}
-
-func dialRaw() (*conn, error) {
-	var last error
-	for i := range 10 {
-		rw, err := openPipe(i)
-		if err != nil {
-			last = err
-			continue
-		}
-		c := &conn{rw: rw}
-		if err := c.handshake(); err != nil {
-			rw.Close()
-			last = err
-			continue
-		}
-		return c, nil
-	}
-	return nil, last
 }

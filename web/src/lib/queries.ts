@@ -22,11 +22,12 @@ import {
   type UpNextItem,
 } from './api'
 import { dayAndTime, type SpeedUnit } from './format'
+import { desktopNotifyWanted } from './notifications'
 import { toast } from './toast'
 
-export const tzOffset = () => -new Date().getTimezoneOffset()
+const tzOffset = () => -new Date().getTimezoneOffset()
 
-export const tzName = () => {
+const tzName = () => {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone ?? ''
   } catch {
@@ -258,6 +259,33 @@ export interface Download {
   queued?: Queued
 }
 
+export interface DownloadEpisode {
+  number: number
+  titleEn?: string
+  titleJa?: string
+  still?: string
+  watched?: boolean
+  position?: number
+  duration?: number
+  spoiler?: boolean
+}
+
+export interface DownloadShow {
+  stills: boolean
+  episodes: Record<string, DownloadEpisode>
+}
+
+export function useDownloadEpisodes(listed: string) {
+  return useQuery({
+    enabled: listed !== '',
+    queryKey: ['download-episodes', listed],
+    queryFn: () => api.get<{ shows: Record<string, DownloadShow> }>('/api/episodes/downloads'),
+    placeholderData: keepPreviousData,
+    staleTime: 10_000,
+    refetchInterval: 60_000,
+  })
+}
+
 export interface ReleaseHold {
   animeId: number
   episode: number
@@ -361,6 +389,7 @@ export function useDownloads<T = { items: Download[]; count: number }>(
       const next = await api.get<{ items: Download[]; count: number }>('/api/downloads')
       if (before && finishedHashes(before.items) !== finishedHashes(next.items)) {
         void qc.invalidateQueries({ queryKey: ['episodes'] })
+        void qc.invalidateQueries({ queryKey: ['download-episodes'] })
         void qc.invalidateQueries({ queryKey: ['cache'] })
       }
       return next
@@ -400,7 +429,7 @@ export function useEpisodes(animeId: number | undefined) {
       const data = q.state.data
       if (data?.titlesPending) return 3000
       if (data?.airingDue) return AIRED_RECHECK
-      return untilNextAiring(data?.items)
+      return untilNextAiring((data?.items ?? []).map((e) => e.airDate), q.state.dataUpdatedAt)
     },
   })
 }
@@ -412,11 +441,13 @@ export function untilAiring(airingAt: number | null | undefined): number | false
   return Math.min(Math.max(airingAt * 1000 - Date.now() + 15_000, 15_000), 12 * 3_600_000)
 }
 
-function untilNextAiring(items: Episode[] | undefined): number | false {
-  const now = Date.now() / 1000
+export function untilNextAiring(times: (number | null | undefined)[], fetchedAt: number): number | false {
+  const now = Date.now()
   let soonest = Infinity
-  for (const e of items ?? []) {
-    if (e.airDate && e.airDate > now) soonest = Math.min(soonest, e.airDate)
+  for (const at of times) {
+    if (!at) continue
+    if (at * 1000 > now) soonest = Math.min(soonest, at)
+    else if (at * 1000 >= fetchedAt) return 15_000
   }
   return Number.isFinite(soonest) ? untilAiring(soonest) : false
 }
@@ -553,14 +584,14 @@ export function useSetPref() {
       }
       if (v.key === 'home.adult_picks') void qc.invalidateQueries({ queryKey: ['home'] })
       if (v.key === 'display.spoilers') {
-        for (const key of ['episodes', 'upnext', 'upnext-after', 'continue']) void qc.invalidateQueries({ queryKey: [key] })
+        for (const key of ['episodes', 'download-episodes', 'upnext', 'upnext-after', 'continue']) void qc.invalidateQueries({ queryKey: [key] })
       }
     },
   })
 }
 
 export const LIST_STATE_KEYS = [
-  'library', 'continue', 'discover', 'browse', 'schedule', 'anime', 'episodes', 'franchise',
+  'library', 'continue', 'discover', 'browse', 'schedule', 'anime', 'episodes', 'download-episodes', 'franchise',
   'recommend', 'aired', 'bookmarks', 'search', 'history', 'upnext', 'upnext-after', 'home',
   'person', 'character',
 ]
@@ -692,12 +723,36 @@ export function notificationBody(n: Notification): string {
   return n.body
 }
 
-export function useNotifications(limit = 30) {
+interface NotificationFeed {
+  items: Notification[]
+  unread: number
+  checking?: boolean
+}
+
+const FEED_TOP = 30
+
+const feedTop = (f: NotificationFeed) =>
+  `${f.unread} ${f.items
+    .slice(0, FEED_TOP)
+    .map((n) => (n.read ? `${n.id}r` : n.id))
+    .join()}`
+
+export function useNotifications(limit = FEED_TOP) {
+  const qc = useQueryClient()
   return useQuery({
     queryKey: ['notifications', limit],
-    queryFn: () =>
-      api.get<{ items: Notification[]; unread: number }>(`/api/notifications${query({ limit })}`),
-    refetchInterval: 5 * 60_000,
+    queryFn: async () => {
+      const feed = await api.get<NotificationFeed>(`/api/notifications${query({ limit })}`)
+      for (const [key, other] of qc.getQueriesData<NotificationFeed>({ queryKey: ['notifications'] })) {
+        if (key[1] !== limit && other && feedTop(other) !== feedTop(feed)) {
+          void qc.invalidateQueries({ queryKey: key, exact: true })
+        }
+      }
+      return feed
+    },
+    staleTime: 10_000,
+    refetchInterval: (q) => (q.state.data?.checking ? 3000 : 60_000),
+    refetchIntervalInBackground: desktopNotifyWanted(),
     placeholderData: keepPreviousData,
   })
 }
@@ -725,6 +780,7 @@ export interface SetupProgress {
   bytes: number
   total: number
   error?: string
+  unchecked?: boolean
 }
 
 export interface SetupState {

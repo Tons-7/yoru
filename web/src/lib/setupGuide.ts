@@ -25,7 +25,7 @@ export const screenOf = (value: string | null): Screen =>
 export const stepPath = (screen: Screen) => (screen === 'welcome' ? '/setup' : `/setup?step=${screen}`)
 
 export const nextClass =
-  'press inline-flex h-11 shrink-0 items-center gap-2.5 rounded-xl bg-accent-500 px-6 text-[15px] font-semibold whitespace-nowrap text-white transition-colors hover:bg-accent-600 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-base-950 disabled:opacity-50'
+  'press inline-flex h-11 shrink-0 items-center gap-2.5 rounded-xl bg-accent-500 px-6 text-[15px] font-semibold whitespace-nowrap text-on-accent transition-colors hover:bg-accent-600 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-base-950 disabled:opacity-50'
 
 export const PARTS: Record<string, { title: string; short: string; text: string }> = {
   ffmpeg: { title: 'Player engine', short: 'Engine', text: 'Prepares every episode for the built-in player.' },

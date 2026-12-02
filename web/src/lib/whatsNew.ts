@@ -2,11 +2,11 @@ import { useQuery } from '@tanstack/react-query'
 import { api } from './api'
 import { usePrefs } from './queries'
 
-export interface NewSetting {
+interface NewSetting {
   label: string
   since: string
 }
-export const NEW_SETTINGS: NewSetting[] = [
+const NEW_SETTINGS: NewSetting[] = [
   { label: 'Keyboard shortcuts', since: '2026.10.25' },
   { label: 'Install on this device', since: '2026.10.25' },
   { label: 'Subtitle look', since: '2026.10.25' },
@@ -25,15 +25,17 @@ export const NEW_SETTINGS: NewSetting[] = [
   { label: 'Carry on into the next season', since: '2026.11.09' },
   { label: 'Smooth motion', since: '2026.11.09' },
   { label: 'Update automatically', since: '2026.11.12' },
+  { label: 'Theme', since: '2026.12.02' },
+  { label: 'Pure black background', since: '2026.12.02' },
 ]
 
-export interface Change {
+interface Change {
   what: string
   before: string
   now: string
   since: string
 }
-export const CHANGES: Change[] = [
+const CHANGES: Change[] = [
   { what: 'Download all', before: 'every episode not on disk', now: 'the unwatched ones', since: '2026.10.25' },
   {
     what: 'HEVC and 10-bit releases',
@@ -56,6 +58,7 @@ export const CHANGES: Change[] = [
     since: '2026.11.12',
   },
   { what: 'Your name', before: 'your AniList name unless you typed one', now: 'your AniList name, your MyAnimeList name or one you type', since: '2026.11.12' },
+  { what: 'Colours', before: 'always violet', now: 'blurple, or the theme you pick', since: '2026.12.02' },
 ]
 
 export function newer(a: string, b: string): boolean {

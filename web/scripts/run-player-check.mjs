@@ -1,5 +1,5 @@
 import { spawn, spawnSync, execFileSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync, openSync, readdirSync } from 'node:fs'
+import { appendFileSync, copyFileSync, mkdirSync, rmSync,readFileSync, writeFileSync, existsSync, openSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -20,13 +20,34 @@ const exe = (name) => (process.platform === 'win32' ? `${name}.exe` : name)
 const ffmpeg = join(repo, 'bin', exe('ffmpeg'))
 const DEFAULT_PORT = PORT === '4399'
 const usual = join(tmpdir(), DEFAULT_PORT ? 'yoru-e2e' : `yoru-e2e-${PORT}`)
+const running = (pid) => {
+  try {
+    process.kill(Number(pid), 0)
+    return true
+  } catch (err) {
+    return err.code === 'EPERM'
+  }
+}
+const heldBy = (dir) => {
+  try {
+    return readFileSync(join(dir, 'pids'), 'utf8').split(/\s+/).filter(Boolean).filter(running)
+  } catch {
+    return []
+  }
+}
 const scratch = (() => {
-  for (const old of readdirSync(tmpdir()).filter((n) => n.startsWith(`${basename(usual)}-run-`))) {
+  for (const old of readdirSync(tmpdir()).filter((n) => n.startsWith(`${basename(usual)}-run-`)).map((n) => join(tmpdir(), n))) {
+    const pids = heldBy(old)
+    if (pids.length) {
+      console.log(`  leaving ${old}: process ${pids.join(', ')} still uses it`)
+      continue
+    }
     try {
-      rmSync(join(tmpdir(), old), { recursive: true, force: true })
+      rmSync(old, { recursive: true, force: true })
     } catch {
     }
   }
+  if (heldBy(usual).length) return `${usual}-run-${Date.now()}`
   try {
     rmSync(usual, { recursive: true, force: true, maxRetries: 6, retryDelay: 500 })
     return usual
@@ -273,7 +294,11 @@ try {
   if (!existsSync(ffmpeg)) throw new Error(`ffmpeg not found at ${ffmpeg}; build/download deps first`)
 
   stage(`scratch instance at ${scratch}`)
+  if (await fetch(`${URL}/api/setup`, { signal: AbortSignal.timeout(2000) }).then(() => true, () => false)) {
+    throw new Error(`something already answers on ${URL}, perhaps the Yoru of a run that crashed: close it first`)
+  }
   for (const d of [scratch, root, appdata, lib, shots]) mkdirSync(d, { recursive: true })
+  writeFileSync(join(scratch, 'pids'), `${process.pid}\n`)
   linkBin(join(repo, 'bin'), join(root, 'bin'), process.env.BIN_ONLY ? process.env.BIN_ONLY.split(',') : null)
   let tls = ''
   const certHost = process.env.YORU_TEST_CERT
@@ -317,6 +342,7 @@ try {
     stdio: ['ignore', logFd, logFd],
     detached: process.platform !== 'win32',
   })
+  appendFileSync(join(scratch, 'pids'), `${server.pid}\n`)
   await waitForServer()
   console.log('  server is up')
 

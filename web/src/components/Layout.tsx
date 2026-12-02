@@ -131,7 +131,7 @@ function Shell() {
           e.preventDefault()
           main.current?.focus()
         }}
-        className="sr-only z-60 rounded-lg bg-accent-500 px-3 py-2 text-sm font-medium text-white focus:not-sr-only focus:fixed focus:top-2 focus:left-2"
+        className="sr-only z-60 rounded-lg bg-accent-500 px-3 py-2 text-sm font-medium text-on-accent focus:not-sr-only focus:fixed focus:top-2 focus:left-2"
       >
         Skip to content
       </a>

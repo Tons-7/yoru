@@ -122,19 +122,66 @@ func TestLeadingUpTakesTheLastCluster(t *testing.T) {
 	if _, _, ok := leadingUp(clusters, []Span{{0, 400}}, all, 17, 1000); ok {
 		t.Error("leadingUp went ahead over bytes on disk that no scan has read")
 	}
+	if from, to, ok := leadingUp(clusters, []Span{{150, 300}}, all, 17, 300); !ok || from != 200 || to != 300 {
+		t.Errorf("leadingUp with half the cluster before missing = %d, %d, %v; want 200, 300, true", from, to, ok)
+	}
 }
 
 func TestScanFindsAHeaderAcrossTheEdge(t *testing.T) {
 	head := []byte{0x1F, 0x43, 0xB6, 0x75, 0x01, 0, 0, 0, 0, 0, 0x10, 0, 0xBF, 0x84, 1, 2, 3, 4, 0xE7, 0x82, 0x03, 0xE8, 0xA3}
 	data := make([]byte, 8192)
 	copy(data[1000:], head)
-	got := scanClusters(context.Background(), bytes.NewReader(data), Span{1020, 8192}, 1_000_000)
-	if len(got) != 1 || got[0].at != 1000 || got[0].time != 1 {
-		t.Errorf("clusters = %+v, want one at 1000, 1 s", got)
+	got, reached := scanClusters(context.Background(), bytes.NewReader(data), Span{1020, 8192}, 1_000_000)
+	if len(got) != 1 || got[0].at != 1000 || got[0].time != 1 || reached != 8192 {
+		t.Errorf("clusters = %+v up to %d, want one at 1000, 1 s", got, reached)
 	}
 	data[1000+len(head)-1] = 0x42
-	if got := scanClusters(context.Background(), bytes.NewReader(data), Span{1020, 8192}, 1_000_000); len(got) != 0 {
+	if got, _ := scanClusters(context.Background(), bytes.NewReader(data), Span{1020, 8192}, 1_000_000); len(got) != 0 {
 		t.Errorf("a look-alike in frame data = %+v, want none", got)
+	}
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got, reached := scanClusters(stopped, bytes.NewReader(data), Span{1020, 8192}, 1_000_000); len(got) != 0 || reached > 1020 {
+		t.Errorf("stopped before it began: %+v up to %d", got, reached)
+	}
+}
+
+func TestCovered(t *testing.T) {
+	have := []Span{{0, 100}, {200, 300}}
+	for _, c := range []struct {
+		from, to int64
+		want     bool
+	}{{0, 100, true}, {10, 90, true}, {200, 300, true}, {50, 101, false}, {90, 210, false}, {100, 200, false}, {300, 310, false}, {250, 250, true}} {
+		if got := covered(have, c.from, c.to); got != c.want {
+			t.Errorf("%d-%d covered: %v", c.from, c.to, got)
+		}
+	}
+	if covered(nil, 0, 1) {
+		t.Error("nothing on disk covers something")
+	}
+}
+
+func TestDroppingThePartialSheetKeepsTheWholeOne(t *testing.T) {
+	dir := t.TempDir()
+	th := NewThumbnails("", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	th.partials[dir] = &partial{failed: map[int]time.Time{}}
+	os.MkdirAll(filepath.Join(dir, "tiles"), 0o755)
+	for _, p := range []string{tilePath(dir, 0), partialSheet(dir), partialIndex(dir), sheetPath(dir)} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	th.dropPartial(dir)
+	for _, gone := range []string{filepath.Join(dir, "tiles"), partialSheet(dir), partialIndex(dir)} {
+		if _, err := os.Stat(gone); err == nil {
+			t.Errorf("%s was left", gone)
+		}
+	}
+	if _, err := os.Stat(sheetPath(dir)); err != nil {
+		t.Error("the whole sheet went too")
+	}
+	if th.partials[dir] != nil {
+		t.Error("the part-way state is still kept")
 	}
 }
 

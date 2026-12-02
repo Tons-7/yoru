@@ -308,6 +308,9 @@ func titleScore(rawQuery, qn, qf string, qt []string, k key) (float64, string) {
 	if qf != "" && qf == k.fold {
 		return scoreNormalisedEq + complexity(qt) - 1, "identical after folding romanisation"
 	}
+	if joined(qn) == joined(k.norm) {
+		return scoreTokenPerfect, "identical apart from spacing"
+	}
 
 	shared, cover := tokenOverlap(qt, k.tokens)
 	switch {
@@ -331,6 +334,8 @@ func titleScore(rawQuery, qn, qf string, qt []string, k key) (float64, string) {
 		return d, "weak similarity"
 	}
 }
+
+func joined(s string) string { return strings.ReplaceAll(s, " ", "") }
 
 func complexity(tokens []string) float64 {
 	switch {

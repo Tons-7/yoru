@@ -47,7 +47,7 @@ function assText(lines: string[]): string {
   })
 }
 
-export function textToASS(text: string): string {
+function textToASS(text: string): string {
   const events: string[] = []
   for (const block of text.replace(/\r/g, '').split(/\n{2,}/)) {
     const lines = block.split('\n')

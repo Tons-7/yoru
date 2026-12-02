@@ -9,7 +9,8 @@ type Keeper struct {
 	mu      sync.Mutex
 	release func()
 	why     string
-	failed  bool
+	refused string
+	failed  error
 	log     *slog.Logger
 	hold    func(why string) (func(), error)
 }
@@ -20,28 +21,42 @@ func (k *Keeper) Set(why string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	switch {
-	case why != "" && k.release != nil:
-		k.why = why
+	case why != "" && (why == k.why || why == k.refused):
 		return
 	case why == "" && k.release == nil:
-		k.failed = false
+		k.failed, k.refused = nil, ""
 		return
 	case why == "":
 		k.release()
-		k.release, k.why = nil, ""
+		k.release, k.why, k.refused = nil, "", ""
 		k.log.Info("this computer may sleep again")
 		return
-	case k.failed:
+	case k.failed != nil:
 		return
 	}
 	release, err := k.hold(why)
 	if err != nil {
-		k.failed = true
-		k.log.Warn("keep this computer awake", "err", err)
+		k.refused = why
+		if k.release == nil {
+			k.failed = err
+		}
+		k.log.Warn("keep this computer awake", "while", why, "err", err)
 		return
 	}
-	k.release, k.why = release, why
+	if k.release != nil {
+		k.release()
+	}
+	k.release, k.why, k.refused = release, why, ""
 	k.log.Info("keeping this computer awake", "while", why)
+}
+
+func (k *Keeper) Problem() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.failed == nil {
+		return ""
+	}
+	return k.failed.Error()
 }
 
 func (k *Keeper) Awake() (bool, string) {

@@ -543,8 +543,8 @@ export function SwitchTrack({ on }: { on: boolean }) {
     >
       <span
         className={cx(
-          'absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow-sm transition-transform duration-120 pointer-coarse:size-7',
-          on && 'translate-x-5',
+          'absolute top-0.5 left-0.5 size-5 rounded-full shadow-sm transition-transform duration-120 pointer-coarse:size-7',
+          on ? 'translate-x-5 bg-on-accent' : 'bg-white',
         )}
       />
     </span>
@@ -579,8 +579,8 @@ export function Switch({
     >
       <span
         className={cx(
-          'absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow-sm transition-transform duration-120 pointer-coarse:size-7',
-          on && 'translate-x-5',
+          'absolute top-0.5 left-0.5 size-5 rounded-full shadow-sm transition-transform duration-120 pointer-coarse:size-7',
+          on ? 'translate-x-5 bg-on-accent' : 'bg-white',
         )}
       />
     </button>
@@ -629,7 +629,7 @@ export function ScorePicker({
           className={cx(
             'rounded-lg font-semibold tabular-nums transition-colors',
             cell,
-            n === value ? 'bg-accent-500 text-white' : 'bg-base-800 text-base-100 hover:bg-base-700',
+            n === value ? 'bg-accent-500 text-on-accent' : 'bg-base-800 text-base-100 hover:bg-base-700',
           )}
         >
           {n}

@@ -16,10 +16,18 @@ func OpenFolder(path string) error {
 
 func explore(line, shows string) error {
 	before := shellWindows()
-	cmd := exec.Command("explorer")
-	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: line}
-	if err := cmd.Start(); err != nil {
-		return err
+	explorer := func() *exec.Cmd {
+		cmd := exec.Command("explorer")
+		cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: line}
+		return cmd
+	}
+	cmd := explorer()
+	detach(cmd)
+	if cmd.Start() != nil {
+		cmd = explorer()
+		if err := cmd.Start(); err != nil {
+			return err
+		}
 	}
 	go cmd.Wait()
 	go raiseShellWindow(filepath.Clean(shows), before)

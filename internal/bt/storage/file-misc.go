@@ -40,10 +40,9 @@ func fsync(filePath string) (err error) {
 func CreateNativeZeroLengthFile(name string) error {
 	os.MkdirAll(filepath.Dir(name), dirPerm)
 	var f io.Closer
-	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, filePerm)
+	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, filePerm)
 	if err != nil {
-		stat, statErr := os.Stat(name)
-		if statErr == nil && stat.Mode().IsRegular() && stat.Size() == 0 {
+		if stat, statErr := os.Stat(name); statErr == nil && stat.Mode().IsRegular() {
 			return nil
 		}
 		return err

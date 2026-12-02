@@ -288,7 +288,6 @@ func togetherCORS(w http.ResponseWriter) {
 func (s *Server) roomRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/together/{code}", s.togetherInfo)
 	mux.HandleFunc("POST /api/together/{code}/join", s.joinTogether)
-	mux.HandleFunc("GET /api/together/{code}/events", s.togetherEvents)
 	mux.HandleFunc("GET /api/together/{code}/socket", s.togetherSocket)
 	mux.HandleFunc("GET /api/together/{code}/avatar/{member}", s.togetherAvatar)
 	mux.HandleFunc("POST /api/together/{code}/act", s.togetherAct)
@@ -314,11 +313,23 @@ func (s *Server) roomAddress() (string, error) {
 		}
 		mux := http.NewServeMux()
 		s.roomRoutes(mux)
-		go (&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}).Serve(ln)
+		s.roomSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		go s.roomSrv.Serve(ln)
 		s.roomLn = ln
 	}
 	return "http://" + s.roomLn.Addr().String(), nil
 }
+
+func (s *Server) closeRoomAddress() {
+	s.roomMu.Lock()
+	defer s.roomMu.Unlock()
+	if s.roomSrv != nil {
+		s.roomSrv.Close()
+		s.roomSrv, s.roomLn = nil, nil
+	}
+}
+
+var tunnelEmptyCheck = time.Minute
 
 func (s *Server) closeTunnelWhenEmpty() {
 	s.togetherMu.Lock()
@@ -329,11 +340,12 @@ func (s *Server) closeTunnelWhenEmpty() {
 	s.tunnelWatched = true
 	go func() {
 		for {
-			time.Sleep(time.Minute)
+			time.Sleep(tunnelEmptyCheck)
 			s.togetherMu.Lock()
 			s.expireRooms()
 			if len(s.rooms) == 0 && s.roomsOpening == 0 {
 				s.tunnel.Close()
+				s.closeRoomAddress()
 				s.tunnelWatched = false
 				s.togetherMu.Unlock()
 				return
@@ -373,14 +385,16 @@ func (s *Server) createTogether(w http.ResponseWriter, req *http.Request) {
 	}
 	base, homeOnly := "", false
 	switch {
-	case config.Env("TOGETHER_LOCAL") != "":
-		base = requestOrigin(req)
-	case s.tunnel != nil && s.hasBinary("cloudflared"):
+	case config.Env("TOGETHER_LOCAL") == "room":
 		target, err := s.roomAddress()
 		if err != nil {
 			s.fail(w, "watch together room port", err)
 			return
 		}
+		base = target
+	case config.Env("TOGETHER_LOCAL") != "":
+		base = requestOrigin(req)
+	case s.tunnel != nil && s.hasBinary("cloudflared"):
 		s.togetherMu.Lock()
 		s.roomsOpening++
 		s.togetherMu.Unlock()
@@ -389,6 +403,11 @@ func (s *Server) createTogether(w http.ResponseWriter, req *http.Request) {
 			s.roomsOpening--
 			s.togetherMu.Unlock()
 		}()
+		target, err := s.roomAddress()
+		if err != nil {
+			s.fail(w, "watch together room port", err)
+			return
+		}
 		s.closeTunnelWhenEmpty()
 		url, err := s.tunnel.Open(req.Context(), target)
 		if err != nil {
@@ -555,26 +574,6 @@ func (s *Server) enterRoom(w http.ResponseWriter, req *http.Request) (*togetherR
 		return nil, nil
 	}
 	return room, m
-}
-
-func (s *Server) togetherEvents(w http.ResponseWriter, req *http.Request) {
-	togetherCORS(w)
-	room, m := s.enterRoom(w, req)
-	if room == nil {
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	flusher, _ := w.(http.Flusher)
-	followRoom(room, m, req.Context().Done(), func(raw []byte) bool {
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
-			return false
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		return true
-	})
 }
 
 func (s *Server) togetherSocket(w http.ResponseWriter, req *http.Request) {
@@ -914,7 +913,7 @@ html{scrollbar-width:thin;scrollbar-color:#1e212a #0b0c10}
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0c10;color:#d6dbe6;font:18px/1.5 system-ui,sans-serif}
 main{max-width:32rem;padding:2rem;text-align:center}h1{font-size:1.5rem;margin:0 0 .75rem}p{margin:0 0 1rem;color:#8b93a7}
 code{display:block;margin:1rem 0;padding:.75rem;border-radius:.6rem;background:#161a23;color:#fff;font-size:.8rem;word-break:break-all}
-button,a.open{display:inline-block;font:inherit;font-weight:600;padding:.6rem 1.2rem;border:0;border-radius:.6rem;background:#6a55f5;color:#fff;cursor:pointer;text-decoration:none;min-height:1.5rem}
+button,a.open{display:inline-block;font:inherit;font-weight:600;padding:.6rem 1.2rem;border:0;border-radius:.6rem;background:#5865f2;color:#fff;cursor:pointer;text-decoration:none;min-height:1.5rem}
 button.quiet{background:#1e212a;color:#d6dbe6}.row{display:flex;gap:.6rem;justify-content:center;flex-wrap:wrap}small{display:block;margin-top:1rem;color:#6b7386;font-size:.85rem}
 </style></head><body><main><h1>Watch together on Yoru</h1>
 <p>Yoru running on this computer opens the room in one step. It fetches the episode itself and joins.</p>

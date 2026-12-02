@@ -97,6 +97,12 @@ try {
   check(await until(() => page.getByText('Nothing saved yet').isVisible()), 'and removes it once Undo has passed')
   check(await until(async () => { const k = await kept(); return k.segments === 0 && k.apps === 0 }), 'and every piece, the app copy too')
 
+  const offlinePage = () => page.evaluate(async () => (await (await caches.open('yoru-offline-1')).match('/offline.html'))?.text())
+  await page.evaluate(async () => (await caches.open('yoru-offline-1')).put('/offline.html', new Response('an older copy')))
+  check((await offlinePage()) === 'an older copy', 'with an older copy of the out-of-reach page kept')
+  await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
+  check(await until(async () => (await offlinePage())?.includes("Can't reach Yoru")), 'opening Yoru brings it up to date')
+
   const silent = () => {}
   await context.route('**/*', silent)
   const asked = Date.now()

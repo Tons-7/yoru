@@ -10,7 +10,7 @@ func BenchmarkIterUndirtiedRequestIndexesInPiece(b *testing.B) {
 	var bitmap typedRoaring.Bitmap[RequestIndex]
 	it := bitmap.IteratorType()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		it.Initialize(&bitmap)
 		iterBitmapUnsetInRange(&it, 69, 420, func(RequestIndex) {})
 	}

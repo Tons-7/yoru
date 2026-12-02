@@ -33,7 +33,7 @@ func IterClusteredWhere[R any](t relation[R], gte R, where func(r R) bool) Iter[
 }
 
 func checkWhereGotFirst[R any](me relation[R], first g.Option[R], where func(r R) bool) {
-	if !check.Enabled || !amortize.Try() {
+	if !check.Enabled() || !amortize.Try() {
 		return
 	}
 	var slowRet g.Option[R]

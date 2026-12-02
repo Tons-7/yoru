@@ -40,7 +40,7 @@ export interface DownloadSections {
   line: ({ d: EpisodeRow; q?: Queued } | { q: Queued; d?: undefined })[]
 }
 
-export function byEpisode(items: Download[]): EpisodeRow[] {
+function byEpisode(items: Download[]): EpisodeRow[] {
   return items.flatMap((d): EpisodeRow[] => {
     const parts = (d as Download & { parts?: DownloadPart[] }).parts ?? []
     const own = (p?: DownloadPart) =>

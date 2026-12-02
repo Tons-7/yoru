@@ -70,7 +70,7 @@ export function useAvatarEdit() {
   return { upload, remove }
 }
 
-export function useRename() {
+function useRename() {
   const qc = useQueryClient()
   return useMutation({
     meta: { inline: true },

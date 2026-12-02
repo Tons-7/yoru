@@ -224,7 +224,11 @@ func TestConcurrentCallsRefreshOnce(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Go(func() { c.Viewer(t.Context()) })
+		wg.Go(func() {
+			if v, err := c.Viewer(t.Context()); err != nil || v.Name != "tony" {
+				t.Errorf("a call that waited for the refresh: %+v, %v", v, err)
+			}
+		})
 	}
 	wg.Wait()
 	if n := refreshes.Load(); n != 1 {

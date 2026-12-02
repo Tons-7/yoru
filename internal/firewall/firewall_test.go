@@ -48,6 +48,19 @@ func TestReachable(t *testing.T) {
 	}
 }
 
+func TestKeepFallsBackToEveryNetwork(t *testing.T) {
+	st := Status{Networks: []Network{{Name: "Home", Interface: "Wi-Fi"}, {Name: "VPN", Interface: "tun0"}}}
+	if got := st.Keep(func(n Network) bool { return n.Interface == "Wi-Fi" }).Networks; len(got) != 1 || got[0].Name != "Home" {
+		t.Errorf("kept %+v, want the home network", got)
+	}
+	if got := st.Keep(func(Network) bool { return false }).Networks; len(got) != 2 {
+		t.Errorf("kept %+v when none matched, want all of them", got)
+	}
+	if got := (Status{}).Keep(func(Network) bool { return true }).Networks; got != nil {
+		t.Errorf("made up %+v", got)
+	}
+}
+
 func TestCheckReadsThisMachine(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("windows only")

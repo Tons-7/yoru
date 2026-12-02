@@ -3,6 +3,7 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"os/exec"
 	"runtime"
@@ -27,7 +28,7 @@ func appleText(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
 
-func PickFolder(title, start string) (string, error) {
+func PickFolder(ctx context.Context, title, start string) (string, error) {
 	if !pickMu.TryLock() {
 		return "", ErrPickBusy
 	}
@@ -41,7 +42,7 @@ func PickFolder(title, start string) (string, error) {
 		if start != "" {
 			ask += " default location POSIX file " + appleText(start)
 		}
-		cmd = exec.Command("osascript",
+		cmd = exec.CommandContext(ctx, "osascript",
 			"-e", "activate",
 			"-e", "set picked to "+ask,
 			"-e", "return POSIX path of picked")
@@ -50,14 +51,17 @@ func PickFolder(title, start string) (string, error) {
 		if start != "" {
 			args = append(args, "--filename="+strings.TrimRight(start, "/")+"/")
 		}
-		cmd = exec.Command(picker, args...)
+		cmd = exec.CommandContext(ctx, picker, args...)
 	case picker != "":
-		cmd = exec.Command(picker, "--getexistingdirectory", start, "--title", title)
+		cmd = exec.CommandContext(ctx, picker, "--getexistingdirectory", start, "--title", title)
 	default:
 		return "", ErrNoPicker
 	}
 
 	out, err := cmd.Output()
+	if err != nil && ctx.Err() != nil {
+		return "", ErrPickCancelled
+	}
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 		said := strings.TrimSpace(string(exit.Stderr))
 		if runtime.GOOS == "darwin" && strings.Contains(said, "-128") || runtime.GOOS != "darwin" && exit.ExitCode() == 1 {

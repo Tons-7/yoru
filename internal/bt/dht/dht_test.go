@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/anacrolix/envpprof"
 	"github.com/anacrolix/log"
 	"github.com/anacrolix/missinggo/inproc"
 	"github.com/anacrolix/sync"

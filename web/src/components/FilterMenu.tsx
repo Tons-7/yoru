@@ -72,7 +72,7 @@ export function FilterMenu({
           <span
             className={cx(
               'grid size-4 shrink-0 place-items-center rounded border transition-colors',
-              on ? 'border-accent-400 bg-accent-500 text-white' : 'border-base-500',
+              on ? 'border-accent-400 bg-accent-500 text-on-accent' : 'border-base-500',
             )}
           >
             {on && (
@@ -108,7 +108,7 @@ export function FilterMenu({
           {!multiple && values.length === 1 ? pretty(values[0]) : label}
         </span>
         {multiple && values.length > 0 && (
-          <span className="grid min-w-4 place-items-center rounded-full bg-accent-500 px-1 text-xs font-bold text-white tabular-nums">
+          <span className="grid min-w-4 place-items-center rounded-full bg-accent-500 px-1 text-xs font-bold text-on-accent tabular-nums">
             {values.length}
           </span>
         )}

@@ -57,7 +57,7 @@ export function ResumeCard({
               className="size-full object-cover object-center transition-transform duration-300 group-hover/resume:scale-105"
             />
           )}
-          <span className="absolute bottom-3 left-2.5 grid size-9 place-items-center rounded-full bg-base-950/70 text-white backdrop-blur-sm transition-colors group-hover/resume:bg-accent-500">
+          <span className="absolute bottom-3 left-2.5 grid size-9 place-items-center rounded-full bg-base-950/70 text-white backdrop-blur-sm transition-colors group-hover/resume:bg-accent-500 group-hover/resume:text-on-accent">
             <PlayIcon className="size-4" />
           </span>
           {percent > 0 && (

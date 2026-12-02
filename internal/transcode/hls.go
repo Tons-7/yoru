@@ -510,9 +510,17 @@ func (m *Manager) Close(id string) bool {
 	return m.teardown(id, s)
 }
 
+func removeFolder(dir string) {
+	err := os.RemoveAll(dir)
+	for try := 1; err != nil && try <= 5; try++ {
+		time.Sleep(time.Duration(try) * 20 * time.Millisecond)
+		err = os.RemoveAll(dir)
+	}
+}
+
 func (m *Manager) teardown(id string, s *Session) bool {
 	s.stop()
-	os.RemoveAll(s.dir)
+	removeFolder(s.dir)
 	m.mu.Lock()
 	owner := m.sessions[id]
 	m.mu.Unlock()
@@ -535,7 +543,7 @@ func (m *Manager) discardSession(s *Session) {
 	s.closed = true
 	s.mu.Unlock()
 	s.stop()
-	os.RemoveAll(s.dir)
+	removeFolder(s.dir)
 }
 
 func (m *Manager) Converting() bool {
@@ -567,13 +575,15 @@ func liveSubtitlesWanted(source string) bool {
 	return remote(source) && strings.Contains(source, "/torrents/")
 }
 
+var reapEvery = time.Minute
+
 func (m *Manager) Reap(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
 			m.closeAll()
 			return
-		case <-time.After(time.Minute):
+		case <-time.After(reapEvery):
 		}
 
 		m.mu.Lock()
@@ -749,8 +759,15 @@ func (s *Session) awaitFile(ctx context.Context, path string, deadline <-chan ti
 	return nil
 }
 
+func (s *Session) unsettled(n int) bool {
+	s.mu.Lock()
+	r := s.run
+	s.mu.Unlock()
+	return r != nil && !s.sliced() && closedChan(r.exited) && r.wrote(s.SegmentPath(n)) && !r.wrote(s.SegmentPath(n+1))
+}
+
 func (s *Session) WaitSegment(ctx context.Context, n int, timeout time.Duration) error {
-	if s.segmentDone(n) {
+	if s.segmentDone(n) && !s.unsettled(n) {
 		s.touch()
 		return nil
 	}
@@ -767,7 +784,7 @@ func (s *Session) WaitSegment(ctx context.Context, n int, timeout time.Duration)
 	for {
 		s.advanceHead()
 
-		if s.segmentDone(n) && (s.sliced() || s.nextStarted(n) || n >= s.Segments-1 || s.wroteWhole(s.SegmentPath(n)) || segmentComplete(s.SegmentPath(n))) {
+		if s.segmentDone(n) && !s.unsettled(n) && (s.sliced() || s.nextStarted(n) || n >= s.Segments-1 || s.wroteWhole(s.SegmentPath(n)) || segmentComplete(s.SegmentPath(n))) {
 			s.touch()
 			return nil
 		}

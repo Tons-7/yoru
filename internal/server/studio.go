@@ -21,25 +21,29 @@ type studioLists struct {
 
 type firstPage struct {
 	sort string
-	n    int
+	ids  []int
 }
 
-func (c *studioLists) servedFirst(id int, sort string, n int) {
-	c.mu.Lock()
-	if c.first == nil {
-		c.first = map[int]firstPage{}
-	}
-	c.first[id] = firstPage{sort: sort, n: n}
-	c.mu.Unlock()
-}
-
-func (c *studioLists) shortfall(id int, sort string, perPage int) int {
+func (c *studioLists) servedFirst(id int, sort string, shown []anilist.Media) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if f, ok := c.first[id]; ok && f.sort == sort && f.n < perPage {
-		return perPage - f.n
+	if c.first == nil || len(c.first) > 10*studioKeep {
+		c.first = map[int]firstPage{}
 	}
-	return 0
+	ids := make([]int, len(shown))
+	for i, m := range shown {
+		ids[i] = m.ID
+	}
+	c.first[id] = firstPage{sort: sort, ids: ids}
+}
+
+func (c *studioLists) firstShown(id int, sort string) []int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if f, ok := c.first[id]; ok && f.sort == sort {
+		return f.ids
+	}
+	return nil
 }
 
 type studioList struct {
@@ -124,7 +128,7 @@ func (s *Server) browseStudio(w http.ResponseWriter, r *http.Request, studio int
 		go s.fillStudio(studio)
 
 		shown := narrowMedia(result.Media, b)
-		s.studioWorks.servedFirst(studio, b.Sort, len(shown))
+		s.studioWorks.servedFirst(studio, b.Sort, shown)
 		send(w, http.StatusOK, map[string]any{
 			"items": s.decorate(r, shown), "page": 1, "hasMore": result.HasNextPage, "total": result.Total - result.Dropped,
 			"studio": map[string]any{"id": studio, "name": name},
@@ -144,15 +148,18 @@ func (s *Server) browseStudio(w http.ResponseWriter, r *http.Request, studio int
 	total := len(works)
 	from := (page - 1) * perPage
 	if page > 1 && !narrows(b) {
-		from -= s.studioWorks.shortfall(studio, b.Sort, perPage)
+		if first := s.studioWorks.firstShown(studio, b.Sort); len(first) > 0 {
+			works = slices.DeleteFunc(works, func(m anilist.Media) bool { return slices.Contains(first, m.ID) })
+			from -= perPage
+		}
 	}
-	if page == 1 {
-		s.studioWorks.servedFirst(studio, b.Sort, perPage)
+	from = min(from, len(works))
+	to := min(from+perPage, len(works))
+	if page == 1 && !narrows(b) {
+		s.studioWorks.servedFirst(studio, b.Sort, works[from:to])
 	}
-	from = min(max(from, 0), total)
-	to := min(from+perPage, total)
 	send(w, http.StatusOK, map[string]any{
-		"items": s.decorateOnly(r, works[from:to]), "page": page, "hasMore": to < total, "total": total,
+		"items": s.decorateOnly(r, works[from:to]), "page": page, "hasMore": to < len(works), "total": total,
 		"studio": map[string]any{"id": studio, "name": list.name},
 	})
 }

@@ -88,7 +88,7 @@ func (s *Store) moveInLine(ctx context.Context, animeID int, epKey string, place
 		return false, nil
 	}
 	order := append(append(append([]lineSpot{}, rest[:at]...), moving), rest[at:]...)
-	base := line[0].at
+	base := min(line[0].at, time.Now().Unix()-int64(len(order))+1)
 	for k, l := range order {
 		if _, err := tx.ExecContext(ctx, `UPDATE download_queue SET queued_at = ? WHERE anime_id = ? AND ep_key = ?`,
 			base+int64(k), l.animeID, l.epKey); err != nil {
@@ -118,7 +118,7 @@ func (s *Store) ClaimQueued(ctx context.Context, animeID int, epKey string) (Que
 	if err != nil {
 		return QueuedDownload{}, false, err
 	}
-	q.InfoHash, q.Release, q.State = derefString(hash), derefString(name), "active"
+	q.InfoHash, q.Release, q.State = deref(hash), deref(name), "active"
 	return q, true, nil
 }
 

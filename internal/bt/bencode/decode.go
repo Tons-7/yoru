@@ -195,7 +195,9 @@ func (d *Decoder) parseInt(v reflect.Value) error {
 		}
 		v.SetUint(n)
 	case reflect.Bool:
-		v.SetBool(s != "0")
+		n, err := strconv.ParseInt(s, 10, 64)
+		checkForIntParseError(err, start)
+		v.SetBool(n != 0)
 	default:
 		return &UnmarshalTypeError{
 			BencodeTypeName:     "int",
@@ -554,6 +556,12 @@ func (d *Decoder) readOneValue() bool {
 			d.readUntil(':')
 			length, err := strconv.ParseInt(bytesAsString(d.buf.Bytes()[start:]), 10, 64)
 			checkForIntParseError(err, d.Offset-1)
+			if length > d.getMaxStrLen() {
+				panic(&SyntaxError{
+					Offset: d.Offset - 1,
+					What:   fmt.Errorf("string length %v exceeds limit (%v)", length, d.getMaxStrLen()),
+				})
+			}
 
 			d.buf.WriteString(":")
 			n, err := io.CopyN(&d.buf, d.r, length)

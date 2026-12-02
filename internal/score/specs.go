@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 )
 
 type Rejection struct {
@@ -30,6 +31,12 @@ var (
 	notVideo   = regexp.MustCompile(`(?i)\.(gxs|xdelta|zip|rar|7z|ass|ssa|srt|sub|idx|mka|flac|mp3|ogg|pdf|txt|nfo|exe|iso)$`)
 )
 
+const uncountedAge = 20 * time.Minute
+
+func justUploaded(c Candidate) bool {
+	return !c.Torrent.Published.IsZero() && time.Since(c.Torrent.Published) < uncountedAge
+}
+
 var specs = []spec{
 	{
 		name: "wrong show", tier: tierWrongThing,
@@ -52,7 +59,7 @@ var specs = []spec{
 	{
 		name: "seeders", tier: tierUnplayable,
 		reject: func(c Candidate, _ Preferences) string {
-			if c.Torrent.SeedersKnown && c.Torrent.Seeders == 0 {
+			if c.Torrent.SeedersKnown && c.Torrent.Seeders == 0 && !justUploaded(c) {
 				return "no seeders"
 			}
 			return ""

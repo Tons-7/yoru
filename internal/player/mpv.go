@@ -243,6 +243,54 @@ func (m *MPV) Play(ctx context.Context, opts Options) error {
 		return fmt.Errorf("mpv not found at %s", m.binary)
 	}
 
+	cmd := exec.Command(m.binary, m.args(opts)...)
+	said := &tail{}
+	cmd.Stdout, cmd.Stderr = said, said
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start mpv: %w", err)
+	}
+	m.mu.Lock()
+	m.cmd = cmd
+	socket := m.socket
+	m.mu.Unlock()
+
+	go func() {
+		cmd.Wait()
+		dropSocket(socket)
+		close(exited)
+	}()
+
+	conn, err := m.dial(ctx, socket, exited, 15*time.Second)
+	if err != nil {
+		m.stop()
+		if last := said.String(); last != "" {
+			err = fmt.Errorf("%w: %s", err, last)
+		}
+		m.log.Warn("mpv did not start", "err", err)
+		return err
+	}
+
+	m.mu.Lock()
+	current := m.cmd == cmd
+	if current {
+		m.conn = conn
+	}
+	m.mu.Unlock()
+	if !current {
+		conn.Close()
+		return errors.New("mpv was stopped while it was starting")
+	}
+
+	go m.readLoop(conn, events)
+	go m.reap(cmd, events, exited)
+
+	for i, prop := range []string{"time-pos", "duration", "pause"} {
+		m.send(map[string]any{"command": []any{"observe_property", i + 1, prop}})
+	}
+	return nil
+}
+
+func (m *MPV) args(opts Options) []string {
 	args := []string{
 		"--input-ipc-server=" + m.socket,
 		"--force-window=immediate",
@@ -289,53 +337,7 @@ func (m *MPV) Play(ctx context.Context, opts Options) error {
 		}
 	}
 	args = append(args, opts.Extra...)
-	args = append(args, opts.URL)
-
-	cmd := exec.Command(m.binary, args...)
-	said := &tail{}
-	cmd.Stdout, cmd.Stderr = said, said
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start mpv: %w", err)
-	}
-	m.mu.Lock()
-	m.cmd = cmd
-	socket := m.socket
-	m.mu.Unlock()
-
-	go func() {
-		cmd.Wait()
-		dropSocket(socket)
-		close(exited)
-	}()
-
-	conn, err := m.dial(ctx, socket, exited, 15*time.Second)
-	if err != nil {
-		m.stop()
-		if last := said.String(); last != "" {
-			err = fmt.Errorf("%w: %s", err, last)
-		}
-		m.log.Warn("mpv did not start", "err", err)
-		return err
-	}
-
-	m.mu.Lock()
-	current := m.cmd == cmd
-	if current {
-		m.conn = conn
-	}
-	m.mu.Unlock()
-	if !current {
-		conn.Close()
-		return errors.New("mpv was stopped while it was starting")
-	}
-
-	go m.readLoop(conn, events)
-	go m.reap(cmd, events, exited)
-
-	for i, prop := range []string{"time-pos", "duration", "pause"} {
-		m.send(map[string]any{"command": []any{"observe_property", i + 1, prop}})
-	}
-	return nil
+	return append(args, opts.URL)
 }
 
 func (m *MPV) dial(ctx context.Context, socket string, exited <-chan struct{}, timeout time.Duration) (net.Conn, error) {

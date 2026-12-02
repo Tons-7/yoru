@@ -16,6 +16,15 @@ const runName = "Yoru"
 
 func signInCommand(exe string) string { return `"` + exe + `" ` + TrayArg }
 
+func entryExe(v string) string {
+	rest, ok := strings.CutPrefix(v, `"`)
+	exe, _, cut := strings.Cut(rest, `"`)
+	if !ok || !cut || !strings.EqualFold(signInCommand(exe), v) {
+		return ""
+	}
+	return exe
+}
+
 func AtSignIn(exe string) (bool, error) {
 	k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE)
 	if err != nil {
@@ -36,15 +45,19 @@ func AtSignIn(exe string) (bool, error) {
 }
 
 func SetAtSignIn(exe string, on bool) error {
-	k, _, err := registry.CreateKey(registry.CURRENT_USER, runKey, registry.SET_VALUE)
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	defer k.Close()
 	if on {
 		err = k.SetStringValue(runName, signInCommand(exe))
-	} else if err = k.DeleteValue(runName); errors.Is(err, registry.ErrNotExist) {
-		err = nil
+	} else {
+		v, _, read := k.GetStringValue(runName)
+		if errors.Is(read, registry.ErrNotExist) || read == nil && !strings.EqualFold(v, signInCommand(exe)) && !stale(entryExe(v)) {
+			return nil
+		}
+		err = k.DeleteValue(runName)
 	}
 	if err != nil {
 		return err

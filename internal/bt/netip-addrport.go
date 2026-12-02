@@ -28,7 +28,7 @@ func ipv6AddrPortFromKrpcNodeAddr(na krpc.NodeAddr) (_ netip.AddrPort, err error
 		err = fmt.Errorf("not an ipv6 address: %v", na.IP)
 		return
 	}
-	addr := netip.AddrFrom16(*(*[16]byte)(ip6))
+	addr := netip.AddrFrom16([16]byte(ip6))
 	addrPort := netip.AddrPortFrom(addr, uint16(na.Port))
 	return addrPort, nil
 }

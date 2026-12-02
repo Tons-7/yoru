@@ -109,6 +109,14 @@ func TestLiveSubtitlesNeedsTheSubtitleProcess(t *testing.T) {
 	if _, ok := s.LiveSubtitles(); !ok {
 		t.Error("a running subtitle process was not reported")
 	}
+	s.run, s.finished = nil, s.run
+	if _, ok := s.LiveSubtitles(); !ok {
+		t.Error("a subtitle process that outlives its pass was not reported")
+	}
+	s.finished.subsAlive.Store(false)
+	if _, ok := s.LiveSubtitles(); ok {
+		t.Error("an ended subtitle process is still reported")
+	}
 }
 
 const assHead = "[Script Info]\nTitle: x\n\n[V4+ Styles]\nFormat: Name\nStyle: Default\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"

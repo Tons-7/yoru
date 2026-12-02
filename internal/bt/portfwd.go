@@ -38,6 +38,9 @@ func (cl *Client) addPortMapping(d upnp.Device, proto upnp.Protocol, internalPor
 		return m.proto == proto && m.externalPort == externalPort && m.d.GetLocalIPAddress().Equal(d.GetLocalIPAddress())
 	})
 	cl.upnpMappings = append(cl.upnpMappings, &upnpMapping{d, proto, externalPort})
+	if proto == upnp.TCP {
+		cl.mappedPort.Store(int32(externalPort))
+	}
 	cl.unlock()
 	level := log.Info
 	if externalPort != internalPort {
@@ -57,7 +60,7 @@ func (cl *Client) forwardPort() {
 	ds := upnp.Discover(0, 2*time.Second, cl.logger.WithValues(UpnpDiscoverLogTag))
 	cl.lock()
 	cl.logger.WithDefaultLevel(log.Debug).Printf("discovered %d upnp devices", len(ds))
-	port := cl.incomingPeerPort()
+	port := cl.LocalPort()
 	id := cl.config.UpnpID
 	cl.unlock()
 	if f := cl.config.UpnpDiscovered; f != nil {

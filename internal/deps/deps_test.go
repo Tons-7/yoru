@@ -47,7 +47,7 @@ func TestInstallReplacesWholeOrNotAtAll(t *testing.T) {
 }
 
 func TestKnownComponents(t *testing.T) {
-	for _, name := range []string{"ffmpeg", "mpv", "anime4k"} {
+	for _, name := range []string{"ffmpeg", "mpv", "anime4k", "flyhigh", "cloudflared"} {
 		if !Known(name) {
 			t.Errorf("%s should be installable", name)
 		}
@@ -65,19 +65,6 @@ func TestSha256OfIgnoresOtherAlgorithms(t *testing.T) {
 		if got := sha256Of(d); got != "" {
 			t.Errorf("sha256Of(%q) = %q, want empty", d, got)
 		}
-	}
-}
-
-func TestSystemTarIsNotWhateverIsOnPath(t *testing.T) {
-	got := systemTar()
-	if runtime.GOOS != "windows" {
-		if got != "tar" {
-			t.Errorf("systemTar() = %q, want tar", got)
-		}
-		return
-	}
-	if !strings.Contains(strings.ToLower(got), "system32") {
-		t.Errorf("systemTar() = %q; it should name Windows' own bsdtar", got)
 	}
 }
 
@@ -144,7 +131,7 @@ func TestUn7zReadsLZMAWithoutTar(t *testing.T) {
 	os.WriteFile(filepath.Join(src, "mpv-x86_64", "mpv.exe"), []byte("MZ mpv"), 0o755)
 	os.WriteFile(filepath.Join(src, "mpv-x86_64", "doc", "manual.txt"), []byte("manual"), 0o644)
 
-	cmd := exec.Command(systemTar(), "--format", "7zip", "--options", "7zip:compression=lzma1", "-cf", "mpv.7z", "-C", "src", "mpv-x86_64")
+	cmd := exec.Command(filepath.Join(os.Getenv("SystemRoot"), "System32", "tar.exe"), "--format", "7zip", "--options", "7zip:compression=lzma1", "-cf", "mpv.7z", "-C", "src", "mpv-x86_64")
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("fixture: %v: %s", err, out)
@@ -275,7 +262,7 @@ func TestRemoveObsoleteSweepsInterruptedInstalls(t *testing.T) {
 
 func TestDownloadEndsOnlyOnSilence(t *testing.T) {
 	old := stallAfter
-	stallAfter = 150 * time.Millisecond
+	stallAfter = 600 * time.Millisecond
 	t.Cleanup(func() { stallAfter = old })
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

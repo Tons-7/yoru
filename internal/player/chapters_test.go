@@ -78,7 +78,9 @@ func TestWriteChaptersEdgeCases(t *testing.T) {
 
 	t.Run("zero length range is skipped", func(t *testing.T) {
 		path := filepath.Join(dir, "b.ini")
-		WriteChapters(path, []SkipRange{{Kind: "op", Start: 100, End: 100}}, 1440)
+		if err := WriteChapters(path, []SkipRange{{Kind: "op", Start: 100, End: 100}}, 1440); err != nil {
+			t.Fatal(err)
+		}
 		body, _ := os.ReadFile(path)
 		if strings.Contains(string(body), "title=Opening") {
 			t.Error("wrote a zero-length chapter")
@@ -87,7 +89,9 @@ func TestWriteChaptersEdgeCases(t *testing.T) {
 
 	t.Run("opening at zero has no gap chapter", func(t *testing.T) {
 		path := filepath.Join(dir, "c.ini")
-		WriteChapters(path, []SkipRange{{Kind: "op", Start: 0, End: 90}}, 1440)
+		if err := WriteChapters(path, []SkipRange{{Kind: "op", Start: 0, End: 90}}, 1440); err != nil {
+			t.Fatal(err)
+		}
 		body, _ := os.ReadFile(path)
 		if n := strings.Count(string(body), "[CHAPTER]"); n != 2 {
 			t.Errorf("%d chapters, want opening plus body", n)

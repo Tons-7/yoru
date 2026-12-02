@@ -102,20 +102,32 @@ func (s *Scheduler) Add(job Job) {
 	}
 	s.entries[job.Name] = &entry{job: job, retime: make(chan struct{}, 1)}
 	s.order = append(s.order, job.Name)
+	if ctx := s.ctx; ctx != nil {
+		s.running.Go(func() { s.loop(ctx, job.Name, 0) })
+	}
 }
+
+const startStagger = 500 * time.Millisecond
 
 func (s *Scheduler) Start(ctx context.Context) {
 	s.mu.Lock()
 	s.ctx = ctx
-	names := append([]string(nil), s.order...)
+	var delays []time.Duration
+	names, delay := append([]string(nil), s.order...), time.Duration(0)
+	for _, name := range names {
+		delays = append(delays, delay)
+		if s.entries[name].job.OnStart {
+			delay += startStagger
+		}
+	}
 	s.mu.Unlock()
 
-	for _, name := range names {
-		s.running.Go(func() { s.loop(ctx, name) })
+	for i, name := range names {
+		s.running.Go(func() { s.loop(ctx, name, delays[i]) })
 	}
 }
 
-func (s *Scheduler) loop(ctx context.Context, name string) {
+func (s *Scheduler) loop(ctx context.Context, name string, delay time.Duration) {
 	e := s.entry(name)
 	if e == nil {
 		return
@@ -123,6 +135,11 @@ func (s *Scheduler) loop(ctx context.Context, name string) {
 
 	startRetry := false
 	if e.job.OnStart {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
 		s.execute(ctx, e)
 		e.mu.Lock()
 		startRetry = e.consecutive > 0
@@ -276,6 +293,22 @@ func (s *Scheduler) RunAs(name string, run Func) error {
 	}
 	s.running.Go(func() { s.finish(ctx, e, run) })
 	return nil
+}
+
+func (s *Scheduler) Busy(names ...string) bool {
+	for _, name := range names {
+		e := s.entry(name)
+		if e == nil {
+			continue
+		}
+		e.mu.Lock()
+		busy := e.running || e.job.OnStart && e.lastRun.IsZero()
+		e.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scheduler) Status() []Status {

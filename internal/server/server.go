@@ -24,6 +24,7 @@ import (
 	"yoru/internal/library"
 	"yoru/internal/mal"
 	"yoru/internal/parse"
+	"yoru/internal/power"
 	"yoru/internal/push"
 	"yoru/internal/store"
 	"yoru/internal/torrent"
@@ -67,6 +68,9 @@ type Server struct {
 	engine           *torrent.Client
 	presence         *library.Presence
 	relaunch         func()
+	movedTo          atomic.Pointer[string]
+	moveMu           sync.Mutex
+	moveLock         func()
 	log              *slog.Logger
 	exit, showWindow func()
 	watchingMu       sync.Mutex
@@ -117,6 +121,7 @@ type Server struct {
 	tunnel        *tunnel.Tunnel
 	roomMu        sync.Mutex
 	roomLn        net.Listener
+	roomSrv       *http.Server
 	tunnelWatched bool
 	roomsOpening  int
 	avatars       trackerAvatars
@@ -136,6 +141,8 @@ type Server struct {
 	rebind      func(addr string) error
 	certs       *certs.Source
 	approvals   approvals
+	remote      remoteRequests
+	awake       atomic.Pointer[power.Keeper]
 	vocab       vocabulary
 	index       indexHolder
 	rising      risingCache
@@ -227,7 +234,7 @@ func New(d Deps) *Server {
 		jimakuFiles:  map[string]jimakuListing{},
 	}
 	s.downloader.WhenArrived(s.watchedArrived)
-	s.refreshFlyHigh()
+	s.refreshPinned()
 	return s
 }
 
@@ -255,6 +262,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/library/export", s.exportLibrary)
 	mux.HandleFunc("POST /api/library/import", s.importLibrary)
 	mux.HandleFunc("GET /api/episodes/next", s.nextEpisode)
+	mux.HandleFunc("GET /api/episodes/downloads", s.downloadEpisodeFacts)
 	mux.HandleFunc("GET /api/continue", s.continueWatching)
 	mux.HandleFunc("GET /api/torrents", s.torrents)
 	mux.HandleFunc("GET /api/match", s.match)

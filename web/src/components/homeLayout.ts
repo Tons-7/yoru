@@ -3,13 +3,11 @@ import { HOME_ROWS, hiddenRows, type HomeRow } from '../lib/homeRows'
 import { usePrefs, useSetPref } from '../lib/queries'
 import { readKey, writeKey } from '../lib/storage'
 
-export const HOME_LAYOUT = HOME_ROWS
-
 export const RailFold = createContext<(() => void) | undefined>(undefined)
 
 export type HomeRowId = HomeRow
 
-const DEFAULT_ORDER: HomeRowId[] = HOME_LAYOUT.map((r) => r.id)
+const DEFAULT_ORDER: HomeRowId[] = HOME_ROWS.map((r) => r.id)
 const FOLDED_KEY = 'yoru.home.folded'
 const ORDER_KEY = 'yoru.home.order'
 
@@ -27,7 +25,7 @@ function arrange(saved: string[]): HomeRowId[] {
 }
 
 export function homeRowLabel(id: HomeRowId): string {
-  return HOME_LAYOUT.find((r) => r.id === id)?.label ?? id
+  return HOME_ROWS.find((r) => r.id === id)?.label ?? id
 }
 
 export function useHomeLayout() {

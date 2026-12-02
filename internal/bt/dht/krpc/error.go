@@ -42,17 +42,14 @@ func (e *Error) UnmarshalBencode(_b []byte) (err error) {
 	}
 	switch v := _v.(type) {
 	case []any:
-		func() {
-			defer func() {
-				r := recover()
-				if r == nil {
-					return
-				}
-				err = fmt.Errorf("unpacking %#v: %s", v, r)
-			}()
-			e.Code = int(v[0].(int64))
-			e.Msg = v[1].(string)
-		}()
+		for _, x := range v {
+			switch x := x.(type) {
+			case int64:
+				e.Code = int(x)
+			case string:
+				e.Msg = x
+			}
+		}
 	case string:
 		e.Msg = v
 	default:

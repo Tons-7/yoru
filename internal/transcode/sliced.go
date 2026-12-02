@@ -251,16 +251,21 @@ func (s *Session) dropSegments() {
 }
 
 func (s *Session) OpenSegment(n int) (*SegmentReader, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if !s.sliced() {
 		return openParts([]string{s.SegmentPath(n)}, time.Time{})
 	}
-	seg, ok := s.segs[n]
-	if !ok {
-		return nil, os.ErrNotExist
+	for try := 0; ; try++ {
+		s.mu.Lock()
+		seg, ok := s.segs[n]
+		s.mu.Unlock()
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		r, err := openParts(seg.parts, seg.at)
+		if err == nil || try == 2 || !errors.Is(err, fs.ErrNotExist) {
+			return r, err
+		}
 	}
-	return openParts(seg.parts, seg.at)
 }
 
 func removeFiles(paths []string) {

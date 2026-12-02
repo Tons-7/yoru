@@ -18,14 +18,14 @@ func Check(ctx context.Context, port int, _ string) (Status, error) {
 		if active(ctx, "firewalld") {
 			return Status{
 				Firewall: "firewalld",
-				Hint:     "firewalld is running and blocks other devices until Yoru's port is opened.",
+				Hint:     "firewalld is running. Other devices can't connect unless Yoru's port is open in it.",
 				Command:  fmt.Sprintf("sudo firewall-cmd --permanent --add-port=%d/tcp && sudo firewall-cmd --reload", port),
 			}, nil
 		}
 		if active(ctx, "ufw") {
 			return Status{
 				Firewall: "ufw",
-				Hint:     "ufw is running and blocks other devices until Yoru's port is allowed.",
+				Hint:     "ufw is running. Other devices can't connect unless Yoru's port is allowed in it.",
 				Command:  fmt.Sprintf("sudo ufw allow %d/tcp", port),
 			}, nil
 		}
@@ -48,7 +48,7 @@ func CheckPeers(ctx context.Context, port int, _ string) (Status, error) {
 		if active(ctx, "firewalld") {
 			return Status{
 				Firewall: "firewalld",
-				Hint:     "firewalld is running and keeps torrent peers from connecting in; downloads find fewer peers.",
+				Hint:     "firewalld is running. Downloads find fewer peers unless Yoru's port is open in it.",
 				Command: fmt.Sprintf("sudo firewall-cmd --permanent --add-port=%d/tcp --add-port=%d/udp && sudo firewall-cmd --reload",
 					port, port),
 			}, nil
@@ -56,7 +56,7 @@ func CheckPeers(ctx context.Context, port int, _ string) (Status, error) {
 		if active(ctx, "ufw") {
 			return Status{
 				Firewall: "ufw",
-				Hint:     "ufw is running and keeps torrent peers from connecting in; downloads find fewer peers.",
+				Hint:     "ufw is running. Downloads find fewer peers unless Yoru's port is allowed in it.",
 				Command:  fmt.Sprintf("sudo ufw allow %d", port),
 			}, nil
 		}

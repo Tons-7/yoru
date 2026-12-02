@@ -21,9 +21,18 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url)
   if (url.origin !== self.location.origin || req.method !== 'GET') return
   if (url.pathname.startsWith('/api/stream/saved-')) return event.respondWith(saved(req))
-  if (req.mode === 'navigate') return event.respondWith(page(req, url))
+  if (req.mode === 'navigate') {
+    const answer = page(req, url)
+    event.waitUntil(answer.then(keepOfflinePage, () => {}))
+    return event.respondWith(answer)
+  }
   if (url.pathname.startsWith('/assets/')) event.respondWith(asset(req))
 })
+
+function keepOfflinePage() {
+  const fresh = new Request('/offline.html', { cache: 'no-cache', signal: AbortSignal.timeout(6000) })
+  return caches.open(OFFLINE).then((c) => c.add(fresh)).catch(() => {})
+}
 
 async function saved(req) {
   const hit = await caches.match(req, { cacheName: SAVED, ignoreSearch: true })
@@ -109,8 +118,14 @@ self.addEventListener('push', (event) => {
   })
   const badge = Number(n.app_badge)
   const badged = badge > 0 && self.navigator.setAppBadge ? self.navigator.setAppBadge(badge).catch(() => {}) : null
-  event.waitUntil(Promise.all([shown, badged]))
+  event.waitUntil(Promise.all([shown, badged, tellWindows('notified')]))
 })
+
+const tellWindows = (type) =>
+  self.clients
+    .matchAll({ type: 'window', includeUncontrolled: true })
+    .then((windows) => windows.forEach((w) => w.postMessage({ type })))
+    .catch(() => {})
 
 const ACTIONS = {
   download: {

@@ -15,6 +15,13 @@ func TestNothingAskedForIsNoChain(t *testing.T) {
 	if !ValidVoice("off") || !ValidVoice("") || !ValidVoice("high") || ValidVoice("loud") {
 		t.Fatal("ValidVoice is wrong")
 	}
+	odd := Options{Voice: "loud", Boost: "max"}
+	if odd.Any() || odd.Level() != "off" || Chain(odd, 2) != "" || MPVArgs(odd) != nil || VLCArgs(odd) != nil {
+		t.Fatalf("an unknown level changed something: %q", Chain(odd, 2))
+	}
+	if got := Chain(Options{Voice: "loud", Night: true}, 2); got != Chain(Options{Night: true}, 2) {
+		t.Fatalf("an unknown level beside a known one: %q", got)
+	}
 }
 
 func TestChainFollowsTheLayout(t *testing.T) {

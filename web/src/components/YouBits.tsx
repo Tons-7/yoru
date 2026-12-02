@@ -25,7 +25,7 @@ export function Avatar({ name, className, letter = 'text-sm' }: { name?: string;
       className={cx(
         'grid shrink-0 place-items-center rounded-full',
         initial
-          ? cx('bg-linear-to-br from-accent-400 to-accent-600 font-display font-semibold text-white', letter)
+          ? cx('bg-linear-to-br from-accent-400 to-accent-600 font-display font-semibold text-on-accent', letter)
           : 'bg-base-800 text-base-200',
         className,
       )}
@@ -35,7 +35,7 @@ export function Avatar({ name, className, letter = 'text-sm' }: { name?: string;
   )
 }
 
-export function UserIcon() {
+function UserIcon() {
   return (
     <svg viewBox="0 0 24 24" className="size-[60%]" aria-hidden>
       <circle cx="12" cy="8.5" r="3.5" fill="none" stroke="currentColor" strokeWidth="1.6" />

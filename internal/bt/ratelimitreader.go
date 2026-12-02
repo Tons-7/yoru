@@ -33,6 +33,10 @@ func (me rateLimitedReader) Read(b []byte) (n int, err error) {
 	n, err = me.r.Read(b)
 	r := me.l.ReserveN(time.Now(), n)
 	panicif.False(r.OK())
-	time.Sleep(r.Delay())
+	for left := r.Delay(); left > 0 && me.l.Limit() != rate.Inf; left -= rateLimitNap {
+		time.Sleep(min(left, rateLimitNap))
+	}
 	return
 }
+
+const rateLimitNap = 250 * time.Millisecond

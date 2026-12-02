@@ -308,7 +308,7 @@ function DayStrip({
                 'flex min-h-13 min-w-0 flex-col items-center justify-center rounded-xl ring-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-300',
                 'sm:min-w-[6.75rem] sm:shrink-0 sm:snap-start sm:items-start sm:px-3.5 sm:py-2 lg:min-w-0',
                 isActive
-                  ? 'bg-accent-500 text-white ring-accent-400 sm:bg-accent-500/15 sm:ring-accent-400/60'
+                  ? 'bg-accent-500 text-on-accent ring-accent-400 sm:bg-accent-500/15 sm:text-white sm:ring-accent-400/60'
                   : day.today
                     ? 'bg-base-900 ring-accent-400/70 hover:bg-base-850'
                     : 'bg-base-900/60 ring-white/6 hover:bg-base-850 hover:ring-white/10',
@@ -317,7 +317,7 @@ function DayStrip({
               <span
                 className={cx(
                   'text-[11px] font-medium uppercase sm:hidden',
-                  isActive ? 'text-white/85' : day.today ? 'text-accent-300' : 'text-base-400',
+                  isActive ? 'text-on-accent/85' : day.today ? 'text-accent-300' : 'text-base-400',
                 )}
               >
                 {day.weekday.slice(0, 3)}
@@ -329,7 +329,7 @@ function DayStrip({
                 aria-hidden
                 className={cx(
                   'mt-0.5 size-1 rounded-full sm:hidden',
-                  mine ? (isActive ? 'bg-white' : 'bg-accent-400') : 'bg-transparent',
+                  mine ? (isActive ? 'bg-on-accent' : 'bg-accent-400') : 'bg-transparent',
                 )}
               />
               <span
@@ -464,7 +464,7 @@ function RowControl({ item, aired, alertsOff }: { item: ScheduleItem; aired: boo
         aria-label={`Play episode ${item.episode} of ${item.title}`}
         className={cx(
           'press grid size-9 shrink-0 place-items-center rounded-full transition-colors pointer-coarse:size-11',
-          item.out ? 'bg-accent-500 text-white hover:bg-accent-600' : 'bg-white/8 text-white hover:bg-white/15',
+          item.out ? 'bg-accent-500 text-on-accent hover:bg-accent-600' : 'bg-white/8 text-white hover:bg-white/15',
         )}
       >
         <svg viewBox="0 0 24 24" className="size-4" aria-hidden>

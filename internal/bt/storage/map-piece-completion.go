@@ -98,6 +98,11 @@ func (me *mapPieceCompletion) GetRange(ih infohash.T, begin, end int) iter.Seq[C
 	return func(yield func(Completion) bool) {
 		v, ok := me.m.Load(ih)
 		if !ok {
+			for range end - begin {
+				if !yield(Completion{}) {
+					return
+				}
+			}
 			return
 		}
 		t := v.(*memoryTorrentJustComplete)

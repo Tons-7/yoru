@@ -17,6 +17,10 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("YORU_FAKE_HANG") != "" {
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	}
 	if real := os.Getenv("YORU_FAKE_FFMPEG"); real != "" {
 		os.Exit(fakeFFmpeg(real, os.Getenv("YORU_FAKE_FAIL"), os.Args[1:]))
 	}
@@ -93,8 +97,10 @@ func TestHardwareEncoderFailureFallsBackToSoftware(t *testing.T) {
 	if s.Plan.VideoCodec != softwareEncoder {
 		t.Errorf("session still claims %s", s.Plan.VideoCodec)
 	}
-	if got := m.currentEncoder(); got != softwareEncoder {
-		t.Errorf("later sessions would try the broken encoder again: %s", got)
+	for end := time.Now().Add(5 * time.Second); m.currentEncoder() != softwareEncoder; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("later sessions would try the broken encoder again: %s", m.currentEncoder())
+		}
 	}
 }
 

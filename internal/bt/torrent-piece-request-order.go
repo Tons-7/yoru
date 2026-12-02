@@ -91,7 +91,7 @@ func (t *Torrent) getPieceRequestOrder() *requestStrategy.PieceRequestOrder {
 }
 
 func (t *Torrent) checkPendingPiecesMatchesRequestOrder() {
-	if !check.Enabled || t.dataDownloadDisallowed.IsSet() || !amortize.Try() {
+	if !check.Enabled() || t.dataDownloadDisallowed.IsSet() || !amortize.Try() {
 		return
 	}
 	short := *t.canonicalShortInfohash()

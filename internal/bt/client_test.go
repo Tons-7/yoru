@@ -185,7 +185,7 @@ func BenchmarkAddLargeTorrent(b *testing.B) {
 	require.NoError(b, err)
 	defer cl.Close()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i += 1 {
+	for b.Loop() {
 		t, err := cl.AddTorrentFromFile("testdata/bootstrap.dat.torrent")
 		if err != nil {
 			b.Fatal(err)
@@ -430,6 +430,13 @@ func testDownloadCancel(t *testing.T, ps testDownloadCancelParams) {
 		v := <-psc.Values
 		completes[v.Index] = v.Complete
 	}
+	if !ps.Cancel {
+		return
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := leecherGreeting.BytesCompleted(); n != 0 {
+		t.Fatalf("%d bytes were downloaded after the cancel", n)
+	}
 }
 
 func TestTorrentDownloadAll(t *testing.T) {
@@ -496,10 +503,9 @@ func TestClientDynamicListenPortAllProtocols(t *testing.T) {
 	defer cl.Close()
 	port := cl.LocalPort()
 	assert.NotEqual(t, 0, port)
-	cl.eachListener(func(s Listener) bool {
+	for _, s := range cl.listeners {
 		assert.Equal(t, port, missinggo.AddrPort(s.Addr()))
-		return true
-	})
+	}
 }
 
 func TestClientDynamicListenTCPOnly(t *testing.T) {

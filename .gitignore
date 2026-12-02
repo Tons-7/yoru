@@ -1,4 +1,4 @@
-# sidecar binaries — fetched by scripts/fetch-deps.ps1, ~550 MB
+# sidecar binaries, ~550 MB
 /bin/
 
 # media cache and runtime state
@@ -10,7 +10,11 @@
 
 # build output
 /yoru.exe
+/yoru.exe.*
 /yoru
+/yoru.old
+/yoru.new
+/yoru.failed*
 /e2e-seed.exe
 /dist/
 /web/dist/

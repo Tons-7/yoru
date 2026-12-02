@@ -34,7 +34,7 @@ func dialPeer(addr string, mi metainfo.MetaInfo) (conn net.Conn, next func() (pp
 	ih := mi.HashInfoBytes()
 	var id [20]byte
 	copy(id[:], "-TE0001-yoru-tests00")
-	if _, err = pp.Handshake(context.Background(), conn, &ih, id, pp.PeerExtensionBits{}); err != nil {
+	if _, err = pp.Handshake(context.Background(), conn, &ih, id, pp.PeerExtensionBits{}, nil); err != nil {
 		conn.Close()
 		return
 	}

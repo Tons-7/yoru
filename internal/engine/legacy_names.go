@@ -68,11 +68,13 @@ func legacyPath(cache, top, best string, dir bool, parts []string) string {
 	return filepath.Join(append([]string{cache, top}, parts...)...)
 }
 
+var renameFile = os.Rename
+
 func moveFile(old, now string) error {
 	if err := os.MkdirAll(filepath.Dir(now), 0o755); err != nil {
 		return err
 	}
-	if os.Rename(old, now) == nil {
+	if renameFile(old, now) == nil {
 		return nil
 	}
 	in, err := os.Open(old)

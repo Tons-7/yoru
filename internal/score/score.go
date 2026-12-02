@@ -14,6 +14,8 @@ import (
 	"yoru/internal/parse"
 )
 
+var tierResolution = regexp.MustCompile(`(?i)^\d{3,4}[pi]$`)
+
 type Tier struct {
 	Resolution string
 	Source     string
@@ -38,7 +40,7 @@ func ParseTier(s string) Tier {
 			if n, _ := strconv.Atoi(part); n == 8 || n == 10 {
 				t.BitDepth = n
 			}
-		default:
+		case tierResolution.MatchString(part):
 			t.Resolution = strings.ToLower(part)
 		}
 	}
@@ -197,6 +199,9 @@ func (c Candidate) EpisodeBytes() int64 {
 	if count < 2 {
 		count = c.TotalEpisodes
 	}
+	if count == 0 {
+		count = c.Episode
+	}
 	if count < 2 {
 		return c.Torrent.Size
 	}
@@ -218,7 +223,7 @@ type Result struct {
 	unreadable bool
 	starved    bool
 	vouched    bool
-	outdated   bool
+	outdated   int
 	sticky     bool
 }
 
@@ -259,10 +264,10 @@ func Rank(cands []Candidate, prefs Preferences) []Result {
 	for i := range out {
 		for j := range out {
 			if i != j && sameRelease(out[i].Release, out[j].Release) && out[j].Release.Version > out[i].Release.Version {
-				out[i].outdated = true
+				out[i].outdated++
 			}
 		}
-		out[i].sticky = out[i].AutoPick && out[i].Held && !out[i].outdated && out[i].resRank >= top
+		out[i].sticky = out[i].AutoPick && out[i].Held && out[i].outdated == 0 && out[i].resRank >= top
 	}
 	for i := range out {
 		for j := range out {
@@ -319,7 +324,7 @@ func better(a, b Result) bool {
 		return !a.starved
 	}
 	if a.AutoPick && a.outdated != b.outdated {
-		return !a.outdated
+		return a.outdated < b.outdated
 	}
 	if a.AutoPick && a.unreadable != b.unreadable {
 		return !a.unreadable
@@ -327,8 +332,8 @@ func better(a, b Result) bool {
 	if a.AutoPick && a.sticky != b.sticky {
 		return a.sticky
 	}
-	if a.AutoPick && a.Film != nil && b.Film != nil && thin(a) != thin(b) {
-		return !thin(a)
+	if a.AutoPick && thinFilm(a) != thinFilm(b) {
+		return !thinFilm(a)
 	}
 	if a.AutoPick && a.Release.Batch != b.Release.Batch {
 		return !a.Release.Batch
@@ -339,10 +344,10 @@ func better(a, b Result) bool {
 	if a.AutoPick && a.Playable != b.Playable {
 		return a.Playable
 	}
-	if a.AutoPick && a.Release.Version != b.Release.Version && sameRelease(a.Release, b.Release) {
-		return a.Release.Version > b.Release.Version
+	if a.Score != b.Score {
+		return a.Score > b.Score
 	}
-	return a.Score > b.Score
+	return a.Torrent.Seeders > b.Torrent.Seeders
 }
 
 const (
@@ -422,6 +427,8 @@ func Better(r Result, heldHash string, held parse.Release, ranked []Result, pref
 }
 
 func thin(r Result) bool { return r.Torrent.SeedersKnown && r.Torrent.Seeders < thinSwarm }
+
+func thinFilm(r Result) bool { return r.Film != nil && thin(r) }
 
 func Best(cands []Candidate, prefs Preferences) (Result, bool) {
 	ranked := Rank(cands, prefs)

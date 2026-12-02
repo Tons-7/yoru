@@ -22,23 +22,26 @@ func newPrioritizedItem(prio peerPriority, p PeerInfo) prioritizedPeersItem {
 	return prioritizedPeersItem{prio: prio, p: p, hash: int64(h.Sum64())}
 }
 
-func (me prioritizedPeersItem) Less(than btree.Item) bool {
-	other := than.(prioritizedPeersItem)
+func prioritizedLess(a, b prioritizedPeersItem) bool {
 	return multiless.New().Bool(
-		me.p.Trusted, other.p.Trusted).Uint32(
-		me.prio, other.prio).Int64(
-		me.hash, other.hash,
+		a.p.Trusted, b.p.Trusted).Uint32(
+		a.prio, b.prio).Int64(
+		a.hash, b.hash,
 	).Less()
 }
 
 type prioritizedPeers struct {
-	om      *btree.BTree
+	om      *btree.BTreeG[prioritizedPeersItem]
 	getPrio func(PeerInfo) peerPriority
 }
 
+func newPrioritizedPeers(getPrio func(PeerInfo) peerPriority) prioritizedPeers {
+	return prioritizedPeers{om: btree.NewG(32, prioritizedLess), getPrio: getPrio}
+}
+
 func (me *prioritizedPeers) Each(f func(PeerInfo)) {
-	me.om.Ascend(func(i btree.Item) bool {
-		f(i.(prioritizedPeersItem).p)
+	me.om.Ascend(func(i prioritizedPeersItem) bool {
+		f(i.p)
 		return true
 	})
 }
@@ -51,29 +54,23 @@ func (me *prioritizedPeers) Len() int {
 }
 
 func (me *prioritizedPeers) Add(p PeerInfo) bool {
-	return me.om.ReplaceOrInsert(newPrioritizedItem(me.getPrio(p), p)) != nil
+	_, replaced := me.om.ReplaceOrInsert(newPrioritizedItem(me.getPrio(p), p))
+	return replaced
 }
 
-func (me *prioritizedPeers) AddReturningReplacedPeer(p PeerInfo) (ret PeerInfo, ok bool) {
-	item := me.om.ReplaceOrInsert(newPrioritizedItem(me.getPrio(p), p))
-	if item == nil {
-		return
-	}
-	ret = item.(prioritizedPeersItem).p
-	ok = true
-	return
+func (me *prioritizedPeers) AddReturningReplacedPeer(p PeerInfo) (PeerInfo, bool) {
+	item, replaced := me.om.ReplaceOrInsert(newPrioritizedItem(me.getPrio(p), p))
+	return item.p, replaced
 }
 
-func (me *prioritizedPeers) DeleteMin() (ret prioritizedPeersItem, ok bool) {
-	i := me.om.DeleteMin()
-	if i == nil {
-		return
-	}
-	ret = i.(prioritizedPeersItem)
-	ok = true
-	return
+func (me *prioritizedPeers) DeleteMin() (prioritizedPeersItem, bool) {
+	return me.om.DeleteMin()
 }
 
 func (me *prioritizedPeers) PopMax() PeerInfo {
-	return me.om.DeleteMax().(prioritizedPeersItem).p
+	item, ok := me.om.DeleteMax()
+	if !ok {
+		panic("no peers")
+	}
+	return item.p
 }

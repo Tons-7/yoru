@@ -168,7 +168,7 @@ export function PlusOne({ item, p }: { item: LibraryItem; p: LibraryProgress }) 
       onClick={() => plusOne(item)}
       aria-label={waiting !== null ? `Episode ${waiting} isn't out yet` : `Mark episode ${p.next} of ${item.title} watched`}
       title={waiting !== null ? `Episode ${waiting} isn't out yet` : `Mark episode ${p.next} watched`}
-      className="press grid h-11 min-w-11 shrink-0 place-items-center rounded-full bg-base-800 px-2 text-sm font-semibold text-base-100 tabular-nums transition-colors hover:bg-accent-500 hover:text-white disabled:bg-base-850 disabled:text-base-600 disabled:hover:bg-base-850 sm:h-9 sm:min-w-9 sm:pointer-coarse:h-11 sm:pointer-coarse:min-w-11"
+      className="press grid h-11 min-w-11 shrink-0 place-items-center rounded-full bg-base-800 px-2 text-sm font-semibold text-base-100 tabular-nums transition-colors hover:bg-accent-500 hover:text-on-accent disabled:bg-base-850 disabled:text-base-600 disabled:hover:bg-base-850 sm:h-9 sm:min-w-9 sm:pointer-coarse:h-11 sm:pointer-coarse:min-w-11"
     >
       +1
     </button>

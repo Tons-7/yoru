@@ -10,7 +10,6 @@ import (
 	"sync"
 	"testing"
 
-	_ "github.com/anacrolix/envpprof"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -64,7 +63,7 @@ func handshakeTest(t testing.TB, ia []byte, aData, bData string, cryptoProvides 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		a, cm, err := InitiateHandshake(a, []byte("yep"), ia, cryptoProvides)
+		a, cm, err := InitiateHandshakeContext(t.Context(), a, []byte("yep"), ia, cryptoProvides)
 		require.NoError(t, err)
 		assert.Equal(t, cryptoSelect(cryptoProvides), cm)
 		go a.Write([]byte(aData))
@@ -115,7 +114,7 @@ func TestHandshakeSelectPlaintext(t *testing.T) {
 }
 
 func BenchmarkHandshakeDefault(b *testing.B) {
-	for i := 0; i < b.N; i += 1 {
+	for b.Loop() {
 		allHandshakeTests(b, AllSupportedCrypto, DefaultCryptoSelector)
 	}
 }
@@ -179,7 +178,7 @@ func benchmarkStream(t *testing.B, crypto CryptoMethod) {
 		go func() {
 			defer ac.Close()
 			defer wg.Done()
-			rw, _, err := InitiateHandshake(ac, []byte("cats"), ia, crypto)
+			rw, _, err := InitiateHandshakeContext(t.Context(), ac, []byte("cats"), ia, crypto)
 			require.NoError(t, err)
 			require.NoError(t, readAndWrite(rw, ar, a))
 		}()
@@ -263,10 +262,10 @@ func BenchmarkSkeysReceive(b *testing.B) {
 	initSkey := skeys[len(skeys)/2]
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i += 1 {
+	for b.Loop() {
 		initiator, receiver := net.Pipe()
 		go func() {
-			_, _, err := InitiateHandshake(initiator, initSkey, nil, AllSupportedCrypto)
+			_, _, err := InitiateHandshakeContext(b.Context(), initiator, initSkey, nil, AllSupportedCrypto)
 			if err != nil {
 				panic(err)
 			}

@@ -63,7 +63,7 @@ func (s *Store) Notifications(ctx context.Context, unreadOnly bool, limit int) (
 		SELECT id, kind, anime_id, episode, title, body, payload, created_at, read_at
 		FROM notification
 		WHERE (? = 0 OR read_at IS NULL)
-		ORDER BY created_at DESC
+		ORDER BY created_at DESC, id DESC
 		LIMIT ?`, boolInt(unreadOnly), clampLimit(limit, 50, 500))
 	if err != nil {
 		return nil, err
@@ -520,11 +520,11 @@ func (s *Store) Unfollow(ctx context.Context, animeID int) error {
 	return err
 }
 
-func deref(v *int) int {
-	if v == nil {
-		return 0
+func deref[T any](v *T) (out T) {
+	if v != nil {
+		out = *v
 	}
-	return *v
+	return out
 }
 
 func nullableInt64(v int64) any {

@@ -65,7 +65,7 @@ func (i *Ingester) Run(ctx context.Context, force bool) (Report, error) {
 		rep.Discovered = len(missing)
 
 		var recent []int
-		rep.Fetched, rep.Titles, rep.Dead, recent, err = i.fetchTitles(ctx, missing)
+		rep.Fetched, rep.Titles, rep.Dead, recent, err = i.fetchTitles(anilist.Background(ctx), missing)
 		if err != nil {
 			return rep, errors.Join(seedErr, fmt.Errorf("fetch titles: %w", err))
 		}

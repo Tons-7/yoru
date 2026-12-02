@@ -27,14 +27,16 @@ const (
 )
 
 type Client struct {
-	http *http.Client
-	urls map[string]string
+	http      *http.Client
+	urls      map[string]string
+	retryWait time.Duration
 }
 
 func New() *Client {
 	return &Client{
-		http: &http.Client{Timeout: 60 * time.Second},
-		urls: map[string]string{},
+		http:      &http.Client{Timeout: 60 * time.Second},
+		urls:      map[string]string{},
+		retryWait: time.Second,
 	}
 }
 

@@ -147,7 +147,12 @@ func (t *Thumbnails) fill(ctx context.Context, p *partial, source, dir string, p
 				break
 			}
 			part := Span{gap.From, min(gap.To, gap.From+budget)}
-			p.clusters = append(p.clusters, scanClusters(ctx, f, part, p.scale)...)
+			found, reached := scanClusters(ctx, f, part, p.scale)
+			if reached <= part.From {
+				break
+			}
+			part.To = reached
+			p.clusters = append(p.clusters, found...)
 			p.scanned = mergeSpans(append(p.scanned, part))
 			budget -= part.To - part.From
 		}
@@ -205,7 +210,8 @@ func leadingUp(clusters []cluster, have, scanned []Span, want float64, size int6
 	from = last.at
 	for j := k; j > 0; j-- {
 		prev := clusters[j-1]
-		if prev.end != clusters[j].at || want-prev.time > keyframeReach || last.end-prev.at > tileRead {
+		if prev.end != clusters[j].at || want-prev.time > keyframeReach || last.end-prev.at > tileRead ||
+			!covered(have, prev.at, prev.end) {
 			break
 		}
 		from = prev.at
@@ -218,10 +224,10 @@ func clusterHead(f io.ReaderAt, size int64, have []Span) ([]byte, uint64, error)
 	if err != nil {
 		return nil, 0, err
 	}
-	head := make([]byte, top.ebmlEnd)
-	if !covered(have, 0, top.ebmlEnd) {
+	if top.ebmlEnd < 0 || top.ebmlEnd > maxMetaBytes || !covered(have, 0, top.ebmlEnd) {
 		return nil, 0, errNoIndex
 	}
+	head := make([]byte, top.ebmlEnd)
 	if _, err := f.ReadAt(head, 0); err != nil {
 		return nil, 0, err
 	}
@@ -244,10 +250,12 @@ func clusterHead(f io.ReaderAt, size int64, have []Span) ([]byte, uint64, error)
 	return head, top.scale, nil
 }
 
-func scanClusters(ctx context.Context, r io.ReaderAt, s Span, scale uint64) []cluster {
-	var out []cluster
+func scanClusters(ctx context.Context, r io.ReaderAt, s Span, scale uint64) (out []cluster, reached int64) {
 	buf := make([]byte, scanChunk+32)
-	for from := max(0, s.From-64); from < s.To && ctx.Err() == nil; from += scanChunk {
+	for from := max(0, s.From-64); from < s.To; from += scanChunk {
+		if ctx.Err() != nil {
+			return out, from
+		}
 		stride := int(min(scanChunk, s.To-from))
 		n, _ := r.ReadAt(buf[:stride+32], from)
 		chunk := buf[:n]
@@ -267,7 +275,7 @@ func scanClusters(ctx context.Context, r io.ReaderAt, s Span, scale uint64) []cl
 			i = at + 1
 		}
 	}
-	return out
+	return out, s.To
 }
 
 func readCluster(b []byte, scale uint64) (cluster, bool) {

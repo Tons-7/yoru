@@ -30,8 +30,7 @@ func (s *Server) play(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body playBody
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+	if !decode(w, r, &body) {
 		return
 	}
 	if body.AnimeID == 0 {

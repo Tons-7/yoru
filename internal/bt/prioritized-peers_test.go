@@ -4,17 +4,13 @@ import (
 	"net"
 	"testing"
 
-	"github.com/google/btree"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestPrioritizedPeers(t *testing.T) {
-	pp := prioritizedPeers{
-		om: btree.New(3),
-		getPrio: func(p PeerInfo) peerPriority {
-			return bep40PriorityIgnoreError(p.addr(), IpPort{IP: net.ParseIP("0.0.0.0")})
-		},
-	}
+	pp := newPrioritizedPeers(func(p PeerInfo) peerPriority {
+		return bep40PriorityIgnoreError(p.addr(), IpPort{IP: net.ParseIP("0.0.0.0")})
+	})
 	_, ok := pp.DeleteMin()
 	assert.Panics(t, func() { pp.PopMax() })
 	assert.False(t, ok)

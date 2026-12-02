@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -161,8 +160,11 @@ func (s *Server) setAccessHTTPS(w http.ResponseWriter, r *http.Request) {
 		Domain string `json:"domain"`
 		Token  string `json:"token"`
 	}
-	if json.NewDecoder(r.Body).Decode(&body) != nil || s.certs == nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "domain and token are needed"})
+	if !decode(w, r, &body) {
+		return
+	}
+	if s.certs == nil {
+		send(w, http.StatusServiceUnavailable, map[string]any{"error": "HTTPS is not available in this build"})
 		return
 	}
 	if strings.TrimSpace(body.Domain) == "" {

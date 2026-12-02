@@ -28,7 +28,7 @@ import { useAnchorBox, useDismiss, useModalFocus } from '../lib/hooks'
 const PAGE_SIZE = 50
 const DAY = 86_400_000
 
-export function EpisodeKind({ episode }: { episode: Episode }) {
+function EpisodeKind({ episode }: { episode: Episode }) {
   const filler = hasFiller(episode)
   if (!filler && !episode.recap) return null
 
@@ -742,7 +742,7 @@ function RangeMenu({
                 }}
                 className={cx(
                   'w-full rounded-lg px-3 py-2 text-left text-sm tabular-nums transition-colors pointer-coarse:min-h-11',
-                  n === page ? 'bg-accent-500 text-white' : 'text-base-100 hover:bg-base-700',
+                  n === page ? 'bg-accent-500 text-on-accent' : 'text-base-100 hover:bg-base-700',
                 )}
               >
                 {rangeFor(n)}
@@ -1212,9 +1212,9 @@ function EpisodeRow({
       className={cx(
         'relative overflow-hidden rounded-card transition-colors',
         active
-          ? 'bg-base-900 bg-[linear-gradient(rgb(106_85_245/0.1),rgb(106_85_245/0.1))] shadow-[inset_3px_0_0_var(--color-accent-500)]'
+          ? 'bg-base-900 bg-[linear-gradient(var(--tint),var(--tint))] shadow-[inset_3px_0_0_var(--color-accent-500)]'
           : onToggle && selected
-            ? 'bg-base-900 bg-[linear-gradient(rgb(106_85_245/0.1),rgb(106_85_245/0.1))]'
+            ? 'bg-base-900 bg-[linear-gradient(var(--tint),var(--tint))]'
             : upNext && !unaired
               ? 'bg-base-850'
               : unaired
@@ -1240,7 +1240,7 @@ function EpisodeRow({
           <span
             aria-hidden
             className={cx(
-              'grid size-6 shrink-0 place-items-center rounded-md border-2 text-white',
+              'grid size-6 shrink-0 place-items-center rounded-md border-2 text-on-accent',
               selected ? 'border-accent-500 bg-accent-500' : 'border-base-500',
             )}
           >

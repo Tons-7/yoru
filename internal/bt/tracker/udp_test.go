@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/anacrolix/envpprof"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"yoru/internal/bt/dht/krpc"
@@ -46,18 +45,15 @@ func TestAnnounceLocalhost(t *testing.T) {
 	srv.pc, err = net.ListenPacket("udp", "localhost:0")
 	require.NoError(t, err)
 	defer srv.pc.Close()
-	go func() {
-		require.NoError(t, srv.serveOne())
-	}()
+	served := make(chan error, 2)
+	go func() { served <- srv.serveOne() }()
 	req := AnnounceRequest{
 		NumWant: -1,
 		Event:   Started,
 	}
 	rand.Read(req.PeerId[:])
 	copy(req.InfoHash[:], []uint8{0xa3, 0x56, 0x41, 0x43, 0x74, 0x23, 0xe6, 0x26, 0xd9, 0x38, 0x25, 0x4a, 0x6b, 0x80, 0x49, 0x10, 0xa6, 0x67, 0xa, 0xc1})
-	go func() {
-		require.NoError(t, srv.serveOne())
-	}()
+	go func() { served <- srv.serveOne() }()
 	ar, err := Announce{
 		TrackerUrl: fmt.Sprintf("udp://%s/announce", srv.pc.LocalAddr().String()),
 		Request:    req,
@@ -65,6 +61,8 @@ func TestAnnounceLocalhost(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, ar.Seeders)
 	assert.EqualValues(t, 2, len(ar.Peers))
+	require.NoError(t, <-served)
+	require.NoError(t, <-served)
 }
 
 func TestUDPTracker(t *testing.T) {

@@ -73,7 +73,7 @@ function useScrollState(track: React.RefObject<HTMLDivElement | null>) {
   return state
 }
 
-export function RailHeading({ title, to }: { title: string; to?: string }) {
+function RailHeading({ title, to }: { title: string; to?: string }) {
   return (
     <h2 className="section-title min-w-0">
       {to ? (

@@ -461,13 +461,20 @@ func (p *Prefetcher) Next(animeID, episode, season int, prefs score.Preferences)
 	p.running[key] = done
 	p.mu.Unlock()
 
-	go func() {
-		defer func() {
+	var freeOnce sync.Once
+	free := func() {
+		freeOnce.Do(func() {
 			p.mu.Lock()
-			delete(p.running, key)
+			if p.running[key] == done {
+				delete(p.running, key)
+			}
 			p.mu.Unlock()
 			close(done)
-		}()
+		})
+	}
+
+	go func() {
+		defer free()
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(count)*30*time.Minute)
 		defer cancel()
@@ -488,14 +495,29 @@ func (p *Prefetcher) Next(animeID, episode, season int, prefs score.Preferences)
 				}
 				return
 			}
-			if started && i < len(picks)-1 {
-				if err := p.torrent.Await(ctx, id, prefetchStall); err != nil {
-					p.log.Debug("prefetch stopped waiting", "anime", next.AnimeID, "episode", next.Episode, "err", err)
-					return
-				}
+			if !started {
+				continue
+			}
+			if i == len(picks)-1 {
+				free()
+			}
+			unclaim := p.claimHeld(ctx, next.AnimeID, next.Episode)
+			err = p.torrent.Await(ctx, id, prefetchStall)
+			unclaim()
+			if err != nil && i < len(picks)-1 {
+				p.log.Debug("prefetch stopped waiting", "anime", next.AnimeID, "episode", next.Episode, "err", err)
+				return
 			}
 		}
 	}()
+}
+
+func (p *Prefetcher) claimHeld(ctx context.Context, animeID, episode int) func() {
+	rec, ok := p.held(ctx, animeID, episode)
+	if !ok {
+		return func() {}
+	}
+	return p.claimWhile(rec.InfoHash)
 }
 
 const prefetchStall = 3 * time.Minute

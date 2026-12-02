@@ -45,11 +45,14 @@ type Client struct {
 	downUntil   time.Time
 	archive     Archive
 
+	left   int
+	resets time.Time
+
 	refusedToken string
 	refusedAt    time.Time
 
-	missingMu sync.Mutex
-	missing   map[int]time.Time
+	notFound missingIDs
+	gone     missingIDs
 }
 
 const refusedFor = 10 * time.Minute
@@ -365,7 +368,51 @@ func (c *Client) yield(ctx context.Context) error {
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+	if wait := c.quotaLow(); wait > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
 	return nil
+}
+
+const (
+	quotaWindow  = time.Minute
+	quotaReserve = 10
+)
+
+func (c *Client) noteQuota(left int) {
+	if left < 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if left > c.left+burst || !now.Before(c.resets) {
+		c.resets = now.Add(quotaWindow)
+	}
+	c.left = left
+}
+
+func (c *Client) quotaLow() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.left > quotaReserve {
+		return 0
+	}
+	return time.Until(c.resets)
+}
+
+func (c *Client) untilReset(res *http.Response) time.Duration {
+	c.mu.Lock()
+	known := time.Until(c.resets)
+	c.mu.Unlock()
+	if res.Header.Get("Retry-After") == "" && res.Header.Get("X-RateLimit-Reset") == "" && known > 0 {
+		return known + 500*time.Millisecond
+	}
+	return retryAfter(res)
 }
 
 func (c *Client) run(ctx context.Context, body []byte, out any, repeatable bool) error {
@@ -392,6 +439,7 @@ func (c *Client) run(ctx context.Context, body []byte, out any, repeatable bool)
 			return err
 		}
 
+		c.noteQuota(remaining(res))
 		switch {
 		case res.StatusCode == http.StatusTooManyRequests:
 			wait := retryAfter(res)
@@ -411,7 +459,7 @@ func (c *Client) run(ctx context.Context, body []byte, out any, repeatable bool)
 
 		if remaining(res) == 0 {
 			c.log.Debug("anilist quota exhausted, pausing subsequent requests")
-			c.pauseFor(retryAfter(res))
+			c.pauseFor(c.untilReset(res))
 		}
 
 		var parsed response

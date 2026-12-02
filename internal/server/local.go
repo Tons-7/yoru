@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"yoru/internal/library"
-	"yoru/internal/match"
 	"yoru/internal/store"
 	"yoru/internal/torrent"
 )
@@ -71,39 +70,42 @@ func (s *Server) localScan(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusServiceUnavailable, map[string]any{"error": "Still building the title index; try again in a moment."})
 		return
 	}
-	status := "started"
-	if s.scanning.Load() {
-		status = "queued"
+	status := "queued"
+	if s.claimScan() {
+		status = "started"
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+			defer cancel()
+			if err := s.runScan(ctx); err != nil {
+				s.log.Error("library scan", "err", err)
+			}
+		}()
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-		defer cancel()
-		if err := s.scan(ctx, s.index.get()); err != nil {
-			s.log.Error("library scan", "err", err)
-		}
-	}()
 
 	send(w, http.StatusAccepted, map[string]any{"status": status, "roots": roots})
 }
 
 func (s *Server) ScanLibrary(ctx context.Context) error {
-	ix := s.index.get()
-	if ix == nil {
+	if s.index.get() == nil || !s.claimScan() {
 		return nil
 	}
-	return s.scan(ctx, ix)
+	return s.runScan(ctx)
 }
 
-func (s *Server) scan(ctx context.Context, ix *match.Index) error {
+func (s *Server) claimScan() bool {
 	for !s.scanning.CompareAndSwap(false, true) {
 		s.rescan.Store(true)
 		if s.scanning.Load() {
-			return nil
+			return false
 		}
 	}
+	return true
+}
+
+func (s *Server) runScan(ctx context.Context) error {
 	for {
 		s.rescan.Store(false)
-		_, err := s.scanner.Scan(ctx, ix)
+		_, err := s.scanner.Scan(ctx, s.index.get())
 		s.scanning.Store(false)
 		if err != nil || !s.rescan.Load() || !s.scanning.CompareAndSwap(false, true) {
 			return err
@@ -122,8 +124,7 @@ func (s *Server) setLibraryPaths(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Paths []string `json:"paths"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+	if !decode(w, r, &body) {
 		return
 	}
 
@@ -212,8 +213,7 @@ func (s *Server) assignLocalFile(w http.ResponseWriter, r *http.Request) {
 		AnimeID int `json:"animeId"`
 		Episode int `json:"episode"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+	if !decode(w, r, &body) {
 		return
 	}
 	if body.ID <= 0 {

@@ -16,6 +16,7 @@ const Available = true
 
 type Options struct {
 	Tip    string
+	Hidden bool
 	Open   func()
 	Exit   func()
 	Ending func()
@@ -32,6 +33,7 @@ var (
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
 	registerClassEx       = user32.NewProc("RegisterClassExW")
+	unregisterClass       = user32.NewProc("UnregisterClassW")
 	createWindowEx        = user32.NewProc("CreateWindowExW")
 	defWindowProc         = user32.NewProc("DefWindowProcW")
 	destroyWindow         = user32.NewProc("DestroyWindow")
@@ -181,6 +183,13 @@ func (t *Tray) loop(opts Options, ready chan<- error) {
 		ready <- err
 		return
 	}
+	defer func() {
+		mu.Lock()
+		current = nil
+		mu.Unlock()
+		shown.Store(false)
+		unregisterClass.Call(uintptr(unsafe.Pointer(class)), instance)
+	}()
 	title, _ := windows.UTF16PtrFromString("Yoru")
 	hwnd, _, err := createWindowEx.Call(0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(title)), 0,
 		0, 0, 0, 0, 0, 0, uintptr(instance), 0)
@@ -200,9 +209,11 @@ func (t *Tray) loop(opts Options, ready chan<- error) {
 	tip, _ := windows.UTF16FromString(opts.Tip)
 	copy(r.icon.Tip[:len(r.icon.Tip)-1], tip)
 	mu.Lock()
-	current, taskbarCreated = r, uint32(created)
+	current, taskbarCreated, retries = r, uint32(created), 0
 	mu.Unlock()
-	if ok, _, err := shellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&r.icon))); ok == 0 {
+	if opts.Hidden {
+		ready <- nil
+	} else if ok, _, err := shellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&r.icon))); ok == 0 {
 		setTimer.Call(hwnd, iconRetryTimer, 5000, 0)
 		ready <- errors.Join(errors.New("add the tray icon"), err)
 	} else {
@@ -266,13 +277,15 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case message == wmClose:
-		shellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&r.icon)))
+		if !r.opts.Hidden {
+			shellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&r.icon)))
+		}
 		destroyWindow.Call(hwnd)
 		return 0
 	case message == wmDestroy:
 		postQuitMessage.Call(0)
 		return 0
-	case uint32(message) == taskbarCreated:
+	case uint32(message) == taskbarCreated && !r.opts.Hidden:
 		if ok, _, _ := shellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&r.icon))); ok != 0 {
 			shown.Store(true)
 			killTimer.Call(hwnd, iconRetryTimer)

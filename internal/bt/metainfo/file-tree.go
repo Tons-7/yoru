@@ -153,7 +153,8 @@ func (ft *FileTree) upvertedFilesInner(
 
 func (ft *FileTree) Walk(path []string, f func(path []string, ft *FileTree)) {
 	f(path, ft)
-	for key, sub := range ft.Dir {
+	for _, key := range ft.orderedKeys() {
+		sub := ft.Dir[key]
 		sub.Walk(append(path, key), f)
 	}
 }

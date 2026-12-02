@@ -3,11 +3,17 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"hash/fnv"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+
+	bolterrors "go.etcd.io/bbolt/errors"
 
 	"yoru/internal/bt/metainfo"
 )
@@ -47,6 +53,31 @@ func expectRecovered(t *testing.T, dir string, b []byte) {
 	defer pc.Close()
 	if c, err := pc.Get(metainfo.PieceKey{InfoHash: metainfo.Hash{1}, Index: 0}); err != nil || c.Ok {
 		t.Fatalf("fresh db answers %+v, %v", c, err)
+	}
+	kept, _ := filepath.Glob(filepath.Join(dir, ".torrent.bolt.db.damaged-*"))
+	if len(kept) != 1 {
+		t.Fatalf("damaged copies kept: %v, want one", kept)
+	}
+	if was, err := os.ReadFile(kept[0]); err != nil || !bytes.Equal(was, b) {
+		t.Fatalf("the kept copy differs from the damaged file (%d bytes, %v)", len(was), err)
+	}
+}
+
+func TestOnlyDamageCountsAsDamage(t *testing.T) {
+	for _, err := range []error{
+		syscall.Errno(5),
+		&os.PathError{Op: "open", Path: "x", Err: os.ErrPermission},
+		fmt.Errorf("opening: %w", bolterrors.ErrTimeout),
+		errors.New("mmap: not enough memory"),
+	} {
+		if damaged(err) {
+			t.Errorf("%v counts as damage, so the record would be thrown away", err)
+		}
+	}
+	for _, err := range []error{bolterrors.ErrChecksum, bolterrors.ErrInvalid, errors.New("opening: page 3: unexpected type")} {
+		if !damaged(err) {
+			t.Errorf("%v does not count as damage", err)
+		}
 	}
 }
 

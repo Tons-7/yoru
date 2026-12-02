@@ -76,10 +76,17 @@ func TestLoginDuringRefreshKeepsTheNewAccount(t *testing.T) {
 	go func() { _, err := c.Viewer(t.Context()); done <- err }()
 	<-started
 
-	if _, err := c.Exchange(t.Context(), "code", "verifier", ""); err != nil {
-		t.Fatal(err)
+	signedIn := make(chan error)
+	go func() { _, err := c.Exchange(t.Context(), "code", "verifier", ""); signedIn <- err }()
+	select {
+	case err := <-signedIn:
+		t.Fatalf("the login did not wait for the refresh: %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
 	close(release)
+	if err := <-signedIn; err != nil {
+		t.Fatal(err)
+	}
 	if err := <-done; err != nil {
 		t.Fatalf("the request in flight failed: %v", err)
 	}

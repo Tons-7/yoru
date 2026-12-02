@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"net/http"
 	"strconv"
 
@@ -94,8 +93,7 @@ func (s *Server) authToken(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Token string `json:"token"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "malformed body"})
+	if !decode(w, r, &body) {
 		return
 	}
 	token, ok := anilist.PastedToken(body.Token)

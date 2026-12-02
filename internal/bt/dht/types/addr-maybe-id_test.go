@@ -75,8 +75,8 @@ func BenchmarkDeterministicAddr(tb *testing.B) {
 				Port: rand.Int(),
 			}.ToNodeAddrPort(),
 		}
-		if a.CloserThan(b, target) != a.CloserThan(b, target) {
-			tb.Fatal("not deterministic")
+		if a.CloserThan(b, target) == b.CloserThan(a, target) && a.Addr != b.Addr {
+			tb.Fatal("neither of two addresses is closer")
 		}
 	}
 }

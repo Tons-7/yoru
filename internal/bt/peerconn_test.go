@@ -289,13 +289,6 @@ func TestHaveAllThenBitfield(t *testing.T) {
 	}))
 }
 
-func TestApplyRequestStateWriteBufferConstraints(t *testing.T) {
-	qt.Check(t, qt.Equals(interestedMsgLen, 5))
-	qt.Check(t, qt.Equals(requestMsgLen, 17))
-	qt.Check(t, qt.IsTrue(maxLocalToRemoteRequests >= 8))
-	t.Logf("max local to remote requests: %v", maxLocalToRemoteRequests)
-}
-
 func peerConnForPreferredNetworkDirection(
 	localPeerId, remotePeerId int,
 	outgoing, utp, ipv6 bool,

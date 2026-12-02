@@ -20,12 +20,12 @@ type Torrent struct {
 	Name  string
 }
 
-func (t *Torrent) IsDir() bool {
+func (t *Torrent) singleFile() bool {
 	return len(t.Files) == 1 && t.Files[0].Name == ""
 }
 
 func (t *Torrent) GetFile(name string) *File {
-	if t.IsDir() && t.Name == name {
+	if t.singleFile() && t.Name == name {
 		return &t.Files[0]
 	}
 	for _, f := range t.Files {
@@ -41,7 +41,7 @@ func (t *Torrent) Info(pieceLength int64) metainfo.Info {
 		Name:        t.Name,
 		PieceLength: pieceLength,
 	}
-	if t.IsDir() {
+	if t.singleFile() {
 		info.Length = int64(len(t.Files[0].Data))
 	} else {
 		for _, f := range t.Files {

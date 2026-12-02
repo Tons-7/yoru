@@ -93,7 +93,6 @@ func (c *Client) BrowseMedia(ctx context.Context, b Browse) (DiscoverPage, error
 	var out struct {
 		Page struct {
 			PageInfo struct {
-				Total       int  `json:"total"`
 				HasNextPage bool `json:"hasNextPage"`
 			} `json:"pageInfo"`
 			Media []Media `json:"media"`
@@ -102,11 +101,7 @@ func (c *Client) BrowseMedia(ctx context.Context, b Browse) (DiscoverPage, error
 	if err := c.Query(ctx, browseQuery, vars, &out); err != nil {
 		return DiscoverPage{}, err
 	}
-	return DiscoverPage{
-		Media:       out.Page.Media,
-		HasNextPage: out.Page.PageInfo.HasNextPage,
-		Total:       out.Page.PageInfo.Total,
-	}, nil
+	return DiscoverPage{Media: out.Page.Media, HasNextPage: out.Page.PageInfo.HasNextPage}, nil
 }
 
 const BrowseCap = 5000

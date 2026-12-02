@@ -137,7 +137,6 @@ Needs Go 1.26 and Node.js with pnpm.
 
 It opens its own window (or go to <http://localhost:4321>); the setup guide
 fetches the tools.
-`./scripts/fetch-deps.ps1` does the same from a terminal, if you prefer.
 
 On **macOS and Linux** build with `scripts/build.sh` and run `./yoru`. The
 first-run screen downloads what it can (ffmpeg on Linux) into `bin/`; what has
@@ -302,8 +301,8 @@ Programs Yoru downloads when you turn on what needs them (not bundled):
 
 - [FlyHigh Engine](https://github.com/getflyhigh/flyhigh-engine): smooth motion. Code under the
   Apache License 2.0, model weights under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/);
-  Yoru fetches its web release, rebuilt with one fix to the flash detection
-  ([flash-after-calm](https://github.com/Tons-7/flyhigh-engine/tree/flash-after-calm))
+  Yoru fetches its web release, rebuilt with a movement check for scene cuts and flashes
+  ([motion-check](https://github.com/Tons-7/flyhigh-engine/tree/motion-check))
 - [FFmpeg](https://ffmpeg.org), under the LGPL/GPL: converting and reading episodes
 - [mpv](https://mpv.io), under the GPL/LGPL, and [Anime4K](https://github.com/bloc97/Anime4K), under the
   MIT License: the desktop player and its upscaling

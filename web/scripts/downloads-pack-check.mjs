@@ -70,9 +70,11 @@ check(!calls.some((c) => c === 'POST bbbb/pause'), 'and never the whole pack')
 
 await eight.getByRole('button', { name: /More for Princess Principal episode 8/ }).click()
 check(await page.getByText('Change release', { exact: true }).isVisible(), 'a pack episode can change its release')
-check(await page.getByRole('menuitem', { name: 'Stop and remove', exact: true }).isVisible().catch(() => false) ||
-  (await page.getByText('Stop and remove', { exact: true }).isVisible()), 'removing names only this episode')
-await page.keyboard.press('Escape')
+calls.length = 0
+await page.getByRole('menuitem', { name: 'Stop and remove', exact: true }).click()
+const gone = () => calls.filter((c) => c.startsWith('DELETE'))
+for (let i = 0; i < 60 && gone().length === 0; i++) await page.waitForTimeout(200)
+check(gone().join(' | ') === 'DELETE aaaa/files/18', 'removing it deletes only its own file', calls.join(' | '))
 
 const group = page.getByRole('button', { name: /downloads of Princess Principal$/ })
 if (await group.count()) await group.first().click()

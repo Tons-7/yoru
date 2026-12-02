@@ -301,7 +301,7 @@ func TestPexInitialNoCutoff(t *testing.T) {
 }
 
 func benchmarkPexInitialN(b *testing.B, npeers int) {
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		var s pexState
 		c := addrgen(npeers)
 		for addr := range c {

@@ -102,7 +102,7 @@ func (c *Client) Anime(ctx context.Context, malID int) (AnimeDetail, error) {
 			select {
 			case <-ctx.Done():
 				return AnimeDetail{}, ctx.Err()
-			case <-time.After(time.Duration(attempt) * time.Second):
+			case <-time.After(time.Duration(attempt) * c.retryWait):
 			}
 		}
 		err = c.record(ctx, "tenrai-anime", TenraiAnimeURL, malID, func(body []byte) bool {

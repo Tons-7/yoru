@@ -54,7 +54,7 @@ export const onMobile = (): OnMobile => {
 }
 export const setOnMobile = (v: OnMobile) => write(local(), MOBILE_KEY, v === 'ask' ? null : v)
 
-export const deviceQuality = (): Quality => {
+const deviceQuality = (): Quality => {
   const v = read(local(), QUALITY_KEY)
   return QUALITIES.some((o) => o.value === v) ? (v as Quality) : 'auto'
 }

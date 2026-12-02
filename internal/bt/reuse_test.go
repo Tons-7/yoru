@@ -38,20 +38,20 @@ func TestUtpLocalPortIsReusable(t *testing.T) {
 	remote, err := NewUtpSocket(network, "localhost:0", log.Default)
 	qt.Assert(t, qt.IsNil(err))
 	defer remote.Close()
-	var remoteAccepts int32
+	var remoteAccepts atomic.Int32
 	doneAccepting := make(chan struct{})
 	go func() {
 		defer close(doneAccepting)
 		for {
 			c, err := remote.Accept()
 			if err != nil {
-				if atomic.LoadInt32(&remoteAccepts) != 2 {
+				if remoteAccepts.Load() != 2 {
 					t.Logf("error accepting on remote: %v", err)
 				}
 				break
 			}
 			defer c.Close()
-			atomic.AddInt32(&remoteAccepts, 1)
+			remoteAccepts.Add(1)
 		}
 	}()
 	local, err := NewUtpSocket(network, "localhost:0", log.Default)
@@ -65,5 +65,5 @@ func TestUtpLocalPortIsReusable(t *testing.T) {
 	defer second.Close()
 	remote.Close()
 	<-doneAccepting
-	qt.Assert(t, qt.Equals(atomic.LoadInt32(&remoteAccepts), int32(2)))
+	qt.Assert(t, qt.Equals(remoteAccepts.Load(), 2))
 }

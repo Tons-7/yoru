@@ -107,6 +107,8 @@ func NewFinder(s *store.Store, idx indexer.Source, log *slog.Logger) *Finder {
 	return &Finder{store: s, indexer: idx, log: log}
 }
 
+var ErrNoSearchTitle = errors.New("no title in Latin letters to search by: choose a release by hand with Change release")
+
 var ErrNoIndexers = errors.New("no release sites yet: add one under Settings › Downloads › Release sites")
 
 func (f *Finder) WithHardwareTranscode(ok bool) *Finder {
@@ -237,6 +239,9 @@ func (f *Finder) Find(ctx context.Context, req Request) (Candidates, error) {
 	ask := f.askedOf(req.AnimeID, req.Episode)
 	if ask.words != "" {
 		queries = append([]string{ask.words}, queries...)
+	}
+	if len(queries) == 0 && ask.pasted == nil {
+		return Candidates{}, ErrNoSearchTitle
 	}
 
 	source := f.indexer
@@ -492,7 +497,7 @@ func (f *Finder) earlierCounts(ctx context.Context, animeID int) []int {
 		if s.ID == animeID {
 			break
 		}
-		if s.Format != nil && series(s.Format) {
+		if series(s.Format) {
 			earlier = append(earlier, s)
 		}
 	}
@@ -1180,6 +1185,9 @@ func searchTerms(
 	}
 	for _, t := range titles {
 		add(t)
+	}
+	if len(latin) == 0 {
+		add(english)
 	}
 	if len(latin) == 0 {
 		return nil

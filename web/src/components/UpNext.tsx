@@ -468,7 +468,7 @@ function RowMenu({
   )
 }
 
-export function ListPlusGlyph({ className = 'size-4' }: { className?: string }) {
+function ListPlusGlyph({ className = 'size-4' }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" className={className} aria-hidden>
       <path

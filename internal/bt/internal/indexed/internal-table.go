@@ -97,7 +97,7 @@ func (me *table[R]) CreateOrReplace(r R) {
 
 func (me *table[R]) Iter(yield func(R) bool) {
 	for r := range me.set.Iter {
-		if check.Enabled && me.minRecord.Ok && amortize.Try() {
+		if check.Enabled() && me.minRecord.Ok && amortize.Try() {
 			panicif.LessThan(me.cmp(r, me.minRecord.Value), 0)
 		}
 		if !yield(r) {
@@ -179,7 +179,7 @@ func (me *table[R]) GetFirst() (r R, ok bool) {
 		ok = true
 		break
 	}
-	if check.Enabled && amortize.Try() {
+	if check.Enabled() && amortize.Try() {
 		panicif.NotEq(g.OptionFromTuple(r, ok), me.GetGte(me.MinRecord()))
 	}
 	return

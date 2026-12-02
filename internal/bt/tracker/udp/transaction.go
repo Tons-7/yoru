@@ -1,6 +1,6 @@
 package udp
 
-import "math/rand"
+import "math/rand/v2"
 
 func RandomTransactionId() TransactionId {
 	return TransactionId(rand.Uint32())

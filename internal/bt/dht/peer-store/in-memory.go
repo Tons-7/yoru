@@ -45,7 +45,11 @@ func (me *InMemory) GetPeers(ih InfoHash) (ret []krpc.NodeAddr) {
 }
 
 func (me *InMemory) AddPeer(ih InfoHash, na krpc.NodeAddr) {
-	key := string(na.IP)
+	b, err := na.MarshalBinary()
+	if err != nil {
+		return
+	}
+	key := string(b)
 	me.mu.Lock()
 	defer me.mu.Unlock()
 	if me.index == nil {

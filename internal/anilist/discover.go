@@ -114,7 +114,6 @@ func (c *Client) Discover(ctx context.Context, sort string, page, perPage int) (
 	var out struct {
 		Page struct {
 			PageInfo struct {
-				Total       int  `json:"total"`
 				HasNextPage bool `json:"hasNextPage"`
 			} `json:"pageInfo"`
 			Media []Media `json:"media"`
@@ -126,9 +125,5 @@ func (c *Client) Discover(ctx context.Context, sort string, page, perPage int) (
 		return DiscoverPage{}, err
 	}
 
-	return DiscoverPage{
-		Media:       out.Page.Media,
-		HasNextPage: out.Page.PageInfo.HasNextPage,
-		Total:       out.Page.PageInfo.Total,
-	}, nil
+	return DiscoverPage{Media: out.Page.Media, HasNextPage: out.Page.PageInfo.HasNextPage}, nil
 }

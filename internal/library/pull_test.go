@@ -186,6 +186,7 @@ type aniServer struct {
 	saves      []map[string]any
 	favourites []int
 	toggled    []int
+	refuse     func(query string, vars map[string]any) int
 }
 
 func (a *aniServer) setFavourites(ids ...int) {
@@ -207,6 +208,13 @@ func (a *aniServer) handler() http.HandlerFunc {
 			Variables map[string]any `json:"variables"`
 		}
 		decodeJSON(r, &req)
+		if a.refuse != nil {
+			if status := a.refuse(req.Query, req.Variables); status != 0 {
+				w.WriteHeader(status)
+				fmt.Fprintf(w, `{"data":null,"errors":[{"message":"refused","status":%d}]}`, status)
+				return
+			}
+		}
 		if strings.Contains(req.Query, "SaveMediaListEntry") {
 			a.mu.Lock()
 			a.saves = append(a.saves, req.Variables)

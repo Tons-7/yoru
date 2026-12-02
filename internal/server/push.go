@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -123,11 +124,15 @@ func requestOrigin(r *http.Request) string {
 			return u.Scheme + "://" + u.Host
 		}
 	}
-	scheme := "http"
-	if r.TLS != nil {
+	scheme, host := "http", r.Host
+	if secureRequest(r) {
 		scheme = "https"
 	}
-	return scheme + "://" + r.Host
+	if isLoopback(r.RemoteAddr) && relayed(r) {
+		forwarded, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Host"), ",")
+		host = cmp.Or(strings.TrimSpace(forwarded), host)
+	}
+	return scheme + "://" + host
 }
 
 func ReleaseAlert(ctx context.Context, st *store.Store, n store.Notification) (push.Alert, bool) {

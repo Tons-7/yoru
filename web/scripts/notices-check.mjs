@@ -76,6 +76,20 @@ await push({
 check(await until(async () => (await shown()).find((n) => n.tag === 'yoru-72')?.actions.join(',') === 'Follow,Add to Planning'),
   'a new-season alert offers Follow and Add to Planning')
 
+const press = async (name, data, says) => {
+  await worker.evaluate(([n, d]) => act(n, d, 'yoru-73'), [name, data])
+  return until(async () => (await shown()).some((n) => n.tag === 'yoru-73' && n.body === says))
+}
+check(await press('download', { animeId: ANIME, episode: 6 }, 'Episode 6 is downloading'), "an alert's Download says so in its place")
+check((await api('/api/download/queue')).items?.some((q) => q.animeId === ANIME && q.episode === 6), 'and the episode is in the queue')
+await fetch(`${BASE}/api/download/all/${ANIME}?episode=6`, { method: 'DELETE' })
+check(await press('follow', { animeId: ANIME }, 'Following: new episodes will alert you'), 'Follow says so')
+check((await api(`/api/anime/${ANIME}`)).notify?.on === true, 'and the show alerts from then on')
+await fetch(`${BASE}/api/anime/${ANIME}/notify`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"on":false}' })
+check(await press('plan', { animeId: ANIME }, 'Added to Planning'), 'Add to Planning says so')
+check((await api(`/api/anime/${ANIME}`)).listStatus === 'PLANNING', 'and the show is on the list')
+check(await press('follow', { animeId: 0 }, "Couldn't follow: a show is required"), 'and one that fails says why')
+
 const now = Math.floor(Date.now() / 1000)
 const today = new Date().toISOString().slice(0, 10)
 const item = (animeId, title, episode, airingAt, more) => ({

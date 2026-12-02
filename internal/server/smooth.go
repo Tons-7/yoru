@@ -20,15 +20,26 @@ func (s *Server) hasFlyHigh() bool {
 	return true
 }
 
-func (s *Server) refreshFlyHigh() {
+var pinnedTools = map[string]string{"flyhigh": deps.FlyHighVersion, "cloudflared": deps.CloudflaredVersion}
+
+func (s *Server) refreshPinned() {
 	if s.deps == nil || s.cfg.BinDir == "" {
 		return
 	}
-	if v := s.installedVersions()["flyhigh"]; v != "" && v != deps.FlyHighVersion {
-		if err := s.deps.Install("flyhigh"); err != nil {
-			s.log.Warn("update smooth motion files", "from", v, "to", deps.FlyHighVersion, "err", err)
+	for _, name := range offPin(s.installedVersions()) {
+		if err := s.deps.Install(name); err != nil {
+			s.log.Warn("update a pinned tool", "name", name, "to", pinnedTools[name], "err", err)
 		}
 	}
+}
+
+func offPin(installed map[string]string) (names []string) {
+	for name, want := range pinnedTools {
+		if v := installed[name]; v != "" && v != want {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func (s *Server) smoothProgress() *deps.Progress {

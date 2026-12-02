@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -96,12 +97,87 @@ func TestNoOverlappingRuns(t *testing.T) {
 	s.Start(ctx)
 
 	waitFor(t, func() bool { return s.Status()[0].Running })
-	time.Sleep(50 * time.Millisecond)
+	for range 5 {
+		if err := s.Trigger("slow"); !errors.Is(err, ErrRunning) {
+			t.Fatalf("a run by hand during a scheduled one = %v, want ErrRunning", err)
+		}
+		if err := s.RunAs("slow", func(context.Context) error { t.Error("another job's work ran over it"); return nil }); !errors.Is(err, ErrRunning) {
+			t.Fatalf("other work during a scheduled run = %v, want ErrRunning", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	close(release)
+	waitFor(t, func() bool { return s.Status()[0].Runs > 3 })
 
 	if peak.Load() > 1 {
 		t.Fatalf("%d concurrent runs of the same job", peak.Load())
 	}
+}
+
+func TestARunByHandLastsAsLongAsTheScheduler(t *testing.T) {
+	s := newScheduler()
+	ended := make(chan error, 1)
+	s.Add(Job{Name: "slow", Every: time.Hour, Run: func(ctx context.Context) error {
+		<-ctx.Done()
+		ended <- ctx.Err()
+		return ctx.Err()
+	}})
+	ctx, cancel := context.WithCancel(t.Context())
+	s.Start(ctx)
+	if err := s.Trigger("slow"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-ended:
+		t.Fatalf("the run ended by itself: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the run outlived the scheduler")
+	}
+	if !s.Wait(3 * time.Second) {
+		t.Fatal("the scheduler still counts it as running")
+	}
+	if err := s.Trigger("slow"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a run after the end = %v, want refused", err)
+	}
+}
+
+func TestAJobAddedLaterStillRuns(t *testing.T) {
+	s := newScheduler()
+	s.Start(t.Context())
+	var runs atomic.Int32
+	s.Add(Job{Name: "late", Every: 5 * time.Millisecond, OnStart: true, Run: func(context.Context) error { runs.Add(1); return nil }})
+	waitFor(t, func() bool { return runs.Load() > 2 })
+}
+
+func TestJobsAtTheStartTakeTurns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduler()
+		var began [3]time.Time
+		at := time.Now()
+		for i := range began {
+			s.Add(Job{Name: string(rune('a' + i)), Every: time.Hour, OnStart: true,
+				Run: func(context.Context) error { began[i] = time.Now(); return nil }})
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		s.Start(ctx)
+		if !s.Busy("c") {
+			t.Error("a job waiting for its turn does not count as busy")
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		for i, b := range began {
+			if got := b.Sub(at); got != time.Duration(i)*startStagger {
+				t.Errorf("job %d began after %s", i, got)
+			}
+		}
+		cancel()
+		s.Wait(time.Minute)
+	})
 }
 
 func TestTriggerRunsImmediately(t *testing.T) {
@@ -142,7 +218,7 @@ func TestTriggerWhileRunningSaysSo(t *testing.T) {
 			}
 		},
 	})
-	s.Start(context.Background())
+	s.Start(t.Context())
 	defer close(release)
 
 	if err := s.Trigger("slow"); err != nil {

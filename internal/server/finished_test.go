@@ -85,13 +85,13 @@ func TestShowsOpenFromTheirSavedAnswerAndRefreshBehind(t *testing.T) {
 			t.Fatalf("show %d just saved: %q, refreshing %v; want the saved answer with its studio id, and no refresh", id, title, refreshing)
 		}
 	}
-	if h.calls != 0 {
-		t.Fatalf("shows saved moments ago asked AniList %d times", h.calls)
+	if h.calls() != 0 {
+		t.Fatalf("shows saved moments ago asked AniList %d times", h.calls())
 	}
 
 	age(5, 6*24*time.Hour)
-	if _, refreshing, _ := open(5); refreshing || h.calls != 0 {
-		t.Fatalf("a finished show six days old: refreshing %v, %d calls; want it to stand", refreshing, h.calls)
+	if _, refreshing, _ := open(5); refreshing || h.calls() != 0 {
+		t.Fatalf("a finished show six days old: refreshing %v, %d calls; want it to stand", refreshing, h.calls())
 	}
 
 	age(6, 15*time.Minute)
@@ -130,13 +130,13 @@ func TestShowsOpenFromTheirSavedAnswerAndRefreshBehind(t *testing.T) {
 	if !gaveUp {
 		t.Fatal("a show AniList no longer returns stays marked as refreshing on every view")
 	}
-	asked := h.calls
+	asked := h.calls()
 	for range 5 {
 		if title, refreshing, _ := open(11); title != "Saved 11" || refreshing {
 			t.Fatalf("after giving up: %q, refreshing %v; want the saved answer, quietly", title, refreshing)
 		}
 	}
-	if h.calls != asked {
-		t.Errorf("AniList was asked %d more times for a show it just failed to return", h.calls-asked)
+	if h.calls() != asked {
+		t.Errorf("AniList was asked %d more times for a show it just failed to return", h.calls()-asked)
 	}
 }

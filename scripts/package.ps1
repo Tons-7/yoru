@@ -38,16 +38,10 @@ function New-Zip($zip, [hashtable]$entries) {
     Write-Note ("{0} ({1:N1} MB)" -f (Split-Path $zip -Leaf), ((Get-Item $zip).Length / 1MB))
 }
 
-Write-Step "build $Version"
-& (Join-Path $PSScriptRoot 'build.ps1') -Version $Version
-if ($LASTEXITCODE -ne 0) { throw 'build failed' }
-
-$exe = Join-Path $root 'yoru.exe'
-if (-not (Test-Path $exe)) { throw "yoru.exe not found at $exe" }
-
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $staging = Join-Path ([IO.Path]::GetTempPath()) ("yoru-package-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
+$exe = Join-Path $staging 'yoru.exe'
 
 $readme = @"
 Yoru $Version
@@ -116,6 +110,11 @@ Connecting AniList is one step, in the setup guide or Settings -> Accounts.
 "@
 
 try {
+    Write-Step "build $Version"
+    & (Join-Path $PSScriptRoot 'build.ps1') -Version $Version -Target 'windows/amd64' -Out $exe
+    if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+    if (-not (Test-Path $exe)) { throw "yoru.exe not found at $exe" }
+
     $readmeFile = Join-Path $staging 'README.txt'
     Set-Content -Path $readmeFile -Value $readme -Encoding utf8
     $unixReadmeFile = Join-Path $staging 'README-unix.txt'

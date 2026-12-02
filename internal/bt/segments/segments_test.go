@@ -127,7 +127,13 @@ func testLocater(t *testing.T, newLocater newLocater) {
 
 func TestIndexLocateIter(t *testing.T) {
 	testLocater(t, func(li LengthIter) Locater {
-		index := NewIndex(li)
+		var all []Extent
+		var start Length
+		for l := range li {
+			all = append(all, Extent{start, l})
+			start += l
+		}
+		index := NewIndexFromSegments(all)
 		return func(extent Extent, callback Callback) bool {
 			for i, e := range index.LocateIter(extent) {
 				if !callback(i, e) {

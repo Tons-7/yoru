@@ -26,7 +26,7 @@ function readToken(): string {
 
 export const UNPAIRED_EVENT = 'yoru:unpaired'
 
-export class OfflineError extends TypeError {
+class OfflineError extends TypeError {
   constructor() {
     super("Can't reach Yoru. Check the connection and try again.")
   }

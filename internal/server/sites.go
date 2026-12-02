@@ -96,8 +96,7 @@ func (s *Server) saveSites(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Sites []indexer.Site `json:"sites"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "bad request"})
+	if !decode(w, r, &body) {
 		return
 	}
 	sites, err := cleanSites(body.Sites)
@@ -121,8 +120,7 @@ const siteTestTimeout = 20 * time.Second
 
 func (s *Server) testSite(w http.ResponseWriter, r *http.Request) {
 	var site indexer.Site
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&site); err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "bad request"})
+	if !decode(w, r, &site) {
 		return
 	}
 	cleaned, err := cleanSites([]indexer.Site{site})

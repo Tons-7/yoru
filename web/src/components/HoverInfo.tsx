@@ -167,7 +167,7 @@ function Panel({
   onLeave: () => void
 }) {
   const now = useNow()
-  const hue = readableTint(anime.color) ?? '#8b7cff'
+  const hue = readableTint(anime.color) ?? 'var(--color-accent-400)'
   const art = anime.banner ?? anime.coverLarge ?? anime.cover
   const state = airingState(anime)
   const count = episodeCount(anime)
@@ -311,7 +311,7 @@ function Panel({
               to={anime.play.to}
               title={anime.play.label}
               aria-label={anime.play.label}
-              className={`flex items-center gap-1.5 rounded-lg bg-accent-500 px-3 text-xs font-semibold text-white transition-colors hover:bg-accent-600 ${focusRing}`}
+              className={`flex items-center gap-1.5 rounded-lg bg-accent-500 px-3 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-600 ${focusRing}`}
             >
               <PlayGlyph />
               {anime.play.label}

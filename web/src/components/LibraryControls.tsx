@@ -286,7 +286,7 @@ function Radio({
   )
 }
 
-export function LayoutToggle({
+function LayoutToggle({
   layout,
   onLayout,
   narrow = false,

@@ -109,6 +109,10 @@ func (op *Operation) Stopped() events.Done {
 	return op.stopped.Done()
 }
 
+func (op *Operation) Stopping() events.Done {
+	return op.stopping.Done()
+}
+
 func (op *Operation) Stalled() events.Active {
 	return op.stalled.Active()
 }

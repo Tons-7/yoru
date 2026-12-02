@@ -301,6 +301,7 @@ func (s *Subtitles) ExtractFonts(ctx context.Context, source, dir string, attach
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("fonts: %w", err)
 	}
+	nameFonts(partDir)
 	for _, f := range listFonts(partDir) {
 		path := filepath.Join(partDir, f.Name)
 		switch fontHeader(path) {
@@ -314,6 +315,29 @@ func (s *Subtitles) ExtractFonts(ctx context.Context, source, dir string, attach
 		return nil, err
 	}
 	return listFonts(fontDir), nil
+}
+
+var fontExtensions = map[string]string{"\x00\x01\x00\x00": ".ttf", "true": ".ttf", "typ1": ".ttf", "OTTO": ".otf",
+	"ttcf": ".ttc", "wOFF": ".woff", "wOF2": ".woff2"}
+
+func nameFonts(dir string) {
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.IsDir() || isFont(e.Name()) {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		var head [4]byte
+		n, _ := io.ReadFull(f, head[:])
+		f.Close()
+		if ext := fontExtensions[string(head[:n])]; ext != "" {
+			os.Rename(path, path+ext)
+		}
+	}
 }
 
 type fontState int

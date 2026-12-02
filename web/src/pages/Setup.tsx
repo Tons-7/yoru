@@ -98,7 +98,7 @@ function Rail({ screen, guide }: { screen: Screen; guide: Guide }) {
                       className={cx(
                         'grid size-[30px] place-items-center rounded-full text-[13px] transition-colors',
                         now
-                          ? 'bg-accent-500 font-semibold text-white ring-4 ring-accent-500/25'
+                          ? 'bg-accent-500 font-semibold text-on-accent ring-4 ring-accent-500/25'
                           : note.done
                             ? 'bg-emerald-400/15 text-emerald-300'
                             : 'border-[1.5px] border-base-700 text-base-400 group-hover:border-base-500',
@@ -155,7 +155,7 @@ function TopSteps({ screen, guide }: { screen: Screen; guide: Guide }) {
                   className={cx(
                     'grid size-[30px] place-items-center rounded-full text-[13px]',
                     now
-                      ? 'bg-accent-500 font-semibold text-white ring-4 ring-accent-500/25'
+                      ? 'bg-accent-500 font-semibold text-on-accent ring-4 ring-accent-500/25'
                       : note.done
                         ? 'bg-emerald-400/15 text-emerald-300'
                         : 'border-[1.5px] border-base-700 text-base-400',
@@ -349,7 +349,7 @@ export function SetupPage() {
     <div className="relative flex min-h-dvh bg-base-950">
       {screen === 'welcome' && (
         <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden">
-          <div className="absolute -top-64 left-1/3 h-[620px] w-[900px] rounded-full bg-[radial-gradient(closest-side,rgb(106_85_245/0.28),transparent)]" />
+          <div className="absolute -top-64 left-1/3 h-[620px] w-[900px] rounded-full bg-[radial-gradient(closest-side,color-mix(in_oklab,var(--color-accent-500)_28%,transparent),transparent)]" />
         </div>
       )}
       <Rail screen={screen} guide={guide} />

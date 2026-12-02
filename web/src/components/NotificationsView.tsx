@@ -230,7 +230,7 @@ function FeedRowItem({
           to={play}
           onClick={() => onRead(row.unread)}
           aria-label={`Play episode ${first} of ${n.show ?? 'this show'}`}
-          className="press grid size-11 shrink-0 place-items-center rounded-full bg-accent-500 text-white transition-colors hover:bg-accent-600"
+          className="press grid size-11 shrink-0 place-items-center rounded-full bg-accent-500 text-on-accent transition-colors hover:bg-accent-600"
         >
           <svg viewBox="0 0 24 24" className="size-4" aria-hidden>
             <path d="M8 5.5v13l11-6.5-11-6.5Z" fill="currentColor" />

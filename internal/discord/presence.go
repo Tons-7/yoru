@@ -29,6 +29,7 @@ type Presence struct {
 	log     *slog.Logger
 	dial    func() (activitySetter, error)
 	now     func() time.Time
+	after   func(time.Duration, func()) *time.Timer
 	kick    chan struct{}
 	barrier chan chan struct{}
 
@@ -55,15 +56,20 @@ type card struct {
 }
 
 func New(log *slog.Logger) *Presence {
-	p := &Presence{
+	p := newPresence(log)
+	go p.run()
+	return p
+}
+
+func newPresence(log *slog.Logger) *Presence {
+	return &Presence{
 		log:     log,
 		dial:    func() (activitySetter, error) { return dial() },
 		now:     time.Now,
+		after:   time.AfterFunc,
 		kick:    make(chan struct{}, 1),
 		barrier: make(chan chan struct{}),
 	}
-	go p.run()
-	return p
 }
 
 func (p *Presence) SetEnabled(on bool) {
@@ -147,7 +153,7 @@ func (p *Presence) step() {
 	}
 	if wait := p.sent.Add(sendGap).Sub(now); wait > 0 {
 		if p.pending == nil {
-			p.pending = time.AfterFunc(wait, func() {
+			p.pending = p.after(wait, func() {
 				p.mu.Lock()
 				p.pending = nil
 				p.mu.Unlock()

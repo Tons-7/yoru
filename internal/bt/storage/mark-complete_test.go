@@ -6,13 +6,11 @@ import (
 	g "github.com/anacrolix/generics"
 
 	"yoru/internal/bt/storage"
-	test_storage "yoru/internal/bt/storage/test"
 )
 
 func BenchmarkMarkComplete(b *testing.B) {
 	bench := func(b *testing.B, ci storage.ClientImpl) {
-		test_storage.BenchmarkPieceMarkComplete(
-			b, ci, test_storage.DefaultPieceSize, test_storage.DefaultNumPieces, 0)
+		benchPieceMarkComplete(b, ci, DefaultPieceSize, DefaultNumPieces, 0)
 	}
 	b.Run("File", func(b *testing.B) {
 		ci := storage.NewFileOpts(storage.NewFileClientOpts{

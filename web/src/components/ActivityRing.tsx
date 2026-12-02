@@ -34,7 +34,7 @@ export function ActivityMark({ activity, done, children }: { activity: Activity;
       {busy ? (
         <span
           aria-hidden
-          className="absolute -top-1.5 -right-2.5 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-accent-500 px-1 text-xs leading-none font-semibold text-white tabular-nums ring-2 ring-base-950"
+          className="absolute -top-1.5 -right-2.5 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-accent-500 px-1 text-xs leading-none font-semibold text-on-accent tabular-nums ring-2 ring-base-950"
         >
           {activity.count}
         </span>

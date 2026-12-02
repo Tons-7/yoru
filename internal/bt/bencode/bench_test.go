@@ -38,7 +38,7 @@ func BenchmarkMarshalThenUnmarshalKrpcMsg(tb *testing.B) {
 	}
 	tb.ReportAllocs()
 	tb.ResetTimer()
-	for i := 0; i < tb.N; i += 1 {
+	for tb.Loop() {
 		marshalAndUnmarshal(tb, orig)
 	}
 }

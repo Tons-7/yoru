@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"os"
 	"runtime"
 	"sync"
@@ -56,7 +57,12 @@ var pickMu sync.Mutex
 
 func CanPick() bool { return true }
 
-func PickFolder(title, start string) (string, error) {
+const (
+	wmCommand = 0x0111
+	idCancel  = 2
+)
+
+func PickFolder(ctx context.Context, title, start string) (string, error) {
 	if !pickMu.TryLock() {
 		raiseDialog(nil)
 		return "", ErrPickBusy
@@ -73,8 +79,21 @@ func PickFolder(title, start string) (string, error) {
 		path, err := pickHere(title, start)
 		done <- picked{path, err}
 	}()
-	r := <-done
-	return r.path, r.err
+	left := ctx.Done()
+	var again <-chan time.Time
+	for {
+		select {
+		case r := <-done:
+			return r.path, r.err
+		case <-left:
+			left, again = nil, time.After(0)
+		case <-again:
+			if hwnd := ownDialog(); hwnd != 0 {
+				postMessage.Call(hwnd, wmCommand, idCancel, 0)
+			}
+			again = time.After(200 * time.Millisecond)
+		}
+	}
 }
 
 func pickHere(title, start string) (string, error) {

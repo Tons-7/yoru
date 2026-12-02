@@ -222,6 +222,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		}
 		if safeMethod(r.Method) && (strings.HasPrefix(r.URL.Path, "/x/") || strings.HasPrefix(r.URL.Path, "/c/") ||
 			r.URL.Path == "/api/pair/wait") {
+			defer s.remote.track(w, r)()
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -252,6 +253,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		if !s.admit(w, r) {
 			return
 		}
+		defer s.remote.track(w, r)()
 		next.ServeHTTP(w, r)
 	})
 }
@@ -512,6 +514,8 @@ func (s *Server) setAccessNetwork(w http.ResponseWriter, r *http.Request) {
 	s.log.Info("network access", "on", body.LAN, "listening", addr, "addresses", lanAddrs())
 	if body.LAN {
 		go s.LogFirewall(context.WithoutCancel(r.Context()))
+	} else {
+		s.remote.cutNetwork()
 	}
 	send(w, http.StatusOK, map[string]any{
 		"listening": addr,
@@ -685,6 +689,7 @@ func (s *Server) rotateAccess(w http.ResponseWriter, r *http.Request) {
 	s.pairMu.Lock()
 	clear(s.pairs)
 	s.pairMu.Unlock()
+	s.remote.cut(func(*remoteRequest) bool { return true })
 	if err := s.store.DeletePairedPush(r.Context()); err != nil {
 		s.log.Warn("stop unpaired devices' alerts", "err", err)
 	}

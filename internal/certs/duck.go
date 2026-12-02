@@ -196,8 +196,9 @@ func (s *Source) StopDuckDNS() {
 	}
 }
 
-const (
-	duckRetry      = 10 * time.Minute
+const duckRetry = 10 * time.Minute
+
+var (
 	duckFirstRetry = 30 * time.Second
 	duckIPCheck    = 5 * time.Minute
 )
@@ -207,7 +208,8 @@ var manageCert = func(ctx context.Context, cfg *certmagic.Config, domain string)
 }
 
 func (s *Source) runDuck(ctx context.Context, d *duck) {
-	if err := manageCert(ctx, d.config, d.domain); err != nil {
+	managed := manageCert(ctx, d.config, d.domain)
+	if err := managed; err != nil {
 		d.set(StateError, plainProblem(err, d.token))
 		s.log.Warn("https certificate", "name", d.domain, "err", plainProblem(err, d.token))
 	} else if d.ready() {
@@ -225,7 +227,11 @@ func (s *Source) runDuck(ctx context.Context, d *duck) {
 			break
 		}
 		if !d.ready() {
-			d.set(StateError, plainProblem(err, d.token))
+			state := StateError
+			if managed == nil && wait == duckFirstRetry && d.working() {
+				state = StateWorking
+			}
+			d.set(state, plainProblem(err, d.token))
 		}
 		s.log.Warn("duckdns address update", "name", d.domain, "err", plainProblem(err, d.token), "again_in", wait)
 		select {
@@ -259,6 +265,12 @@ func (s *Source) runDuck(ctx context.Context, d *duck) {
 }
 
 const homeSettle = 2 * time.Minute
+
+func (d *duck) working() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.state == StateWorking
+}
 
 func (d *duck) pointedAt() time.Time {
 	d.mu.Lock()

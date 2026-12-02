@@ -132,9 +132,9 @@ export const asSmoothRate = (v: string | undefined): SmoothRate =>
   SMOOTH_RATES.includes(v as SmoothRate) ? (v as SmoothRate) : 'auto'
 export const RATE_NAMES: Record<SmoothRate, string> = { auto: 'Auto', high: 'Highest', mid: 'Middle', low: 'Lowest' }
 
-export const HIGHEST_FPS = 120
-export const ANIME_FPS = 24000 / 1001
-const MAX_FACTOR = 6
+const HIGHEST_FPS = 120
+const ANIME_FPS = 24000 / 1001
+const MAX_FACTOR = 8
 const LOWEST_TIMES = 1.9
 const FIT = 0.002
 
@@ -159,6 +159,7 @@ function pacesFor(screenHz: number, sourceHz: number): Pace[] {
     if (fps > HIGHEST_FPS + 0.5) continue
     const n = Math.round(fps / source)
     const fits = n >= 2 && Math.abs(n * source * k - screenHz) <= screenHz * FIT
+    if (fits && n > MAX_FACTOR) continue
     out.push(fits ? { mode: { factor: n }, fps: n * source } : { mode: { target: fps }, fps })
   }
   return out.length ? out : [{ mode: { factor: 1 }, fps: source }]
@@ -199,7 +200,7 @@ function knownValue() {
 const knownScreen = knownValue()
 const knownSource = knownValue()
 const knownRunning = knownValue()
-export const lastScreenHz = knownScreen.get
+const lastScreenHz = knownScreen.get
 export const useKnownScreenHz = (): number => useSyncExternalStore(knownScreen.subscribe, knownScreen.get)
 export const useKnownSourceHz = (): number => useSyncExternalStore(knownSource.subscribe, knownSource.get)
 export const useRunningFps = (): number => useSyncExternalStore(knownRunning.subscribe, knownRunning.get)
@@ -304,12 +305,18 @@ async function load(): Promise<Engine> {
     broken = { err, at: Date.now() }
     throw err
   }
+  loaded = device
   void device.lost.then(() => {
     loading = null
+    if (loaded === device) loaded = null
     for (const listener of lostListeners) listener()
   })
   return { engine, model, device }
 }
+
+let loaded: GPUDevice | null = null
+
+export const loadedSmoothDevice = (): GPUDevice | null => loaded
 
 export function recording(device: GPUDevice) {
   const made: Array<GPUTexture | GPUBuffer> = []
@@ -696,14 +703,14 @@ async function start({
   const outPts = new Map<number, number>()
   let nextOut = 0
   let statsPending = false
+  let waiting: Request[] = []
   const generate = (now: number, requests: Request[]) => {
+    if (statsPending) {
+      waiting.push(...requests)
+      return
+    }
     for (const r of requests) {
-      if (statsPending) {
-        pacer.skipped(r.id)
-        continue
-      }
       const out = nextOut
-      nextOut = (nextOut + 1) % OUTPUTS
       let written = false
       try {
         if (r.probe || mids.due()) {
@@ -720,6 +727,7 @@ async function start({
         pacer.skipped(r.id)
         continue
       }
+      nextOut = (nextOut + 1) % OUTPUTS
       pacer.generated(now, r.id, out)
       const a = pts.get(r.previous)
       const b = pts.get(r.current)
@@ -814,10 +822,16 @@ async function start({
       while (recent.length > HISTORY) recent.shift()
       if (p.statsPending) {
         statsPending = true
+        let landed = false
         try {
           await nudge(stream.stats())
+          landed = true
         } finally {
           statsPending = false
+          const held = waiting
+          waiting = []
+          if (!run.stopped && landed && mine === epoch) generate(performance.now(), held)
+          else if (!run.stopped) for (const r of held) pacer.skipped(r.id)
         }
       }
     } catch (err) {
@@ -956,6 +970,7 @@ async function start({
 
   const restart = () => {
     epoch++
+    waiting = []
     pacer.reset(performance.now())
     stream.reset()
     prev = -1

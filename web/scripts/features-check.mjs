@@ -89,7 +89,7 @@ for (let left = 10; left > 0 && (await showGroups.count()) > 0; left--) {
   await showGroups.first().click()
 }
 const rowTitle = (re) => page.locator('li p').filter({ hasText: re })
-const episodeRow = (n) => rowTitle(new RegExp(`^\\s*episode ${n}\\s*$`, 'i')).locator('xpath=ancestor::li[1]')
+const episodeRow = (n) => rowTitle(new RegExp(`^\\s*Episode ${n}\\s*(·|$)`)).locator('xpath=ancestor::li[1]')
 check(
   await until(() => Promise.all([episodeRow(4).count(), episodeRow(5).count()]).then(([a, b]) => a === 1 && b === 1)),
   'a season pack lists each of its episodes on its own row',

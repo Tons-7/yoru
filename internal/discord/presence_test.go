@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -57,13 +58,16 @@ func (c *testClock) advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
+const hurry = 100
+
 func newTest(t *testing.T) (*Presence, *fakeApp, *testClock, *int) {
 	t.Helper()
 	app := &fakeApp{}
 	clock := &testClock{t: time.Date(2026, 10, 17, 21, 0, 0, 0, time.UTC)}
 	dials := 0
-	p := New(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p := newPresence(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	p.now = clock.Now
+	p.after = func(d time.Duration, f func()) *time.Timer { return time.AfterFunc(d/hurry, f) }
 	p.dial = func() (activitySetter, error) {
 		dials++
 		if app.down {
@@ -71,6 +75,7 @@ func newTest(t *testing.T) (*Presence, *fakeApp, *testClock, *int) {
 		}
 		return app, nil
 	}
+	go p.run()
 	t.Cleanup(func() { p.SetEnabled(false) })
 	return p, app, clock, &dials
 }
@@ -209,7 +214,7 @@ func TestPresenceOffStaysOff(t *testing.T) {
 	settle(p)
 	p.SetEnabled(false)
 	settle(p)
-	time.Sleep(sendGap + 500*time.Millisecond)
+	time.Sleep(sendGap/hurry + 100*time.Millisecond)
 	settle(p)
 	if *dials != 1 || len(app.sent) != 1 || app.closed != 1 {
 		t.Errorf("after turning off: dials %d, sent %d, closed %d; want one card, one dial, let go once",
@@ -217,12 +222,38 @@ func TestPresenceOffStaysOff(t *testing.T) {
 	}
 }
 
-func TestPresenceCardLimits(t *testing.T) {
-	long := ""
+func TestTurningOffWhileACardIsBeingSent(t *testing.T) {
+	p, app, clock, dials := newTest(t)
+	app.stuck = make(chan struct{})
+	p.SetEnabled(true)
+	p.Show(frieren(10, false))
 	for range 200 {
-		long += "a"
+		if len(p.kick) == 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
 	}
-	c := card{w: Watching{Title: long, Episode: "E", Duration: 100}}
+	p.SetEnabled(false)
+	close(app.stuck)
+	settle(p)
+	p.mu.Lock()
+	shown, sent := p.shown, p.sent
+	p.mu.Unlock()
+	if shown != nil || !sent.IsZero() || app.closed != 1 {
+		t.Fatalf("shown %v, sent at %v, closed %d; want nothing kept and the connection let go", shown, sent, app.closed)
+	}
+	app.stuck = nil
+	clock.advance(retryGap)
+	p.SetEnabled(true)
+	p.Show(frieren(40, false))
+	settle(p)
+	if *dials != 2 || len(app.sent) != 2 {
+		t.Errorf("back on: dials %d, sent %d, want the card again", *dials, len(app.sent))
+	}
+}
+
+func TestPresenceCardLimits(t *testing.T) {
+	c := card{w: Watching{Title: strings.Repeat("a", 200), Episode: "E", Duration: 100}}
 	a := c.activity()
 	if n := len([]rune(a["details"].(string))); n != 128 {
 		t.Errorf("details %d characters, want 128", n)
@@ -250,7 +281,7 @@ func TestPresenceDelayedChangeArrives(t *testing.T) {
 		t.Fatalf("sent %d inside the gap, want it held", len(app.sent))
 	}
 	clock.advance(sendGap)
-	time.Sleep(sendGap - time.Second + 500*time.Millisecond)
+	time.Sleep(sendGap/hurry + 100*time.Millisecond)
 	settle(p)
 	if len(app.sent) != 2 || app.sent[1].(map[string]any)["state"] != "Paused · Episode 5 of 28" {
 		t.Fatalf("the held change never arrived: %v", app.sent)
@@ -285,7 +316,7 @@ func TestShowAfterClearInsideTheGapKeepsTheCard(t *testing.T) {
 	p.Show(frieren(62, false))
 	settle(p)
 	clock.advance(sendGap)
-	time.Sleep(sendGap - 2*time.Second + 500*time.Millisecond)
+	time.Sleep(sendGap/hurry + 100*time.Millisecond)
 	settle(p)
 	if n := len(app.sent); app.sent[n-1] == nil {
 		t.Fatalf("the card came back but the cleared one was sent last: %v", app.sent)

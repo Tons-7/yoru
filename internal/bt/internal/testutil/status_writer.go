@@ -7,8 +7,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	_ "github.com/anacrolix/envpprof"
 )
 
 type StatusWriter interface {

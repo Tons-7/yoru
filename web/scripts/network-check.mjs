@@ -157,7 +157,7 @@ const plays = (page) =>
   const converting = page.locator('[data-row]', { hasText: 'Converting' })
   check(await until(() => converting.isVisible()), 'About names what converts', (await converting.innerText().catch(() => '')).replace(/\n/g, ' '))
 
-  await page.route('**/api/update/since', (r) => r.fulfill({ json: { current: '2026.10.30', updatedFrom: '2026.10.20' } }))
+  await page.route('**/api/update/since', (r) => r.fulfill({ json: { current: '2026.11.26', updatedFrom: '2026.10.20' } }))
   await api('/api/prefs', { key: 'settings.new_seen', value: '' })
   await page.goto(`${BASE}/settings`, { waitUntil: 'domcontentloaded' })
   const tab = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: /New/ })
@@ -169,7 +169,7 @@ const plays = (page) =>
   await tab.click()
   await page.getByText('Subtitle look').first().waitFor({ timeout: 10_000 }).catch(() => {})
   const body = await page.locator('body').innerText().catch(() => '')
-  check(['Subtitle look', 'Soften flashing', 'Streaming quality'].every((l) => body.includes(l)), 'it lists the new settings')
+  check(['Subtitle look', 'Soften flashing', 'Streaming quality', 'Smooth motion', 'Update automatically'].every((l) => body.includes(l)), 'it lists the new settings')
   check(/Download all/.test(body) && /Before: every episode not on disk · Now: the unwatched ones/.test(body), 'and what changed, before and now')
   check(!body.includes('Voice boost'), 'and nothing older')
   await page.getByRole('switch', { name: 'Soften flashing' }).click()

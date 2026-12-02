@@ -190,7 +190,6 @@ func (s *Server) discover(w http.ResponseWriter, r *http.Request) {
 		"sort":    sort,
 		"page":    page,
 		"hasMore": result.HasNextPage,
-		"total":   result.Total,
 		"sorts":   anilist.Sorts(),
 		"season":  map[string]any{"season": season, "year": year},
 	})

@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 )
 
 const listingHTML = `<!DOCTYPE html><html><body>
@@ -176,11 +175,5 @@ func TestInfoHashFromMagnet(t *testing.T) {
 		if got := infoHashFromMagnet(in); got != want {
 			t.Errorf("infoHashFromMagnet(%q) = %q, want %q", in, got, want)
 		}
-	}
-}
-
-func TestParseSizeAndTimestampAreConsistent(t *testing.T) {
-	if got := time.Unix(1786148760, 0).Unix(); got != 1786148760 {
-		t.Fatal("timestamp handling changed")
 	}
 }

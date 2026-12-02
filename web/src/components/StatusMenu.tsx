@@ -71,7 +71,7 @@ export function StatusMenu({
             'justify-center max-sm:h-auto max-sm:min-h-16 max-sm:w-full max-sm:flex-col max-sm:gap-1 max-sm:px-1 max-sm:py-2 max-sm:text-xs [&_svg:first-child]:max-sm:size-5',
           compact
             ? active && !quiet
-              ? 'bg-accent-500 text-white shadow-md shadow-black/40 hover:bg-accent-600'
+              ? 'bg-accent-500 text-on-accent shadow-md shadow-black/40 hover:bg-accent-600'
               : 'bg-base-950/60 text-white/90 backdrop-blur-sm hover:bg-base-950/80 hover:text-white'
             : 'bg-base-800 text-base-100 hover:bg-base-750',
         )}

@@ -132,6 +132,35 @@ func TestStartedAfterAnUpdateFromAnOlderUpdater(t *testing.T) {
 	}
 }
 
+func TestStartedAfterADevBuildSaysNothing(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	gh := releaseList(t, "2026.10.16", "2026.10.15", "2026.10.13")
+	setVersion(t, "2026.10.13")
+	newUpdater(t, st, gh, "yoru.exe").Started(ctx)
+
+	Version = "dev"
+	newUpdater(t, st, gh, "yoru.exe").Started(ctx)
+
+	Version = "2026.10.16"
+	u := newUpdater(t, st, gh, "yoru.exe")
+	u.Started(ctx)
+	u.Serving(ctx)
+	got, err := u.Check(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UpdatedFrom != "" {
+		t.Errorf("updated from = %q, want nothing: a build in between could have been anything", got.UpdatedFrom)
+	}
+	if v := versions(got.WhatsNew); !slices.Equal(v, []string{"2026.10.16"}) {
+		t.Errorf("what's new = %v, want this version's own", v)
+	}
+	if items, _ := st.Notifications(ctx, false, 10); len(items) != 0 {
+		t.Fatalf("notifications = %+v, want no update announced", items)
+	}
+}
+
 func TestStartedAfterARollbackSaysNothing(t *testing.T) {
 	st := testStore(t)
 	ctx := context.Background()

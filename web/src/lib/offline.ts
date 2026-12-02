@@ -8,7 +8,7 @@ import { registerWorker } from './push'
 import type { Download, Queued } from './queries'
 import { aboutLeft, ordinal } from './shelf'
 
-export const SAVED_CACHE = 'yoru-saved'
+const SAVED_CACHE = 'yoru-saved'
 const SHELL_PREFIX = 'yoru-shell-'
 const JOBS_KEY = 'yoru.saving'
 const WATCH_KEY = 'yoru.saved.watch'
@@ -86,7 +86,7 @@ function write(key: string, value: unknown) {
   }
 }
 
-export function saveQuality(): SaveQuality {
+function saveQuality(): SaveQuality {
   return read<SaveQuality>(QUALITY_KEY, 'original') === '720' ? '720' : 'original'
 }
 
@@ -95,7 +95,7 @@ export function setSaveQuality(q: SaveQuality) {
   emit()
 }
 
-export function saveRules(): SaveRules {
+function saveRules(): SaveRules {
   return {
     next: read<boolean>(RULE_KEYS.next, false) === true,
     tidy: read<boolean>(RULE_KEYS.tidy, false) === true,

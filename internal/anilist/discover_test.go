@@ -91,7 +91,7 @@ func TestDiscoverAsksForTheRankingItWasGiven(t *testing.T) {
 		if !strings.Contains(query, "isAdult: false") {
 			t.Errorf("%s did not keep adult titles out", sort)
 		}
-		if len(page.Media) != 2 || page.Total != 120 || !page.HasNextPage {
+		if len(page.Media) != 2 || page.Total != 0 || !page.HasNextPage {
 			t.Errorf("%s: page = %+v", sort, page)
 		}
 		if vars["page"] != float64(2) || vars["perPage"] != float64(20) {

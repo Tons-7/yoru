@@ -1,4 +1,4 @@
-package test_storage
+package storage_test
 
 import (
 	"bytes"
@@ -19,7 +19,7 @@ const (
 	DefaultNumPieces = 16
 )
 
-func BenchmarkPieceMarkComplete(
+func benchPieceMarkComplete(
 	b *testing.B, ci storage.ClientImpl,
 	pieceSize int64, numPieces int,
 	capacity int64,

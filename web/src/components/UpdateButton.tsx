@@ -124,7 +124,7 @@ function UpdatePill({ compact }: { compact: boolean }) {
       aria-label={`Download Yoru ${version}`}
       className={cx(pill, 'bg-accent-500/15 text-accent-300 hover:bg-accent-500/25')}
     >
-      <span className="grid size-6 place-items-center rounded-full bg-accent-500 text-white">
+      <span className="grid size-6 place-items-center rounded-full bg-accent-500 text-on-accent">
         <Arrow />
       </span>
       {label('Update')}

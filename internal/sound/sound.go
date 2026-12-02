@@ -31,10 +31,10 @@ func ValidBoost(level string) bool {
 }
 
 func Normalized(o Options) Options {
-	if o.Voice == "off" {
+	if o.Voice == "off" || !ValidVoice(o.Voice) {
 		o.Voice = ""
 	}
-	if o.Boost == "off" {
+	if o.Boost == "off" || !ValidBoost(o.Boost) {
 		o.Boost = ""
 	}
 	return o

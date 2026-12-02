@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net/http"
 	"net/url"
@@ -110,7 +111,7 @@ func (s *Server) streamOpen(w http.ResponseWriter, r *http.Request) {
 		s.downloader.Hold(id)
 	}
 
-	if want := r.URL.Query().Get("audio"); session.ApplyAudioPreference(want) {
+	if want := r.URL.Query().Get("audio"); session.Holders() <= 1 && session.ApplyAudioPreference(want) {
 		session.SetAudioTrack(transcode.ChooseAudio(session.Info, want))
 	}
 	if n, err := strconv.Atoi(r.URL.Query().Get("track")); err == nil {
@@ -471,6 +472,9 @@ func (s *Server) streamSegment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	seg, err := session.OpenSegment(n)
+	if errors.Is(err, fs.ErrNotExist) && session.WaitSegment(r.Context(), n, 60*time.Second) == nil {
+		seg, err = session.OpenSegment(n)
+	}
 	if err != nil {
 		s.log.Warn("segment", "session", session.ID, "n", n, "err", err)
 		http.Error(w, "segment unavailable", http.StatusGatewayTimeout)

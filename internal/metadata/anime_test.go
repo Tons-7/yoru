@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"testing"
+	"time"
 )
 
 func TestAnimeRetriesABusyHost(t *testing.T) {
@@ -18,6 +19,7 @@ func TestAnimeRetriesABusyHost(t *testing.T) {
 		io.WriteString(w, `{"data":{"mal_id":208685,"title":"A MAL-only show","episodes":8}}`)
 	})
 
+	c.retryWait = time.Millisecond
 	got, err := c.Anime(context.Background(), 208685)
 	if err != nil {
 		t.Fatal(err)

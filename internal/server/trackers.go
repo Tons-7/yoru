@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -76,8 +75,7 @@ func (s *Server) setTracker(w http.ResponseWriter, r *http.Request) {
 		ClientID     string  `json:"clientId"`
 		ClientSecret *string `json:"clientSecret"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "malformed body"})
+	if !decode(w, r, &body) {
 		return
 	}
 

@@ -68,9 +68,3 @@ func (w *servedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *servedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
-
-func (w *servedWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}

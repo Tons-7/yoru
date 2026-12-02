@@ -9,7 +9,6 @@ import (
 	"os"
 
 	"github.com/anacrolix/missinggo/v2"
-	"github.com/anacrolix/missinggo/v2/panicif"
 
 	"yoru/internal/bt/metainfo"
 	"yoru/internal/bt/segments"
@@ -65,7 +64,9 @@ func (fts *fileTorrentImpl) setCompletionFromPartFiles() error {
 		if nc {
 			c := fts.getCompletion(i)
 			if c.Complete {
-				panicif.Err(fts.setPieceCompletion(i, false))
+				if err := fts.setPieceCompletion(i, false); err != nil {
+					return fmt.Errorf("clearing piece %v completion: %w", i, err)
+				}
 			}
 		} else {
 			err := fts.setPieceCompletion(i, true)

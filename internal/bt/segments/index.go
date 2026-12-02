@@ -6,17 +6,7 @@ import (
 	"slices"
 
 	g "github.com/anacrolix/generics"
-	"github.com/anacrolix/missinggo/v2/panicif"
 )
-
-func NewIndex(segments LengthIter) (ret Index) {
-	var start Length
-	for l := range segments {
-		ret.segments = append(ret.segments, Extent{start, l})
-		start += l
-	}
-	return
-}
 
 type Index struct {
 	segments []Extent
@@ -64,23 +54,6 @@ func (me Index) LocateIter(e Extent) iter.Seq2[int, Extent] {
 			i++
 		}
 	}
-}
-
-type IndexAndOffset struct {
-	Index  int
-	Offset int64
-}
-
-func (me Index) LocateOffset(off int64) (ret g.Option[IndexAndOffset]) {
-	for i, e := range me.LocateIter(Extent{off, 1}) {
-		panicif.True(ret.Ok)
-		panicif.NotEq(e.Length, 1)
-		ret.Set(IndexAndOffset{
-			Index:  i,
-			Offset: e.Start,
-		})
-	}
-	return
 }
 
 func (me Index) Index(i int) Extent {

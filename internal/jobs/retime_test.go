@@ -36,6 +36,27 @@ func TestRetimeAppliesANewIntervalWithoutWaitingOutTheOld(t *testing.T) {
 	waitFor(t, func() bool { return runs.Load() >= 2 })
 }
 
+func TestBusyFromTheStartUntilTheFirstRunEnds(t *testing.T) {
+	s := newScheduler()
+	release := make(chan struct{})
+	s.Add(Job{
+		Name: "watch", Every: time.Hour, OnStart: true,
+		Run: func(context.Context) error { <-release; return nil },
+	})
+	s.Add(Job{Name: "later", Every: time.Hour, Run: func(context.Context) error { return nil }})
+
+	if !s.Busy("watch") || s.Busy("later") || s.Busy("no such job") {
+		t.Fatal("before starting, only the job due at once is busy")
+	}
+	s.Start(t.Context())
+	waitFor(t, func() bool { return s.Status()[0].Running })
+	if !s.Busy("later", "watch") {
+		t.Fatal("not busy while it runs")
+	}
+	close(release)
+	waitFor(t, func() bool { return !s.Busy("watch", "later") })
+}
+
 func TestRetimeKeepsTheShortRetryAfterAFailedStart(t *testing.T) {
 	old := startRetryAfter
 	startRetryAfter = 100 * time.Millisecond

@@ -232,6 +232,15 @@ func (s *Server) downloadQueue(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, out)
 }
 
+func (s *Server) downloadEpisodeFacts(w http.ResponseWriter, r *http.Request) {
+	shows, err := s.store.DownloadEpisodes(r.Context())
+	if err != nil {
+		s.fail(w, "download episodes", err)
+		return
+	}
+	send(w, http.StatusOK, map[string]any{"shows": shows})
+}
+
 func (s *Server) proceedQueue(w http.ResponseWriter, r *http.Request) {
 	s.downloader.Proceed()
 	send(w, http.StatusOK, map[string]any{"watching": s.downloader.Watching()})

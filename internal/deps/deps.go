@@ -1,8 +1,11 @@
 package deps
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -15,18 +18,15 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bodgit/sevenzip"
-
-	"yoru/internal/proc"
+	"github.com/ulikunitz/xz"
 )
 
 type Release struct {
@@ -84,12 +84,15 @@ type Progress struct {
 	Bytes     int64  `json:"bytes"`
 	Total     int64  `json:"total"`
 	Error     string `json:"error,omitempty"`
+	Unchecked bool   `json:"unchecked,omitempty"`
 }
 
 type Manager struct {
 	binDir string
 	http   *http.Client
 	log    *slog.Logger
+	github string
+	gyan   string
 
 	mu        sync.Mutex
 	recordMu  sync.Mutex
@@ -151,6 +154,8 @@ func New(binDir string, log *slog.Logger) *Manager {
 		binDir:  binDir,
 		http:    &http.Client{Timeout: 30 * time.Minute},
 		log:     log,
+		github:  "https://api.github.com",
+		gyan:    "https://www.gyan.dev/ffmpeg/builds",
 		running: map[string]*Progress{},
 	}
 }
@@ -251,11 +256,24 @@ func (m *Manager) install(ctx context.Context, spec *component) error {
 		name = spec.files[0]
 	}
 	archive := filepath.Join(staging, name)
-	if err := m.download(ctx, spec.name, release.URL, archive, release.Digest); err != nil {
+	err = m.download(ctx, spec.name, release.URL, archive, release.Digest)
+	if errors.Is(err, errChecksum) {
+		if again, rerr := spec.resolve(ctx, m); rerr == nil && again != release {
+			m.log.Info("a newer build came out during the download; fetching that one", "component", spec.name, "version", again.Version)
+			release = again
+			m.set(spec.name, func(p *Progress) { p.Version, p.Bytes, p.Total = release.Version, 0, 0 })
+			archive = filepath.Join(staging, filepath.Base(release.URL))
+			if !release.Archive {
+				archive = filepath.Join(staging, spec.files[0])
+			}
+			err = m.download(ctx, spec.name, release.URL, archive, release.Digest)
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("download: %w", err)
 	}
 
-	m.set(spec.name, func(p *Progress) { p.Stage = StageExtracting })
+	m.set(spec.name, func(p *Progress) { p.Stage, p.Unchecked = StageExtracting, release.Digest == "" })
 
 	if !release.Archive {
 		if err := install(archive, filepath.Join(m.binDir, spec.files[0])); err != nil {
@@ -278,25 +296,31 @@ func (m *Manager) install(ctx context.Context, spec *component) error {
 		if err != nil || len(found) == 0 {
 			return fmt.Errorf("no %s in the archive", spec.glob)
 		}
+		var moves []move
 		for _, src := range found {
-			if err := install(src, filepath.Join(into, filepath.Base(src))); err != nil {
-				return err
-			}
+			moves = append(moves, move{src, filepath.Join(into, filepath.Base(src))})
+		}
+		if err := installAll(moves); err != nil {
+			return err
 		}
 		return m.record(spec.name, release.Version)
 	}
 
+	var moves []move
 	for _, want := range spec.files {
 		src, err := findOne(unpacked, want, spec.from...)
 		if err != nil {
 			return err
 		}
-		if err := install(src, filepath.Join(into, want)); err != nil {
-			return err
-		}
+		moves = append(moves, move{src, filepath.Join(into, want)})
+	}
+	if err := installAll(moves); err != nil {
+		return err
 	}
 	return m.record(spec.name, release.Version)
 }
+
+var errChecksum = errors.New("checksum mismatch, refusing to install")
 
 func (m *Manager) download(ctx context.Context, name, url, dest, digest string) error {
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -347,7 +371,7 @@ func (m *Manager) download(ctx context.Context, name, url, dest, digest string) 
 		m.log.Warn("no checksum published for this download; installing unverified", "component", name)
 	} else if !strings.EqualFold(hex.EncodeToString(sum.Sum(nil)), digest) {
 		os.Remove(dest)
-		return fmt.Errorf("%s: checksum mismatch, refusing to install", name)
+		return fmt.Errorf("%s: %w", name, errChecksum)
 	}
 
 	took := time.Since(started)
@@ -401,39 +425,57 @@ func extract(ctx context.Context, archive, dest string, keep func(string) bool) 
 		return unzip(archive, dest, keep)
 	case ".7z":
 		return un7z(archive, dest, keep)
+	case ".gz", ".tgz", ".xz":
+		return untar(ctx, archive, dest, keep)
 	}
+	return fmt.Errorf("%s is not an archive Yoru can unpack", filepath.Base(archive))
+}
 
-	name := filepath.Base(archive)
-	local := filepath.Join(dest, name)
-	if err := os.Rename(archive, local); err != nil {
+func untar(ctx context.Context, archive, dest string, keep func(string) bool) error {
+	f, err := os.Open(archive)
+	if err != nil {
 		return err
 	}
-	defer os.Remove(local)
-
-	cmd := proc.Hide(exec.CommandContext(ctx, systemTar(), "-xf", name))
-	cmd.Dir = dest
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("tar: %w: %s", err, strings.TrimSpace(string(out)))
+	defer f.Close()
+	var packed io.Reader
+	if strings.EqualFold(filepath.Ext(archive), ".xz") {
+		packed, err = xz.NewReader(bufio.NewReaderSize(f, 1<<20))
+	} else {
+		packed, err = gzip.NewReader(f)
 	}
-	return nil
-}
-
-func systemTar() string {
-	if runtime.GOOS != "windows" {
-		return "tar"
+	if err != nil {
+		return err
 	}
-	if root := os.Getenv("SystemRoot"); root != "" {
-		if path := filepath.Join(root, "System32", "tar.exe"); exists(path) {
-			return path
+	for r := tar.NewReader(packed); ; {
+		h, err := r.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		target := filepath.Join(dest, filepath.FromSlash(h.Name))
+		if target != filepath.Clean(dest) && !strings.HasPrefix(target, filepath.Clean(dest)+string(os.PathSeparator)) {
+			return fmt.Errorf("archive entry escapes the target directory: %s", h.Name)
+		}
+		if h.Typeflag != tar.TypeReg || keep != nil && !keep(h.Name) {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		if err := writeEntry(openTar{r}, target); err != nil {
+			return err
 		}
 	}
-	return "tar.exe"
 }
 
-func exists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
-}
+type openTar struct{ io.Reader }
+
+func (o openTar) Open() (io.ReadCloser, error) { return io.NopCloser(o.Reader), nil }
 
 func unzip(archive, dest string, keep func(string) bool) error {
 	r, err := zip.OpenReader(archive)
@@ -512,24 +554,59 @@ func writeEntry(f entry, target string) error {
 	if err != nil {
 		return err
 	}
-	defer dst.Close()
-
 	_, err = io.Copy(dst, src)
-	return err
+	return errors.Join(err, dst.Close())
 }
 
-func install(src, dest string) error {
-	fresh := dest + ".new"
+type move struct{ src, dest string }
+
+func install(src, dest string) error { return installAll([]move{{src, dest}}) }
+
+func installAll(all []move) error {
+	at := map[string]int{}
+	var moves []move
+	for _, m := range all {
+		if i, ok := at[m.dest]; ok {
+			moves[i] = m
+			continue
+		}
+		at[m.dest] = len(moves)
+		moves = append(moves, m)
+	}
+	for i, m := range moves {
+		if err := bring(m); err != nil {
+			for _, done := range moves[:i+1] {
+				os.Remove(done.dest + ".new")
+			}
+			return err
+		}
+	}
+	for i, m := range moves {
+		if err := swapIn(m.dest); err != nil {
+			for _, done := range moves[:i] {
+				os.Remove(done.dest)
+				os.Rename(done.dest+".old", done.dest)
+			}
+			for _, left := range moves[i:] {
+				os.Remove(left.dest + ".new")
+			}
+			return err
+		}
+	}
+	for _, m := range moves {
+		os.Remove(m.dest + ".old")
+	}
+	return nil
+}
+
+func bring(m move) error {
+	fresh := m.dest + ".new"
 	os.Remove(fresh)
-	if os.Rename(src, fresh) == nil {
+	if os.Rename(m.src, fresh) == nil {
 		os.Chmod(fresh, 0o755)
-		return swapIn(fresh, dest)
+		return nil
 	}
-	if err := copyTo(src, fresh); err != nil {
-		os.Remove(fresh)
-		return err
-	}
-	return swapIn(fresh, dest)
+	return copyTo(m.src, fresh)
 }
 
 func copyTo(src, dest string) error {
@@ -549,21 +626,18 @@ func copyTo(src, dest string) error {
 	return out.Close()
 }
 
-func swapIn(fresh, dest string) error {
+func swapIn(dest string) error {
 	old := dest + ".old"
 	os.Remove(old)
 	if _, err := os.Stat(dest); err == nil {
 		if err := os.Rename(dest, old); err != nil {
-			os.Remove(fresh)
 			return fmt.Errorf("replace %s: %w", filepath.Base(dest), err)
 		}
 	}
-	if err := os.Rename(fresh, dest); err != nil {
+	if err := os.Rename(dest+".new", dest); err != nil {
 		os.Rename(old, dest)
-		os.Remove(fresh)
 		return fmt.Errorf("replace %s: %w", filepath.Base(dest), err)
 	}
-	os.Remove(old)
 	return nil
 }
 
@@ -633,11 +707,7 @@ func (m *Manager) RemoveObsolete() []string {
 		}
 	}
 	path := filepath.Join(m.binDir, "versions.json")
-	versions := map[string]string{}
-	raw, err := os.ReadFile(path)
-	if err == nil {
-		_ = json.Unmarshal(withoutBOM(raw), &versions)
-	}
+	versions := m.versions(path)
 	var removed []string
 	listed := false
 	for _, name := range obsolete {
@@ -660,17 +730,29 @@ func (m *Manager) RemoveObsolete() []string {
 	return removed
 }
 
+func (m *Manager) versions(path string) map[string]string {
+	out := map[string]string{}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	if err := json.Unmarshal(withoutBOM(raw), &out); err != nil {
+		if m.log != nil {
+			m.log.Warn("versions.json unreadable; kept as versions.json.bad", "err", err)
+		}
+		os.Rename(path, path+".bad")
+		return map[string]string{}
+	}
+	return out
+}
+
 func withoutBOM(raw []byte) []byte { return bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")) }
 
 func (m *Manager) record(name, version string) error {
 	m.recordMu.Lock()
 	defer m.recordMu.Unlock()
 	path := filepath.Join(m.binDir, "versions.json")
-
-	versions := map[string]string{}
-	if raw, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(withoutBOM(raw), &versions)
-	}
+	versions := m.versions(path)
 	versions[name] = version
 
 	raw, err := json.MarshalIndent(versions, "", "    ")

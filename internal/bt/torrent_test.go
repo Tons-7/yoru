@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	g "github.com/anacrolix/generics"
 	"github.com/anacrolix/missinggo/v2"
@@ -172,7 +173,7 @@ func TestTorrentMetainfoIncompleteMetadata(t *testing.T) {
 
 	var pex PeerExtensionBits
 	pex.SetBit(pp.ExtensionBitLtep, true)
-	hr, err := pp.Handshake(context.Background(), nc, &ih, [20]byte{}, pex)
+	hr, err := pp.Handshake(context.Background(), nc, &ih, [20]byte{}, pex, nil)
 	require.NoError(t, err)
 	assert.True(t, hr.PeerExtensionBits.GetBit(pp.ExtensionBitLtep))
 	assert.EqualValues(t, cl.PeerID(), hr.PeerID)
@@ -181,10 +182,11 @@ func TestTorrentMetainfoIncompleteMetadata(t *testing.T) {
 	assert.EqualValues(t, 0, tt.metadataSize())
 
 	func() {
+		sent := make(chan error, 1)
 		cl.lock()
 		defer cl.unlock()
 		go func() {
-			_, err = nc.Write(pp.Message{
+			_, err := nc.Write(pp.Message{
 				Type:       pp.Extended,
 				ExtendedID: pp.HandshakeExtendedID,
 				ExtendedPayload: func() []byte {
@@ -198,9 +200,16 @@ func TestTorrentMetainfoIncompleteMetadata(t *testing.T) {
 					return b
 				}(),
 			}.MustMarshalBinary())
-			require.NoError(t, err)
+			sent <- err
 		}()
+		woken := time.AfterFunc(10*time.Second, func() {
+			cl.lock()
+			defer cl.unlock()
+			tt.metadataChanged.Broadcast()
+		})
+		defer woken.Stop()
 		tt.metadataChanged.Wait()
+		require.NoError(t, <-sent)
 	}()
 	assert.Equal(t, make([]byte, len(mi.InfoBytes)), tt.metadataBytes)
 	assert.False(t, tt.haveAllMetadataPieces())

@@ -1,6 +1,7 @@
 package parse
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
 	"strconv"
@@ -35,7 +36,11 @@ type Release struct {
 var (
 	bracketed     = regexp.MustCompile(`[\[\(]([^\]\)]*)[\]\)]`)
 	leadGroup     = regexp.MustCompile(`^\[([^\]]+)\]`)
-	sceneGroup    = regexp.MustCompile(`-([A-Za-z0-9]+)$`)
+	innerBracket  = regexp.MustCompile(`[\[\(][^\[\]\(\)]*[\]\)]`)
+	volumeNumber  = regexp.MustCompile(`(?i)[\s._-]+\bVol(?:ume)?\.?\s*\d{1,3}\b`)
+	afterYear     = regexp.MustCompile(`\b(?:19|20)\d{2}$`)
+	danglingThe   = regexp.MustCompile(`(?i)\s*[:–-]\s*the$`)
+	sceneGroup    = regexp.MustCompile(`(?i)-([a-z0-9]+(?:-(?:raws|subs|fansubs))?)$`)
 	crc32Re       = regexp.MustCompile(`(?i)^[0-9A-F]{8}$`)
 	resolution    = regexp.MustCompile(`(?i)(?:\b|_|BD|WEB|DVD|HDTV|Rip)(\d{3,4})[pi]\b|\b(\d{3,4})x(\d{3,4})\b`)
 	seasonEp      = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*E(\d{1,4})(?:v(\d))?\b`)
@@ -43,6 +48,7 @@ var (
 	bracketEp     = regexp.MustCompile(`\[(\d{1,4})(?:v(\d))?\]`)
 	dashEp        = regexp.MustCompile(`(?:^|\s)-\s*(\d{1,4})(?:v(\d))?(?:\s|$)`)
 	rangeEp       = regexp.MustCompile(`(?:^|[\s\(\[])(\d{1,4})\s*[-~]\s*(\d{1,4})(?:[\s\)\]]|$)`)
+	halfRange     = regexp.MustCompile(`(^|[\s\(\[])(\d{1,4})(\.5)?([-~])(\d{1,4})(\.5)?([\s\)\]]|$)`)
 	markedEp      = regexp.MustCompile(`(?i)(?:^|[\s._\-\[(])E(?:P|PISODE)?\.?\s*(\d{1,4})(?:v(\d))?\b`)
 	listedEp      = regexp.MustCompile(`(?i)\bE(\d{1,4})(?:[\s,]+E(\d{1,4}))+\b`)
 	markedSpan    = regexp.MustCompile(`(?i)(?:^|[\s._\[(])EP?\.?\s*(\d{1,4})\s*[-~]\s*(?:EP?\.?\s*)?(\d{1,4})\b`)
@@ -172,6 +178,10 @@ func Parse(name string) Release {
 		}
 	}
 
+	work = wholeRange(work)
+	if !seasonEp.MatchString(work) {
+		work = volumeNumber.ReplaceAllString(work, " ")
+	}
 	r.Part = partNumber(beforeMarker(work))
 	numbered := spacedCodec.ReplaceAllString(work, " ")
 	if r.Part > 0 {
@@ -216,12 +226,38 @@ func Parse(name string) Release {
 	return r
 }
 
+func wholeRange(work string) string {
+	m := halfRange.FindStringSubmatch(work)
+	if m == nil || m[3] == "" && m[6] == "" {
+		return work
+	}
+	lo, _ := strconv.Atoi(m[2])
+	hi, _ := strconv.Atoi(m[5])
+	if m[3] != "" {
+		lo++
+	}
+	if hi <= lo {
+		return work
+	}
+	return strings.Replace(work, m[0], fmt.Sprintf("%s%d%s%d%s", m[1], lo, m[4], hi, m[7]), 1)
+}
+
+func withoutBrackets(work string) string {
+	for {
+		out := innerBracket.ReplaceAllString(work, " ")
+		if out == work {
+			return out
+		}
+		work = out
+	}
+}
+
 func detectGroup(work string) string {
 	if m := leadGroup.FindStringSubmatch(work); m != nil {
 		return strings.TrimSpace(m[1])
 	}
 
-	stripped := strings.TrimSpace(bracketed.ReplaceAllString(work, " "))
+	stripped := strings.TrimSpace(withoutBrackets(work))
 	if m := sceneGroup.FindStringSubmatch(stripped); m != nil && !strings.EqualFold(m[1], "DL") {
 		return m[1]
 	}
@@ -432,7 +468,7 @@ func bareEpisode(work string) []int {
 		if n, _ := strconv.Atoi(work[m[2]:m[3]]); m[3]-m[2] == 4 && n >= 1900 && n <= 2100 {
 			continue
 		}
-		if m[0] > 0 && work[m[0]-1] >= '0' && work[m[0]-1] <= '9' && !seasonTail.MatchString(work[:m[0]]) {
+		if head := work[:m[0]]; m[0] > 0 && work[m[0]-1] >= '0' && work[m[0]-1] <= '9' && !seasonTail.MatchString(head) && !afterYear.MatchString(head) {
 			continue
 		}
 		if m[0] > 0 && work[m[0]] == '.' && strings.ContainsRune("hHxX", rune(work[m[0]-1])) {
@@ -545,7 +581,7 @@ func releaseTitle(work string, r Release) string {
 	}
 
 	if loc := metaStart.FindStringIndex(s); loc != nil {
-		s = s[:loc[0]]
+		s = danglingThe.ReplaceAllString(s[:loc[0]], "")
 	}
 
 	out := strings.Trim(strings.Join(dropLeftovers(strings.Fields(s)), " "), " -_~,+")

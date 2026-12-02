@@ -17,6 +17,10 @@ func TestComponentFilesPerOS(t *testing.T) {
 		{"mpv", "windows", []string{"mpv.exe", "mpv.com"}},
 		{"mpv", "linux", []string{"mpv"}},
 		{"mpv", "darwin", []string{"mpv"}},
+		{"cloudflared", "windows", []string{"cloudflared.exe"}},
+		{"cloudflared", "linux", []string{"cloudflared"}},
+		{"cloudflared", "darwin", []string{"cloudflared"}},
+		{"photoshop", "windows", nil},
 	}
 	for _, c := range cases {
 		if got := componentFilesFor(c.name, c.goos); !slices.Equal(got, c.want) {

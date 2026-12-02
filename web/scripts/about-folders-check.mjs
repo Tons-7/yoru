@@ -74,6 +74,27 @@ await page.screenshot({ path: `${SHOTS}/about-folders.png` })
 await row('History and settings').getByRole('button', { name: 'Cancel' }).click()
 check(!(await page.getByRole('textbox', { name: 'New folder for history and settings' }).isVisible().catch(() => false)), 'Cancel folds it away again')
 
+const moves = []
+let answer = { status: 400, json: { error: 'That folder cannot be written to.' } }
+await page.route('**/api/setup/data-dir', (route) => {
+  moves.push(route.request().postDataJSON())
+  return route.fulfill(answer)
+})
+await move.click()
+const newFolder = page.getByRole('textbox', { name: 'New folder for history and settings' })
+await newFolder.fill('  D:\\Yoru\\data ')
+await page.getByRole('button', { name: 'Move here' }).click()
+check(await seen(page.getByText('That folder cannot be written to.'), 3000), 'a folder Yoru refuses says why')
+answer = { status: 409, json: { error: 'taken', modified: Date.UTC(2026, 9, 5, 12) / 1000 } }
+await page.getByRole('button', { name: 'Move here' }).click()
+check(await seen(page.getByText(/That folder already has a Yoru history, last changed /), 3000), 'one that already holds a history asks first')
+answer = { json: { dataDir: 'D:\\Yoru\\data', copied: false, restart: false } }
+await page.getByRole('button', { name: 'Use that history' }).click()
+check(await seen(page.getByRole('status').filter({ hasText: /^Saved: D:\\Yoru\\data\. Exit Yoru from the tray/ }), 3000), 'and using it says what to do next')
+check(JSON.stringify(moves) === JSON.stringify([{ path: 'D:\\Yoru\\data' }, { path: 'D:\\Yoru\\data' }, { path: 'D:\\Yoru\\data', useExisting: true }]),
+  'the folder is sent as typed, and the history is used only when asked', JSON.stringify(moves))
+await page.unroute('**/api/setup/data-dir')
+
 await page.goto(`${BASE}/settings?tab=Library`, { waitUntil: 'domcontentloaded' })
 const own = page.locator('section', { has: page.getByRole('heading', { name: 'Your own files' }) })
 check(await seen(own), 'the Library tab has Your own files')

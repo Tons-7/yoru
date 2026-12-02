@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"yoru/internal/metadata"
@@ -14,13 +15,13 @@ func spoilerFlags(t *testing.T, s *Store) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := ""
+	var out strings.Builder
 	for _, e := range eps {
 		if e.Spoiler {
-			out += fmt.Sprint(e.Number)
+			fmt.Fprint(&out, e.Number)
 		}
 	}
-	return out
+	return out.String()
 }
 
 func TestSpoilersHideWhatComesAfterTheNextEpisode(t *testing.T) {

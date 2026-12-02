@@ -232,7 +232,7 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
               {!done && (
                 <Link
                   to={`/watch/${active.id}/${next}`}
-                  className={cx(button, 'gap-2 bg-accent-500 font-semibold text-white hover:bg-accent-600 max-sm:flex-1')}
+                  className={cx(button, 'gap-2 bg-accent-500 font-semibold text-on-accent hover:bg-accent-600 max-sm:flex-1')}
                 >
                   <PlayIcon />
                   {playLabel(next, !!active.progress)}
@@ -243,7 +243,7 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
                 className={cx(
                   button,
                   done
-                    ? 'bg-accent-500 font-semibold text-white hover:bg-accent-600 max-sm:flex-1'
+                    ? 'bg-accent-500 font-semibold text-on-accent hover:bg-accent-600 max-sm:flex-1'
                     : 'bg-base-800 font-medium text-base-100 hover:bg-base-750',
                 )}
               >
@@ -347,7 +347,7 @@ function Art({ anime, shown }: { anime: DiscoverItem; shown: boolean }) {
       <div
         className="absolute inset-0"
         style={{
-          background: `radial-gradient(60% 70% at 0% 100%, ${tint(anime.color, 0.35) ?? 'rgb(111 92 255 / 0.25)'}, transparent 70%)`,
+          background: `radial-gradient(60% 70% at 0% 100%, ${tint(anime.color, 0.35) ?? 'color-mix(in oklab, var(--color-accent-500) 25%, transparent)'}, transparent 70%)`,
         }}
       />
     </>

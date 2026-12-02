@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../lib/api'
 import { cx, whenLabel } from '../lib/format'
-import { notificationBody, useNotifications, type Notification } from '../lib/queries'
+import { notificationBody, useNotifications, useNow, type Notification } from '../lib/queries'
 import { feedTitle, type FeedItem } from '../lib/alerts'
 import { Badge, Button, ConfirmInline } from './ui'
 import { useAnchorBox, useDismiss, useModalFocus } from '../lib/hooks'
@@ -23,6 +23,7 @@ export function NotificationPanel() {
   const trigger = useRef<HTMLButtonElement>(null)
 
   const qc = useQueryClient()
+  const now = useNow()
   const { data, isError, refetch } = useNotifications()
   const unread = data?.unread ?? 0
   const items = (data?.items ?? []).slice(0, 8)
@@ -52,7 +53,11 @@ export function NotificationPanel() {
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={unread ? `${unread} unread notifications` : 'Notifications'}
-        onClick={() => (open ? close() : setOpen(true))}
+        onClick={() => {
+          if (open) return close()
+          setOpen(true)
+          void refetch()
+        }}
         className="tap relative grid size-9 place-items-center rounded-full text-base-300 transition-colors hover:bg-base-800 hover:text-white"
       >
         <BellIcon />
@@ -140,6 +145,7 @@ export function NotificationPanel() {
                   <Row
                     key={item.id}
                     item={item}
+                    now={now}
                     onOpen={() => {
                       if (!item.read) markRead.mutate(item.id)
                       close()
@@ -166,10 +172,12 @@ export function NotificationPanel() {
 
 function Row({
   item,
+  now,
   onOpen,
   onRemove,
 }: {
   item: FeedItem
+  now: number
   onOpen: () => void
   onRemove: () => void
 }) {
@@ -192,7 +200,9 @@ function Row({
           <div className="min-w-0">
             <p className="line-clamp-2 text-xs font-medium text-base-100">{feedTitle(item)}</p>
             <p className="mt-0.5 line-clamp-1 text-xs text-base-500">
-              {item.kind === 'release' || !item.body ? whenLabel(item.createdAt) : `${notificationBody(item)} · ${whenLabel(item.createdAt)}`}
+              {item.kind === 'release' || !item.body
+                ? whenLabel(item.createdAt, now)
+                : `${notificationBody(item)} · ${whenLabel(item.createdAt, now)}`}
             </p>
           </div>
         </div>

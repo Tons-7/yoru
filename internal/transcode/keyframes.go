@@ -40,12 +40,27 @@ const (
 )
 
 func keyframesOf(ctx context.Context, source string) ([]float64, error) {
-	r, size, closer, err := openReaderAt(ctx, source)
-	if err != nil {
-		return nil, err
+	type answer struct {
+		times []float64
+		err   error
 	}
-	defer closer()
-	return matroskaKeyframes(r, size)
+	read := make(chan answer, 1)
+	go func() {
+		r, size, closer, err := openReaderAt(ctx, source)
+		if err != nil {
+			read <- answer{nil, err}
+			return
+		}
+		defer closer()
+		times, err := matroskaKeyframes(r, size)
+		read <- answer{times, err}
+	}()
+	select {
+	case a := <-read:
+		return a.times, a.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func matroskaKeyframes(r io.ReaderAt, size int64) ([]float64, error) {

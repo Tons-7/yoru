@@ -22,6 +22,9 @@ export function ComponentState({
   requestError?: string
 }) {
   const update = present && !!latest && !!version && latest !== version
+  if (progress?.stage === 'done' && progress.unchecked) {
+    return <p className="mt-2 text-xs text-amber-200">Installed, but not checked: no checksum was published.</p>
+  }
   if (present && progress?.stage !== 'failed' && !update) return null
   if (progress?.stage === 'done' && (!update || progress.version === latest)) {
     return <p className="mt-2 text-xs text-emerald-300">Installed</p>

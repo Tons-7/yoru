@@ -109,7 +109,7 @@ func (s *Store) NextQueued(ctx context.Context) (QueuedDownload, bool, error) {
 		    LIMIT 1)
 		RETURNING anime_id, ep_key, episode, season, info_hash, release_name, attempts`,
 		now.Unix(), now.UnixMilli()).Scan(&q.AnimeID, &q.EpKey, &q.Episode, &q.Season, &hash, &name, &q.Attempts)
-	q.InfoHash, q.Release = derefString(hash), derefString(name)
+	q.InfoHash, q.Release = deref(hash), deref(name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return QueuedDownload{}, false, nil
 	}
@@ -247,7 +247,7 @@ func (s *Store) QueuedDownloads(ctx context.Context) ([]QueuedDownload, error) {
 			&romaji, &english, &q.Cover, &hash, &name, &q.Attempts, &retryAt); err != nil {
 			return nil, err
 		}
-		q.InfoHash, q.Release = derefString(hash), derefString(name)
+		q.InfoHash, q.Release = deref(hash), deref(name)
 		if retryAt != nil {
 			q.RetryAt = *retryAt
 		}

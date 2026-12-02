@@ -84,6 +84,12 @@ func TestSkipTargetDoesNotLoopOnItsOwnBoundary(t *testing.T) {
 	if _, ok := skipTarget(ranges, 100, 100); ok {
 		t.Error("landing on the end of the range just skipped must not skip again")
 	}
+	if _, ok := skipTarget(ranges, 50, 100); ok {
+		t.Error("going back into the range just skipped must not skip it again")
+	}
+	if r, ok := skipTarget(ranges, 1350, 100); !ok || r.Kind != "ed" {
+		t.Errorf("inside the ending after the opening was skipped: %v %v", r, ok)
+	}
 	if _, ok := skipTarget(ranges, 500, 100); ok {
 		t.Error("outside every range")
 	}

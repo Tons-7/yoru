@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -60,10 +61,11 @@ func (s *Session) liveSubtitleArgs(from int) []string {
 func (s *Session) LiveSubtitles() (start float64, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.liveSubs || s.run == nil || !s.run.subsAlive.Load() {
+	r := cmp.Or(s.run, s.finished)
+	if !s.liveSubs || r == nil || !r.subsAlive.Load() {
 		return 0, false
 	}
-	return s.segmentStart(s.headFrom), true
+	return s.segmentStart(r.from), true
 }
 
 var liveHeaderWait = 5 * time.Second

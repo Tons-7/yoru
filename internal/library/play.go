@@ -120,6 +120,12 @@ type PlayRequest struct {
 	Prefs       score.Preferences
 }
 
+func (req PlayRequest) otherAudio(name string) bool {
+	prefs := req.Prefs
+	prefs.AllowRaw = true
+	return req.AudioChosen && score.Unwanted(score.Candidate{Release: parse.Parse(name)}, prefs)
+}
+
 func (req PlayRequest) ruledOut(name, file string) bool {
 	rel := parse.Parse(name)
 	if strings.EqualFold(filepath.Ext(file), ".ts") {
@@ -151,7 +157,7 @@ type Session struct {
 
 func (p *Playback) Start(ctx context.Context, req PlayRequest) (*Session, error) {
 	if req.InfoHash == "" {
-		if session, ok, err := p.startLocal(ctx, req); err != nil {
+		if session, ok, err := p.startLocal(ctx, req, false); err != nil {
 			return nil, err
 		} else if ok {
 			return session, nil
@@ -190,6 +196,12 @@ func (p *Playback) Start(ctx context.Context, req PlayRequest) (*Session, error)
 
 	release, added, live, file, fileIndex, err := p.attach(ctx, req)
 	if err != nil {
+		if req.InfoHash == "" && ctx.Err() == nil {
+			if session, ok, _ := p.startLocal(ctx, req, true); ok {
+				p.log.Info("no release with the chosen audio, playing the local copy", "anime", req.AnimeID, "episode", req.Episode, "err", err)
+				return session, nil
+			}
+		}
 		return nil, err
 	}
 
@@ -258,9 +270,13 @@ func (p *Playback) prefetchAfter(req PlayRequest) {
 	p.prefetch.Next(req.AnimeID, req.Episode, req.Season, req.Prefs)
 }
 
-func (p *Playback) startLocal(ctx context.Context, req PlayRequest) (*Session, bool, error) {
+func (p *Playback) startLocal(ctx context.Context, req PlayRequest, anyAudio bool) (*Session, bool, error) {
 	f, ok := localCopy(ctx, p.store, p.log, req.AnimeID, req.Episode)
 	if !ok {
+		return nil, false, nil
+	}
+	if !anyAudio && p.torrent != nil && req.otherAudio(filepath.Base(f.Path)) {
+		p.log.Info("local file has the other audio, looking for a release", "anime", req.AnimeID, "episode", req.Episode, "path", f.Path)
 		return nil, false, nil
 	}
 

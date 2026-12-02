@@ -6,7 +6,6 @@ import (
 	"iter"
 	"sync"
 
-	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/anacrolix/chansync"
 	g "github.com/anacrolix/generics"
 	"github.com/anacrolix/missinggo/v2/bitmap"
@@ -133,26 +132,15 @@ func (p *Piece) chunkIndexDirty(chunk chunkIndexType) bool {
 	return p.t.dirtyChunks.Contains(p.requestIndexBegin() + chunk)
 }
 
-func (p *Piece) iterCleanChunks(it *roaring.IntIterator) iter.Seq[chunkIndexType] {
-	return func(yield func(chunkIndexType) bool) {
-		it.Initialize(&p.t.dirtyChunks.Bitmap)
-		begin := uint32(p.requestIndexBegin())
-		end := uint32(p.requestIndexMaxEnd())
-		it.AdvanceIfNeeded(begin)
-		for next := begin; next < end; next++ {
-			if !it.HasNext() || it.Next() != next {
-				if !yield(chunkIndexType(next - begin)) {
-					return
-				}
-			}
-		}
-		return
-	}
-}
-
 func (p *Piece) firstCleanChunk() (_ g.Option[chunkIndexType]) {
-	for some := range p.iterCleanChunks(&p.t.cl.roaringIntIterator) {
-		return g.Some(some)
+	it := &p.t.cl.roaringIntIterator
+	it.Initialize(&p.t.dirtyChunks.Bitmap)
+	begin := uint32(p.requestIndexBegin())
+	it.AdvanceIfNeeded(begin)
+	for next := begin; next < uint32(p.requestIndexMaxEnd()); next++ {
+		if !it.HasNext() || it.Next() != next {
+			return g.Some(chunkIndexType(next - begin))
+		}
 	}
 	return
 }

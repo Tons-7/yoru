@@ -39,6 +39,8 @@ func TestToSafeFilePath(t *testing.T) {
 				continue
 			}
 			t.Errorf("%q: expected error, got output %q", _case.input, actual)
+		} else if err != nil {
+			t.Errorf("%q: %v", _case.input, err)
 		}
 	}
 }
@@ -59,6 +61,7 @@ func TestFileOptsSafeFilePathHandling(t *testing.T) {
 			if _case.expectErr {
 				qt.Check(t, qt.Not(qt.IsNil(err)))
 			} else {
+				qt.Assert(t, qt.IsNil(err))
 				qt.Check(t, qt.IsNil(torImpl.Close()))
 			}
 		})

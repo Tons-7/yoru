@@ -12,6 +12,9 @@ import { desktopNotifyWanted } from './lib/notifications'
 import { beacon } from './lib/api'
 import { registerWorker, resyncPush } from './lib/push'
 import { listenForInstall, runningInstalled } from './lib/install'
+import { restoreTheme } from './lib/theme'
+
+restoreTheme()
 
 const client = new QueryClient({
   mutationCache: new MutationCache({
@@ -60,6 +63,7 @@ if (desktopNotifyWanted() || runningInstalled()) {
 }
 listenForInstall()
 navigator.serviceWorker?.addEventListener('message', (e: MessageEvent<{ type?: string; url?: string }>) => {
+  if (e.data?.type === 'notified') void client.invalidateQueries({ queryKey: ['notifications'] })
   if (e.data?.type !== 'open' || typeof e.data.url !== 'string') return
   const to = new URL(e.data.url, location.origin)
   if (to.origin === location.origin && to.href !== location.href) location.assign(to.href)

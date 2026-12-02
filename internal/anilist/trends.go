@@ -111,7 +111,7 @@ func (c *Client) Rising(ctx context.Context, days, perPage int) (DiscoverPage, e
 	if len(ranked) > perPage {
 		ranked = ranked[:perPage]
 	}
-	return DiscoverPage{Media: ranked, Total: len(ranked)}, nil
+	return DiscoverPage{Media: ranked}, nil
 }
 
 func rankByGain(pool []Media, baseline map[int]int) []Media {

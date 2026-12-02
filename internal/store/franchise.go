@@ -150,13 +150,27 @@ func (s *Store) Related(ctx context.Context, animeID int) ([]RelatedEntry, error
 
 func (s *Store) DeadAnime(ctx context.Context, ids []int) (map[int]bool, error) {
 	out := map[int]bool{}
-	for _, id := range ids {
-		var n int
-		if err := s.r.QueryRowContext(ctx, `SELECT count(*) FROM dead_anime WHERE anime_id = ?`, id).Scan(&n); err != nil {
+	for part := range slices.Chunk(ids, 400) {
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		rows, err := s.r.QueryContext(ctx, `SELECT anime_id FROM dead_anime WHERE anime_id IN (`+marks+`)`, args...)
+		if err != nil {
 			return nil, err
 		}
-		if n > 0 {
+		for rows.Next() {
+			var id int
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
 			out[id] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
@@ -295,7 +309,7 @@ func (s *Store) RebuildFranchisesFor(ctx context.Context, ids []int, known map[i
 			return 0, err
 		}
 	} else {
-		stale := slices.Clone(ids)
+		stale := slices.Clone(starts)
 		for _, members := range groups {
 			stale = append(stale, members...)
 		}

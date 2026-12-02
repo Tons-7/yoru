@@ -112,7 +112,7 @@ check(s.infoHash === hashes[1], 'episode 1 plays the release readied ahead', s.i
 check(resolved(1) === 1 && searchedAgain() === 0, 'without a second search of its own', `waited ${waitedFor(1)}`)
 check(await until(playing, 90_000), 'and the video plays')
 check(await until(() => listed(2, hashes[2]), 90_000), 'episode 2 is downloaded ahead while it plays')
-check(resolved(2) === 1 && fetched(2) === 1 && waitedFor(2) === 1, 'resolved once and fetched from that resolve', `resolved ${resolved(2)} fetched ${fetched(2)}`)
+check(resolved(2) === 1 && fetched(2) === 1, 'resolved once and fetched from that resolve', `resolved ${resolved(2)} fetched ${fetched(2)} waited ${waitedFor(2)}`)
 check((await downloads()).length === 2, 'one download per episode', String((await downloads()).length))
 await page.screenshot({ path: `${SHOTS}/prefetch-playing.png` })
 

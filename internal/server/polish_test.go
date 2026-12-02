@@ -27,7 +27,7 @@ func TestLocalSearchAnswersFromTheLibrary(t *testing.T) {
 	if hit["id"] != float64(1) || hit["title"] != en || hit["progress"] != float64(4) {
 		t.Fatalf("hit = %v", hit)
 	}
-	if h.calls != 0 {
+	if h.calls() != 0 {
 		t.Fatal("local search must not touch AniList")
 	}
 

@@ -143,9 +143,9 @@ func (r *reader) ReadContext(ctx context.Context, b []byte) (n int, err error) {
 }
 
 func (r *reader) readContext(ctx context.Context, b []byte) (n int, err error) {
-	if len(b) > 0 {
-		r.reading = true
+	if len(b) > 0 && !r.reading {
 		r.mu.Lock()
+		r.reading = true
 		r.posChanged()
 		r.mu.Unlock()
 	}
@@ -200,7 +200,7 @@ func (r *reader) waitAvailable(
 		case <-r.t.closed.Done():
 			err = errTorrentClosed
 		case <-ctx.Done():
-			err = ctx.Err()
+			err = context.Cause(ctx)
 		case <-r.t.dataDownloadDisallowed.On():
 			err = errors.New("torrent data downloading disabled")
 		case <-r.t.networkingEnabled.Off():
@@ -267,7 +267,13 @@ func (r *reader) readOnceAt(ctx context.Context, b []byte, pos int64) (n int, er
 	return
 }
 
+const cappedReadTries = 100
+
 func (r *reader) readAt(ctx context.Context, b []byte, pos int64) (n int, err error) {
+	return r.readAtTries(ctx, b, pos, cappedReadTries)
+}
+
+func (r *reader) readAtTries(ctx context.Context, b []byte, pos int64, tries int) (n int, err error) {
 	if pos >= r.length {
 		err = io.EOF
 		return
@@ -307,8 +313,8 @@ func (r *reader) readAt(ctx context.Context, b []byte, pos int64) (n int, err er
 	}
 	r.slogger().Error("read failed after completion resync", "err", err)
 
-	if r.t.hasStorageCap() {
-		return r.readAt(ctx, b, pos)
+	if tries > 0 && r.t.hasStorageCap() {
+		return r.readAtTries(ctx, b, pos, tries-1)
 	}
 
 	if err == io.EOF {

@@ -74,12 +74,8 @@ func (t Torrent) Magnet() string {
 	if t.Title != "" {
 		fmt.Fprintf(&b, "&dn=%s", url.QueryEscape(t.Title))
 	}
-	var first []string
-	if t.Indexer == "nyaa" {
-		first = []string{nyaaTracker}
-	}
 	seen := map[string]bool{}
-	for _, tr := range slices.Concat(first, t.Trackers, trackers) {
+	for _, tr := range slices.Concat(t.announce(), trackers) {
 		if tr == "" || seen[tr] {
 			continue
 		}
@@ -87,6 +83,13 @@ func (t Torrent) Magnet() string {
 		fmt.Fprintf(&b, "&tr=%s", url.QueryEscape(tr))
 	}
 	return b.String()
+}
+
+func (t Torrent) announce() []string {
+	if t.Indexer == "nyaa" {
+		return append([]string{nyaaTracker}, t.Trackers...)
+	}
+	return t.Trackers
 }
 
 func trackersOf(magnet string) []string {
@@ -142,6 +145,11 @@ func (m Multi) Search(ctx context.Context, q Query) ([]Torrent, error) {
 				}
 				out[i].Trusted = out[i].Trusted || t.Trusted
 				out[i].Remake = out[i].Remake || t.Remake
+				for _, tr := range t.announce() {
+					if !slices.Contains(out[i].Trackers, tr) {
+						out[i].Trackers = append(slices.Clip(out[i].Trackers), tr)
+					}
+				}
 				if out[i].Category == "" {
 					out[i].Category = t.Category
 				}

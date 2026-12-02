@@ -11,12 +11,12 @@ import (
 	"time"
 
 	"github.com/anacrolix/log"
-	"github.com/protolambda/ctxlock"
+
 	"yoru/internal/bt/dht/krpc"
 )
 
 type Client struct {
-	mu             ctxlock.Lock
+	mu             ctxMutex
 	connId         ConnectionId
 	connIdIssued   time.Time
 	forceReconnect atomic.Bool

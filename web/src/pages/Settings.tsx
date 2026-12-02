@@ -50,6 +50,7 @@ import { SKIP_MODES, skipMode } from '../player/skipMode'
 import { ON_MOBILE, QUALITIES, setDeviceQuality, setOnMobile, useNetwork, type OnMobile, type Quality } from '../player/network'
 import { ENCODERS } from '../player/encoders'
 import { SEEN_KEY, useNewSettings } from '../lib/whatsNew'
+import { asTheme, THEMES } from '../lib/theme'
 import { HOME_ROWS, hiddenRows } from '../lib/homeRows'
 import { ReleasePicker } from '../components/ReleasePicker'
 import { desktopNotifyWanted } from '../lib/notifications'
@@ -81,7 +82,7 @@ import { AvatarEditor } from '../components/AvatarEditor'
 
 const TABS = [
   { id: 'New', label: 'New', summary: '', tile: '' },
-  { id: 'Playback', label: 'Playback', summary: 'Auto next, skipping, player', tile: 'bg-accent-600' },
+  { id: 'Playback', label: 'Playback', summary: 'Auto next, skipping, player', tile: 'bg-[#5865f2]' },
   { id: 'Language', label: 'Language and display', summary: 'Audio, subtitles, titles, Home rows', tile: 'bg-[#2b8fbf]' },
   { id: 'Sound', label: 'Sound and picture', summary: 'Voice boost, night mode, Anime4K, smooth motion', tile: 'bg-[#c0623a]' },
   { id: 'Accounts', label: 'Accounts', summary: 'AniList, MyAnimeList, Discord', tile: 'bg-[#3c9a6b]' },
@@ -552,6 +553,7 @@ function Row({
   return (
     <div
       data-row
+      data-under={under && shown ? '' : undefined}
       data-shown={(query || only) && shown ? '' : undefined}
       hidden={!shown}
       onClick={compact ? tap : undefined}
@@ -559,7 +561,8 @@ function Row({
         'flex min-h-14 gap-x-4 gap-y-2 py-3',
         stacked ? 'flex-col justify-center' : 'items-center justify-between',
         !stacked && (!compact || !!below) && 'flex-wrap',
-        under && 'pl-5',
+        'has-[+[data-under]]:border-b-0',
+        under && 'pt-1',
         compact && 'cursor-pointer',
       )}
     >
@@ -607,8 +610,19 @@ function useFlag() {
   }
 }
 
+interface AppStartup {
+  on: boolean
+  tray: boolean
+  awakeProblem?: string
+}
+
+function useStartup(enabled = true) {
+  return useQuery({ queryKey: ['app-startup'], queryFn: () => api.get<AppStartup>('/api/app/startup'), enabled })
+}
+
 function WindowSection({ f }: { f: ReturnType<typeof useFlag> }) {
   const access = useAccess()
+  const awakeProblem = useStartup(!!access.data?.host).data?.awakeProblem
   if (access.isPending) return null
   if (!access.data?.host) {
     return (
@@ -635,7 +649,9 @@ function WindowSection({ f }: { f: ReturnType<typeof useFlag> }) {
         label="Stay awake while another device watches"
         hint={
           f.get('power.awake_watching')
-            ? 'A phone, TV or cast keeps this computer awake while it plays. The screen still turns off.'
+            ? awakeProblem
+              ? `This computer can't be kept awake: ${awakeProblem}`
+              : 'A phone, TV or cast keeps this computer awake while it plays. The screen still turns off.'
             : 'This computer sleeps on its own schedule, even mid-episode on another device.'
         }
         keywords="sleep awake power standby phone tv cast"
@@ -646,7 +662,9 @@ function WindowSection({ f }: { f: ReturnType<typeof useFlag> }) {
         label="Stay awake while downloading"
         hint={
           f.get('power.awake_downloading')
-            ? 'This computer stays awake until downloads finish.'
+            ? awakeProblem
+              ? `This computer can't be kept awake: ${awakeProblem}`
+              : 'This computer stays awake until downloads finish.'
             : 'Downloads stop while this computer sleeps and carry on when it wakes.'
         }
         keywords="sleep awake power standby downloads overnight"
@@ -659,13 +677,10 @@ function WindowSection({ f }: { f: ReturnType<typeof useFlag> }) {
 
 function SignInRow() {
   const qc = useQueryClient()
-  const startup = useQuery({
-    queryKey: ['app-startup'],
-    queryFn: () => api.get<{ on: boolean; tray: boolean }>('/api/app/startup'),
-  })
+  const startup = useStartup()
   const set = useMutation({
     meta: { inline: true },
-    mutationFn: (on: boolean) => api.post<{ on: boolean; tray: boolean }>('/api/app/startup', { on }),
+    mutationFn: (on: boolean) => api.post<AppStartup>('/api/app/startup', { on }),
     onSuccess: (data) => qc.setQueryData(['app-startup'], data),
   })
   const on = startup.data?.on ?? false
@@ -685,10 +700,7 @@ function SignInRow() {
 }
 
 function CloseWindowRow({ f }: { f: ReturnType<typeof useFlag> }) {
-  const startup = useQuery({
-    queryKey: ['app-startup'],
-    queryFn: () => api.get<{ on: boolean; tray: boolean }>('/api/app/startup'),
-  })
+  const startup = useStartup()
   if (startup.data?.tray !== true) return null
   const tray = f.value('window.on_close') === 'tray'
   return (
@@ -897,6 +909,7 @@ function LanguageTab() {
       </Section>
 
       <Section title="Display">
+        <ThemeRows f={f} />
         <Row label="Show titles as" keywords="english romaji names">
           <ValueMenu
             value={f.value('display.titles')}
@@ -1175,6 +1188,46 @@ const LANGUAGES = [
   { code: 'vi', name: 'Vietnamese' },
   { code: 'th', name: 'Thai' },
 ]
+
+function ThemeRows({ f }: { f: ReturnType<typeof useFlag> }) {
+  const theme = asTheme(f.value('display.theme'))
+  const mono = theme === 'mono'
+  return (
+    <>
+      <Row label="Theme" keywords="colour color accent appearance look dark blurple violet moon sakura tide black white" stacked>
+        <div role="radiogroup" aria-label="Theme" className="grid w-full grid-cols-2 gap-2 sm:grid-cols-3">
+          {THEMES.map((t) => (
+            <label
+              key={t.id}
+              className={cx(
+                'relative flex min-h-13 cursor-pointer items-center gap-3 rounded-xl border px-3 py-2 transition-colors has-focus-visible:ring-2 has-focus-visible:ring-white',
+                t.id === theme ? 'border-accent-400 bg-accent-500/10' : 'border-base-750 hover:border-base-600',
+              )}
+            >
+              <input
+                type="radio"
+                name="theme"
+                value={t.id}
+                checked={t.id === theme}
+                onChange={() => f.set('display.theme', t.id)}
+                className="sr-only"
+              />
+              <span aria-hidden className="size-6 shrink-0 rounded-full" style={{ background: t.accent }} />
+              <span className="min-w-0 text-sm font-medium text-base-100">{t.name}</span>
+            </label>
+          ))}
+        </div>
+      </Row>
+      <Row
+        label="Pure black background"
+        hint={mono ? 'Black and white always has it.' : 'Saves power on OLED screens.'}
+        keywords="oled amoled dark"
+      >
+        <Switch on={mono || f.get('display.black')} disabled={mono} onChange={(v) => f.set('display.black', String(v))} />
+      </Row>
+    </>
+  )
+}
 
 function SubtitleLanguages({ f }: { f: ReturnType<typeof useFlag> }) {
   const chosen: string[] = (() => {

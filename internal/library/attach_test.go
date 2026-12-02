@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -33,6 +34,7 @@ type fakeEngine struct {
 	folder   string
 	added    []string
 	deleted  []string
+	filed    []string
 	next     int
 
 	trickle map[string]time.Duration
@@ -191,6 +193,15 @@ func (f *fakeEngine) handler() http.Handler {
 			fmt.Sscanf(r.PathValue("id"), "%d", &id)
 			f.mu.Lock()
 			f.paused[id] = action == "pause"
+			f.mu.Unlock()
+			w.Write([]byte(`{}`))
+		})
+	}
+
+	for _, verb := range []string{"include", "exclude"} {
+		mux.HandleFunc("POST /torrents/{id}/files/{file}/"+verb, func(w http.ResponseWriter, r *http.Request) {
+			f.mu.Lock()
+			f.filed = append(f.filed, r.PathValue("id")+"/"+r.PathValue("file")+" "+verb)
 			f.mu.Unlock()
 			w.Write([]byte(`{}`))
 		})
@@ -562,5 +573,24 @@ func TestPlayReaddsAKeptDownloadTheEngineLost(t *testing.T) {
 	}
 	if session.InfoHash != goodHash {
 		t.Errorf("playing %s, want the kept release", session.InfoHash)
+	}
+}
+
+func TestADubChoiceFallsBackToTheLocalCopyWhenNoReleaseHasIt(t *testing.T) {
+	engine := newFakeEngine()
+	p := newPlayback(t, engine, nil)
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "Sousou no Frieren - 01.mkv")
+	if err := os.WriteFile(path, []byte("episode"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.store.SaveLocalFiles(ctx, 1, []store.LocalFile{{Path: path, Size: 7, AnimeID: 1, Episode: 1, Confidence: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	prefs := score.DefaultPreferences()
+	prefs.Audio = "dub"
+	session, err := p.Start(ctx, PlayRequest{AnimeID: 1, Episode: 1, Season: 1, AudioChosen: true, Prefs: prefs})
+	if err != nil || session == nil || session.Source != "local" {
+		t.Fatalf("Start = %+v, %v; want the local copy when no dubbed release turns up", session, err)
 	}
 }

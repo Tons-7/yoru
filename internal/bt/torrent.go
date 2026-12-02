@@ -14,7 +14,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -126,7 +126,9 @@ type Torrent struct {
 
 	metadataBytes           []byte
 	metadataCompletedChunks []bool
+	metadataApart           bool
 	metadataChanged         sync.Cond
+	completionErrors        int
 
 	gotMetainfoC chan struct{}
 
@@ -1063,7 +1065,7 @@ func (t *Torrent) assertAllPiecesRelativeAvailabilityZero() {
 	for i := range t.pieces {
 		p := t.piece(i)
 		if p.relativeAvailability != 0 {
-			if check.Enabled {
+			if check.Enabled() {
 				panic(fmt.Sprintf("piece %v has relative availability %v", i, p.relativeAvailability))
 			}
 			t.logger.Levelf(log.Warning, "piece %v has relative availability %v on close", i, p.relativeAvailability)
@@ -1532,6 +1534,7 @@ func (t *Torrent) readerRequests() []RequestIndex {
 			t.readerAt = append(t.readerAt, t.requestIndexFromRequest(req))
 		}
 	}
+	slices.Sort(t.readerAt)
 	return t.readerAt
 }
 
@@ -1632,8 +1635,12 @@ func (t *Torrent) setInitialPieceCompletionFromStorage(piece pieceIndex) {
 func (t *Torrent) setCachedPieceCompletionFromStorage(piece pieceIndex) bool {
 	uncached := t.pieceCompleteUncached(piece)
 	if uncached.Err != nil {
-		t.slogger().Error("error getting piece completion", "err", uncached.Err)
-		t.disallowDataDownloadLocked()
+		t.slogger().Error("error getting piece completion", "piece", piece, "err", uncached.Err)
+		uncached.Ok = false
+		t.completionErrors++
+		if t.completionErrors >= completionErrorLimit {
+			t.disallowDataDownloadLocked()
+		}
 	}
 	return t.setCachedPieceCompletion(piece, g.OptionFromTuple(uncached.Complete, uncached.Ok))
 }
@@ -1703,6 +1710,10 @@ func (t *Torrent) maybeCompleteMetadata() error {
 	err := t.setInfoBytesLocked(t.metadataBytes)
 	if err != nil {
 		t.invalidateMetadata()
+		t.metadataApart = true
+		for c := range t.conns {
+			c.requestPendingMetadata()
+		}
 		return fmt.Errorf("error setting info bytes: %w", err)
 	}
 	if t.cl.config.Debug {
@@ -1821,7 +1832,7 @@ func (t *Torrent) decPeerPieceAvailability(p *Peer) {
 }
 
 func (t *Torrent) assertPendingRequests() {
-	if !check.Enabled {
+	if !check.Enabled() {
 		return
 	}
 }
@@ -2659,6 +2670,8 @@ func (t *Torrent) VerifyDataContext(ctx context.Context) error {
 
 const verifyWindow = 8
 
+const completionErrorLimit = 8
+
 func (t *Torrent) connectingToPeerAddr(addrStr string) bool {
 	return len(t.halfOpen[addrStr]) != 0
 }
@@ -3189,6 +3202,8 @@ func (t *Torrent) trySendHolepunchRendezvous(addrPort netip.AddrPort) error {
 			if !g.MapContains(pc.pex.remoteLiveConns, addrPort) {
 				continue
 			}
+		} else if !pc.allowHolepunchRendezvous() {
+			continue
 		}
 		t.logger.Levelf(log.Debug, "sent ut_holepunch rendezvous message to %v for %v", pc, addrPort)
 		sendUtHolepunchMsg(pc, utHolepunch.Rendezvous, addrPort, 0)

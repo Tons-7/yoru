@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/anacrolix/envpprof"
 	qt "github.com/go-quicktest/qt"
 	"github.com/stretchr/testify/require"
 	"yoru/internal/bt/dht/krpc"
@@ -94,8 +93,25 @@ func TestConnClientLogDispatchUnknownTransactionId(t *testing.T) {
 	qt.Assert(t, qt.IsNil(err))
 	ccAddr.IP = ipAddrs[0].IP
 	ccAddr.Zone = ipAddrs[0].Zone
-	_, err = pc.WriteTo(make([]byte, 30), &ccAddr)
+	stray := make([]byte, 30)
+	_, err = pc.WriteTo(stray, &ccAddr)
 	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.IsNotNil(cc.d.Dispatch(stray, pc.LocalAddr())), qt.Commentf("an answer to no request was accepted"))
+
+	answered := make(chan DispatchedResponse, 1)
+	tx := cc.d.NewTransaction(func(r DispatchedResponse) { answered <- r })
+	defer tx.End()
+	var reply bytes.Buffer
+	qt.Assert(t, qt.IsNil(Write(&reply, ResponseHeader{Action: ActionAnnounce, TransactionId: tx.Id()})))
+	reply.WriteString("body")
+	_, err = pc.WriteTo(reply.Bytes(), &ccAddr)
+	qt.Assert(t, qt.IsNil(err))
+	select {
+	case r := <-answered:
+		qt.Check(t, qt.Equals(string(r.Body), "body"))
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reader stopped after a stray packet")
+	}
 }
 
 func TestConnectionIdMismatch(t *testing.T) {
