@@ -262,10 +262,17 @@ func (s *Session) OpenSegment(n int) (*SegmentReader, error) {
 			return nil, os.ErrNotExist
 		}
 		r, err := openParts(seg.parts, seg.at)
-		if err == nil || try == 2 || !errors.Is(err, fs.ErrNotExist) {
+		if err == nil || try == 4 || !s.replaced(n, seg) {
 			return r, err
 		}
 	}
+}
+
+func (s *Session) replaced(n int, seg sliceSegment) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now, ok := s.segs[n]
+	return ok && (now.by != seg.by || !now.at.Equal(seg.at) || !slices.Equal(now.parts, seg.parts))
 }
 
 func removeFiles(paths []string) {

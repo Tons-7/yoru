@@ -267,7 +267,19 @@ func newPlayback(t *testing.T, engine *fakeEngine, results []indexer.Torrent) *P
 	srv := httptest.NewServer(engine.handler())
 	t.Cleanup(srv.Close)
 
-	conn, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
+	dir, err := os.MkdirTemp("", "yoru-playback-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for range 50 {
+			if os.RemoveAll(dir) == nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+	conn, err := db.Open(filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

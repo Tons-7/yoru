@@ -457,12 +457,12 @@ func untar(ctx context.Context, archive, dest string, keep func(string) bool) er
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		target := filepath.Join(dest, filepath.FromSlash(h.Name))
-		if target != filepath.Clean(dest) && !strings.HasPrefix(target, filepath.Clean(dest)+string(os.PathSeparator)) {
-			return fmt.Errorf("archive entry escapes the target directory: %s", h.Name)
-		}
 		if h.Typeflag != tar.TypeReg || keep != nil && !keep(h.Name) {
 			continue
+		}
+		target := filepath.Join(dest, filepath.FromSlash(h.Name))
+		if !strings.HasPrefix(target, filepath.Clean(dest)+string(os.PathSeparator)) {
+			return fmt.Errorf("archive entry escapes the target directory: %s", h.Name)
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
