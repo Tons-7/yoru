@@ -923,7 +923,11 @@ type binder struct {
 func (b *binder) stop() {
 	b.mu.Lock()
 	b.stopped = true
+	ln := b.ln
 	b.mu.Unlock()
+	if ln != nil {
+		ln.Close()
+	}
 }
 
 func (b *binder) bind(addr string) error {
