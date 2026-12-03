@@ -26,7 +26,7 @@ const browser = await chromium.launch()
 const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
 
 await page.goto(`${BASE}/settings?tab=Library`)
-await page.getByText('Backup').waitFor({ timeout: 10_000 })
+await page.getByRole('heading', { name: 'Backup' }).waitFor({ timeout: 10_000 })
 
 const jsonLink = page.locator('a', { hasText: 'JSON' })
 const href = await jsonLink.getAttribute('href')

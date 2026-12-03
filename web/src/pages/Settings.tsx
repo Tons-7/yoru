@@ -50,7 +50,10 @@ import { SKIP_MODES, skipMode } from '../player/skipMode'
 import { ON_MOBILE, QUALITIES, setDeviceQuality, setOnMobile, useNetwork, type OnMobile, type Quality } from '../player/network'
 import { ENCODERS } from '../player/encoders'
 import { SEEN_KEY, useNewSettings } from '../lib/whatsNew'
-import { asTheme, THEMES } from '../lib/theme'
+import { asTheme, previewAccent, THEMES } from '../lib/theme'
+import { parseHex } from '../lib/colour'
+import { ColourPicker } from '../components/ColourPicker'
+import { PopSheet } from '../components/PopSheet'
 import { HOME_ROWS, hiddenRows } from '../lib/homeRows'
 import { ReleasePicker } from '../components/ReleasePicker'
 import { desktopNotifyWanted } from '../lib/notifications'
@@ -1189,34 +1192,106 @@ const LANGUAGES = [
   { code: 'th', name: 'Thai' },
 ]
 
+const RAINBOW = 'conic-gradient(#f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00)'
+
 function ThemeRows({ f }: { f: ReturnType<typeof useFlag> }) {
   const theme = asTheme(f.value('display.theme'))
   const mono = theme === 'mono'
+  const saved = parseHex(f.value('display.accent'))
+  const [draft, setDraft] = useState<string | null>(null)
+  const timer = useRef<number | undefined>(undefined)
+  const pending = useRef<string | null>(null)
+  const flush = useRef(() => {})
+  const accent = draft ?? saved ?? THEMES[0].accent
+
+  const commit = (hex: string) => {
+    window.clearTimeout(timer.current)
+    pending.current = null
+    f.set('display.accent', hex)
+  }
+  useEffect(() => {
+    if (!pending.current) setDraft(null)
+  }, [saved])
+  useEffect(() => {
+    flush.current = () => {
+      if (pending.current) commit(pending.current)
+    }
+  })
+  useEffect(() => () => flush.current(), [])
+  const pick = (hex: string, final: boolean) => {
+    setDraft(hex)
+    previewAccent(hex)
+    window.clearTimeout(timer.current)
+    if (final) return commit(hex)
+    pending.current = hex
+    timer.current = window.setTimeout(() => commit(hex), 400)
+  }
+  const choose = (id: string) => {
+    if (id === 'custom' && !saved) f.set('display.accent', THEMES.find((t) => t.id === theme)?.accent ?? THEMES[0].accent)
+    f.set('display.theme', id)
+  }
+  const [open, setOpen] = useState(false)
+  const anchor = useRef<HTMLDivElement>(null)
+  const close = () => {
+    setOpen(false)
+    flush.current()
+  }
+  const custom = theme === 'custom'
+  const [wasCustom, setWasCustom] = useState(custom)
+  if (wasCustom !== custom) {
+    setWasCustom(custom)
+    if (!custom) setOpen(false)
+  }
+  const tile = (selected: boolean) =>
+    cx(
+      'relative flex min-h-13 cursor-pointer items-center gap-3 rounded-xl border px-3 py-2 transition-colors has-focus-visible:ring-2 has-focus-visible:ring-white',
+      selected ? 'border-accent-400 bg-accent-500/10' : 'border-base-750 hover:border-base-600',
+    )
+  const option = (id: string, name: string, dot: string, extra?: string) => (
+    <label
+      className={cx(tile(id === theme), extra)}
+      onClick={id === 'custom' ? (e) => e.detail > 0 && setOpen(true) : undefined}
+    >
+      <input type="radio" name="theme" value={id} checked={id === theme} onChange={() => choose(id)} className="sr-only" />
+      <span aria-hidden className="size-6 shrink-0 rounded-full" style={{ background: dot }} />
+      <span className="min-w-0 text-sm font-medium text-base-100">{name}</span>
+    </label>
+  )
+
   return (
     <>
-      <Row label="Theme" keywords="colour color accent appearance look dark blurple violet moon sakura tide black white" stacked>
+      <Row label="Theme" keywords="colour color accent appearance look dark blurple violet moon sakura tide black white custom picker hex" stacked>
         <div role="radiogroup" aria-label="Theme" className="grid w-full grid-cols-2 gap-2 sm:grid-cols-3">
-          {THEMES.map((t) => (
-            <label
-              key={t.id}
-              className={cx(
-                'relative flex min-h-13 cursor-pointer items-center gap-3 rounded-xl border px-3 py-2 transition-colors has-focus-visible:ring-2 has-focus-visible:ring-white',
-                t.id === theme ? 'border-accent-400 bg-accent-500/10' : 'border-base-750 hover:border-base-600',
-              )}
-            >
-              <input
-                type="radio"
-                name="theme"
-                value={t.id}
-                checked={t.id === theme}
-                onChange={() => f.set('display.theme', t.id)}
-                className="sr-only"
-              />
-              <span aria-hidden className="size-6 shrink-0 rounded-full" style={{ background: t.accent }} />
-              <span className="min-w-0 text-sm font-medium text-base-100">{t.name}</span>
-            </label>
-          ))}
+          {THEMES.map((t) => option(t.id, t.name, t.accent))}
+          <div ref={anchor} className="relative col-span-full">
+            {option('custom', 'Custom colour', custom ? 'var(--color-accent-500)' : (saved ?? RAINBOW), custom ? 'pr-24 sm:pr-40' : undefined)}
+            {custom && (
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                aria-expanded={open}
+                onClick={() => setOpen(true)}
+                className="absolute inset-y-1 right-1 flex items-center gap-2 rounded-lg px-3 text-sm font-semibold text-accent-300 outline-hidden transition-colors hover:bg-white/5 focus-visible:ring-2 focus-visible:ring-white"
+              >
+                <span className="hidden font-medium text-base-400 tabular-nums sm:inline">{accent.toUpperCase()}</span>
+                Change
+              </button>
+            )}
+          </div>
         </div>
+        <PopSheet open={open && custom} onClose={close} title="Custom colour" anchor={anchor} width={344} need={412}>
+          <div className="p-2 pb-3 sm:p-2.5">
+            <ColourPicker
+              value={accent}
+              onChange={pick}
+              action={
+                <Button variant="primary" onClick={close}>
+                  Done
+                </Button>
+              }
+            />
+          </div>
+        </PopSheet>
       </Row>
       <Row
         label="Pure black background"

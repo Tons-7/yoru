@@ -382,14 +382,19 @@ function dropDelaySoon(video: HTMLMediaElement) {
   )
 }
 
-const INPUTS = 12
+const INPUTS = 16
 const OUTPUTS = 12
 const HISTORY = 8
+const MAX_QUEUED = 3
+
+type Classified = { kind: string; motion: number }
 const OFFSET_SAMPLES = 48
 const SLOW_WINDOWS = 3
 const SLOW_WINDOW_MS = 2000
 const SLOW_DROPS_PER_SECOND = 5
 const SLOW_LAG_MS = 220
+const SLOW_LOST = 2
+const MAX_SKIPPED = 4
 const MIN_OWED = 20
 const STARVED_SHARE = 0.6
 const MIN_SOURCE_FPS = 12
@@ -398,7 +403,20 @@ const SAMPLE_EVERY = 30
 const SAMPLE_RETRIES = 8
 const RECOVER_WINDOWS = 15
 const PRECISE_ABOVE = 1280
-let preciseTooSlow = false
+const PRECISE_RETRY_MS = 5 * 60_000
+const PRECISE_RETRY_MOST_MS = 2 * 60 * 60_000
+const VIDEO_FRAMES = 3
+
+const preciseSlow = new Map<string, { at: number; wait: number }>()
+
+function preciseSlowFor(key: string, slow = false): boolean {
+  const was = preciseSlow.get(key)
+  if (slow) {
+    preciseSlow.set(key, { at: Date.now(), wait: was ? Math.min(was.wait * 2, PRECISE_RETRY_MOST_MS) : PRECISE_RETRY_MS })
+  }
+  const now = preciseSlow.get(key)
+  return !!now && Date.now() - now.at < now.wait
+}
 
 type Frame = { source: number } | { output: number }
 interface Request {
@@ -518,11 +536,12 @@ async function start({
   undo.push(() => releaseAhead(engine))
   await compiledAhead(engine, device)
   if (run.stopped) throw new Error('stopped while starting')
-  let precise = !preciseTooSlow && Math.max(size.width, size.height) > PRECISE_ABOVE
+  const preciseKey = (setting: SmoothRate) => `${setting}|${held ? 'held' : 'plain'}|${build ? 'up' : 'native'}|${size.height}`
+  let precise = Math.max(size.width, size.height) > PRECISE_ABOVE && !preciseSlowFor(preciseKey(rate))
   const open = (): FhStream =>
     engine.stream(
       model,
-      { width: size.width, height: size.height, preciseMotion: precise },
+      { width: size.width, height: size.height, preciseMotion: precise, nearestSource: true },
       { mode: 'video', cadence: held, held_frames: { mean: 0.0033, max: 0.06 }, inputs: INPUTS, outputs: OUTPUTS },
     )
   let stream = open()
@@ -704,12 +723,17 @@ async function start({
   let nextOut = 0
   let statsPending = false
   let waiting: Request[] = []
+  let pushedSince = 0
   const generate = (now: number, requests: Request[]) => {
     if (statsPending) {
       waiting.push(...requests)
       return
     }
     for (const r of requests) {
+      if (pushedSince < VIDEO_FRAMES) {
+        pacer.skipped(r.id)
+        continue
+      }
       const out = nextOut
       let written = false
       try {
@@ -766,7 +790,11 @@ async function start({
   let epoch = 0
   let prev = -1
   const recent: number[] = []
-  let busy = false
+  const queued: number[] = []
+  let written = -1
+  let lastMedia = -1
+  let lostFrames = 0
+  let chain = Promise.resolve()
   let handle = 0
   let dropPrecise = false
   const withoutPrecise = () => {
@@ -787,24 +815,50 @@ async function start({
     restart()
     stream.warmUp()
   }
-  const onFrame = async (_now: number, meta: VideoFrameCallbackMetadata) => {
+  const onFrame = (_now: number, meta: VideoFrameCallbackMetadata) => {
     if (run.stopped) return
     handle = video.requestVideoFrameCallback(onFrame)
-    if (busy) return
-    busy = true
+    if (lastMedia >= 0 && video.playbackRate <= 1) {
+      const skipped = Math.round((meta.mediaTime - lastMedia) * (sourceHz || ANIME_FPS)) - 1
+      if (skipped > 0 && skipped <= MAX_SKIPPED) lostFrames += skipped
+    }
+    lastMedia = meta.mediaTime
+    if (queued.length >= MAX_QUEUED) {
+      lostFrames++
+      return
+    }
+    const now = performance.now()
+    const at = meta.mediaTime * 1000
+    let slot: number
+    let early: Promise<Classified> | undefined
+    let after = -1
     try {
-      if (dropPrecise) withoutPrecise()
-      const mine = epoch
-      const now = performance.now()
-      const at = meta.mediaTime * 1000
-      const slot = stream.nextInput(recent)
+      if (dropPrecise && !queued.length) withoutPrecise()
+      after = written
+      slot = stream.nextInput([...recent, ...queued])
       if (slot < 0) return
       write(slot)
-      pts.set(slot, at)
+      early = after >= 0 ? nudge(stream.classify(after, slot) as Promise<Classified>) : undefined
+    } catch (err) {
+      if (!run.stopped) console.warn('smooth motion: a frame was skipped', err)
+      return
+    }
+    early?.catch(() => {})
+    pts.set(slot, at)
+    queued.push(slot)
+    const mine = epoch
+    written = slot
+    chain = chain
+      .then(() => pushFrame(slot, at, now, mine, after, early))
+      .finally(() => queued.splice(queued.indexOf(slot), 1))
+  }
+  const pushFrame = async (slot: number, at: number, now: number, mine: number, after: number, early?: Promise<Classified>) => {
+    if (run.stopped || mine !== epoch) return
+    try {
       let kind = 'motion'
       let motion: number | undefined
       if (prev >= 0) {
-        const c = (await nudge(stream.classify(prev, slot))) as { kind: string; motion: number }
+        const c = await (early && after === prev ? early : nudge(stream.classify(prev, slot) as Promise<Classified>))
         if (run.stopped || mine !== epoch) return
         kind = c.kind
         motion = c.motion
@@ -817,6 +871,7 @@ async function start({
       } else {
         p = stream.push(slot, at)
       }
+      pushedSince++
       prev = slot
       recent.push(slot)
       while (recent.length > HISTORY) recent.shift()
@@ -836,8 +891,6 @@ async function start({
       }
     } catch (err) {
       if (!run.stopped) console.warn('smooth motion: a frame was skipped', err)
-    } finally {
-      busy = false
     }
   }
 
@@ -927,6 +980,8 @@ async function start({
     lastCounts = counted
     const seconds = (now - windowStart) / 1000
     windowStart = now
+    const missed = lostFrames
+    lostFrames = 0
     if (video.paused || !before) return
     const delta = (key: string) => (counted[key] ?? 0) - (before[key] ?? 0)
     const charged = delta('drops') - delta('drops_stall_exempt') - delta('drops_settle_exempt') + delta('pairs_skipped_gpu')
@@ -937,7 +992,8 @@ async function start({
     const owed = Math.max(0, output - arrival) * seconds * moving
     const starved = owed >= MIN_OWED && delta('presented_mids') < owed * STARVED_SHARE
     const crawling = counted.ticks !== undefined && seconds < (2 * SLOW_WINDOW_MS) / 1000 && delta('ticks') / seconds < CRAWL_FPS
-    const struggling = charged / seconds > SLOW_DROPS_PER_SECOND || lag > SLOW_LAG_MS || starved || crawling
+    const struggling =
+      charged / seconds > SLOW_DROPS_PER_SECOND || lag > SLOW_LAG_MS || starved || crawling || missed >= SLOW_LOST
 
     slowWindows = struggling ? slowWindows + 1 : 0
     cleanWindows = struggling ? 0 : cleanWindows + 1
@@ -952,7 +1008,7 @@ async function start({
     slowWindows = 0
     if (precise) {
       precise = false
-      preciseTooSlow = true
+      preciseSlowFor(preciseKey(pace), true)
       dropPrecise = true
       lastCounts = null
       return
@@ -974,6 +1030,10 @@ async function start({
     pacer.reset(performance.now())
     stream.reset()
     prev = -1
+    written = -1
+    lastMedia = -1
+    lostFrames = 0
+    pushedSince = 0
     recent.length = 0
     pts.clear()
     outPts.clear()

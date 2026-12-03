@@ -1,6 +1,6 @@
 import { chromium } from 'playwright'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync } from 'node:fs'
+import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -74,10 +74,11 @@ async function measure(label, prefs, rateMode) {
   const context = await browser.newContext(
     fullScreen ? { viewport: { width: 1707, height: 1067 }, deviceScaleFactor: 1.5 } : { viewport: { width: 1280, height: 800 } },
   )
-  await context.addInitScript((upscale) => {
+  await context.addInitScript(([upscale, extra]) => {
     localStorage.setItem('yoru.smooth', 'on')
     localStorage.setItem('yoru.anime4k', upscale)
-  }, process.env.PROBE_A4K ?? 'off')
+    for (const [k, v] of Object.entries(JSON.parse(extra))) localStorage.setItem(k, v)
+  }, [process.env.PROBE_A4K ?? 'off', process.env.PROBE_LS ?? '{}'])
   await context.addInitScript(record)
   const page = await context.newPage()
   const said = []
@@ -102,6 +103,10 @@ async function measure(label, prefs, rateMode) {
   }
   await video.evaluate((v) => (v.currentTime = 2))
   await sleep(8000)
+  if (process.env.PROBE_REWIND) {
+    await video.evaluate((v, at) => (v.currentTime = at), Number(process.env.PROBE_REWIND))
+    await sleep(1500)
+  }
   const target = Number(await page.evaluate(() => document.querySelector('video')?.previousElementSibling?.dataset?.target ?? 0))
   const precise = await page.evaluate(() => document.querySelector('video')?.previousElementSibling?.dataset?.precise ?? '')
   const from = await video.evaluate((v) => v.currentTime)
@@ -117,6 +122,8 @@ async function measure(label, prefs, rateMode) {
     return canvas instanceof HTMLCanvasElement && getComputedStyle(canvas).opacity === '1'
   })
   await context.close()
+  if (process.env.PROBE_DUMP) mkdirSync(process.env.PROBE_DUMP, { recursive: true })
+  if (process.env.PROBE_DUMP) writeFileSync(join(process.env.PROBE_DUMP, `${label.replace(/\W+/g, '-')}.json`), JSON.stringify({ target, times, trace }))
 
   const gaps = times.slice(1).map((t, i) => t - times[i])
   const sorted = [...gaps].sort((a, b) => a - b)

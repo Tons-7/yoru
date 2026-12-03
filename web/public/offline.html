@@ -35,6 +35,12 @@
         const kept = JSON.parse(localStorage.getItem('yoru.theme') || '{}')
         document.documentElement.dataset.theme = kept.theme || ''
         document.documentElement.toggleAttribute('data-black', kept.black === true)
+        if (kept.theme === 'custom' && /^#[0-9a-f]{6}$/.test(kept.accent)) {
+          const s = document.documentElement.style
+          s.setProperty('--accent', /^#[0-9a-f]{6}$/.test(kept.fill) ? kept.fill : kept.accent)
+          if (kept.on) s.setProperty('--on', kept.on)
+          if (kept.page) s.setProperty('--page', kept.page)
+        }
       } catch {}
     </script>
   </head>

@@ -71,8 +71,9 @@ var Defaults = map[string]string{
 
 	"display.titles": TitleEnglish,
 
-	"display.theme": "blurple",
-	"display.black": "false",
+	"display.theme":  "blurple",
+	"display.black":  "false",
+	"display.accent": "",
 
 	"home.hidden": `[]`,
 
@@ -159,7 +160,7 @@ var (
 	AutoDeletes  = []string{"off", "now", "keep2"}
 	Players      = []string{"mpv", "vlc", "browser"}
 	TitleModes   = []string{TitleRomaji, TitleEnglish}
-	Themes       = []string{"blurple", "violet", "moon", "sakura", "tide", "mono"}
+	Themes       = []string{"blurple", "violet", "moon", "sakura", "tide", "mono", "custom"}
 )
 
 type Prefs struct {

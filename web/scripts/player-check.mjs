@@ -111,7 +111,11 @@ const toggleShown = await page
   .then(() => true)
   .catch(() => false)
 check(toggleShown, 'downloads toggle appears once auto-delete is on')
-const saved = await api('/api/prefs')
+let saved = await api('/api/prefs')
+for (let i = 0; i < 20 && saved.body?.effective?.['cache.autodelete'] !== 'keep2'; i++) {
+  await sleep(250)
+  saved = await api('/api/prefs')
+}
 check(saved.body?.effective?.['cache.autodelete'] === 'keep2', 'auto-delete choice is saved', JSON.stringify(saved.body?.effective?.['cache.autodelete']))
 await page.screenshot({ path: `${shots}/settings-cache.png` })
 await autodelete.click()

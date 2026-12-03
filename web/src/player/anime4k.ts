@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from 'react'
 import type { Anime4KPipeline } from 'anime4k-webgpu'
 import { readKey, writeKey } from '../lib/storage'
 import { api } from '../lib/api'
@@ -27,8 +27,12 @@ export type DeviceUpscale = 'auto' | 'off' | UpscaleTier
 export type AutoTier = UpscaleTier | 'off'
 
 const DEVICE_KEY = 'yoru.anime4k'
-const AUTO_KEY = 'yoru.anime4k.auto'
 const TIERS: readonly string[] = ['light', 'balanced', 'full']
+const CLIMB_FIRST_MS = 5 * 60_000
+const CLIMB_MOST_MS = 2 * 60 * 60_000
+const CLIMB_FAILED_MS = 60_000
+
+writeKey('yoru.anime4k.auto', null)
 
 export function deviceUpscale(): DeviceUpscale {
   const v = readKey(DEVICE_KEY)
@@ -37,13 +41,47 @@ export function deviceUpscale(): DeviceUpscale {
 }
 export const setDeviceUpscale = (choice: DeviceUpscale) => writeKey(DEVICE_KEY, choice === 'auto' ? null : choice)
 
-export function autoTier(): AutoTier | null {
-  const v = readKey(AUTO_KEY)
-  return v === 'off' || TIERS.includes(v ?? '') ? (v as AutoTier) : null
+let learned: { tier: AutoTier; at: number } | null = null
+let climbWait = CLIMB_FIRST_MS
+let climbedAt = -Infinity
+const tierListeners = new Set<() => void>()
+const learn = (next: typeof learned) => {
+  learned = next
+  for (const listener of tierListeners) listener()
 }
-export const setAutoTier = (tier: AutoTier | null) => writeKey(AUTO_KEY, tier)
+const watchTier = (listener: () => void) => {
+  tierListeners.add(listener)
+  return () => {
+    tierListeners.delete(listener)
+  }
+}
+export const useAutoTier = () => useSyncExternalStore(watchTier, () => learned?.tier ?? null)
+
+export function stepAutoDown(tier: AutoTier) {
+  if (Date.now() - climbedAt < CLIMB_FAILED_MS) {
+    climbWait = Math.min(climbWait * 2, CLIMB_MOST_MS)
+    climbedAt = -Infinity
+  }
+  learn({ tier, at: Date.now() })
+}
+
+export function forgetAutoTier() {
+  climbWait = CLIMB_FIRST_MS
+  climbedAt = -Infinity
+  learn(null)
+}
+
+const climbIn = () => (learned ? Math.max(0, learned.at + climbWait - Date.now()) : 0)
+
+function climbAuto(from: AutoTier) {
+  if (learned?.tier !== from) return
+  climbedAt = Date.now()
+  const up = raiseTier(from)
+  learn(up === 'full' ? null : { tier: up, at: climbedAt })
+}
 
 export const lowerTier = (tier: UpscaleTier): AutoTier => (tier === 'full' ? 'balanced' : tier === 'balanced' ? 'light' : 'off')
+const raiseTier = (tier: AutoTier): UpscaleTier => (tier === 'off' ? 'light' : tier === 'light' ? 'balanced' : 'full')
 
 export function upscaleHere(choice: DeviceUpscale, shared: boolean, settled: AutoTier | null) {
   const fallback: UpscaleTier = touchDevice() ? 'light' : 'full'
@@ -336,6 +374,16 @@ function presentOn(
 const SLOW_FRAME_MS = 36
 const SLOW_WINDOW = 72
 
+function sizesFor(video: HTMLVideoElement): { native: Size; target: Size } {
+  const native = { width: video.videoWidth, height: video.videoHeight }
+  const fit = Math.min(
+    (window.screen.width * devicePixelRatio) / native.width,
+    (window.screen.height * devicePixelRatio) / native.height,
+  )
+  const scale = Math.min(2, fit)
+  return { native, target: { width: Math.round(native.width * scale) & ~1, height: Math.round(native.height * scale) & ~1 } }
+}
+
 export type UpscaleState = 'off' | 'starting' | 'on' | 'unsupported' | 'failed'
 
 export function useAnime4K({
@@ -376,6 +424,27 @@ export function useAnime4K({
     if (enabled) prepareAnime4K(mode, tier, smoothing)
   }, [video, smoothing, enabled, retry, mode, tier])
   useEffect(() => () => releaseSpare(), [])
+
+  const lowered = useAutoTier()
+  useEffect(() => {
+    if (!lowered || !video || !webgpuAvailable()) return
+    let gone = false
+    const go = () => {
+      if (!gone && upscaleSteps()) climbAuto(lowered)
+    }
+    const timer = window.setTimeout(() => {
+      if (!upscaleSteps()) return
+      if (!video.videoWidth) return go()
+      const { native, target } = sizesFor(video)
+      void readyToSwitch(pickMode(mode), raiseTier(lowered), native, target)
+        .catch(() => {})
+        .finally(go)
+    }, climbIn())
+    return () => {
+      gone = true
+      clearTimeout(timer)
+    }
+  }, [video, lowered, mode])
 
   const [generation, setGeneration] = useState(0)
   useEffect(() => {
@@ -433,13 +502,7 @@ export function useAnime4K({
         })
       }
       if (lib) {
-        const native = { width: video.videoWidth, height: video.videoHeight }
-        const fit = Math.min(
-          (window.screen.width * devicePixelRatio) / native.width,
-          (window.screen.height * devicePixelRatio) / native.height,
-        )
-        const scale = Math.min(2, fit)
-        const target = { width: Math.round(native.width * scale) & ~1, height: Math.round(native.height * scale) & ~1 }
+        const { native, target } = sizesFor(video)
         canvas.setAttribute('width', String(target.width))
         canvas.setAttribute('height', String(target.height))
         sizes = { native, target }

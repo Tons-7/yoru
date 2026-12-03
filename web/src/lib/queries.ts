@@ -546,6 +546,7 @@ export function useAlertsOff() {
 export function useSetPref() {
   const qc = useQueryClient()
   return useMutation({
+    mutationKey: ['set-pref'],
     mutationFn: (v: { key: string; value: string; animeId?: number }) =>
       api.post('/api/prefs', v),
     onMutate: async (v) => {
@@ -569,15 +570,17 @@ export function useSetPref() {
     },
     onError: (_e, _v, context) => {
       if (context?.before) qc.setQueryData(context.key, context.before)
+    },
+    onSettled: () => {
+      if (qc.isMutating({ mutationKey: ['set-pref'] }) > 1) return
       void qc.invalidateQueries({ queryKey: ['prefs'] })
+      void qc.invalidateQueries({ queryKey: ['settings'] })
     },
     onSuccess: (_res, v) => {
       if (v.key === 'display.titles') {
         void qc.invalidateQueries()
         return
       }
-      void qc.invalidateQueries({ queryKey: ['prefs'] })
-      void qc.invalidateQueries({ queryKey: ['settings'] })
       if (v.key === 'home.adult_picks' || v.key === 'notify.enabled') {
         void qc.invalidateQueries({ queryKey: ['schedule'] })
         void qc.invalidateQueries({ queryKey: ['aired'] })

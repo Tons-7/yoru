@@ -103,13 +103,13 @@ import {
   type Corner,
 } from '../lib/miniplayer'
 import {
-  autoTier,
   deviceUpscale,
+  forgetAutoTier,
   lowerTier,
-  setAutoTier,
   setDeviceUpscale,
+  stepAutoDown,
   upscaleHere,
-  type AutoTier,
+  useAutoTier,
 } from '../player/anime4k'
 
 export function Watch({
@@ -865,14 +865,12 @@ export function Watch({
   }
 
   const [deviceChoice, setDeviceChoice] = useState(deviceUpscale)
-  const [settled, setSettled] = useState(autoTier)
-  const [steppedTo, setSteppedTo] = useState<AutoTier | null>(null)
+  const settled = useAutoTier()
   const here = upscaleHere(deviceChoice, flag('playback.anime4k'), settled)
+  const steppedTo = here.auto ? settled : null
   const stepDown = () => {
     const next = lowerTier(here.tier)
-    setAutoTier(next)
-    setSettled(next)
-    setSteppedTo(next)
+    stepAutoDown(next)
     toast(
       next === 'off'
         ? 'Anime4K turned itself off: this device was falling behind.'
@@ -1065,11 +1063,7 @@ export function Watch({
       onDevice={(choice) => {
         setDeviceUpscale(choice)
         setDeviceChoice(choice)
-        if (choice === 'auto') {
-          setAutoTier(null)
-          setSettled(null)
-        }
-        setSteppedTo(null)
+        if (choice === 'auto') forgetAutoTier()
         setUpscale(null)
       }}
     />
@@ -1560,8 +1554,8 @@ export function Watch({
               {steppedTo && (
                 <p className="text-xs text-base-400">
                   {steppedTo === 'off'
-                    ? 'Anime4K turned itself off: this device was falling behind.'
-                    : `Anime4K dropped to ${steppedTo}: this device was falling behind.`}
+                    ? 'Anime4K is off for now: this device was falling behind.'
+                    : `Anime4K is on ${steppedTo} for now: this device was falling behind.`}
                 </p>
               )}
               {smoothOn && smoothStopped && (

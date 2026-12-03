@@ -23,14 +23,7 @@ const browser = await chromium.launch({
   args: ['--autoplay-policy=no-user-gesture-required', '--enable-unsafe-webgpu', '--enable-features=Vulkan'],
 })
 
-async function watch(choice, contextOptions = {}) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ...contextOptions })
-  if (choice) await context.addInitScript((c) => localStorage.setItem('yoru.anime4k', c), choice)
-  const page = await context.newPage()
-  const errors = []
-  page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
-  page.on('console', (m) => m.type() === 'warning' && m.text().includes('anime4k') && errors.push(m.text().slice(0, 200)))
-  await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+const playing = async (page) => {
   const video = page.locator('video')
   await video.waitFor({ timeout: 60000 })
   for (let i = 0; i < 40; i++) {
@@ -38,19 +31,33 @@ async function watch(choice, contextOptions = {}) {
     await video.evaluate((v) => v.play().catch(() => {})).catch(() => {})
     await sleep(1000)
   }
-  const shown = async () =>
-    page.evaluate(() => {
+}
+
+const upscaled = async (page) => {
+  for (let i = 0; i < 20; i++) {
+    const size = await page.evaluate(() => {
       const canvas = document.querySelector('video')?.previousElementSibling
       return canvas instanceof HTMLCanvasElement && getComputedStyle(canvas).opacity === '1'
         ? `${canvas.width}x${canvas.height}`
         : ''
     })
-  let size = ''
-  for (let i = 0; i < 20 && !size; i++) {
-    size = await shown()
-    if (!size) await sleep(500)
+    if (size) return size
+    await sleep(500)
   }
-  return { context, page, size, errors }
+  return ''
+}
+
+async function watch(choice, contextOptions = {}, setup) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ...contextOptions })
+  if (choice) await context.addInitScript((c) => localStorage.setItem('yoru.anime4k', c), choice)
+  if (setup) await setup(context)
+  const page = await context.newPage()
+  const errors = []
+  page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
+  page.on('console', (m) => m.type() === 'warning' && m.text().includes('anime4k') && errors.push(m.text().slice(0, 200)))
+  await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+  await playing(page)
+  return { context, page, size: await upscaled(page), errors }
 }
 
 const gpu = await (async () => {
@@ -84,6 +91,61 @@ if (gpu) {
   const auto = await watch(null)
   check(!!auto.size, 'auto on a computer follows Settings (on)', auto.size)
   await auto.context.close()
+
+  const busy = await watch(null, {}, async (context) => {
+    await context.clock.install()
+    await context.addInitScript(() => {
+      if (!sessionStorage.getItem('seeded')) {
+        localStorage.setItem('yoru.anime4k.auto', 'off')
+        sessionStorage.setItem('seeded', '1')
+      }
+      window.__busy = false
+      const proto = window.GPUQueue?.prototype
+      if (!proto) return
+      const done = proto.onSubmittedWorkDone
+      proto.onSubmittedWorkDone = function () {
+        return done.call(this).then((v) => (window.__busy ? new Promise((r) => setTimeout(() => r(v), 50)) : v))
+      }
+    })
+  })
+  const { page } = busy
+  const saved = () => page.evaluate(() => localStorage.getItem('yoru.anime4k.auto'))
+  const dropped = () => page.getByText('Anime4K is on balanced for now').count()
+  const until = async (test, ms) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(200)) if (await test()) return true
+    return false
+  }
+  const slowDown = async () => {
+    await page.locator('video').evaluate((v) => v.play().catch(() => {}))
+    await page.evaluate(() => (window.__busy = true))
+    const seen = await until(async () => (await dropped()) > 0, 20000)
+    await page.evaluate(() => (window.__busy = false))
+    await page.locator('video').evaluate((v) => v.pause())
+    return seen
+  }
+  check(!!busy.size && (await saved()) === null, 'a step-down saved by an older Yoru is cleared: Auto starts at the top', busy.size)
+
+  check(await slowDown(), 'a busy GPU makes Auto drop one tier and say so')
+  check((await saved()) === null, 'the step-down is not saved for the device')
+  await page.clock.fastForward('04:00')
+  await sleep(1000)
+  check((await dropped()) > 0, 'Auto stays lower for a while')
+  await page.clock.fastForward('01:30')
+  check(await until(async () => (await dropped()) === 0, 15000), 'after five quiet minutes Auto climbs back to the top')
+
+  check(await slowDown(), 'still busy right after the climb: Auto drops again')
+  await page.clock.fastForward('06:00')
+  await sleep(1000)
+  check((await dropped()) > 0, 'a failed climb doubles the wait')
+  await page.clock.fastForward('04:30')
+  check(await until(async () => (await dropped()) === 0, 15000), 'after ten minutes it climbs back')
+
+  check(await slowDown(), 'drops once more before a restart')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await playing(page)
+  check(!!(await upscaled(page)) && (await dropped()) === 0, 'after a restart Auto starts at the top again')
+  check(busy.errors.length === 0, 'busy GPU: no errors', busy.errors.join(' | '))
+  await busy.context.close()
 }
 
 const off = await watch('off')

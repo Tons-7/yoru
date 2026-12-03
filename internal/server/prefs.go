@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -48,6 +49,8 @@ var allowed = map[string][]string{
 	"autodownload.wait_hours":  {"0", "1", "3", "6", "12"},
 	"playback.smooth_rate":     {"auto", "high", "mid", "low"},
 }
+
+var hexColour = regexp.MustCompile(`^#[0-9a-f]{6}$`)
 
 var numeric = map[string]bool{
 	"cache.budget_bytes": true, "notify.poll_seconds": true, "sync.poll_seconds": true, "cache.prefetch_count": true, "downloads.limit_bytes": true,
@@ -144,6 +147,9 @@ func (s *Server) setPref(w http.ResponseWriter, r *http.Request) {
 			send(w, http.StatusBadRequest, map[string]any{"error": "That value is out of range.", "min": lim.Min, "max": lim.Max})
 			return
 		}
+	} else if body.Key == "display.accent" && body.Value != "" && !hexColour.MatchString(body.Value) {
+		send(w, http.StatusBadRequest, map[string]any{"error": "invalid value for " + body.Key + ": a colour like #5865f2"})
+		return
 	} else if listSettings[body.Key] && len(body.Value) > listSettingMax {
 		send(w, http.StatusBadRequest, map[string]any{"error": "That list is too long."})
 		return

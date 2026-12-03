@@ -213,7 +213,8 @@ export class FhStream {
     addOutput(): number;
     /**
      * Classifies the pair (`previous`, `slot`) before pushing it: resolves with `{ kind: 'motion' | 'cut' | 'hold',
-     * mean, max, black, motion }`, or `{ kind: 'motion', busy: true }` when every readback is still in flight. In
+     * mean, max, black, motion, lost, astray, sudden }` (`sudden`: a cut or flash, even one a burst kept as motion), or
+     * `{ kind: 'motion', busy: true }` when every readback is still in flight. In
      * Firefox submit an empty command buffer every millisecond while it is pending (`device.queue.submit([])`).
      */
     classify(previous: number, slot: number): Promise<any>;
