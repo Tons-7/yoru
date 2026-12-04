@@ -384,6 +384,8 @@ function dropDelaySoon(video: HTMLMediaElement) {
 
 const INPUTS = 16
 const OUTPUTS = 12
+const MAX_OUTPUTS = 24
+const OUTPUT_HOLD_MS = 250
 const HISTORY = 8
 const MAX_QUEUED = 3
 
@@ -406,6 +408,7 @@ const PRECISE_ABOVE = 1280
 const PRECISE_RETRY_MS = 5 * 60_000
 const PRECISE_RETRY_MOST_MS = 2 * 60 * 60_000
 const VIDEO_FRAMES = 3
+const SOURCE_FRAMES = 16
 
 const preciseSlow = new Map<string, { at: number; wait: number }>()
 
@@ -424,6 +427,7 @@ interface Request {
   previous: number
   current: number
   t: number
+  due_ms: number
   probe?: boolean
 }
 
@@ -687,6 +691,7 @@ async function start({
   const costSampler = () => {
     let left = 0
     let misses = 0
+    let measured = false
     return {
       due: () => {
         if (left > 0) {
@@ -696,9 +701,10 @@ async function start({
         left = SAMPLE_EVERY - 1
         return true
       },
-      landed: (ok: boolean) => {
+      landed: (ok: boolean, untimed = false) => {
+        if (ok) measured = true
         misses = ok ? 0 : misses + 1
-        if (!ok && misses <= SAMPLE_RETRIES) left = 0
+        if (!ok && (misses <= SAMPLE_RETRIES || (untimed && measured))) left = 0
       },
     }
   }
@@ -713,14 +719,27 @@ async function start({
     nudge(ms)
       .then((v) => {
         if (run.stopped) return
-        from.landed(v !== null && pacer.costSample(performance.now(), stage, v))
+        from.landed(v !== null && pacer.costSample(performance.now(), stage, v), v === null)
       })
       .catch(() => from.landed(false))
   }
 
   const pts = new Map<number, number>()
   const outPts = new Map<number, number>()
-  let nextOut = 0
+  const outputFreeAt = new Array<number>(OUTPUTS).fill(0)
+  const takeOutput = (now: number, due: number) => {
+    let out = outputFreeAt.findIndex((t) => t <= now)
+    if (out < 0) {
+      if (outputFreeAt.length < MAX_OUTPUTS) {
+        out = stream.addOutput()
+        outputFreeAt[out] = 0
+      } else {
+        out = outputFreeAt.indexOf(Math.min(...outputFreeAt))
+      }
+    }
+    outputFreeAt[out] = Math.max(now, due) + OUTPUT_HOLD_MS
+    return out
+  }
   let statsPending = false
   let waiting: Request[] = []
   let pushedSince = 0
@@ -734,7 +753,7 @@ async function start({
         pacer.skipped(r.id)
         continue
       }
-      const out = nextOut
+      const out = takeOutput(now, r.due_ms)
       let written = false
       try {
         if (r.probe || mids.due()) {
@@ -748,10 +767,10 @@ async function start({
         console.warn('smooth motion: a frame was not generated', err)
       }
       if (!written) {
+        outputFreeAt[out] = 0
         pacer.skipped(r.id)
         continue
       }
-      nextOut = (nextOut + 1) % OUTPUTS
       pacer.generated(now, r.id, out)
       const a = pts.get(r.previous)
       const b = pts.get(r.current)
@@ -929,7 +948,8 @@ async function start({
       source_hz?: number
     }
     const hz = r.display_ready && r.display?.display_hz ? nearestRate(r.display.display_hz) : screenHz
-    const raw = r.source_ready && (r.source_hz ?? 0) >= MIN_SOURCE_FPS ? (r.source_hz ?? 0) : 0
+    const raw =
+      r.source_ready && pushedSince >= SOURCE_FRAMES && (r.source_hz ?? 0) >= MIN_SOURCE_FPS ? (r.source_hz ?? 0) : 0
     const steady = raw > 0 && rawSource > 0 && Math.abs(raw - rawSource) / raw < 0.03
     rawSource = raw
     const fps = (raw ? nearestVideoRate(raw) || (steady ? Math.round(raw * 1000) / 1000 : 0) : 0) || sourceHz
@@ -967,6 +987,7 @@ async function start({
     const tick = pacer.tick(now) as { present?: { frame: Frame }; generate: Request[] }
     if (tick.present) {
       present(tick.present.frame)
+      if ('output' in tick.present.frame) outputFreeAt[tick.present.frame.output] = 0
       followAudio(tick.present.frame)
       shownCount++
     }
@@ -1037,6 +1058,7 @@ async function start({
     recent.length = 0
     pts.clear()
     outPts.clear()
+    outputFreeAt.fill(0)
     offsets.length = 0
     lastCounts = null
     lag = 0
