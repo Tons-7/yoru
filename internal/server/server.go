@@ -404,6 +404,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/cache", s.cacheStatus)
 	mux.HandleFunc("GET /api/cache/orphans", s.cleanOrphans)
 	mux.HandleFunc("POST /api/cache/orphans", s.cleanOrphans)
+	mux.HandleFunc("GET /api/cache/watched", s.watchedToGo)
+	mux.HandleFunc("POST /api/cache/watched/keep", s.keepWatched)
 
 	mux.HandleFunc("POST /api/stream/open", s.streamOpen)
 	mux.HandleFunc("GET /api/stream/{id}/playlist.m3u8", s.streamPlaylist)

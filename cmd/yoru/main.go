@@ -566,7 +566,7 @@ func run(log *slog.Logger, out *logSink) error {
 	go downloader.Run(ctx)
 	scheduler.Add(jobs.Job{
 		Name: "cache-sweep", Every: 2 * time.Minute,
-		Run: func(ctx context.Context) error { _, err := cache.Sweep(ctx); return err },
+		Run: func(ctx context.Context) error { _, err := cache.Tidy(ctx); return err },
 	})
 
 	scheduler.Add(jobs.Job{

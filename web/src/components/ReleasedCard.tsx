@@ -106,7 +106,7 @@ export function ReleasedCard({ item, episodes }: { item: ScheduleItem; episodes?
   ]
 
   return (
-    <div className="group/released relative">
+    <div className="group/released relative self-start">
       <HoverInfo
         anime={{
           ...(play.show ? toCard(play.show) : {}),

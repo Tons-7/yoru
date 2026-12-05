@@ -130,7 +130,26 @@ function Airing({ switcher, onOut }: { switcher: ReactNode; onOut: () => void })
       {isError && !data ? (
         <ErrorState error={error} retry={() => refetch()} />
       ) : isPending ? (
-        <Skeleton className="h-96 w-full" />
+        <div aria-hidden className="space-y-4">
+          <div className="flex gap-2 overflow-hidden">
+            {Array.from({ length: 8 }, (_, i) => (
+              <Skeleton key={i} className="h-14 w-28 shrink-0 rounded-xl" />
+            ))}
+          </div>
+          <div className="surface divide-y divide-base-800/70 overflow-hidden">
+            {Array.from({ length: 6 }, (_, i) => (
+              <div key={i} className="flex items-center gap-3 px-3 py-3">
+                <Skeleton className="h-4 w-14 shrink-0" />
+                <Skeleton className="aspect-2/3 w-10 shrink-0 rounded-md" />
+                <div className="min-w-0 flex-1 space-y-2">
+                  <Skeleton className="h-4 w-3/5" />
+                  <Skeleton className="h-3 w-1/4" />
+                </div>
+                <Skeleton className="h-11 w-24 shrink-0 rounded-full max-sm:w-11" />
+              </div>
+            ))}
+          </div>
+        </div>
       ) : (
         <>
           {!week && <DayStrip days={days} shownIndex={shownIndex} todayIndex={todayIndex} onPick={setSelectedDate} />}

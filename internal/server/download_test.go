@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"yoru/internal/config"
 	"yoru/internal/library"
@@ -109,6 +110,132 @@ func queuedKeys(t *testing.T, h *harness) (keys []string, paused bool) {
 		keys = append(keys, item.(map[string]any)["epKey"].(string))
 	}
 	return keys, body["paused"].(bool)
+}
+
+func TestTurningAutoDeleteOnClearsWhatIsAlreadyWatched(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	h.server.cache = library.NewCache(h.store, nil, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx := context.Background()
+	if _, err := h.store.ImportList(ctx, []store.Anime{{ID: 1, Romaji: "Show", Synonyms: "[]", Genres: "[]"}}, nil, store.ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	for ep := 1; ep <= 2; ep++ {
+		hash := fmt.Sprintf("ep%d", ep)
+		if err := h.store.RecordTorrent(ctx, store.TorrentRecord{
+			InfoHash: hash, EngineID: ep, Name: hash, AnimeID: 1, EpKey: fmt.Sprint(ep), FilePath: hash, TotalSize: 1 << 30,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := h.store.MarkWatched(ctx, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	held := func() map[string]bool {
+		entries, _ := h.store.CacheEntries(ctx)
+		out := map[string]bool{}
+		for _, e := range entries {
+			out[e.InfoHash] = true
+		}
+		return out
+	}
+
+	if code, body := h.call(t, "POST", "/api/prefs", `{"key":"cache.autodelete","value":"now"}`); code != http.StatusOK {
+		t.Fatalf("prefs answered %d: %v", code, body)
+	}
+	for end := time.Now().Add(5 * time.Second); held()["ep1"] && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+	}
+	if got := held(); got["ep1"] || !got["ep2"] {
+		t.Fatalf("held = %v; the episode watched before the switch should go, the unwatched one stay", got)
+	}
+}
+
+func watchedShowHarness(t *testing.T) (*harness, func() map[string]bool) {
+	t.Helper()
+	h := newHarness(t, config.Config{}, nil)
+	h.server.cache = library.NewCache(h.store, nil, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx := context.Background()
+	if _, err := h.store.ImportList(ctx, []store.Anime{{ID: 1, Romaji: "Show", Synonyms: "[]", Genres: "[]"}}, nil, store.ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	for ep := 1; ep <= 3; ep++ {
+		hash := fmt.Sprintf("ep%d", ep)
+		if err := h.store.RecordTorrent(ctx, store.TorrentRecord{
+			InfoHash: hash, EngineID: ep, Name: hash, AnimeID: 1, EpKey: fmt.Sprint(ep), FilePath: hash, TotalSize: 1 << 30,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return h, func() map[string]bool {
+		entries, _ := h.store.CacheEntries(ctx)
+		out := map[string]bool{}
+		for _, e := range entries {
+			out[e.InfoHash] = true
+		}
+		return out
+	}
+}
+
+func TestWatchedPreviewThenKeepThem(t *testing.T) {
+	h, held := watchedShowHarness(t)
+	ctx := context.Background()
+	for _, ep := range []int{1, 2} {
+		if _, err := h.store.MarkWatched(ctx, 1, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	code, body := h.call(t, "GET", "/api/cache/watched?mode=now", "")
+	if code != http.StatusOK || body["episodes"] != float64(2) {
+		t.Fatalf("preview answered %d: %v, want 2 episodes", code, body)
+	}
+	if _, body := h.call(t, "GET", "/api/cache/watched?mode=keep2", ""); body["episodes"] != float64(0) {
+		t.Fatalf("after two more would take %v, want none yet", body["episodes"])
+	}
+	if _, body := h.call(t, "GET", "/api/cache/watched?mode=off", ""); body["episodes"] != float64(0) {
+		t.Fatalf("off would take %v, want none", body["episodes"])
+	}
+
+	if code, body := h.call(t, "POST", "/api/cache/watched/keep", `{"mode":"now"}`); code != http.StatusOK || body["kept"] != float64(2) {
+		t.Fatalf("keep answered %d: %v, want 2 kept", code, body)
+	}
+	if code, body := h.call(t, "POST", "/api/prefs", `{"key":"cache.autodelete","value":"now"}`); code != http.StatusOK {
+		t.Fatalf("prefs answered %d: %v", code, body)
+	}
+	if _, err := h.server.cache.AutoDelete(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := held(); !got["ep1"] || !got["ep2"] || !got["ep3"] {
+		t.Fatalf("held = %v; kept episodes should all stay", got)
+	}
+	if _, body := h.call(t, "GET", "/api/cache/watched?mode=now", ""); body["episodes"] != float64(0) {
+		t.Fatalf("after keeping, preview still counts %v", body["episodes"])
+	}
+}
+
+func TestUndoableWatchedWaitsBeforeDeleting(t *testing.T) {
+	was := undoGrace
+	undoGrace = 400 * time.Millisecond
+	t.Cleanup(func() { undoGrace = was })
+	h, held := watchedShowHarness(t)
+	ctx := context.Background()
+	if err := h.store.SetSetting(ctx, "cache.autodelete", "now"); err != nil {
+		t.Fatal(err)
+	}
+
+	if code, body := h.call(t, "POST", "/api/watched", `{"animeId":1,"episode":1,"undoable":true}`); code != http.StatusOK {
+		t.Fatalf("watched answered %d: %v", code, body)
+	}
+	if _, err := h.server.cache.Tidy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !held()["ep1"] {
+		t.Fatal("the regular tidy deleted an episode whose mark can still be undone")
+	}
+	for end := time.Now().Add(5 * time.Second); held()["ep1"] && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+	}
+	if got := held(); got["ep1"] || !got["ep2"] {
+		t.Fatalf("held = %v; once the undo is over the watched one should go", got)
+	}
 }
 
 func TestQueueListsWhatIsWaitingInOrder(t *testing.T) {

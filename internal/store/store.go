@@ -122,7 +122,7 @@ func Secret(key string) bool {
 	case strings.HasSuffix(key, ".token"),
 		strings.HasSuffix(key, "secret"),
 		strings.HasSuffix(key, ".state"),
-		key == "push.vapid_key", key == "skips.submitter":
+		key == "push.vapid_key", key == "skips.submitter", key == "update.notes":
 		return true
 	}
 	return false

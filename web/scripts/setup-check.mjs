@@ -166,7 +166,8 @@ for (let i = 0; i < 20 && budget !== String(40 * 1024 ** 3); i++) {
   budget = await pref('cache.budget_bytes')
 }
 check(budget === String(40 * 1024 ** 3), 'the space choice is saved', budget)
-await page.getByRole('radio', { name: /Delete it once two more are watched/ }).check()
+const keep2 = page.getByRole('radio', { name: /Delete it once two more are watched/ })
+await keep2.click()
 let after = ''
 for (let i = 0; i < 20 && after !== 'keep2'; i++) {
   await sleep(250)

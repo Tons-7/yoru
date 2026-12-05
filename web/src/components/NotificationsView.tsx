@@ -122,9 +122,7 @@ export function NotificationsView() {
               icon={<BellGlyph filled={false} className="size-6" />}
               title="Nothing new yet"
               hint={
-                next
-                  ? `Next alert ${dayAndTime(next.nextAiringAt!, now * 1000)}, for ${next.title}.`
-                  : 'Tap Alert on a show to hear when new episodes are out.'
+                next ? 'New episodes of shows that alert you land here.' : 'Tap Alert on a show to hear when new episodes are out.'
               }
               action={
                 <LinkButton to="/schedule?view=coming" variant="primary">

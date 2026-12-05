@@ -343,7 +343,15 @@ await dialog.getByRole('button', { name: 'Restart now' }).click()
 check(await page.getByRole('alertdialog', { name: 'Updating Yoru' }).waitFor({ timeout: 10000 }).then(() => true, () => false),
   'the window says Yoru is updating')
 check(await waitVersion(NEWER, 60), `Yoru ${NEWER} answering after the restart`)
+const backAt = Date.now()
 check(await reloaded(30), 'the window reloads into the new version')
+const firstAnswer = (await api('/api/update')).body ?? {}
+check(firstAnswer.whatsNew?.[0]?.version === NEWER, "what's new is ready from the first answer after the restart",
+  JSON.stringify(firstAnswer.whatsNew))
+const bigNewer = page.getByRole('dialog', { name: `Yoru ${NEWER}` })
+const bigShown = await bigNewer.waitFor({ timeout: 15000 }).then(() => true, () => false)
+check(bigShown && Date.now() - backAt < 5000, "and What's new opens within seconds of the restart", `${Date.now() - backAt} ms`)
+if (bigShown) await bigNewer.getByRole('button', { name: 'Got it' }).click().catch(() => {})
 for (let i = 0; i < 40 && existsSync(yoruExe + '.old'); i++) await sleep(250)
 check(readFileSync(yoruExe).equals(readFileSync(join(release, 'newer.exe'))), 'yoru.exe is the newer program')
 check(!existsSync(yoruExe + '.old') && !existsSync(yoruExe + '.new'), 'no leftovers from the second update')

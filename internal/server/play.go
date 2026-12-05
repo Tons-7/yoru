@@ -98,6 +98,42 @@ func (s *Server) cacheStatus(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, usage)
 }
 
+func (s *Server) watchedToGo(w http.ResponseWriter, r *http.Request) {
+	if s.cache == nil {
+		send(w, http.StatusOK, map[string]any{"episodes": 0, "bytes": 0})
+		return
+	}
+	going, err := s.cache.WatchedToGo(r.Context(), r.URL.Query().Get("mode"))
+	if err != nil {
+		s.fail(w, "watched episodes", err)
+		return
+	}
+	var bytes int64
+	for _, e := range going {
+		bytes += e.Bytes
+	}
+	send(w, http.StatusOK, map[string]any{"episodes": len(going), "bytes": bytes})
+}
+
+func (s *Server) keepWatched(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if s.cache == nil {
+		send(w, http.StatusOK, map[string]any{"kept": 0})
+		return
+	}
+	kept, keptStay, err := s.cache.KeepWatched(r.Context(), body.Mode)
+	if err != nil {
+		s.fail(w, "keep watched episodes", err)
+		return
+	}
+	send(w, http.StatusOK, map[string]any{"kept": kept, "keptStay": keptStay})
+}
+
 func (s *Server) stopPlayback(w http.ResponseWriter, r *http.Request) {
 	if s.playback != nil {
 		s.playback.StopPlayers()

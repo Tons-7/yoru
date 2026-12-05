@@ -96,6 +96,9 @@ const CHECKS = [
   ['access-approval-check.mjs', { YORU_TEST_CERT: 'phone.test' }, ALONE],
 
   ['new-features-check.mjs'],
+  ['ui-look-check.mjs', {}, ALONE],
+  ['autodelete-pack-check.mjs', { YORU_EXTRA_CONFIG: '' }, ALONE],
+  ['subs-skip-check.mjs', { YORU_EXTRA_CONFIG: '' }, ALONE],
 ]
 
 const only = process.argv.slice(2)

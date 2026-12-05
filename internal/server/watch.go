@@ -27,7 +27,7 @@ func epKey(episode int) string { return fmt.Sprint(episode) }
 
 var undoGrace = 15 * time.Second
 
-var playerNotes = map[string]bool{"ended": true, "end-stuck": true, "countdown-cleared": true, "next": true, "previous": true}
+var playerNotes = map[string]bool{"ended": true, "end-stuck": true, "countdown-cleared": true, "next": true, "previous": true, "subtitles": true}
 
 func (s *Server) playerNote(w http.ResponseWriter, r *http.Request) {
 	var body struct {
@@ -255,6 +255,9 @@ func (s *Server) setWatched(w http.ResponseWriter, r *http.Request) {
 	watched := body.Watched == nil || *body.Watched
 
 	var err error
+	if watched && body.Undoable && s.cache != nil {
+		s.cache.HoldAutoDelete(body.AnimeID, undoGrace)
+	}
 	if watched {
 		_, err = s.store.MarkWatched(ctx, body.AnimeID, body.Episode)
 	} else {
@@ -271,15 +274,15 @@ func (s *Server) setWatched(w http.ResponseWriter, r *http.Request) {
 				s.log.Warn("auto-delete watched", "anime", body.AnimeID, "err", err)
 			}
 		}
+		wait := time.Duration(0)
 		if body.Undoable {
-			time.AfterFunc(undoGrace, func() {
-				ctx, cancel := detached(time.Minute)
-				defer cancel()
-				autoDelete(ctx)
-			})
-		} else {
-			autoDelete(ctx)
+			wait = undoGrace
 		}
+		time.AfterFunc(wait, func() {
+			ctx, cancel := detached(time.Minute)
+			defer cancel()
+			autoDelete(ctx)
+		})
 	}
 	send(w, http.StatusOK, map[string]any{"animeId": body.AnimeID, "episode": body.Episode, "watched": watched})
 }

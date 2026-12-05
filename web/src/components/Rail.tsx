@@ -96,6 +96,7 @@ export function Rail({
   to,
   meta,
   action,
+  wideAction = false,
   folded = false,
   onUnfold,
   children,
@@ -104,6 +105,7 @@ export function Rail({
   to?: string
   meta?: ReactNode
   action?: ReactNode
+  wideAction?: boolean
   folded?: boolean
   onUnfold?: () => void
   children: ReactNode
@@ -128,28 +130,16 @@ export function Rail({
         </div>
         {folded ? (
           onUnfold && (
-            <button
-              type="button"
-              onClick={onUnfold}
-              aria-expanded={false}
-              aria-label={`Show ${title}`}
-              className={buttonClass('ghost', 'sm')}
-            >
-              Show
+            <button type="button" onClick={onUnfold} aria-expanded={false} aria-label={`Show ${title}`} title="Show" className={FOLD}>
+              <ChevronGlyph className="size-5 rotate-90" />
             </button>
           )
         ) : (
           <div className="flex shrink-0 items-center gap-2">
-            {action}
+            {action && <div className={cx('flex items-center', wideAction && 'max-sm:hidden')}>{action}</div>}
             {onFold && (
-              <button
-                type="button"
-                onClick={onFold}
-                aria-expanded
-                aria-label={`Fold ${title}`}
-                className={buttonClass('ghost', 'sm')}
-              >
-                Fold
+              <button type="button" onClick={onFold} aria-expanded aria-label={`Fold ${title}`} title="Fold" className={FOLD}>
+                <ChevronGlyph className="size-5 -rotate-90" />
               </button>
             )}
             {scrollable && (
@@ -161,6 +151,7 @@ export function Rail({
           </div>
         )}
       </div>
+      {wideAction && action && !folded && <div className="-mt-1 mb-3 sm:hidden">{action}</div>}
 
       <div
         ref={track}
@@ -230,6 +221,9 @@ export function RailSkeleton({ title, to, size = 'poster' }: { title: string; to
     </section>
   )
 }
+
+const FOLD =
+  'tap relative grid size-9 shrink-0 place-items-center rounded-full text-base-400 transition-colors hover:bg-base-800 hover:text-white focus-visible:outline-2 focus-visible:outline-accent-400 pointer-coarse:size-11'
 
 function ArrowButton({
   direction,

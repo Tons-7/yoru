@@ -1407,7 +1407,7 @@ export function Watch({
               )}
 
               {!focus && (
-                <div className="flex flex-wrap items-center gap-2 max-sm:grid max-sm:grid-cols-4">
+                <div className="flex flex-wrap items-center gap-2 max-sm:items-stretch max-sm:*:min-w-[calc(25%-0.375rem)] max-sm:*:flex-1">
                   <StatusMenu animeId={id} current={detail.data?.listStatus} tile />
                   <button type="button" className={ACTION} onClick={() => setPicking(true)}>
                     <ActionLabel icon={<ReleaseGlyph />} long={infoHash ? 'Release chosen' : 'Choose release'} short="Release" />

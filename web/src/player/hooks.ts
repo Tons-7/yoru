@@ -12,6 +12,12 @@ import { airplayHere } from './airplay'
 import { setFloating } from '../lib/miniplayer'
 import { jump } from '../lib/seekIntent'
 
+function noteSubtitles(streamId: string, detail: Record<string, unknown>) {
+  const [animeId, episode] = streamId.split('-').map(Number)
+  if (!animeId || !episode) return
+  void api.post('/api/playback/note', { animeId, episode, event: 'subtitles', detail }).catch(() => {})
+}
+
 const REFUSED_CODEC = new Set<string>(['bufferAddCodecError', 'bufferIncompatibleCodecsError', 'manifestIncompatibleCodecsError'])
 
 export function useHlsSource(
@@ -600,11 +606,13 @@ export function useSubtitles(
         timeOffset: -lookRef.current.delay,
       })
       instance.current = renderer
+      noteSubtitles(stream.id, { what: 'renderer', track: track.index, at: Math.round(video.currentTime) })
 
       try {
         await renderer.ready
       } catch (err) {
         console.error('subtitle renderer failed to start:', err)
+        noteSubtitles(stream.id, { what: 'renderer failed', err: String(err) })
       }
       if (cancelled) return
 
@@ -683,7 +691,7 @@ export function useSubtitles(
           originals = null
           applied = lookKey(1, '', false)
           void restyle.current?.().catch(() => {})
-        }).catch(() => {})
+        }, (detail) => noteSubtitles(stream.id, detail)).catch(() => {})
       }
     })()
 
@@ -716,8 +724,8 @@ export function useSubtitles(
   return !stream || !track || readyFor === `${stream.id}|${track.index}`
 }
 
-function cueCount(ass: string): number {
-  return (ass.match(/^Dialogue:/gm) ?? []).length
+function dialogues(ass: string): string[] {
+  return ass.match(/^Dialogue:.*$/gm)?.map((line) => line.trimEnd()) ?? []
 }
 
 const CUE_GAP = 30
@@ -767,14 +775,20 @@ async function keepFilling(
   video: HTMLVideoElement,
   cancelled: () => boolean,
   onTrack: () => void,
+  note: (detail: Record<string, unknown>) => void,
 ) {
   const worker = renderer.renderer
   if (!worker?.setTrack) return
 
-  let cues = 0
   let loaded = ''
   let quiet = 0
   let askedUpTo = 0
+  let failing = ''
+  let missingNoted = false
+  const failed = (why: string) => {
+    if (why !== failing) note({ what: 'fill failed', why, at: Math.round(video.currentTime) })
+    failing = why
+  }
 
   for (let attempt = 0; !cancelled(); attempt++) {
     const near = coverageFrom(loaded, video.currentTime) - video.currentTime < FILL_AHEAD
@@ -804,23 +818,47 @@ async function keepFilling(
 
     try {
       const res = await fetch(`${url}?fill=${attempt}&at=${Math.floor(video.currentTime)}`)
-      if (res.status === 404) return
-      if (!res.ok) continue
+      if (!res.ok) {
+        failed(`status ${res.status}`)
+        if (res.status === 404) return
+        quiet++
+        continue
+      }
 
       const complete = res.headers.get('X-Yoru-Complete') === 'true'
       const text = await res.text()
-      const got = cueCount(text)
-      if (got > cues) {
-        cues = got
-        loaded = text
+      const incoming = dialogues(text)
+      const known = new Set(dialogues(loaded))
+      const fresh = incoming.filter((line) => !known.has(line))
+      if (fresh.length) {
+        const covers = new Set(incoming.filter((line) => known.has(line))).size === known.size
+        if (!covers && !missingNoted) {
+          missingNoted = true
+          note({ what: 'lines missing', had: known.size, got: incoming.length, at: Math.round(video.currentTime) })
+        }
+        const next = covers ? text : `${loaded.trimEnd()}\n${fresh.join('\n')}\n`
+        try {
+          await worker.setTrack(next)
+        } catch (err) {
+          failed(`track rejected: ${String(err)}`)
+          if (loaded) await worker.setTrack(loaded)
+          quiet++
+          continue
+        }
+        loaded = next
         quiet = 0
-        await worker.setTrack(text)
+        failing = ''
         onTrack()
       } else {
         quiet++
       }
-      if (complete) return
-    } catch {}
+      if (complete) {
+        note({ what: 'complete', lines: dialogues(loaded).length })
+        return
+      }
+    } catch (err) {
+      failed(String(err))
+    }
   }
 }
 

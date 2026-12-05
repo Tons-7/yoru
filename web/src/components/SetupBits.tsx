@@ -43,9 +43,9 @@ export function Footer({ back, skip, children }: { back: Screen; skip?: Screen; 
   )
 }
 
-export function Continue({ onClick, label = 'Continue' }: { onClick: () => void; label?: string }) {
+export function Continue({ onClick, label = 'Continue', disabled }: { onClick: () => void; label?: string; disabled?: boolean }) {
   return (
-    <button type="button" onClick={onClick} className={nextClass}>
+    <button type="button" onClick={onClick} disabled={disabled} className={nextClass}>
       {label}
       <svg viewBox="0 0 24 24" aria-hidden className="size-4">
         <path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />

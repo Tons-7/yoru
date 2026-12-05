@@ -42,6 +42,8 @@ import { SitesEditor } from '../components/SitesEditor'
 import { WhereThingsGo } from '../components/WhereThingsGo'
 import { LocalFolders } from '../components/LocalFolders'
 import { ValueMenu } from '../components/ValueMenu'
+import { AutoDeleteAsk } from '../components/AutoDeleteChoice'
+import { useAutoDeleteChoice, useFocusBack } from '../lib/autoDelete'
 import { useCustomValue } from '../components/CustomValue'
 import { SHOW_SHORTCUTS } from '../components/keys'
 import { install, INSTALL_HELP, useInstall } from '../lib/install'
@@ -966,30 +968,60 @@ function NotInterestedRow() {
       void qc.invalidateQueries({ queryKey: ['home'] })
     },
   })
+  const [all, setAll] = useState(false)
   const items = hidden.data?.items ?? []
+  const shown = all ? items : items.slice(0, HIDDEN_FIRST)
   return (
     <Row
       label="Not interested"
-      hint={items.length > 0 ? 'Shows you hid from For you and Sequels.' : 'Shows you hide from For you and Sequels are listed here.'}
+      hint={
+        items.length > 0
+          ? `${items.length} ${items.length === 1 ? 'show' : 'shows'} hidden from For you and Sequels.`
+          : 'Shows you hide from For you and Sequels are listed here.'
+      }
       keywords="not interested hidden recommendations for you sequels dismissed"
+      stacked={items.length > 0}
     >
-      {items.length > 0 && (
-        <ul className="w-full space-y-1 sm:w-auto sm:min-w-72">
-          {items.map((h) => (
-            <li key={h.animeId} className="flex items-center justify-between gap-3 text-sm">
-              <Link to={`/anime/${h.animeId}`} className="min-w-0 truncate text-base-100 hover:text-white">
-                {h.title || `Show ${h.animeId}`}
-              </Link>
-              <Button size="sm" onClick={() => show.mutate(h.animeId)} disabled={show.isPending && show.variables === h.animeId}>
-                Show again
-              </Button>
-            </li>
-          ))}
-        </ul>
-      )}
+      {items.length > 0 ? (
+        <div className="w-full">
+          <ul aria-label="Hidden shows" className="divide-y divide-base-800/70">
+            {shown.map((h) => {
+              const title = h.title || `Show ${h.animeId}`
+              return (
+                <li key={h.animeId} className="flex min-h-14 items-center gap-3 py-1.5">
+                  <Link to={`/anime/${h.animeId}`} className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-base-100 transition-colors hover:text-white">
+                    {h.cover ? (
+                      <img src={h.cover} alt="" loading="lazy" decoding="async" className="aspect-2/3 w-8 shrink-0 rounded-md object-cover" />
+                    ) : (
+                      <span aria-hidden className="aspect-2/3 w-8 shrink-0 rounded-md bg-base-800" />
+                    )}
+                    <span className="min-w-0 truncate text-[15px] sm:text-sm">{title}</span>
+                  </Link>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => show.mutate(h.animeId)}
+                    disabled={show.isPending && show.variables === h.animeId}
+                    aria-label={`Show ${title} again`}
+                  >
+                    {show.isPending && show.variables === h.animeId ? 'Showing…' : 'Show again'}
+                  </Button>
+                </li>
+              )
+            })}
+          </ul>
+          {items.length > HIDDEN_FIRST && (
+            <Button variant="ghost" size="sm" className="mt-1 -ml-3" onClick={() => setAll(!all)} aria-expanded={all}>
+              {all ? 'Show fewer' : `Show all ${items.length}`}
+            </Button>
+          )}
+        </div>
+      ) : null}
     </Row>
   )
 }
+
+const HIDDEN_FIRST = 5
 
 function HomeRowsRow({ f }: { f: ReturnType<typeof useFlag> }) {
   const hidden = hiddenRows(f.value('home.hidden'))
@@ -1456,6 +1488,8 @@ function StorageTab() {
   const f = useFlag()
   const qc = useQueryClient()
   const [confirmPurge, setConfirmPurge] = useState(false)
+  const deleteChoice = useAutoDeleteChoice(f.value('cache.autodelete') || 'off', (v) => f.set('cache.autodelete', v))
+  const deleteSpot = useFocusBack(!!deleteChoice.asking)
   const cache = useQuery({ queryKey: ['cache'], queryFn: () => api.get<Record<string, number>>('/api/cache') })
   const [confirmClear, setConfirmClear] = useState(false)
   const clear = useMutation({
@@ -1505,15 +1539,21 @@ function StorageTab() {
           }
           keywords="remove clean up"
         >
-          <ValueMenu
-            value={f.value('cache.autodelete') || 'off'}
-            onChange={(v) => f.set('cache.autodelete', v)}
-            options={[
-              { value: 'off', label: 'Off' },
-              { value: 'now', label: 'Right after watching' },
-              { value: 'keep2', label: 'Once two more are watched' },
-            ]}
-          />
+          <div ref={deleteSpot} className="contents">
+            {deleteChoice.asking ? (
+              <AutoDeleteAsk choice={deleteChoice} />
+            ) : (
+              <ValueMenu
+                value={f.value('cache.autodelete') || 'off'}
+                onChange={(v) => void deleteChoice.choose(v)}
+                options={[
+                  { value: 'off', label: 'Off' },
+                  { value: 'now', label: 'Right after watching' },
+                  { value: 'keep2', label: 'Once two more are watched' },
+                ]}
+              />
+            )}
+          </div>
         </Row>
         {(f.value('cache.autodelete') || 'off') !== 'off' && (
           <Row
@@ -1525,7 +1565,7 @@ function StorageTab() {
               <div className="flex flex-wrap items-center justify-end gap-2">
                 <ConfirmInline
                   label="Delete them too"
-                  note="Kept episodes go for good once watched"
+                  note="Kept ones already watched go now, for good"
                   onConfirm={() => {
                     f.set('cache.autodelete_downloads', 'true')
                     setConfirmPurge(false)
@@ -2260,6 +2300,7 @@ function ListPref({
   placeholder: string
   keywords: string
 }) {
+  const wide = useMediaQuery('(min-width: 40rem)')
   const stored: string[] = (() => {
     try {
       const parsed = JSON.parse(f.value(setting) || '[]')
@@ -2284,7 +2325,7 @@ function ListPref({
   }
 
   return (
-    <Row label={label} hint={hint} keywords={keywords}>
+    <Row label={label} hint={hint} keywords={keywords} stacked={!wide}>
       <TextInput
         value={text}
         onChange={(e) => setText(e.target.value)}
@@ -2296,7 +2337,7 @@ function ListPref({
         onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
         placeholder={placeholder}
         aria-label={label}
-        className="w-56"
+        className={wide ? 'w-56' : 'w-full'}
       />
       <SaveHint state={setGroups} />
     </Row>

@@ -326,6 +326,22 @@ export function StorageCard({
           {other > 0 && <span style={{ width: share(other) }} className="h-full min-w-1 bg-base-600" />}
         </div>
       )}
+      {whole > 0 && free != null && (
+        <ul aria-label="Bar colours" className="-mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-base-400">
+          <li className="flex items-center gap-1.5">
+            <span aria-hidden className={cx('size-2 rounded-full', low ? 'bg-amber-400' : 'bg-accent-500')} />
+            Yoru
+          </li>
+          <li className="flex items-center gap-1.5">
+            <span aria-hidden className="size-2 rounded-full bg-base-600" />
+            Other files
+          </li>
+          <li className="flex items-center gap-1.5">
+            <span aria-hidden className="size-2 rounded-full bg-base-800 ring-1 ring-base-600" />
+            Free
+          </li>
+        </ul>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
         <p className={cx('min-w-0 text-sm tabular-nums', low ? 'text-amber-300' : 'text-base-400')}>{line}</p>
         {onFree && (

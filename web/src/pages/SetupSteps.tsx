@@ -17,6 +17,8 @@ import { WhereThingsGo } from '../components/WhereThingsGo'
 import { Avatar } from '../components/YouBits'
 import { ProgressBar, Segmented, inputClass } from '../components/ui'
 import { useUpdateStatus } from '../lib/update'
+import { useAutoDeleteChoice, useFocusBack } from '../lib/autoDelete'
+import { AutoDeleteAsk } from '../components/AutoDeleteChoice'
 
 export interface StepProps {
   guide: Guide
@@ -354,6 +356,8 @@ export function Storage({ guide, setup, back, next }: StepProps) {
   const budgets = BUDGETS_GB.map((gb) => String(gb * GB))
   if (budget && !budgets.includes(budget)) budgets.push(budget)
   budgets.sort((a, b) => Number(a) - Number(b))
+  const deleteChoice = useAutoDeleteChoice(guide.value('cache.autodelete') || 'off', (v) => guide.set('cache.autodelete', v))
+  const deleteSpot = useFocusBack(!!deleteChoice.asking)
   return (
     <Frame
       title="Where things go"
@@ -401,18 +405,21 @@ export function Storage({ guide, setup, back, next }: StepProps) {
         </div>
         <p className="mt-3.5 text-[13px] text-base-400">When it fills up, the oldest watched episodes go first.</p>
       </Card>
-      <Choices
-        label="After you finish an episode"
-        name="after"
-        value={guide.value('cache.autodelete') || 'off'}
-        options={AFTER}
-        onChange={(v) => guide.set('cache.autodelete', v)}
-      />
+      <div ref={deleteSpot} className="contents">
+        <Choices
+          label="After you finish an episode"
+          name="after"
+          value={guide.value('cache.autodelete') || 'off'}
+          options={AFTER}
+          onChange={(v) => void deleteChoice.choose(v)}
+        />
+        <AutoDeleteAsk choice={deleteChoice} />
+      </div>
       <Card label="Folders" className="px-5 py-1 sm:px-6">
         <WhereThingsGo setup={setup} />
       </Card>
       <Footer back={back}>
-        <Continue onClick={next} />
+        <Continue onClick={next} disabled={!!deleteChoice.asking || deleteChoice.busy} />
       </Footer>
     </Frame>
   )

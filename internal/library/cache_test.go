@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
 	"yoru/internal/db"
 	"yoru/internal/store"
@@ -374,6 +377,185 @@ func TestAutoDeleteNowTakesOnlyWatchedCachedEpisodes(t *testing.T) {
 	}
 }
 
+func TestTidyCatchesUpOnAnEpisodeThatWasStillDownloading(t *testing.T) {
+	c, st := newCache(t)
+	ctx := context.Background()
+	if err := st.SetSetting(ctx, "cache.autodelete", "now"); err != nil {
+		t.Fatal(err)
+	}
+	downloading := true
+	c.WithClaimed(func(hash string) bool { return downloading && hash == "busy" })
+	episode(t, st, "busy", 1, 7, 1)
+	if _, err := st.MarkWatched(ctx, 7, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, _ := c.AutoDelete(ctx, 7); n != 0 {
+		t.Fatalf("removed %d while it still downloads", n)
+	}
+	if _, err := c.Tidy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !hashes(t, st)["busy"] {
+		t.Fatal("tidy took it while it still downloads")
+	}
+
+	downloading = false
+	if _, err := c.Tidy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if hashes(t, st)["busy"] {
+		t.Fatal("tidy left the watched episode once its download was done")
+	}
+}
+
+func TestKeepingWhatIsAlreadyWatchedBeforeTurningOn(t *testing.T) {
+	c, st := newCache(t)
+	ctx := context.Background()
+	episode(t, st, "one", 1, 7, 1)
+	episode(t, st, "two", 2, 7, 2)
+	episode(t, st, "three", 3, 7, 3)
+	for _, ep := range []int{1, 2} {
+		if _, err := st.MarkWatched(ctx, 7, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if going, err := c.WatchedToGo(ctx, "now"); err != nil || len(going) != 2 {
+		t.Fatalf("would take %d (err %v), want the two watched", len(going), err)
+	}
+	if going, _ := c.WatchedToGo(ctx, "keep2"); len(going) != 0 {
+		t.Fatalf("after two more would take %d, want none yet", len(going))
+	}
+	if n, _, err := c.KeepWatched(ctx, "now"); err != nil || n != 2 {
+		t.Fatalf("kept %d (err %v), want 2", n, err)
+	}
+	if err := st.SetSetting(ctx, "cache.autodelete", "now"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.AutoDelete(ctx, 0); err != nil || n != 0 {
+		t.Fatalf("removed %d (err %v), want the kept ones left", n, err)
+	}
+
+	if _, err := st.MarkWatched(ctx, 7, 3); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := c.AutoDelete(ctx, 0); n != 1 {
+		t.Fatalf("removed %d, want the newly watched one", n)
+	}
+	if left := hashes(t, st); !left["one"] || !left["two"] || left["three"] {
+		t.Fatalf("left = %v", left)
+	}
+}
+
+func TestKeepingWhenKeptOnesWouldGoToo(t *testing.T) {
+	c, st := newCache(t)
+	ctx := context.Background()
+	if err := st.SetSetting(ctx, "cache.autodelete_downloads", "true"); err != nil {
+		t.Fatal(err)
+	}
+	episode(t, st, "kept", 1, 7, 1)
+	episode(t, st, "plain", 2, 7, 2)
+	for _, ep := range []int{1, 2} {
+		if _, err := st.MarkWatched(ctx, 7, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.KeepDownload(ctx, "kept", true); err != nil {
+		t.Fatal(err)
+	}
+
+	n, keptStay, err := c.KeepWatched(ctx, "now")
+	if err != nil || n != 1 || !keptStay {
+		t.Fatalf("kept %d, keptStay %v (err %v); want the plain one kept and kept ones saved too", n, keptStay, err)
+	}
+	if v, _ := st.Setting(ctx, "cache.autodelete_downloads"); v != "false" {
+		t.Fatalf("also delete kept = %q, want it off so the kept ones stay", v)
+	}
+	if err := st.SetSetting(ctx, "cache.autodelete", "now"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := c.AutoDelete(ctx, 0); n != 0 {
+		t.Fatalf("removed %d after Keep them", n)
+	}
+}
+
+func TestKeepThemHoldsWhenAlsoDeleteKeptWasLeftOn(t *testing.T) {
+	c, st := newCache(t)
+	ctx := context.Background()
+	if err := st.SetSetting(ctx, "cache.autodelete_downloads", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAnimePref(ctx, 8, "cache.autodelete_downloads", "true"); err != nil {
+		t.Fatal(err)
+	}
+	episode(t, st, "one", 1, 7, 1)
+	episode(t, st, "two", 2, 8, 1)
+	for _, show := range []int{7, 8} {
+		if _, err := st.MarkWatched(ctx, show, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n, stay, err := c.KeepWatched(ctx, "now")
+	if err != nil || n != 2 || !stay {
+		t.Fatalf("kept %d, stay %v (err %v)", n, stay, err)
+	}
+	if err := st.SetSetting(ctx, "cache.autodelete", "now"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := c.AutoDelete(ctx, 0); n != 0 {
+		t.Fatalf("removed %d right after Keep them", n)
+	}
+}
+
+func TestWatchedToGoFollowsAShowsOwnSetting(t *testing.T) {
+	c, st := newCache(t)
+	ctx := context.Background()
+	episode(t, st, "follows", 1, 7, 1)
+	episode(t, st, "own", 2, 8, 1)
+	for _, show := range []int{7, 8} {
+		if _, err := st.MarkWatched(ctx, show, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.SetAnimePref(ctx, 8, "cache.autodelete", "off"); err != nil {
+		t.Fatal(err)
+	}
+
+	going, err := c.WatchedToGo(ctx, "now")
+	if err != nil || len(going) != 1 || going[0].InfoHash != "follows" {
+		t.Fatalf("would take %v (err %v), want only the show that follows the global setting", going, err)
+	}
+	if n, _, _ := c.KeepWatched(ctx, "now"); n != 1 {
+		t.Fatalf("kept %d, want just that one", n)
+	}
+	if entries, _ := st.CacheEntries(ctx); slices.ContainsFunc(entries, func(e store.CacheEntry) bool { return e.InfoHash == "own" && e.Kept }) {
+		t.Fatal("Keep them marked an episode of a show that never auto-deletes")
+	}
+}
+
+func TestAutoDeleteWaitsOutAnUndo(t *testing.T) {
+	c, st := newCache(t)
+	ctx := context.Background()
+	if err := st.SetSetting(ctx, "cache.autodelete", "now"); err != nil {
+		t.Fatal(err)
+	}
+	episode(t, st, "seen", 1, 7, 1)
+	if _, err := st.MarkWatched(ctx, 7, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	c.HoldAutoDelete(7, time.Second)
+	if n, err := c.AutoDelete(ctx, 0); err != nil || n != 0 {
+		t.Fatalf("removed %d (err %v) while the mark can still be undone", n, err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if n, err := c.AutoDelete(ctx, 0); err != nil || n != 1 {
+		t.Fatalf("removed %d (err %v), want the watched one once the undo is over", n, err)
+	}
+}
+
 func TestAutoDeleteKeep2WaitsForTwoMore(t *testing.T) {
 	c, st := newCache(t)
 	ctx := context.Background()
@@ -424,26 +606,138 @@ func TestAutoDeleteSparesAnEpisodeGoneBackTo(t *testing.T) {
 	}
 }
 
-func TestAutoDeleteSparesABatchWithAnUnwatchedEpisode(t *testing.T) {
+func packEpisode(t *testing.T, c *Cache, s *store.Store, index, ep int) string {
+	t.Helper()
+	rel := filepath.Join("Pack", fmt.Sprintf("ep%02d.mkv", ep))
+	if err := s.RecordTorrent(context.Background(), store.TorrentRecord{
+		InfoHash: "pack", EngineID: 1, Name: "Pack", AnimeID: 7, EpKey: fmt.Sprint(ep),
+		FileIndex: index, FilePath: filepath.ToSlash(rel), TotalSize: 1 << 30,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetCacheBytes(context.Background(), "pack", index, 1<<30, true); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(c.dir, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func TestAutoDeleteTakesWatchedEpisodesOutOfABatch(t *testing.T) {
 	c, st := newCache(t)
 	ctx := context.Background()
 	if err := st.SetSetting(ctx, "cache.autodelete", "now"); err != nil {
 		t.Fatal(err)
 	}
-	episode(t, st, "batch", 1, 7, 1)
-	episode(t, st, "batch", 2, 7, 2)
+	one := packEpisode(t, c, st, 0, 1)
+	two := packEpisode(t, c, st, 1, 2)
 	if _, err := st.MarkWatched(ctx, 7, 1); err != nil {
 		t.Fatal(err)
 	}
 
-	if n, _ := c.AutoDelete(ctx, 7); n != 0 {
-		t.Fatalf("removed %d; episode 2 of the batch is unwatched", n)
+	if n, err := c.AutoDelete(ctx, 7); err != nil || n != 1 {
+		t.Fatalf("removed %d (err %v); episode 1 is watched though episode 2 of the batch is not", n, err)
 	}
+	if fileExists(one) || !fileExists(two) {
+		t.Fatalf("on disk: episode 1 %v, episode 2 %v; want only episode 2 left", fileExists(one), fileExists(two))
+	}
+	if files, _ := st.DownloadFiles(ctx, "pack"); len(files) != 1 || files[0].EpKey != "2" {
+		t.Fatalf("download files = %+v, want episode 2 alone", files)
+	}
+
 	if _, err := st.MarkWatched(ctx, 7, 2); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := c.AutoDelete(ctx, 7); n != 1 {
 		t.Fatalf("removed %d once both are watched", n)
+	}
+	if hashes(t, st)["pack"] {
+		t.Fatal("the batch is still there with every episode watched")
+	}
+}
+
+func TestAutoDeleteKeep2InsideABatch(t *testing.T) {
+	c, st := newCache(t)
+	ctx := context.Background()
+	if err := st.SetSetting(ctx, "cache.autodelete", "keep2"); err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for ep := 1; ep <= 5; ep++ {
+		paths = append(paths, packEpisode(t, c, st, ep-1, ep))
+	}
+	for ep := 1; ep <= 3; ep++ {
+		if _, err := st.MarkWatched(ctx, 7, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if n, _ := c.AutoDelete(ctx, 7); n != 1 {
+		t.Fatalf("removed %d after three watched, want episode 1", n)
+	}
+	for i, want := range []bool{false, true, true, true, true} {
+		if fileExists(paths[i]) != want {
+			t.Errorf("episode %d on disk = %v, want %v", i+1, !want, want)
+		}
+	}
+}
+
+func TestAutoDeleteKeptBatchFollowsTheDownloadsSwitch(t *testing.T) {
+	c, st := newCache(t)
+	ctx := context.Background()
+	if err := st.SetSetting(ctx, "cache.autodelete", "now"); err != nil {
+		t.Fatal(err)
+	}
+	one := packEpisode(t, c, st, 0, 1)
+	two := packEpisode(t, c, st, 1, 2)
+	if _, err := st.KeepDownload(ctx, "pack", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkWatched(ctx, 7, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, _ := c.AutoDelete(ctx, 7); n != 0 || !fileExists(one) {
+		t.Fatalf("removed %d from a kept batch with downloads spared", n)
+	}
+
+	if err := st.SetSetting(ctx, "cache.autodelete_downloads", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := c.AutoDelete(ctx, 7); n != 1 || fileExists(one) || !fileExists(two) {
+		t.Fatalf("removed %d; episode 1 on disk %v, episode 2 %v; want the watched kept episode gone", n, fileExists(one), fileExists(two))
+	}
+}
+
+func TestAutoDeleteLeavesAPlayingBatchEpisode(t *testing.T) {
+	c, st := newCache(t)
+	ctx := context.Background()
+	if err := st.SetSetting(ctx, "cache.autodelete", "now"); err != nil {
+		t.Fatal(err)
+	}
+	one := packEpisode(t, c, st, 0, 1)
+	two := packEpisode(t, c, st, 1, 2)
+	for ep := 1; ep <= 2; ep++ {
+		if _, err := st.MarkWatched(ctx, 7, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PinCache(ctx, "pack", 1, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, _ := c.AutoDelete(ctx, 7); n != 1 || fileExists(one) || !fileExists(two) {
+		t.Fatalf("removed %d; episode 1 on disk %v, the playing episode 2 %v", n, fileExists(one), fileExists(two))
 	}
 }
 

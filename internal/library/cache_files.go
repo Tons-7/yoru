@@ -69,7 +69,11 @@ func (c *Cache) RemoveFile(ctx context.Context, infoHash string, index int) (int
 		}
 		freed = e.Bytes
 	}
-	if id, ok := c.liveID(ctx, infoHash); ok {
+	id, ok, err := c.findLive(ctx, infoHash)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
 		if err := c.torrent.DeleteFile(ctx, id, index); err != nil {
 			return 0, err
 		}

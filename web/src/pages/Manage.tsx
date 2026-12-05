@@ -68,6 +68,8 @@ import {
 import { useClampPage, useDebounced, useMediaQuery } from '../lib/hooks'
 import { buttonClass } from '../lib/ui'
 import { toast } from '../lib/toast'
+import { AutoDeleteAsk } from '../components/AutoDeleteChoice'
+import { useAutoDeleteChoice } from '../lib/autoDelete'
 import { ReleasePicker } from '../components/ReleasePicker'
 import {
   aboutLeft,
@@ -2249,21 +2251,25 @@ function PcSettings() {
   const passing = sizeOf(sections.finished.filter((d) => !d.kept))
   const budgets = budget && !BUDGETS.includes(budget) ? [...BUDGETS, budget].sort((a, b) => Number(a) - Number(b)) : BUDGETS
   const set = (key: string, value: string) => setPref.mutate({ key, value })
+  const deleteChoice = useAutoDeleteChoice(mode, (v) => set('cache.autodelete', v))
   return (
     <PanelCard title="Auto tidy on the PC">
       <div className="flex items-center justify-between gap-3">
         <span className="text-[13px] text-base-400">Auto-delete watched</span>
-        <ValueMenu
-          aria-label="Auto-delete watched"
-          value={mode}
-          onChange={(v) => set('cache.autodelete', v)}
-          options={[
-            { value: 'off', label: 'Off' },
-            { value: 'now', label: 'Right away' },
-            { value: 'keep2', label: 'After two more', note: 'Once two more are watched' },
-          ]}
-        />
+        {!deleteChoice.asking && (
+          <ValueMenu
+            aria-label="Auto-delete watched"
+            value={mode}
+            onChange={(v) => void deleteChoice.choose(v)}
+            options={[
+              { value: 'off', label: 'Off' },
+              { value: 'now', label: 'Right away' },
+              { value: 'keep2', label: 'After two more', note: 'Once two more are watched' },
+            ]}
+          />
+        )}
       </div>
+      <AutoDeleteAsk choice={deleteChoice} />
       <div className="space-y-1.5">
         <div className="flex items-center justify-between gap-3">
           <span className="text-[13px] text-base-400">Budget</span>

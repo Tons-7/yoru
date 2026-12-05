@@ -35,11 +35,14 @@ type Cache struct {
 
 	seen map[string]time.Time
 
+	undoable map[int]time.Time
+
 	claimed func(hash string) bool
 
 	protected []string
 
 	sweeping sync.Mutex
+	deleting sync.Mutex
 }
 
 func (c *Cache) WithProtected(dirs ...string) *Cache {
@@ -129,6 +132,13 @@ type SweepReport struct {
 	Budget  int64 `json:"budget"`
 	Evicted int   `json:"evicted"`
 	Freed   int64 `json:"freed"`
+}
+
+func (c *Cache) Tidy(ctx context.Context) (SweepReport, error) {
+	if _, err := c.AutoDelete(ctx, 0); err != nil {
+		c.log.Warn("auto-delete watched", "err", err)
+	}
+	return c.Sweep(ctx)
 }
 
 func (c *Cache) Sweep(ctx context.Context) (SweepReport, error) {
@@ -365,12 +375,15 @@ func evictionOrder(entries []store.CacheEntry, stalled map[string]bool, watching
 }
 
 func (c *Cache) AutoDelete(ctx context.Context, animeID int) (int, error) {
-	if animeID == 0 {
-		return 0, nil
-	}
-	removed, err := c.autoDeleteShow(ctx, animeID)
-	if err != nil {
-		return removed, err
+	c.deleting.Lock()
+	defer c.deleting.Unlock()
+	removed := 0
+	if animeID != 0 {
+		n, err := c.autoDeleteShow(ctx, animeID)
+		if err != nil {
+			return n, err
+		}
+		removed = n
 	}
 	entries, err := c.store.CacheEntries(ctx)
 	if err != nil {
@@ -392,7 +405,30 @@ func (c *Cache) AutoDelete(ctx context.Context, animeID int) (int, error) {
 	return removed, nil
 }
 
+func (c *Cache) HoldAutoDelete(animeID int, d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.undoable == nil {
+		c.undoable = map[int]time.Time{}
+	}
+	c.undoable[animeID] = time.Now().Add(d)
+}
+
+func (c *Cache) autoDeleteHeld(animeID int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	until, ok := c.undoable[animeID]
+	if ok && !time.Now().Before(until) {
+		delete(c.undoable, animeID)
+		return false
+	}
+	return ok
+}
+
 func (c *Cache) autoDeleteShow(ctx context.Context, animeID int) (int, error) {
+	if c.autoDeleteHeld(animeID) {
+		return 0, nil
+	}
 	prefs, err := c.store.Prefs(ctx, animeID)
 	if err != nil {
 		return 0, err
@@ -403,57 +439,221 @@ func (c *Cache) autoDeleteShow(ctx context.Context, animeID int) (int, error) {
 	}
 	downloads := prefs.Bool("cache.autodelete_downloads")
 
-	watched, err := c.store.WatchedEpisodes(ctx, animeID)
-	if err != nil {
-		return 0, err
-	}
-	later, err := c.store.WatchedAfter(ctx, animeID)
-	if err != nil {
-		return 0, err
-	}
 	entries, err := c.store.CacheEntries(ctx)
 	if err != nil {
 		return 0, err
 	}
-
-	done := func(ep int) bool {
-		return watched[ep] && (mode == "now" || (watched[ep+1] && watched[ep+2]) || later[ep] >= 2)
-	}
-	veto := map[string]bool{}
-	candidates := map[string]bool{}
-	doneFiles := map[string]map[int]bool{}
+	held := map[string]bool{}
+	free := entries[:0:0]
 	for _, e := range entries {
-		if e.AnimeID == nil || *e.AnimeID != animeID || c.fetching(e) {
-			veto[e.InfoHash] = true
-			continue
+		if c.fetching(e) {
+			held[e.InfoHash] = true
+		} else {
+			free = append(free, e)
 		}
-		ep, err := strconv.Atoi(e.EpKey)
-		if err != nil || e.Pinned || (e.Kept && !downloads) || !done(ep) {
-			veto[e.InfoHash] = true
-			continue
-		}
-		candidates[e.InfoHash] = true
-		if doneFiles[e.InfoHash] == nil {
-			doneFiles[e.InfoHash] = map[int]bool{}
-		}
-		doneFiles[e.InfoHash][e.FileIndex] = true
+	}
+	going, staying, err := c.goingWatched(ctx, animeID, mode, downloads, free)
+	if err != nil || c.autoDeleteHeld(animeID) {
+		return 0, err
 	}
 
 	removed := 0
-	for hash := range candidates {
-		if veto[hash] || c.inUse(ctx, hash) || c.holdsUnrecorded(ctx, hash, doneFiles[hash]) {
+	for hash, list := range going {
+		if held[hash] {
 			continue
 		}
-		if err := c.evict(ctx, store.CacheEntry{InfoHash: hash}); err != nil {
-			c.log.Warn("auto-delete watched", "hash", hash, "err", err)
+		files := map[int]bool{}
+		for _, e := range list {
+			files[e.FileIndex] = true
+		}
+		if !staying[hash] && !c.inUse(ctx, hash) && !c.holdsUnrecorded(ctx, hash, files) {
+			if err := c.evict(ctx, store.CacheEntry{InfoHash: hash}); err != nil {
+				c.log.Warn("auto-delete watched", "hash", hash, "err", err)
+				continue
+			}
+			removed += len(files)
 			continue
 		}
-		removed++
+		if !c.ownedOrGone(ctx, hash) {
+			continue
+		}
+		listed, err := c.store.DownloadFiles(ctx, hash)
+		if err != nil {
+			continue
+		}
+		selected := map[int]bool{}
+		for _, f := range listed {
+			selected[f.FileIndex] = true
+		}
+		for index := range files {
+			if index < 0 || !selected[index] {
+				continue
+			}
+			if _, err := c.RemoveFile(ctx, hash, index); err != nil {
+				c.log.Warn("auto-delete a watched episode of a pack", "hash", hash, "file", index, "err", err)
+				continue
+			}
+			removed++
+		}
 	}
 	if removed > 0 {
 		c.log.Info("watched episodes removed", "anime", animeID, "count", removed, "rule", mode)
 	}
 	return removed, nil
+}
+
+func (c *Cache) goingWatched(ctx context.Context, animeID int, mode string, downloads bool, entries []store.CacheEntry) (map[string][]store.CacheEntry, map[string]bool, error) {
+	watched, err := c.store.WatchedEpisodes(ctx, animeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	later, err := c.store.WatchedAfter(ctx, animeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	done := func(ep int) bool {
+		return watched[ep] && (mode == "now" || (watched[ep+1] && watched[ep+2]) || later[ep] >= 2)
+	}
+	going := map[string][]store.CacheEntry{}
+	staying := map[string]bool{}
+	for _, e := range entries {
+		ep, err := strconv.Atoi(e.EpKey)
+		if e.AnimeID == nil || *e.AnimeID != animeID || err != nil || e.Pinned || (e.Kept && !downloads) || !done(ep) {
+			staying[e.InfoHash] = true
+			continue
+		}
+		going[e.InfoHash] = append(going[e.InfoHash], e)
+	}
+	return going, staying, nil
+}
+
+func (c *Cache) WatchedToGo(ctx context.Context, mode string) ([]store.CacheEntry, error) {
+	if mode != "now" && mode != "keep2" {
+		return nil, nil
+	}
+	entries, err := c.store.CacheEntries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	shows := map[int]bool{}
+	for _, e := range entries {
+		if e.AnimeID != nil && *e.AnimeID != 0 {
+			shows[*e.AnimeID] = true
+		}
+	}
+	var out []store.CacheEntry
+	for show := range shows {
+		prefs, err := c.store.Prefs(ctx, show)
+		if err != nil {
+			return nil, err
+		}
+		own, err := c.store.AnimePrefs(ctx, show)
+		if err != nil {
+			return nil, err
+		}
+		rule := mode
+		if v, ok := own["cache.autodelete"]; ok && v != "" {
+			rule = v
+		}
+		if rule != "now" && rule != "keep2" {
+			continue
+		}
+		going, _, err := c.goingWatched(ctx, show, rule, prefs.Bool("cache.autodelete_downloads"), entries)
+		if err != nil {
+			return nil, err
+		}
+		for _, list := range going {
+			out = append(out, list...)
+		}
+	}
+	c.measure(ctx, out)
+	return out, nil
+}
+
+func (c *Cache) measure(ctx context.Context, entries []store.CacheEntry) {
+	if c.torrent == nil {
+		return
+	}
+	live, err := c.torrent.Live(ctx)
+	if err != nil {
+		return
+	}
+	progress := map[int][]int64{}
+	for i, e := range entries {
+		id, ok := live[strings.ToLower(e.InfoHash)]
+		if !ok || e.FileIndex < 0 {
+			continue
+		}
+		files, seen := progress[id]
+		if !seen {
+			if s, err := c.torrent.Stats(ctx, id); err == nil {
+				files = s.FileProgress
+			}
+			progress[id] = files
+		}
+		if e.FileIndex < len(files) && files[e.FileIndex] > e.Bytes {
+			entries[i].Bytes = files[e.FileIndex]
+		}
+	}
+}
+
+func (c *Cache) KeepWatched(ctx context.Context, mode string) (int, bool, error) {
+	going, err := c.WatchedToGo(ctx, mode)
+	if err != nil {
+		return 0, false, err
+	}
+	if len(going) == 0 {
+		return 0, false, nil
+	}
+	kept := 0
+	shows := map[int]bool{}
+	for _, e := range going {
+		if e.AnimeID != nil {
+			shows[*e.AnimeID] = true
+		}
+		if e.Kept {
+			continue
+		}
+		if _, err := c.store.KeepFile(ctx, e.InfoHash, e.FileIndex, true); err != nil {
+			return kept, false, err
+		}
+		kept++
+	}
+	const key = "cache.autodelete_downloads"
+	stay := false
+	if v, err := c.store.Setting(ctx, key); err != nil {
+		return kept, false, err
+	} else if v == "true" {
+		if err := c.store.SetSetting(ctx, key, "false"); err != nil {
+			return kept, false, err
+		}
+		stay = true
+	}
+	for show := range shows {
+		own, err := c.store.AnimePrefs(ctx, show)
+		if err != nil {
+			return kept, stay, err
+		}
+		if own[key] == "true" {
+			if err := c.store.SetAnimePref(ctx, show, key, "false"); err != nil {
+				return kept, stay, err
+			}
+			stay = true
+		}
+	}
+	return kept, stay, nil
+}
+
+func (c *Cache) ownedOrGone(ctx context.Context, hash string) bool {
+	id, ok, err := c.findLive(ctx, hash)
+	if err != nil {
+		return false
+	}
+	if !ok {
+		return true
+	}
+	d, err := c.torrent.Details(ctx, id)
+	return err == nil && c.owns(d)
 }
 
 func (c *Cache) holdsUnrecorded(ctx context.Context, hash string, watched map[int]bool) bool {
@@ -619,19 +819,24 @@ func (c *Cache) Clear(ctx context.Context, completedOnly bool) (int, int64, erro
 }
 
 func (c *Cache) liveID(ctx context.Context, infoHash string) (int, bool) {
+	id, ok, _ := c.findLive(ctx, infoHash)
+	return id, ok
+}
+
+func (c *Cache) findLive(ctx context.Context, infoHash string) (int, bool, error) {
 	if c.torrent == nil {
-		return 0, false
+		return 0, false, nil
 	}
 	live, err := c.torrent.List(ctx)
 	if err != nil {
-		return 0, false
+		return 0, false, err
 	}
 	for _, t := range live.Torrents {
 		if strings.EqualFold(t.InfoHash, infoHash) {
-			return t.ID, true
+			return t.ID, true, nil
 		}
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 type Progress struct {

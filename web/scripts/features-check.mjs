@@ -385,8 +385,8 @@ check(await until(() => page.getByText('No match in your list').isVisible()), 'f
 await page.getByLabel('Filter library').fill('Chainsaw')
 check(await until(() => page.locator(`a[href="/anime/${ANIME}"]`).first().isVisible()), 'filter finds the show')
 check(await until(() => page.url().includes('q=Chainsaw')), 'filter lives in the URL')
-const sortSelect = page.getByLabel('Sort library')
-await sortSelect.selectOption('title')
+await page.getByRole('button', { name: 'Your score', exact: true }).click()
+await page.getByRole('option', { name: 'Title A to Z' }).click()
 check(await until(() => page.url().includes('sort=title')), 'sort lives in the URL')
 
 check(seed('-extras'), 'filler and notification rows seeded')

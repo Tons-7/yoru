@@ -46,7 +46,7 @@ export function StatusMenu({
   }
 
   return (
-    <div className="relative" ref={ref}>
+    <div className={cx('relative', tile && 'max-sm:flex')} ref={ref}>
       <button
         ref={trigger}
         type="button"

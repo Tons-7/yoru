@@ -13,7 +13,7 @@ import { FilterMenu } from '../components/FilterMenu'
 import { FilterSheet, SortSheet } from '../components/FilterSheet'
 import { PosterCard, PosterGrid } from '../components/PosterCard'
 import { SearchResults } from '../components/SearchResults'
-import { GenreTiles, RecentSearches } from '../components/SearchStart'
+import { RecentMenu } from '../components/SearchStart'
 import { StudioFilter } from '../components/StudioFilter'
 import { START_GROUPS, startGroup } from '../components/upcoming'
 import { Button, Empty, ErrorState, LinkButton, Pager, Skeleton } from '../components/ui'
@@ -158,16 +158,14 @@ export function Browse() {
     setSheet(null)
   }
 
-  const toggleGenre = (genre: string) => {
-    const now = csv(active.genres)
-    set('genres', (now.includes(genre) ? now.filter((g) => g !== genre) : [...now, genre]).join(','))
-  }
-
   const field = () => form.current?.querySelector('input')
+  const [recentShut, setRecentShut] = useState(false)
+  const showRecent = focused && !recentShut && !text && recent.length > 0
   const pickRecent = (search: string) => {
     setText(search)
     writeQuery(search)
     rememberSearch(search)
+    field()?.blur()
   }
   const cancel = () => {
     setText('')
@@ -264,8 +262,12 @@ export function Browse() {
           rememberSearch(text)
           field()?.blur()
         }}
+        onFocus={() => setFocused(true)}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false)
+        }}
         data-stuck="narrow"
-        className="sticky top-[var(--bar,4rem)] z-30 -mx-4 -my-2 bg-base-950 px-4 py-2 transition-[top] duration-200 sm:static sm:m-0 sm:max-w-2xl sm:bg-transparent sm:p-0"
+        className="sticky top-[var(--bar,4rem)] z-30 -mx-4 -my-2 bg-base-950 px-4 py-2 transition-[top] duration-200 sm:static sm:m-0 sm:bg-transparent sm:p-0"
       >
         <div className="relative">
           <svg
@@ -286,8 +288,17 @@ export function Browse() {
               if (pasted && openableLink(value)) void openLink(value)
               else setText(value)
             }}
-            onFocus={() => setFocused(true)}
-            onBlur={() => setFocused(false)}
+            onFocus={() => setRecentShut(false)}
+            onClick={() => setRecentShut(false)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && showRecent) {
+                e.preventDefault()
+                setRecentShut(true)
+              } else if (e.key === 'ArrowDown' && showRecent) {
+                e.preventDefault()
+                form.current?.querySelector<HTMLButtonElement>('[data-pick]')?.focus()
+              }
+            }}
             placeholder={placeholder}
             aria-label="Search"
             enterKeyHint="search"
@@ -322,6 +333,18 @@ export function Browse() {
               </button>
             )
           )}
+          {showRecent && !link && (
+            <RecentMenu
+              searches={recent}
+              onPick={pickRecent}
+              onForget={forgetSearch}
+              onForgetAll={forgetAllSearches}
+              onLeave={(shut) => {
+                field()?.focus()
+                setRecentShut(shut)
+              }}
+            />
+          )}
         </div>
         {link && (
           <button
@@ -345,11 +368,6 @@ export function Browse() {
           </Button>
         </p>
       )}
-
-      {!searching && recent.length > 0 && (
-        <RecentSearches searches={recent} onPick={pickRecent} onForget={forgetSearch} onForgetAll={forgetAllSearches} />
-      )}
-      {!searching && !filtered && <GenreTiles chosen={csv(active.genres)} onToggle={toggleGenre} />}
 
       {wide ? (
         <div className="space-y-3">
@@ -398,6 +416,10 @@ export function Browse() {
               options={vocab?.seasons ?? []}
               onChange={(v) => set('season', v[0])}
             />
+          </div>
+          {chips.length > 0 && chipRow(null)}
+          <div className="flex min-h-9 items-center justify-between gap-3">
+            {!searching && countText && <h2 className="text-[15px] font-semibold text-white tabular-nums">{countText}</h2>}
             <div className="ml-auto flex shrink-0 items-center gap-2">
               <span className="text-[13px] font-medium text-base-500">Sort</span>
               <FilterMenu
@@ -410,14 +432,6 @@ export function Browse() {
               />
             </div>
           </div>
-          {chips.length > 0
-            ? chipRow(searching ? null : countText)
-            : !searching && (
-                <h2 className="text-[15px] font-semibold text-white">
-                  {SORT_LABELS[active.sort ?? 'popular'] ?? pretty(active.sort ?? '')}
-                  {countText && <span className="font-normal text-base-500 tabular-nums"> · {countText}</span>}
-                </h2>
-              )}
         </div>
       ) : (
         <>

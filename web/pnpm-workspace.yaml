@@ -1,7 +1,6 @@
 minimumReleaseAge: 20160
 minimumReleaseAgeExclude:
-  - '@tanstack/*'
-  - react-router
-  - react-router-dom
+  - typescript
+  - '@typescript/*'
 allowBuilds:
   lfa-ponyfill: false

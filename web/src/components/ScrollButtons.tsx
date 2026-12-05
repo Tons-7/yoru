@@ -9,7 +9,7 @@ const SHOWN_AFTER_SCROLL = 2500
 export function ScrollButtons() {
   const floating = useFloating()
   const overMini = useMiniCorner() === 'br'
-  const [place, setPlace] = useState({ long: false, top: true, bottom: false })
+  const [place, setPlace] = useState({ long: false, top: true, bottom: false, down: false })
   const touch = useMediaQuery('(pointer: coarse)')
   const [moving, setMoving] = useState(false)
 
@@ -20,8 +20,10 @@ export function ScrollButtons() {
       frame = 0
       const room = document.documentElement.scrollHeight - window.innerHeight
       const y = window.scrollY
-      const next = { long: room > window.innerHeight * 0.5, top: y < EDGE, bottom: y > room - EDGE }
-      setPlace((was) => (was.long === next.long && was.top === next.top && was.bottom === next.bottom ? was : next))
+      const next = { long: room > window.innerHeight * 0.5, top: y < EDGE, bottom: y > room - EDGE, down: y > Math.min(window.innerHeight, room / 2) }
+      setPlace((was) =>
+        was.long === next.long && was.top === next.top && was.bottom === next.bottom && was.down === next.down ? was : next,
+      )
     }
     const soon = () => {
       if (!frame) frame = requestAnimationFrame(check)
@@ -47,7 +49,7 @@ export function ScrollButtons() {
   }, [])
 
   if (!place.long || floating) return null
-  const shown = !touch || moving
+  const shown = place.down && (!touch || moving)
   const go = (top: number) => {
     const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches
     window.scrollTo({ top, behavior: still ? 'auto' : 'smooth' })

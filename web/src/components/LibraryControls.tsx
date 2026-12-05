@@ -1,10 +1,21 @@
 import { useState, type ReactNode } from 'react'
 import { statusLabel } from '../lib/api'
 import { cx } from '../lib/format'
-import { countFor, moreFiltersOn, sortLabel, SORTS, STATUS_ORDER, type Counts, type Layout, type MoreFilters } from '../lib/library'
+import {
+  countFor,
+  DEFAULT_SORT,
+  moreFiltersOn,
+  sortLabel,
+  SORTS,
+  STATUS_ORDER,
+  type Counts,
+  type Layout,
+  type MoreFilters,
+} from '../lib/library'
 import { useFilters } from '../lib/queries'
 import { BottomSheet } from './BottomSheet'
-import { FilterToggle, SearchInput, Segmented, Select, Switch } from './ui'
+import { FilterMenu } from './FilterMenu'
+import { FilterToggle, SearchInput, Select, Switch } from './ui'
 
 export interface ControlProps {
   status: string
@@ -40,7 +51,12 @@ const SEASONS: Array<{ value: string; label: string }> = [
   { value: 'FALL', label: 'Fall' },
 ]
 
-function MoreFilterFields({ more, onMore, onClearMore, stacked = false }: Pick<ControlProps, 'more' | 'onMore' | 'onClearMore'> & { stacked?: boolean }) {
+function MoreFilterFields({
+  more,
+  onMore,
+  onClearMore,
+  stacked = false,
+}: Pick<ControlProps, 'more' | 'onMore' | 'onClearMore'> & { stacked?: boolean }) {
   const vocab = useFilters().data as { genres?: string[]; years?: number[] } | undefined
   const years = vocab?.years?.length ? vocab.years : FALLBACK_YEARS
   const field = stacked ? 'w-full' : ''
@@ -119,20 +135,19 @@ function choiceLabel(status: string) {
 }
 
 export function DesktopControls(props: ControlProps) {
-  const { status, fav, sort, layout, counts, text, onText, onStatus, onFav, onSort, onLayout } = props
+  const { status, fav, sort, layout, counts, text, onText, onStatus, onFav, onSort, onLayout, more, onMore, onClearMore } = props
+  const vocab = useFilters().data as { genres?: string[]; years?: number[] } | undefined
+  const years = (vocab?.years?.length ? vocab.years : FALLBACK_YEARS).map(String)
   const sorts = sortsWith(sort)
+  const one = (key: 'format' | 'season' | 'year' | 'genre') => ({
+    multiple: false,
+    values: more[key] ? [more[key]] : [],
+    onChange: (v: string[]) => onMore(key, v[0] ?? ''),
+  })
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      <Segmented
-        label="Library status"
-        options={STATUS_CHOICES.map((s) => ({ value: s, label: choiceLabel(s), count: countFor(counts, s, fav) }))}
-        value={status}
-        onChange={onStatus}
-      />
-      <FilterToggle on={fav} onChange={onFav}>
-        Favourites only
-      </FilterToggle>
-      <div className="ml-auto flex flex-wrap items-center gap-2">
+    <div className="space-y-4">
+      <StatusTabs status={status} counts={counts} fav={fav} onStatus={onStatus} />
+      <div className="flex flex-wrap items-center gap-2">
         <SearchInput
           value={text}
           onChange={(e) => onText(e.target.value)}
@@ -141,18 +156,101 @@ export function DesktopControls(props: ControlProps) {
           aria-label="Filter library"
           className="w-64 max-w-full"
         />
-        <Select value={sort} onChange={onSort} aria-label="Sort library">
-          {sorts.map((s) => (
-            <option key={s.value} value={s.value}>
-              {s.label}
-            </option>
-          ))}
-        </Select>
-        <LayoutToggle layout={layout} onLayout={onLayout} />
+        <FilterMenu label="Format" options={FORMATS.map((f) => f.value)} labels={labelsOf(FORMATS)} {...one('format')} />
+        <FilterMenu label="Season" options={SEASONS.map((s) => s.value)} labels={labelsOf(SEASONS)} {...one('season')} />
+        <FilterMenu label="Year" options={years} {...one('year')} />
+        <FilterMenu label="Genre" options={vocab?.genres ?? []} {...one('genre')} />
+        <FilterToggle on={more.airing} onChange={(v) => onMore('airing', v)}>
+          Airing now
+        </FilterToggle>
+        <FilterToggle on={more.disk} onChange={(v) => onMore('disk', v)}>
+          Downloaded
+        </FilterToggle>
+        <FilterToggle on={fav} onChange={onFav}>
+          Favourites
+        </FilterToggle>
+        {moreFiltersOn(more) && (
+          <button
+            type="button"
+            onClick={onClearMore}
+            className="tap relative rounded-lg px-2 text-sm font-medium text-accent-300 hover:text-accent-200"
+          >
+            Clear filters
+          </button>
+        )}
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          <span className="text-[13px] font-medium text-base-500">Sort</span>
+          <FilterMenu
+            label={sortLabel(DEFAULT_SORT)}
+            multiple={false}
+            values={sort === DEFAULT_SORT ? [] : [sort]}
+            options={sorts.map((s) => s.value)}
+            labels={labelsOf(sorts)}
+            onChange={(v) => onSort(v[0] ?? DEFAULT_SORT)}
+          />
+          <LayoutToggle layout={layout} onLayout={onLayout} />
+        </div>
       </div>
-      <div className="basis-full">
-        <MoreFilterFields more={props.more} onMore={props.onMore} onClearMore={props.onClearMore} />
-      </div>
+    </div>
+  )
+}
+
+function labelsOf(list: ReadonlyArray<{ value: string; label: string }>): Record<string, string> {
+  return Object.fromEntries(list.map((x) => [x.value, x.label]))
+}
+
+function StatusTabs({
+  status,
+  counts,
+  fav,
+  onStatus,
+}: {
+  status: string
+  counts?: Counts
+  fav: boolean
+  onStatus: (status: string) => void
+}) {
+  const step = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const at = STATUS_CHOICES.indexOf(status)
+    const last = STATUS_CHOICES.length - 1
+    const next =
+      e.key === 'ArrowRight' ? Math.min(last, at + 1) : e.key === 'ArrowLeft' ? Math.max(0, at - 1) : e.key === 'Home' ? 0 : e.key === 'End' ? last : -1
+    if (next < 0 || next === at) return
+    e.preventDefault()
+    onStatus(STATUS_CHOICES[next])
+    e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus()
+  }
+  return (
+    <div
+      role="radiogroup"
+      aria-label="Library status"
+      onKeyDown={step}
+      className="no-scrollbar flex overflow-x-auto border-b border-white/8"
+    >
+      {STATUS_CHOICES.map((s) => {
+        const on = s === status
+        const n = countFor(counts, s, fav)
+        return (
+          <button
+            key={s || 'all'}
+            type="button"
+            role="radio"
+            aria-checked={on}
+            tabIndex={on ? 0 : -1}
+            onClick={() => onStatus(s)}
+            className={cx(
+              'relative flex h-11 shrink-0 items-center gap-1.5 px-3.5 text-sm font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent-400',
+              on ? 'text-white' : 'text-base-400 hover:text-white',
+            )}
+          >
+            {choiceLabel(s)}
+            {n !== undefined && (
+              <span className={cx('text-[13px] tabular-nums', on ? 'text-accent-300' : n === 0 ? 'text-base-600' : 'text-base-500')}>{n}</span>
+            )}
+            {on && <span aria-hidden className="absolute inset-x-2 bottom-0 h-0.5 rounded-full bg-accent-400" />}
+          </button>
+        )
+      })}
     </div>
   )
 }

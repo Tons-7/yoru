@@ -647,6 +647,15 @@ func TestPrepareDownloadsAndWaitsForTheRestart(t *testing.T) {
 	if again.stagedVersion() != "" {
 		t.Error("the installed download is still kept as waiting")
 	}
+
+	ctx := context.Background()
+	again.Started(ctx)
+	Version = "2026.08.27"
+	after := newUpdater(t, st, gh, exe)
+	after.Started(ctx)
+	if s := after.Status(); s.UpdatedFrom != "2026.08.24" || len(s.WhatsNew) != 1 || s.WhatsNew[0].Notes != "notes" {
+		t.Errorf("after the restart, before any check: from %q, what's new %+v; want the notes at once", s.UpdatedFrom, s.WhatsNew)
+	}
 }
 
 func TestARewrittenMarkDoesNotMakeAChangedDownloadTrusted(t *testing.T) {

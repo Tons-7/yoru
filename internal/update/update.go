@@ -526,7 +526,8 @@ func (u *Updater) Started(ctx context.Context) {
 	}
 	if last == Version {
 		from, _ := u.store.Setting(ctx, "update.previous")
-		u.set(func(s *Status) { s.UpdatedFrom = from })
+		saved := u.savedNotes(ctx)
+		u.set(func(s *Status) { s.UpdatedFrom, s.WhatsNew = from, whatsNew(saved, Version, from) })
 		return
 	}
 	updated := last != "" && Newer(Version, last)
@@ -545,10 +546,35 @@ func (u *Updater) Started(ctx context.Context) {
 	if err := u.store.SetSetting(ctx, "update.previous", from); err != nil {
 		u.log.Warn("remember the previous version", "err", err)
 	}
-	u.set(func(s *Status) { s.UpdatedFrom = from })
+	saved := u.savedNotes(ctx)
+	u.set(func(s *Status) { s.UpdatedFrom, s.WhatsNew = from, whatsNew(saved, Version, from) })
 	u.mu.Lock()
 	u.announce = updated
 	u.mu.Unlock()
+}
+
+const notesKey = "update.notes"
+
+func (u *Updater) saveNotes(notes []Notes) {
+	if u.store == nil || len(notes) == 0 {
+		return
+	}
+	raw, err := json.Marshal(notes)
+	if err == nil {
+		err = u.store.SetSetting(context.Background(), notesKey, string(raw))
+	}
+	if err != nil {
+		u.log.Warn("remember the release notes for after the restart", "err", err)
+	}
+}
+
+func (u *Updater) savedNotes(ctx context.Context) []Notes {
+	raw, _ := u.store.Setting(ctx, notesKey)
+	var notes []Notes
+	if raw == "" || json.Unmarshal([]byte(raw), &notes) != nil {
+		return nil
+	}
+	return notes
 }
 
 func (u *Updater) Serving(ctx context.Context) {
@@ -668,9 +694,11 @@ func (u *Updater) Install() error {
 		return errors.New("no update is downloaded yet")
 	}
 	version := u.status.Staged
+	notes := slices.Clone(u.status.Pending)
 	u.status.Stage = StageRestarting
 	u.mu.Unlock()
 
+	u.saveNotes(notes)
 	if err := u.install(version); err != nil {
 		u.log.Error("update", "version", version, "err", err)
 		u.set(func(s *Status) { s.Stage, s.Staged, s.Error = StageFailed, "", err.Error() })

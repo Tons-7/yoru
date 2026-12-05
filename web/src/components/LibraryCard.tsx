@@ -132,7 +132,7 @@ export function ProgressMeta({ p, prefix, className }: { p: LibraryProgress; pre
       <span className="whitespace-nowrap">
         {prefix && `${prefix} · `}
         {p.lead}
-        {p.tail && ' ·'}
+        {p.tail && !p.fresh && ' ·'}
       </span>{' '}
       {p.tail &&
         (p.fresh ? (

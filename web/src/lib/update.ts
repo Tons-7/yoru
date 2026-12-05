@@ -26,6 +26,7 @@ export interface UpdateStatus {
 const KEY = ['update']
 const IDLE_MS = 30_000
 const MOVING_MS = 500
+const NOTES_MS = 2_000
 
 export const updateMoving = (stage?: UpdateStatus['stage']) =>
   stage === 'downloading' || stage === 'verifying' || stage === 'restarting'
@@ -39,8 +40,10 @@ export function useUpdateStatus(enabled = true) {
     retry: false,
     enabled,
     refetchInterval: (q) => {
-      if (q.state.data?.fixed || (q.state.error instanceof ApiError && q.state.error.status < 500)) return false
-      return updateMoving(q.state.data?.stage) ? MOVING_MS : IDLE_MS
+      const d = q.state.data
+      if (d?.fixed || (q.state.error instanceof ApiError && q.state.error.status < 500)) return false
+      if (updateMoving(d?.stage)) return MOVING_MS
+      return d?.updatedFrom && !d.checkedAt && !d.whatsNew?.length ? NOTES_MS : IDLE_MS
     },
   })
 }

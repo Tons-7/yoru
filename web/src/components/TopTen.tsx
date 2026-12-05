@@ -40,7 +40,7 @@ export function TopTen({ folded, onUnfold }: { folded: boolean; onUnfold: () => 
   }
 
   return (
-    <Rail title={TITLE} to={period === 'popular' ? '/browse?sort=popular' : TO} action={<Segmented label="Top 10 period" size="sm" options={PERIODS} value={period} onChange={setPeriod} />}>
+    <Rail title={TITLE} to={period === 'popular' ? '/browse?sort=popular' : TO} wideAction action={<Segmented label="Top 10 period" size="sm" options={PERIODS} value={period} onChange={setPeriod} />}>
       {ranked.isError && !ranked.data ? (
         <div className="flex min-h-40 items-center gap-3 px-1 text-sm text-base-400">
           This list didn't load.

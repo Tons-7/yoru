@@ -41,14 +41,14 @@ export function SwitchHeader({
     )
   }
   return (
-    <div className="flex flex-wrap items-end justify-between gap-x-3 gap-y-4">
+    <div className="flex flex-wrap items-end gap-x-4 gap-y-4">
       <PageHeader title={title} meta={meta} />
+      <div className="max-sm:order-last max-sm:basis-full sm:ml-auto">{switcher}</div>
       {actions && (
-        <div className={cx('flex flex-wrap items-center gap-2', actionsBelow && 'max-sm:order-last max-sm:basis-full')}>
+        <div className={cx('flex flex-wrap items-center gap-2 max-sm:ml-auto', actionsBelow && 'max-sm:order-last max-sm:basis-full')}>
           {actions}
         </div>
       )}
-      <div className="basis-full">{switcher}</div>
     </div>
   )
 }

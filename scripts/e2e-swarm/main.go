@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"yoru/internal/bt"
 	"yoru/internal/bt/bencode"
 	"yoru/internal/bt/metainfo"
@@ -27,7 +29,11 @@ type seeded struct {
 	Size     int64  `json:"size"`
 }
 
-var swarmStarted = time.Now().UTC()
+var (
+	swarmStarted = time.Now().UTC()
+	uploadLimit  *rate.Limiter
+	asPack       bool
+)
 
 func main() {
 	src := flag.String("src", "", "episode file to seed copies of")
@@ -37,7 +43,12 @@ func main() {
 	listen := flag.Int("listen", 0, "peer port to seed on")
 	peer := flag.String("peer", "", "host:port of the Yoru engine to dial")
 	httpAddr := flag.String("http", "", "address to answer indexer searches on")
+	upload := flag.Int("rate", 0, "upload bytes per second, 0 for no limit")
+	flag.BoolVar(&asPack, "pack", false, "seed every episode in one batch torrent")
 	flag.Parse()
+	if *upload > 0 {
+		uploadLimit = rate.NewLimiter(rate.Limit(*upload), 1<<20)
+	}
 	if *src == "" || *dir == "" || *listen == 0 || *peer == "" || *httpAddr == "" {
 		fmt.Fprintln(os.Stderr, "usage: e2e-swarm -src episode.mkv -dir swarm -title Show -listen 5341 -peer 127.0.0.1:4341 -http 127.0.0.1:6399")
 		os.Exit(2)
@@ -61,6 +72,9 @@ func run(src, dir, title string, count, listen int, peer, httpAddr string) error
 	cfg.NoDefaultPortForwarding = true
 	cfg.ListenHost = bt.LoopbackListenHost
 	cfg.ListenPort = listen
+	if uploadLimit != nil {
+		cfg.UploadRateLimiter = uploadLimit
+	}
 	cl, err := bt.NewClient(cfg)
 	if err != nil {
 		return fmt.Errorf("seeder: %w", err)
@@ -69,6 +83,14 @@ func run(src, dir, title string, count, listen int, peer, httpAddr string) error
 
 	var torrents []*bt.Torrent
 	var listing []seeded
+	if asPack {
+		t, s, err := seedPack(cl, src, dir, title, count)
+		if err != nil {
+			return err
+		}
+		torrents, listing = []*bt.Torrent{t}, []seeded{s}
+		count = 0
+	}
 	for i := 1; i <= count; i++ {
 		name := fmt.Sprintf("[E2E] %s - %02d [1080p]", title, i)
 		path := filepath.Join(dir, name+".mkv")
@@ -123,6 +145,33 @@ func run(src, dir, title string, count, listen int, peer, httpAddr string) error
 	out, _ := json.Marshal(map[string]any{"ready": true, "torrents": listing, "indexer": "http://" + ln.Addr().String()})
 	fmt.Println(string(out))
 	select {}
+}
+
+func seedPack(cl *bt.Client, src, dir, title string, count int) (*bt.Torrent, seeded, error) {
+	name := fmt.Sprintf("[E2E] %s (01-%02d) [1080p]", title, count)
+	folder := filepath.Join(dir, name)
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		return nil, seeded{}, err
+	}
+	var total int64
+	for i := 1; i <= count; i++ {
+		size, err := copyFile(src, filepath.Join(folder, fmt.Sprintf("[E2E] %s - %02d [1080p].mkv", title, i)))
+		if err != nil {
+			return nil, seeded{}, err
+		}
+		total += size
+	}
+	info := metainfo.Info{PieceLength: 1 << 20}
+	if err := info.BuildFromFilePath(folder); err != nil {
+		return nil, seeded{}, err
+	}
+	mi := metainfo.MetaInfo{InfoBytes: bencode.MustMarshal(info)}
+	t, err := cl.AddTorrent(&mi)
+	if err != nil {
+		return nil, seeded{}, err
+	}
+	<-t.GotInfo()
+	return t, seeded{InfoHash: mi.HashInfoBytes().HexString(), Title: name, Size: total}, nil
 }
 
 func copyFile(src, dst string) (int64, error) {

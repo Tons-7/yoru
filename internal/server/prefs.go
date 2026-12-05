@@ -179,6 +179,15 @@ func (s *Server) setPref(w http.ResponseWriter, r *http.Request) {
 			s.jobs.Trigger(name)
 		}
 	}
+	if s.cache != nil && (body.Key == "cache.autodelete" && body.Value != "off" || body.Key == "cache.autodelete_downloads" && body.Value == "true") {
+		go func(animeID int) {
+			ctx, cancel := detached(time.Minute)
+			defer cancel()
+			if _, err := s.cache.AutoDelete(ctx, animeID); err != nil {
+				s.log.Warn("auto-delete watched", "anime", animeID, "err", err)
+			}
+		}(body.AnimeID)
+	}
 	if body.AnimeID == 0 && strings.HasPrefix(body.Key, "discord.") && s.presence != nil {
 		if prefs, err := s.store.Prefs(r.Context(), 0); err == nil {
 			s.presence.Apply(prefs)
