@@ -442,6 +442,9 @@ func planWith(info *MediaInfo, encoder string, track int, snd sound.Options, cap
 	}
 	if !plan.VideoCopy {
 		plan.VideoCodec = orDefault(encoder, "libx264")
+		if caps != nil && caps.encoder != "" && usesHardware(encoder) {
+			plan.VideoCodec = caps.encoder
+		}
 	}
 
 	if track < 0 || track >= len(info.Audio) {
@@ -484,7 +487,8 @@ func planWith(info *MediaInfo, encoder string, track int, snd sound.Options, cap
 	}
 	if caps != nil {
 		anyBrowser := planFor(info, encoder, track, snd, nil)
-		plan.ForDevice = plan.VideoCopy && !anyBrowser.VideoCopy || plan.AudioCopy && !anyBrowser.AudioCopy
+		plan.ForDevice = plan.VideoCopy && !anyBrowser.VideoCopy || plan.AudioCopy && !anyBrowser.AudioCopy ||
+			!plan.VideoCopy && Format(plan.VideoCodec) != Format(anyBrowser.VideoCodec)
 	}
 	return plan
 }

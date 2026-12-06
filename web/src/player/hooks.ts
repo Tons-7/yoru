@@ -1202,6 +1202,7 @@ export interface Sheet {
   partial?: boolean
   have?: string
   version?: number
+  working?: boolean
 }
 
 export function useThumbnails(streamId?: string, video?: HTMLVideoElement | null): Sheet | undefined {
@@ -1215,9 +1216,10 @@ export function useThumbnails(streamId?: string, video?: HTMLVideoElement | null
     const opened = Date.now()
 
     let asked = false
+    let fast = true
     const ask = async () => {
       try {
-        if (asked) await untilWatching(video ?? null, () => cancelled)
+        if (asked && (!fast || document.hidden)) await untilWatching(video ?? null, () => cancelled)
         asked = true
         if (cancelled) return
         const res = await fetch(`/api/stream/${streamId}/thumbnails`)
@@ -1230,7 +1232,8 @@ export function useThumbnails(streamId?: string, video?: HTMLVideoElement | null
           setFound((was) => (was?.stream === streamId && was.sheet.url === url ? was : { stream: streamId, sheet: { ...body, url } }))
           if (!body.partial) return
         }
-        timer = window.setTimeout(ask, 15_000)
+        fast = !!body.working || (!body.ready && Date.now() - opened < 20_000)
+        timer = window.setTimeout(ask, fast ? 1500 : 15_000)
       } catch {}
     }
     void ask()

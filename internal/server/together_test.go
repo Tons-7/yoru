@@ -257,6 +257,14 @@ func TestAWatchTogetherRoom(t *testing.T) {
 	if code, _ := act(t, h, alex.ID, alex.token, `"type":"react","text":"🍕"`); code != http.StatusBadRequest {
 		t.Errorf("a reaction not on the list answered %d", code)
 	}
+	for _, r := range []string{"😭", "🔥"} {
+		if code, _ := act(t, h, alex.ID, alex.token, `"type":"react","text":"`+r+`"`); code >= 300 {
+			t.Errorf("the %s reaction answered %d", r, code)
+		}
+	}
+	for len(host.events) > 0 {
+		<-host.events
+	}
 	if code, _ := act(t, h, alex.ID, alex.token, `"type":"settings","wait":false`); code != http.StatusForbidden {
 		t.Errorf("a guest changed the room's settings: %d", code)
 	}

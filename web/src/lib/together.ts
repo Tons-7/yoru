@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { copyText } from './downloads'
 import { jumpMeant } from './seekIntent'
 import { readKey, writeKey } from './storage'
@@ -114,8 +114,22 @@ export function overlayOn(): boolean {
   return readKey(OVERLAY_KEY) !== 'off'
 }
 
+const overlayHeard = new Set<() => void>()
+
 export function setOverlay(on: boolean) {
   writeKey(OVERLAY_KEY, on ? 'on' : 'off')
+  overlayHeard.forEach((tell) => tell())
+}
+
+const hearOverlay = (tell: () => void) => {
+  overlayHeard.add(tell)
+  return () => {
+    overlayHeard.delete(tell)
+  }
+}
+
+export function useOverlay(): boolean {
+  return useSyncExternalStore(hearOverlay, overlayOn)
 }
 
 export type RoomStatus ='connecting' | 'pending' | 'in' | 'refused' | 'ended'
@@ -358,33 +372,123 @@ export const memberStatus = (m: RoomMember): string => (!m.connected ? 'Away' : 
 
 const TOASTS = 3
 
-export function useRoomToasts(room: Room, on: boolean): RoomLine[] {
-  const [shown, setShown] = useState<RoomLine[]>([])
+export interface ToastLine extends RoomLine {
+  count?: number
+}
+
+export function isMine(room: Room, l: { member?: string; from?: string }): boolean {
+  return l.member ? l.member === room.me?.id : l.from === room.me?.name
+}
+
+export function useRoomToasts(room: Room, on: boolean): { lines: ToastLine[]; more: number } {
+  const [shown, setShown] = useState<ToastLine[]>([])
+  const [more, setMore] = useState(0)
+  const current = useRef<ToastLine[]>([])
+  const extra = useRef(0)
   const seen = useRef(room.lines.length ? room.lines[room.lines.length - 1].id : 0)
-  const timers = useRef(new Set<number>())
+  const timers = useRef(new Map<number, number>())
+  const moreTimer = useRef(0)
   useEffect(() => {
     const pending = timers.current
-    return () => pending.forEach((t) => window.clearTimeout(t))
+    return () => {
+      pending.forEach((t) => window.clearTimeout(t))
+      window.clearTimeout(moreTimer.current)
+    }
   }, [])
   useEffect(() => {
     const fresh = room.lines.filter((l) => l.id > seen.current)
     if (fresh.length === 0) return
     seen.current = fresh[fresh.length - 1].id
-    const worth = fresh.filter((l) => l.kind !== 'event' || /paused|jumped|switched|suggests/.test(l.text)).slice(-TOASTS)
+    const worth = fresh.filter((l) => l.kind !== 'event' || /paused|jumped|switched|suggests/.test(l.text))
     if (!on || worth.length === 0) return
-    setShown((was) => [...was, ...worth].slice(-TOASTS))
-    for (const line of worth) {
-      const t = window.setTimeout(
-        () => {
-          timers.current.delete(t)
-          setShown((was) => was.filter((l) => l.id !== line.id))
-        },
-        line.kind === 'react' ? 1500 : 5000,
+    const put = (next: ToastLine[]) => {
+      current.current = next
+      setShown(next)
+    }
+    const expire = (line: ToastLine) => {
+      window.clearTimeout(timers.current.get(line.id))
+      timers.current.set(
+        line.id,
+        window.setTimeout(
+          () => {
+            timers.current.delete(line.id)
+            put(current.current.filter((l) => l.id !== line.id))
+          },
+          line.kind === 'react' ? 2000 : 5000,
+        ),
       )
-      timers.current.add(t)
+    }
+    let next = [...current.current]
+    const touched: ToastLine[] = []
+    for (const line of worth) {
+      const same = line.kind === 'react' ? next.find((l) => l.kind === 'react' && l.text === line.text) : undefined
+      if (same) {
+        const bumped = { ...same, count: (same.count ?? 1) + 1 }
+        next = next.map((l) => (l === same ? bumped : l))
+        touched.push(bumped)
+        continue
+      }
+      next.push(line)
+      touched.push(line)
+    }
+    const dropped = next.slice(0, Math.max(0, next.length - TOASTS))
+    for (const l of dropped) {
+      window.clearTimeout(timers.current.get(l.id))
+      timers.current.delete(l.id)
+    }
+    next = next.slice(-TOASTS)
+    put(next)
+    for (const line of touched) if (next.some((l) => l.id === line.id)) expire(line)
+    const lost = dropped.filter((l) => l.kind === 'chat' && worth.includes(l)).length
+    if (lost > 0) {
+      extra.current += lost
+      setMore(extra.current)
+      window.clearTimeout(moreTimer.current)
+      moreTimer.current = window.setTimeout(() => {
+        extra.current = 0
+        setMore(0)
+      }, 5000)
     }
   }, [room.lines, on])
-  return on ? shown : []
+  return on ? { lines: shown, more } : { lines: [], more: 0 }
+}
+
+export function useUnread(room: Room, seeing: boolean): number {
+  const last = room.lines.length ? room.lines[room.lines.length - 1].id : 0
+  const [seen, setSeen] = useState(last)
+  if (seeing && seen !== last) setSeen(last)
+  if (seeing) return 0
+  return room.lines.filter((l) => l.id > seen && l.kind === 'chat' && !isMine(room, l)).length
+}
+
+export type RoomPlace = 'page' | 'focus' | 'full'
+
+const PLACE_DEFAULT: Record<RoomPlace, boolean> = { page: true, focus: true, full: false }
+
+export function useChatShown(place: RoomPlace): [boolean, (on: boolean) => void] {
+  const key = `yoru.together.chat.${place}`
+  const [on, setOn] = useState(() => {
+    const v = readKey(key)
+    return v === null ? PLACE_DEFAULT[place] : v === 'on'
+  })
+  const set = useCallback(
+    (next: boolean) => {
+      writeKey(key, next ? 'on' : 'off')
+      setOn(next)
+    },
+    [key],
+  )
+  return [on, set]
+}
+
+export function useFullscreenOn(): boolean {
+  const [on, setOn] = useState(() => !!document.fullscreenElement)
+  useEffect(() => {
+    const changed = () => setOn(!!document.fullscreenElement)
+    document.addEventListener('fullscreenchange', changed)
+    return () => document.removeEventListener('fullscreenchange', changed)
+  }, [])
+  return on
 }
 
 export function useTogetherSync(video: HTMLVideoElement | null, room: Room | null) {

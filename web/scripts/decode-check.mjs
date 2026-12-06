@@ -45,6 +45,56 @@ async function watch(context, episode = 5) {
   return { page, opens }
 }
 
+const claimHardware = (context, pattern) =>
+  context.addInitScript((source) => {
+    const claims = (type) => new RegExp(source).test(type ?? '')
+    for (const name of ['MediaSource', 'ManagedMediaSource']) {
+      const MS = window[name]
+      if (!MS) continue
+      const real = MS.isTypeSupported.bind(MS)
+      MS.isTypeSupported = (type) => claims(type) || real(type)
+    }
+    const caps = navigator.mediaCapabilities
+    const realInfo = caps.decodingInfo.bind(caps)
+    caps.decodingInfo = async (c) =>
+      claims(c.video?.contentType) ? { supported: true, smooth: true, powerEfficient: true } : realInfo(c)
+  }, pattern.source)
+
+const formats = (await api('/api/setup')).formats ?? []
+if (!formats.includes('av1')) console.log(`skip AV1 conversion: this PC's encoders make ${formats.join(', ') || 'H.264 only'}`)
+else {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } })
+  await claimHardware(context, /av01\.0\.08M\.08/)
+  const { page, opens } = await watch(context)
+  check(await until(() => opens.length > 0), 'a device that decodes AV1 in hardware', opens[0]?.caps)
+  const first = opens[0]?.body ?? {}
+  check(/(^|,)av1-hw(,|$)/.test(opens[0]?.caps ?? ''), 'says so', opens[0]?.caps)
+  check(first.plan?.videoCopy === false && first.plan?.videoCodec === 'av1_nvenc' && String(first.id).startsWith(`${ANIME}-5-dev`),
+    'gets an AV1 conversion, in a session of its own', `${first.id} · ${first.plan?.videoCodec}`)
+  check(await plays(page), 'and it plays')
+  check(opens.length === 1, 'with no reopen', `${opens.length} opens`)
+  await page.keyboard.press('i')
+  const info = await page.locator('[aria-label="Playback info"]').innerText().catch(() => '')
+  check(/Sent\s+AV1/.test(info), 'Playback info says AV1 is sent', info.replace(/\n/g, ' | '))
+  await context.close()
+}
+
+if (!formats.includes('hevc')) console.log('skip HEVC conversion: no HEVC encoder here')
+else {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } })
+  await claimHardware(context, /hvc1\.1\.6/)
+  const { page, opens } = await watch(context)
+  check(await until(() => opens.length > 0), 'a device that claims HEVC in hardware', opens[0]?.caps)
+  const first = opens[0]?.body ?? {}
+  check(first.plan?.videoCodec === 'hevc_nvenc', 'gets an HEVC conversion', `${first.id} · ${first.plan?.videoCodec}`)
+  const fellBack = await until(() => opens.length > 1, 30_000)
+  const second = opens[1]?.body ?? {}
+  check(fellBack && /^h264|libx264/.test(second.plan?.videoCodec ?? '') && !opens[1].caps.includes('hevc'),
+    "when it can't play it, the player reopens in H.264", fellBack ? `${opens[1].caps} · ${second.plan?.videoCodec}` : 'no reopen')
+  check(await plays(page), 'and it plays')
+  await context.close()
+}
+
 async function copiedAndPlays(context, episode, token, what) {
   const { page, opens } = await watch(context, episode)
   await until(() => opens.length > 0)
@@ -59,8 +109,8 @@ async function copiedAndPlays(context, episode, token, what) {
   await page.close()
 }
 
-const plays = (page) =>
-  until(() =>
+function plays(page) {
+  return until(() =>
     page.evaluate(async () => {
       const v = document.querySelector('video')
       if (!v || v.readyState < 2) return false
@@ -70,6 +120,7 @@ const plays = (page) =>
       return v.currentTime > from + 0.5
     }),
   )
+}
 
 {
   const context = await browser.newContext({ viewport: { width: 1280, height: 860 } })

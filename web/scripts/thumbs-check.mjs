@@ -64,15 +64,19 @@ check(!!sid, 'stream opened', JSON.stringify(streamOpen ?? {}).slice(0, 160))
 if (!sid) process.exit(1)
 
 let sheet
-for (let i = 0; i < 90; i++) {
+let sawPart = false
+const asked = Date.now()
+for (let i = 0; i < 180; i++) {
   const r = await api(`/api/stream/${sid}/thumbnails`)
-  if (r.ok && r.body?.ready) {
+  if (r.ok && r.body?.partial) sawPart = true
+  if (r.ok && r.body?.ready && !r.body.partial) {
     sheet = r.body
     break
   }
-  await sleep(2000)
+  await sleep(500)
 }
 check(!!sheet, 'sheet built for a complete local file', JSON.stringify(sheet ?? {}))
+check(!!sheet && Date.now() - asked < 15_000, 'built within 15 s', `${Date.now() - asked} ms${sawPart ? ', filling in on the way' : ''}`)
 if (!sheet) {
   await browser.close()
   process.exit(1)

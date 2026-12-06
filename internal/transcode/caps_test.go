@@ -91,6 +91,101 @@ func TestChannelsFollowTheDevice(t *testing.T) {
 	}
 }
 
+func TestNewestFormatTheDevicePlays(t *testing.T) {
+	hevc10 := &MediaInfo{Video: &Stream{Codec: "hevc", BitDepth: 10, Height: 1080}, Audio: []Stream{{Codec: "aac", Channels: 2}}}
+	both := map[string]string{"av1": "av1_nvenc", "hevc": "hevc_nvenc"}
+	for _, tt := range []struct {
+		caps  string
+		newer map[string]string
+		want  string
+	}{
+		{"av1,av1-hw,hevc,hevc-hw", both, "av1_nvenc"},
+		{"av1,hevc,hevc-hw", both, "hevc_nvenc"},
+		{"av1,hevc", both, "h264_nvenc"},
+		{"av1,av1-hw", map[string]string{"hevc": "hevc_nvenc"}, "h264_nvenc"},
+		{"opus", both, "h264_nvenc"},
+		{"av1,av1-hw,hevc,hevc-hw", nil, "h264_nvenc"},
+	} {
+		p := planFor(hevc10, "h264_nvenc", 0, sound.Options{}, ParseCaps(tt.caps).withNewer(tt.newer))
+		if p.VideoCopy || p.VideoCodec != tt.want {
+			t.Errorf("caps %q with %v: %s (copy %v), want %s", tt.caps, tt.newer, p.VideoCodec, p.VideoCopy, tt.want)
+		}
+	}
+	if p := planFor(hevc10, "h264_nvenc", 0, sound.Options{}, ParseCaps("av1-hw").withNewer(both)); !p.ForDevice {
+		t.Error("an AV1 conversion is not marked as made for this device, so a TV would be sent it")
+	}
+	if p := planFor(hevc10, "h264_nvenc", 0, sound.Options{}, ParseCaps("opus")); p.ForDevice {
+		t.Error("a plain H.264 conversion is marked as made for this device")
+	}
+	if p := planFor(hevc10, "libx264", 0, sound.Options{}, ParseCaps("av1-hw").withNewer(both)); p.VideoCodec != "libx264" {
+		t.Errorf("after falling back to software: %s, want libx264", p.VideoCodec)
+	}
+	if p := planFor(hevc10, "h264_nvenc", 0, sound.Options{}, ParseCaps("hevc-10,av1-hw").withNewer(both)); !p.VideoCopy {
+		t.Errorf("a file the device plays is still sent as it is: %+v", p)
+	}
+
+	av1 := variantID("5-1", hevc10, "h264_nvenc", ParseCaps("av1-hw").withNewer(both), Want{})
+	h264 := variantID("5-1", hevc10, "h264_nvenc", ParseCaps("opus").withNewer(both), Want{})
+	if av1 == h264 || av1 == "5-1" {
+		t.Errorf("an AV1 conversion and an H.264 one share a variant: %s %s", av1, h264)
+	}
+
+	s := &Session{Plan: Plan{VideoCodec: "hevc_nvenc"}, encoder: "h264_nvenc", Info: hevc10}
+	if args := strings.Join(s.videoArgs(), " "); !strings.Contains(args, "-tag:v hvc1") || !strings.Contains(args, "-pix_fmt yuv420p") {
+		t.Errorf("hevc args miss the Apple tag or 8-bit output: %s", args)
+	}
+}
+
+func TestEveryNewerEncoderAsksForQuality(t *testing.T) {
+	hevc10 := &MediaInfo{Video: &Stream{Codec: "hevc", BitDepth: 10, Height: 1080, FPS: 24}}
+	for codec, want := range map[string]string{
+		"hevc_qsv":          "-global_quality " + qsvHEVCQuality,
+		"av1_qsv":           "-global_quality " + qsvAV1Quality,
+		"hevc_amf":          "-rc cqp -qp_i " + hevcQP + " -qp_p " + hevcQP,
+		"av1_amf":           "-rc cqp -qp_i " + av1QIndex + " -qp_p " + av1QIndex,
+		"hevc_videotoolbox": "-b:v 5M",
+		"hevc_vaapi":        "-rc_mode CQP -qp " + hevcQP,
+		"av1_vaapi":         "-rc_mode CQP -global_quality " + av1QIndex,
+	} {
+		s := &Session{Plan: Plan{VideoCodec: codec}, encoder: "h264_nvenc", Info: hevc10}
+		args := strings.Join(s.videoArgs(), " ")
+		if !strings.Contains(args, want) {
+			t.Errorf("%s: %s, want %q", codec, args, want)
+		}
+		if strings.HasPrefix(codec, "hevc_") != strings.Contains(args, "-tag:v hvc1") {
+			t.Errorf("%s: Apple tag only on HEVC: %s", codec, args)
+		}
+
+		s.Plan.MaxRate = 1200000
+		capped := strings.Join(s.videoArgs(), " ")
+		if !strings.Contains(capped, "-b:v 900000") || !strings.Contains(capped, "-maxrate 1200000") {
+			t.Errorf("%s under a cap aims below it: %s", codec, capped)
+		}
+		if strings.Contains(capped, "cqp") || strings.Contains(capped, "CQP") || strings.Contains(capped, "-global_quality") {
+			t.Errorf("%s under a cap keeps a fixed quality that ignores the cap: %s", codec, capped)
+		}
+	}
+
+	s := &Session{Plan: Plan{VideoCodec: "av1_nvenc", MaxRate: 1200000}, encoder: "h264_nvenc", Info: hevc10}
+	if args := strings.Join(s.videoArgs(), " "); !strings.Contains(args, "-cq 34") || strings.Contains(args, "-b:v") {
+		t.Errorf("NVIDIA keeps its quality target under a cap: %s", args)
+	}
+	intel := map[string]string{"av1": "av1_qsv", "hevc": "hevc_qsv"}
+	if p := planFor(hevc10, "h264_qsv", 0, sound.Options{}, ParseCaps("av1-hw,hevc-hw").withNewer(intel)); p.VideoCodec != "hevc_qsv" {
+		t.Errorf("Intel makes smaller HEVC than AV1 for the same picture, got %s", p.VideoCodec)
+	}
+	if p := planFor(hevc10, "h264_qsv", 0, sound.Options{}, ParseCaps("av1-hw").withNewer(intel)); p.VideoCodec != "av1_qsv" {
+		t.Errorf("a device without HEVC still gets Intel's AV1, got %s", p.VideoCodec)
+	}
+	for format, codecs := range newerEncoders {
+		for _, codec := range codecs {
+			if Format(codec) != format || !usesHardware(codec) {
+				t.Errorf("%s is listed as %s", codec, format)
+			}
+		}
+	}
+}
+
 func TestVariantsArePerPlan(t *testing.T) {
 	hevc := &MediaInfo{Video: &Stream{Codec: "hevc", BitDepth: 10}, Audio: []Stream{{Codec: "aac", Channels: 2}}}
 	h264 := &MediaInfo{Video: &Stream{Codec: "h264", BitDepth: 8}, Audio: []Stream{{Codec: "aac", Channels: 2}}}
@@ -125,6 +220,70 @@ func TestHDRConvertsOnlyWithAToneMap(t *testing.T) {
 	}
 	if !hdr.Video.HDR() {
 		t.Error("planning without a tone map changed the file's own info")
+	}
+}
+
+func TestNewerEncodersOnThisMachine(t *testing.T) {
+	if os.Getenv("YORU_LIVE_ENCODERS") == "" {
+		t.Skip("set YORU_LIVE_ENCODERS=1 to run every newer encoder this machine has")
+	}
+	ffmpeg, ffprobe := binaries(t)
+	dir := t.TempDir()
+	clip := filepath.Join(dir, "hevc10.mkv")
+	if out, err := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=14",
+		"-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-x265-params", "log-level=error",
+		clip).CombinedOutput(); err != nil {
+		t.Skipf("no libx265 here: %v %s", err, out)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	ran := 0
+	for format, codecs := range newerEncoders {
+		for _, codec := range codecs {
+			if err := trialEncode(ctx, ffmpeg, codec); err != nil {
+				t.Logf("%s not on this machine", codec)
+				continue
+			}
+			ran++
+			t.Run(codec, func(t *testing.T) {
+				m := NewManager(ffmpeg, ffprobe, t.TempDir(), "libx264", slog.New(slog.NewTextHandler(testWriter{t}, nil)))
+				base := "h264_" + codec[strings.Index(codec, "_")+1:]
+				m.SetEncoder(base)
+				m.SetTuning(codec, Tuning(ctx, ffmpeg, codec))
+				m.SetNewer(map[string]string{format: codec})
+				for _, want := range []Want{{}, {Height: 480, Rate: 1_200_000}} {
+					s, err := m.OpenFor(ctx, "7-1", clip, clip, ParseCaps(format+"-hw"), want)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if s.Plan.VideoCodec != codec {
+						t.Fatalf("plan %s, want %s", s.Plan.VideoCodec, codec)
+					}
+					if err := s.WaitSegment(ctx, 1, 2*time.Minute); err != nil {
+						t.Fatal(err)
+					}
+					init, _ := os.ReadFile(s.InitPath())
+					seg, _ := os.ReadFile(s.SegmentPath(1))
+					joined := filepath.Join(t.TempDir(), "joined.mp4")
+					if err := os.WriteFile(joined, append(init, seg...), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					out, err := exec.Command(ffprobe, "-v", "error", "-select_streams", "v", "-count_frames",
+						"-show_entries", "stream=codec_name,codec_tag_string,pix_fmt,height,nb_read_frames", "-of", "csv=p=0",
+						joined).CombinedOutput()
+					t.Logf("%+v: %s", want, strings.TrimSpace(string(out)))
+					if err != nil || !strings.HasPrefix(string(out), format+",") || !strings.Contains(string(out), "yuv420p") {
+						t.Errorf("segment 1 with %+v: %s %v", want, out, err)
+					}
+					m.Close(s.ID)
+				}
+			})
+		}
+	}
+	if ran == 0 {
+		t.Skip("no newer encoder works on this machine")
 	}
 }
 

@@ -1,8 +1,17 @@
 export const ENCODERS: Record<string, string> = {
   h264_nvenc: 'NVIDIA',
+  hevc_nvenc: 'NVIDIA · HEVC',
+  av1_nvenc: 'NVIDIA · AV1',
   h264_qsv: 'Intel Quick Sync',
+  hevc_qsv: 'Intel Quick Sync · HEVC',
+  av1_qsv: 'Intel Quick Sync · AV1',
   h264_amf: 'AMD',
+  hevc_amf: 'AMD · HEVC',
+  av1_amf: 'AMD · AV1',
   h264_videotoolbox: 'Apple VideoToolbox',
+  hevc_videotoolbox: 'Apple VideoToolbox · HEVC',
   h264_vaapi: 'VAAPI',
+  hevc_vaapi: 'VAAPI · HEVC',
+  av1_vaapi: 'VAAPI · AV1',
   libx264: 'Software',
 }

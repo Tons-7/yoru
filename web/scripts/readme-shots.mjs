@@ -37,6 +37,17 @@ console.log(`${listed} shows on Up next`)
 
 const browser = await chromium.launch()
 const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 })
+await page.addInitScript(() => {
+  localStorage.setItem('yoru.anime4k', 'off')
+  localStorage.setItem('yoru.smooth', 'off')
+})
+const gotIt = async () => {
+  const button = page.getByRole('button', { name: 'Got it' })
+  if (await until(() => button.isVisible(), 3000)) {
+    await button.click()
+    await sleep(600)
+  }
+}
 const settled = () =>
   until(() =>
     page.evaluate(() =>
@@ -50,6 +61,7 @@ const settled = () =>
   )
 
 await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
+await gotIt()
 await until(() => page.getByRole('heading', { name: 'Up next', exact: true }).isVisible())
 await until(() => page.locator('h1').first().isVisible(), 60_000)
 await settled()

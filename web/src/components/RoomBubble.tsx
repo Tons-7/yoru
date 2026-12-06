@@ -1,14 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { useMatch, useNavigate } from 'react-router-dom'
 import { cx } from '../lib/format'
 import { useDismiss } from '../lib/hooks'
 import { useDockDrag, useMiniCorner, type Corner } from '../lib/miniplayer'
 import { useRoomSession } from '../lib/roomSession'
-import { memberState, memberStatus, overlayOn, useRoomToasts } from '../lib/together'
-import { Line, RoomAvatar, RoomToast } from './Together'
-import { Button, TextInput } from './ui'
-
-const REACTIONS = ['😂', '😮', '❤️', '👏']
+import { useOverlay, useRoomToasts, useUnread } from '../lib/together'
+import { RoomPanel } from './RoomPanel'
+import { MoreToasts, RoomAvatar, RoomToast } from './Together'
+import { Button } from './ui'
 
 const PLACE: Record<Corner, string> = {
   tl: 'top-20 left-4',
@@ -25,13 +24,13 @@ const PAST_MINI: Record<Corner, string> = {
 }
 
 export function RoomBubble({ hidden = false }: { hidden?: boolean }) {
-  const { room, inRoom, together, leave } = useRoomSession()
+  const { room, inRoom, together, leave, invite, canPick } = useRoomSession()
   const match = useMatch('/watch/:animeId/:episode')
   const navigate = useNavigate()
   const miniCorner = useMiniCorner()
   const { corner, ref: dockRef, onPointerDownCapture, onClickCapture } = useDockDrag(inRoom, 'yoru.together.corner', 'tl')
   const [open, setOpen] = useState(false)
-  const [text, setText] = useState('')
+  const overlay = useOverlay()
   const card = useDismiss<HTMLDivElement>(() => setOpen(false), open)
 
   const view = room.view
@@ -39,18 +38,10 @@ export function RoomBubble({ hidden = false }: { hidden?: boolean }) {
   const onRoomPage =
     !!match && !!state && Number(match.params.animeId) === state.animeId && Number(match.params.episode) === state.episode
   const visible = inRoom && !!view && !!state && !!together && !onRoomPage
-  const toasts = useRoomToasts(room, visible && !hidden && !open && overlayOn())
-  const lastId = room.lines.length ? room.lines[room.lines.length - 1].id : 0
-  const [seenId, setSeenId] = useState(0)
-  if ((open || !visible) && seenId !== lastId) setSeenId(lastId)
-  const feed = useRef<HTMLOListElement>(null)
-  useEffect(() => {
-    if (open && feed.current) feed.current.scrollTop = feed.current.scrollHeight
-  }, [open, lastId])
+  const toasts = useRoomToasts(room, visible && !hidden && !open && overlay)
+  const unread = useUnread(room, open || !visible)
   if (!visible || hidden) return null
   const mine = room.me?.id
-  const own = (l: { member?: string; from?: string }) => (l.member ? l.member === mine : l.from === room.me?.name)
-  const unread = room.lines.filter((l) => l.id > seenId && l.kind === 'chat' && !own(l)).length
   const others = view.members.filter((m) => m.id !== mine)
   const faces = (others.length ? others : view.members).slice(0, others.length > 2 ? 1 : 2)
   const more = Math.max(0, others.length - faces.length)
@@ -58,12 +49,6 @@ export function RoomBubble({ hidden = false }: { hidden?: boolean }) {
   const left = corner.endsWith('l')
   const top = corner.startsWith('t')
   const people = view.members
-  const say = () => {
-    const t = text.trim()
-    if (!t) return
-    setText('')
-    void room.act('chat', { text: t }).catch(() => setText((now) => now || t))
-  }
   const openRoom = () => {
     setOpen(false)
     navigate(`/watch/${state.animeId}/${state.episode}?together=${encodeURIComponent(together.href)}`)
@@ -110,102 +95,50 @@ export function RoomBubble({ hidden = false }: { hidden?: boolean }) {
         </div>
 
         {open && (
-          <section
-            aria-label="Watch together room"
+          <div
             className={cx(
-              'absolute z-10 w-80 max-w-[calc(100vw-2rem)] animate-rise overflow-hidden rounded-xl bg-base-900 shadow-2xl ring-1 shadow-black/60 ring-line',
+              'absolute z-10 h-[min(32rem,calc(100dvh-9rem))] w-80 max-w-[calc(100vw-2rem)] animate-rise',
               top ? 'top-full mt-2' : 'bottom-full mb-2',
               left ? 'left-0' : 'right-0',
             )}
           >
-            <header className="border-b border-line px-4 py-3">
-              <h2 className="text-sm font-semibold text-white">Watch together</h2>
-              <p className="truncate text-xs text-base-400" title={view.title}>
-                {[view.title, `Episode ${state.episode}`].filter(Boolean).join(' · ')}
-              </p>
-            </header>
-            <ul className="border-b border-line px-4 py-2">
-              {people.map((m) => (
-                <li key={m.id} className="flex min-h-10 items-center gap-2.5">
-                  <RoomAvatar name={m.name} src={room.avatarOf(m.id)} state={memberState(m)} />
-                  <span className="min-w-0 flex-1 truncate text-sm text-base-100">
-                    {m.name}
-                    {m.id === room.me?.id && <span className="text-base-500"> (you)</span>}
-                  </span>
-                  <span className="text-xs text-base-400">{memberStatus(m)}</span>
-                </li>
-              ))}
-            </ul>
-            {room.lines.length > 0 && (
-              <ol
-                ref={feed}
-                aria-label="Room messages"
-                className="max-h-48 space-y-1.5 overflow-y-auto overscroll-contain border-b border-line px-4 py-3 text-sm scrollbar-thin"
-              >
-                {room.lines.slice(-30).map((l) => (
-                  <Line key={l.id} line={l} mine={own(l)} src={room.avatarOf(l.member)} />
-                ))}
-              </ol>
-            )}
-            <div className="space-y-2 border-b border-line px-4 py-3">
-              <div className="flex gap-1" role="group" aria-label="Reactions">
-                {REACTIONS.map((r) => (
-                  <button
-                    key={r}
-                    type="button"
-                    onClick={() => void room.act('react', { text: r }).catch(() => {})}
-                    aria-label={`React ${r}`}
-                    className="tap relative grid size-9 place-items-center rounded-full bg-base-850 text-lg transition-colors hover:bg-base-800 pointer-coarse:size-11"
-                  >
-                    {r}
-                  </button>
-                ))}
-              </div>
-              <form
-                className="flex items-center gap-2"
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  say()
-                }}
-              >
-                <TextInput
-                  value={text}
-                  onChange={(e) => setText(e.target.value)}
-                  placeholder="Message the room"
-                  aria-label="Message"
-                  maxLength={500}
-                  className="min-w-0 flex-1"
-                />
-                <Button type="submit" variant="primary" disabled={!text.trim()}>
-                  Send
-                </Button>
-              </form>
-            </div>
-            <div className="flex items-center justify-between gap-2 px-4 py-3">
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  setOpen(false)
-                  leave()
-                }}
-                className="text-red-300 hover:text-red-200"
-              >
-                Leave room
-              </Button>
-              <Button size="sm" variant="primary" onClick={openRoom}>
-                Open room
-              </Button>
-            </div>
-          </section>
+            <RoomPanel
+              room={room}
+              invite={invite}
+              canPick={canPick}
+              label="Watch together room"
+              now
+              onLeave={() => {
+                setOpen(false)
+                leave()
+              }}
+              onBrowse={() => {
+                setOpen(false)
+                navigate('/search')
+              }}
+              onPlayPick={(pick) => {
+                setOpen(false)
+                navigate(`/watch/${pick.animeId}/${pick.episode}?together=${encodeURIComponent(together.href)}`)
+              }}
+              footer={
+                <div className="shrink-0 border-t border-line px-2.5 py-2.5">
+                  <Button variant="primary" onClick={openRoom} className="w-full">
+                    Open room
+                  </Button>
+                </div>
+              }
+              className="h-full rounded-xl shadow-2xl ring-1 shadow-black/60 ring-line"
+            />
+          </div>
         )}
       </div>
 
-      {toasts.length > 0 && (
+      {(toasts.lines.length > 0 || toasts.more > 0) && (
         <div aria-hidden className={cx('pointer-events-none flex w-72 max-w-[60vw] flex-col gap-1.5', left ? 'items-start' : 'items-end')}>
-          {toasts.map((line) => (
+          {toasts.lines.map((line) => (
             <RoomToast key={line.id} room={room} line={line} />
           ))}
+          <MoreToasts more={toasts.more} />
         </div>
       )}
     </div>

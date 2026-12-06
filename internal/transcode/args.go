@@ -149,29 +149,67 @@ func (s *Session) videoArgs() []string {
 		)
 	}
 
+	rate := s.Plan.MaxRate
+	capped := rate > 0 && Format(codec) != "h264" && !strings.Contains(codec, "nvenc")
 	switch {
+	case capped:
+		args = append(args, capArgs(codec, rate)...)
+	case codec == "av1_nvenc":
+		args = append(args, "-preset", "p4", "-rc", "vbr", "-cq", "34")
+	case codec == "hevc_nvenc":
+		args = append(args, "-preset", "p4", "-rc", "vbr", "-cq", "24")
 	case strings.Contains(codec, "nvenc"):
 		args = append(args, "-preset", "p4", "-rc", "vbr", "-cq", "23")
+	case codec == "av1_qsv":
+		args = append(args, "-global_quality", qsvAV1Quality)
+	case codec == "hevc_qsv":
+		args = append(args, "-global_quality", qsvHEVCQuality)
 	case strings.Contains(codec, "qsv"):
 		args = append(args, "-global_quality", "23")
+	case codec == "av1_amf":
+		args = append(args, "-usage", "transcoding", "-quality", "balanced", "-rc", "cqp", "-qp_i", av1QIndex, "-qp_p", av1QIndex)
+	case codec == "hevc_amf":
+		args = append(args, "-usage", "transcoding", "-quality", "balanced", "-rc", "cqp", "-qp_i", hevcQP, "-qp_p", hevcQP)
 	case strings.Contains(codec, "amf"):
 		args = append(args, "-quality", "balanced", "-rc", "vbr_latency")
+	case codec == "hevc_videotoolbox":
+		args = append(args, "-b:v", "5M")
 	case strings.Contains(codec, "videotoolbox"):
 		args = append(args, "-b:v", "8M")
+	case codec == "av1_vaapi":
+		args = append(args, "-rc_mode", "CQP", "-global_quality", av1QIndex)
+	case codec == "hevc_vaapi":
+		args = append(args, "-rc_mode", "CQP", "-qp", hevcQP)
 	case strings.Contains(codec, "vaapi"):
 		args = append(args, "-qp", "23")
 	case codec == "libx264":
 		args = append(args, "-crf", "21", "-tune", "animation")
 	}
-	args = append(args, s.tuned[codec]...)
-	if rate := s.Plan.MaxRate; rate > 0 {
+	if !capped {
+		args = append(args, s.tuned[codec]...)
+	}
+	if Format(codec) == "hevc" {
+		args = append(args, "-tag:v", "hvc1")
+	}
+	if rate > 0 {
 		args = append(args, "-maxrate", fmt.Sprint(rate), "-bufsize", fmt.Sprint(2*rate))
 	}
 
-	if isH264(codec) && s.upload() == "" {
+	if s.upload() == "" {
 		args = append(args, "-pix_fmt", "yuv420p")
 	}
 	return args
+}
+
+func capArgs(codec string, rate int) []string {
+	target := fmt.Sprint(rate * 3 / 4)
+	switch {
+	case strings.Contains(codec, "amf"):
+		return []string{"-usage", "transcoding", "-quality", "balanced", "-rc", "vbr_peak", "-b:v", target}
+	case strings.Contains(codec, "vaapi"):
+		return []string{"-rc_mode", "VBR", "-b:v", target}
+	}
+	return []string{"-b:v", target}
 }
 
 func hwaccel(encoder string) string {
@@ -287,4 +325,16 @@ func usesHardware(codec string) bool {
 
 func isH264(codec string) bool {
 	return strings.HasPrefix(codec, "libx264") || strings.HasPrefix(codec, "h264")
+}
+
+func Format(codec string) string {
+	switch {
+	case strings.HasPrefix(codec, "av1_"):
+		return "av1"
+	case strings.HasPrefix(codec, "hevc_"):
+		return "hevc"
+	case codec == "":
+		return ""
+	}
+	return "h264"
 }

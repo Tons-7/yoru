@@ -986,19 +986,23 @@ function EpisodeRow({
   if (state) facts.push(state)
   if (listed) facts.push({ node: 'In Up next', className: 'font-medium text-accent-300' })
   if (!unaired) {
-    if (episode.onDisk) facts.push({ node: <Fact icon={ICON.download} word="Downloaded" compact={compact} /> })
-    else if (episode.local) facts.push({ node: <Fact icon={ICON.folder} word="In your library" compact={compact} /> })
+    if (episode.onDisk) facts.push({ node: <Fact icon={ICON.download} word="Downloaded" compact={compact} done /> })
+    else if (episode.local) facts.push({ node: <Fact icon={ICON.folder} word="In your library" compact={compact} done /> })
     else if (isQueued) facts.push({ node: <Fact icon={ICON.clock} word="Queued for download" compact={compact} /> })
     if (here) {
       facts.push({
-        node: <Fact icon={ICON.phone} word={here === 'saved' ? 'On this device' : 'Saving to this device'} compact={compact} />,
+        node: <Fact icon={ICON.phone} word={here === 'saved' ? 'On this device' : 'Saving to this device'} compact={compact} done={here === 'saved'} />,
       })
     }
     if (episode.runtime) facts.push({ node: `${episode.runtime} min` })
     if (!compact && episode.airDate) facts.push({ node: airDay(episode.airDate) })
     if (episode.score) {
       facts.push({
-        node: <span title="MyAnimeList members' rating, out of 5">★ {episode.score.toFixed(1)}</span>,
+        node: (
+          <span title="MyAnimeList members' rating, out of 5" className="text-amber-300">
+            ★ {episode.score.toFixed(1)}
+          </span>
+        ),
       })
     }
     if (notFound) facts.push({ node: 'Not found yet' })
@@ -1272,9 +1276,9 @@ function EpisodeRow({
   )
 }
 
-function Fact({ icon, word, compact }: { icon: string; word: string; compact?: boolean }) {
+function Fact({ icon, word, compact, done }: { icon: string; word: string; compact?: boolean; done?: boolean }) {
   return (
-    <span className="inline-flex items-center gap-1 align-bottom text-base-400">
+    <span className={cx('inline-flex items-center gap-1 align-bottom', done ? 'font-medium text-emerald-300' : 'text-base-400')}>
       <Glyph d={icon} className="size-3.5" />
       <span className={compact ? 'sr-only' : 'max-sm:sr-only'}>{word}</span>
     </span>

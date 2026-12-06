@@ -1,3 +1,5 @@
+import { airplayHere } from './airplay'
+
 const VIDEO: [token: string, codec: string][] = [
   ['hevc', 'hvc1.1.6.L120.90'],
   ['hevc-10', 'hvc1.2.4.L120.90'],
@@ -21,11 +23,14 @@ function mediaSource(): MediaSourceLike | undefined {
   return w.ManagedMediaSource ?? w.MediaSource
 }
 
-async function decodes(kind: 'video' | 'audio', codec: string): Promise<boolean> {
+const inHardware = (token: string) => token === 'hevc' || (token === 'av1' && !airplayHere())
+
+async function decodes(kind: 'video' | 'audio', codec: string): Promise<'no' | 'yes' | 'hardware'> {
   const contentType = `${kind}/mp4; codecs="${codec}"`
   const source = mediaSource()
   const plays = source ? source.isTypeSupported(contentType) : document.createElement('video').canPlayType(contentType) === 'probably'
-  if (!plays || !navigator.mediaCapabilities?.decodingInfo) return plays
+  if (!plays) return 'no'
+  if (!navigator.mediaCapabilities?.decodingInfo) return 'yes'
   const info = await navigator.mediaCapabilities
     .decodingInfo({
       type: source ? 'media-source' : 'file',
@@ -34,16 +39,22 @@ async function decodes(kind: 'video' | 'audio', codec: string): Promise<boolean>
         : { audio: { contentType, channels: '6', bitrate: 640_000, samplerate: 48_000 } }),
     })
     .catch(() => null)
-  return !info || (info.supported && info.smooth)
+  if (!info) return 'yes'
+  if (!info.supported || !info.smooth) return 'no'
+  return info.powerEfficient ? 'hardware' : 'yes'
 }
 
 let codecs: Promise<string[]> | undefined
 
 export async function deviceCaps(strict = false): Promise<string> {
   codecs ??= Promise.all([
-    ...VIDEO.map(async ([token, codec]) => ((await decodes('video', codec)) ? token : '')),
-    ...AUDIO.map(async ([token, codec]) => ((await decodes('audio', codec)) ? token : '')),
-  ]).then((tokens) => tokens.filter(Boolean))
+    ...VIDEO.map(async ([token, codec]) => {
+      const how = await decodes('video', codec)
+      if (how === 'no') return []
+      return how === 'hardware' && inHardware(token) ? [token, `${token}-hw`] : [token]
+    }),
+    ...AUDIO.map(async ([token, codec]) => ((await decodes('audio', codec)) === 'no' ? [] : [token])),
+  ]).then((tokens) => tokens.flat())
   const list = strict ? [] : await codecs
   const hdr = matchMedia('(dynamic-range: high)').matches ? ['hdr'] : []
   return [...list, ...hdr, `ch${speakers()}`].join(',')

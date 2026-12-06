@@ -18,7 +18,52 @@ var hardwareEncoders = map[string][]string{
 	"linux":   {"h264_nvenc", "h264_qsv", "h264_vaapi"},
 }[runtime.GOOS]
 
+var newerEncoders = map[string]map[string][]string{
+	"windows": {"av1": {"av1_nvenc", "av1_qsv", "av1_amf"}, "hevc": {"hevc_nvenc", "hevc_qsv", "hevc_amf"}},
+	"darwin":  {"hevc": {"hevc_videotoolbox"}},
+	"linux":   {"av1": {"av1_nvenc", "av1_qsv", "av1_vaapi"}, "hevc": {"hevc_nvenc", "hevc_qsv", "hevc_vaapi"}},
+}[runtime.GOOS]
+
+var newerOrder = []string{"av1", "hevc"}
+
+const (
+	qsvHEVCQuality = "17"
+	qsvAV1Quality  = "18"
+	hevcQP         = "17"
+	av1QIndex      = "24"
+)
+
+func preferred(newer map[string]string) []string {
+	if strings.HasSuffix(newer["av1"], "_qsv") {
+		return []string{"hevc", "av1"}
+	}
+	return newerOrder
+}
+
 const vaapiDevice = "/dev/dri/renderD128"
+
+func DetectNewer(ctx context.Context, ffmpeg string, log *slog.Logger) map[string]string {
+	out, err := proc.Hide(exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-encoders")).Output()
+	if err != nil {
+		return nil
+	}
+	available := string(out)
+	found := map[string]string{}
+	for _, format := range newerOrder {
+		for _, codec := range newerEncoders[format] {
+			if !strings.Contains(available, codec) {
+				continue
+			}
+			if err := trialEncode(ctx, ffmpeg, codec); err != nil {
+				log.Debug("newer encoder unusable here", "encoder", codec, "err", err)
+				continue
+			}
+			found[format] = codec
+			break
+		}
+	}
+	return found
+}
 
 func IsHardwareEncoder(codec string) bool { return usesHardware(codec) }
 
@@ -64,7 +109,6 @@ func Version(ctx context.Context, binary string) string {
 	if err != nil {
 		return ""
 	}
-	// "ffmpeg version 7.1-full_build-www.gyan.dev Copyright ..."
 	fields := strings.Fields(string(out))
 	if len(fields) >= 3 && fields[1] == "version" {
 		return fields[2]
@@ -72,17 +116,24 @@ func Version(ctx context.Context, binary string) string {
 	return ""
 }
 
-// Quality sets per GPU encoder, best first: AQ and lookahead against banding; no scene-cut keyframes.
 var tunings = map[string][][]string{
 	"h264_nvenc": {
 		{"-spatial-aq", "1", "-temporal-aq", "1", "-rc-lookahead", "20", "-no-scenecut", "1"},
 		{"-spatial-aq", "1", "-rc-lookahead", "20", "-no-scenecut", "1"},
 	},
+	"hevc_nvenc": {
+		{"-spatial-aq", "1", "-temporal-aq", "1", "-rc-lookahead", "20", "-no-scenecut", "1"},
+		{"-spatial-aq", "1", "-rc-lookahead", "20", "-no-scenecut", "1"},
+	},
+	"av1_nvenc": {
+		{"-spatial-aq", "1", "-temporal-aq", "1", "-rc-lookahead", "20", "-no-scenecut", "1"},
+		{"-spatial-aq", "1", "-rc-lookahead", "20", "-no-scenecut", "1"},
+	},
 	"h264_qsv":          {{"-look_ahead", "1", "-look_ahead_depth", "20", "-adaptive_i", "0"}},
 	"h264_videotoolbox": {{"-q:v", "65"}},
+	"hevc_videotoolbox": {{"-q:v", "65"}},
 }
 
-// Tuning is the first of the encoder's quality sets that encodes here (GPUs differ), or none.
 func Tuning(ctx context.Context, ffmpeg, codec string) []string {
 	for _, set := range tunings[codec] {
 		if trialEncode(ctx, ffmpeg, codec, set...) == nil {
@@ -92,7 +143,6 @@ func Tuning(ctx context.Context, ffmpeg, codec string) []string {
 	return nil
 }
 
-// ToneMapper is the HDR tone map this ffmpeg runs: libplacebo's on the GPU (Vulkan), else zscale's, or "".
 func ToneMapper(ctx context.Context, ffmpeg string) string {
 	for _, name := range []string{"libplacebo", "zscale"} {
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -108,7 +158,6 @@ func ToneMapper(ctx context.Context, ffmpeg string) string {
 	return ""
 }
 
-// trialEncode runs a second of 10-bit frames through the encoder: the input most likely to fail.
 func trialEncode(ctx context.Context, ffmpeg, codec string, tuning ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

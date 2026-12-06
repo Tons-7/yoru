@@ -13,6 +13,26 @@ type Caps struct {
 	codecs   map[string]bool
 	Channels int
 	HDR      bool
+	encoder  string
+}
+
+func (c *Caps) withNewer(newer map[string]string) *Caps {
+	if c == nil {
+		return nil
+	}
+	if c.encoder != "" {
+		plain := *c
+		plain.encoder = ""
+		c = &plain
+	}
+	for _, format := range preferred(newer) {
+		if codec := newer[format]; codec != "" && c.codecs[format+"-hw"] {
+			picked := *c
+			picked.encoder = codec
+			return &picked
+		}
+	}
+	return c
 }
 
 type Want struct {
@@ -76,7 +96,7 @@ func planKey(info *MediaInfo, encoder string, caps *Caps, want Want) string {
 	var b strings.Builder
 	for track := range max(len(info.Audio), 1) {
 		p := planWith(info, encoder, track, sound.Options{}, caps, want)
-		p.Sound, p.Reason, p.VideoCodec, p.ForDevice = sound.Options{}, "", "", false
+		p.Sound, p.Reason, p.VideoCodec, p.ForDevice = sound.Options{}, "", Format(p.VideoCodec), false
 		fmt.Fprintf(&b, "%+v;", p)
 	}
 	return b.String()

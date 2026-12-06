@@ -65,7 +65,7 @@ func TestPartialSheetFromThePartsOnDisk(t *testing.T) {
 		}
 	}
 
-	th.Generate(clip, wholeDir, duration, aspect)
+	th.Generate(clip, wholeDir, duration, aspect, false)
 	if err := os.MkdirAll(wholeDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

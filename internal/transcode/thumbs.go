@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"yoru/internal/proc"
@@ -47,6 +48,7 @@ type Sheet struct {
 	Partial  bool    `json:"partial,omitempty"`
 	Have     string  `json:"have,omitempty"`
 	Version  int     `json:"version,omitempty"`
+	Working  bool    `json:"working,omitempty"`
 }
 
 const (
@@ -54,6 +56,9 @@ const (
 	thumbTarget   = 144
 	thumbDeadline = 5 * time.Minute
 	thumbRetry    = time.Hour
+	seekWorkers   = 4
+	seekBatch     = 8
+	layOutEvery   = time.Second
 )
 
 func sheetPath(dir string) string { return filepath.Join(dir, "thumbs.jpg") }
@@ -102,6 +107,11 @@ func (t *Thumbnails) Read(dir string, duration float64, aspect float64) (Sheet, 
 		if have := readPartial(dir); len(have) == plan.Count {
 			plan.Ready, plan.Partial, plan.Have, plan.Version = true, true, have, strings.Count(have, "1")
 		}
+		t.mu.Lock()
+		_, whole := t.running[dir]
+		_, part := t.running[dir+"#partial"]
+		t.mu.Unlock()
+		plan.Working = whole || part
 		return plan, false
 	}
 	plan.Ready = true
@@ -128,7 +138,7 @@ func tileHeight(aspect float64) int {
 	return h
 }
 
-func (t *Thumbnails) Generate(source, dir string, duration, aspect float64) {
+func (t *Thumbnails) Generate(source, dir string, duration, aspect float64, lean bool) {
 	plan := PlanSheet(duration)
 	if t == nil || plan.Count == 0 || source == "" {
 		return
@@ -138,7 +148,8 @@ func (t *Thumbnails) Generate(source, dir string, duration, aspect float64) {
 	}
 
 	t.mu.Lock()
-	if _, busy := t.running[dir]; busy || time.Since(t.failed[dir]) < thumbRetry {
+	_, filling := t.running[dir+"#partial"]
+	if _, busy := t.running[dir]; busy || filling || time.Since(t.failed[dir]) < thumbRetry {
 		t.mu.Unlock()
 		return
 	}
@@ -152,6 +163,22 @@ func (t *Thumbnails) Generate(source, dir string, duration, aspect float64) {
 			t.mu.Unlock()
 		}()
 
+		seeking, stop := context.WithTimeout(context.Background(), thumbDeadline)
+		started := time.Now()
+		workers := seekWorkers
+		if lean {
+			workers = 1
+		}
+		seeked := t.seekTiles(seeking, source, dir, plan, tileHeight(aspect), workers)
+		stop()
+		if seeked {
+			t.log.Info("scrub previews ready", "frames", plan.Count, "took", time.Since(started).Round(100*time.Millisecond))
+			return
+		}
+		if !strings.Contains(readPartial(dir), "1") {
+			t.dropPartial(dir)
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), thumbDeadline)
 		defer cancel()
 
@@ -159,7 +186,6 @@ func (t *Thumbnails) Generate(source, dir string, duration, aspect float64) {
 		filter := fmt.Sprintf("tpad=stop_mode=clone:stop_duration=%g,fps=1/%g,scale=%d:%d,tile=%dx%d",
 			duration, plan.Interval, thumbWidth, tileHeight(aspect), plan.Columns, plan.Rows)
 
-		started := time.Now()
 		out, err := proc.Background(exec.CommandContext(ctx, t.ffmpeg, sheetArgs(source, filter, part)...)).CombinedOutput()
 		if err != nil {
 			t.log.Warn("scrub previews", "err", err, "detail", tail(string(out)))
@@ -171,7 +197,7 @@ func (t *Thumbnails) Generate(source, dir string, duration, aspect float64) {
 			return
 		}
 
-		if err := os.Rename(part, sheetPath(dir)); err != nil {
+		if err := renameSoon(part, sheetPath(dir)); err != nil {
 			t.log.Warn("scrub previews", "err", err)
 			return
 		}
@@ -179,4 +205,108 @@ func (t *Thumbnails) Generate(source, dir string, duration, aspect float64) {
 		t.log.Info("scrub previews ready",
 			"frames", plan.Count, "took", time.Since(started).Round(time.Second))
 	}()
+}
+
+func (t *Thumbnails) seekTiles(ctx context.Context, source, dir string, plan Sheet, height, workerCount int) bool {
+	if err := os.MkdirAll(filepath.Join(dir, "tiles"), 0o755); err != nil {
+		return false
+	}
+	var failed atomic.Bool
+	todo := make(chan []int)
+	var workers sync.WaitGroup
+	for range workerCount {
+		workers.Go(func() {
+			for batch := range todo {
+				if failed.Load() || ctx.Err() != nil {
+					continue
+				}
+				if t.seekBatchTiles(ctx, source, dir, plan, height, batch) == nil {
+					continue
+				}
+				for _, i := range batch {
+					if err := t.seekBatchTiles(ctx, source, dir, plan, height, []int{i}); err != nil {
+						t.log.Debug("scrub preview by seeking", "tile", i, "err", err)
+						failed.Store(true)
+						break
+					}
+				}
+			}
+		})
+	}
+	done := make(chan struct{})
+	var painter sync.WaitGroup
+	painter.Go(func() {
+		tick := time.NewTicker(layOutEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+				if err := layOut(dir, plan, height); err != nil {
+					t.log.Debug("scrub previews so far", "err", err)
+				}
+			}
+		}
+	})
+	var batch []int
+	for i := range plan.Count {
+		if _, err := os.Stat(tilePath(dir, i)); err == nil {
+			continue
+		}
+		if batch = append(batch, i); len(batch) == seekBatch {
+			todo <- batch
+			batch = nil
+		}
+	}
+	if len(batch) > 0 {
+		todo <- batch
+	}
+	close(todo)
+	workers.Wait()
+	close(done)
+	painter.Wait()
+
+	if err := layOut(dir, plan, height); err != nil || failed.Load() || ctx.Err() != nil {
+		return false
+	}
+	if strings.Contains(readPartial(dir), "0") {
+		return false
+	}
+	if err := renameSoon(partialSheet(dir), sheetPath(dir)); err != nil {
+		t.log.Warn("scrub previews", "err", err)
+		return false
+	}
+	t.dropPartial(dir)
+	return true
+}
+
+func (t *Thumbnails) seekBatchTiles(ctx context.Context, source, dir string, plan Sheet, height int, batch []int) error {
+	args := []string{"-hide_banner", "-loglevel", "error", "-y", "-threads", "2"}
+	for _, i := range batch {
+		args = append(args, "-skip_frame", "nokey", "-ss", fmt.Sprintf("%.3f", float64(i)*plan.Interval), "-noaccurate_seek", "-i", source)
+	}
+	scale := fmt.Sprintf("scale=%d:%d", thumbWidth, height)
+	for n, i := range batch {
+		args = append(args, "-map", fmt.Sprintf("%d:v:0", n), "-frames:v", "1", "-vf", scale, "-q:v", "6",
+			strings.TrimSuffix(tilePath(dir, i), ".jpg")+".part.jpg")
+	}
+	said, err := proc.Background(exec.CommandContext(ctx, t.ffmpeg, args...)).CombinedOutput()
+	for _, i := range batch {
+		part := strings.TrimSuffix(tilePath(dir, i), ".jpg") + ".part.jpg"
+		if st, statErr := os.Stat(part); err != nil || statErr != nil || st.Size() == 0 {
+			os.Remove(part)
+			if err == nil {
+				err = fmt.Errorf("tile %d came out empty", i)
+			}
+			continue
+		}
+		if renameErr := renameSoon(part, tilePath(dir, i)); renameErr != nil && err == nil {
+			err = renameErr
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("no picture: %v: %s", err, tail(string(said)))
+	}
+	return nil
 }

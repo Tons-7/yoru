@@ -40,13 +40,18 @@ import {
 } from '../lib/queries'
 import {
   joinRoom,
-  overlayOn,
   parseTogether,
   roomInfo,
+  useChatShown,
+  useFullscreenOn,
+  useOverlay,
   useTogetherSync,
+  useUnread,
+  type RoomPick,
 } from '../lib/together'
 import { useRoomSession } from '../lib/roomSession'
-import { JoinCard, StrayCard, TogetherPanel, TogetherToasts } from '../components/Together'
+import { JoinCard, StrayCard, TogetherToasts } from '../components/Together'
+import { ChatIcon, QuickSay, RoomPanel, RoomRow, type RoomPanelProps } from '../components/RoomPanel'
 import { SaveToDevice } from '../components/SaveToDevice'
 import { toast } from '../lib/toast'
 import { avatarForRoom, useRoomName } from '../lib/profile'
@@ -75,7 +80,7 @@ import { StatusMenu } from '../components/StatusMenu'
 import { Button, ErrorState, LinkButton, ScorePicker } from '../components/ui'
 import { PopSheet } from '../components/PopSheet'
 import { Sheet } from '../components/Sheet'
-import { useDocumentTitle, useMediaQuery } from '../lib/hooks'
+import { useDismiss, useDocumentTitle, useMediaQuery } from '../lib/hooks'
 import { buttonClass, overlayButton as button } from '../lib/ui'
 import { getSleep, noteAutoStart, noteInput, setSleep, unattendedRun, useSleep, type Unattended } from '../lib/watching'
 
@@ -248,7 +253,44 @@ export function Watch({
     if (hashParam) setHashPick({ key: epKey, hash: hashParam })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [linkParam])
-  const [toasts, setToasts] = useState(overlayOn)
+  const toasts = useOverlay()
+  const seated = !!together && !!seat
+  const roomLive = seated && !!room.view && (room.status === 'in' || room.status === 'connecting')
+  const full = useFullscreenOn()
+  const [pageChat, setPageChat] = useChatShown('page')
+  const [focusChat, setFocusChat] = useChatShown('focus')
+  const [fullChat, setFullChat] = useChatShown('full')
+  const [quick, setQuick] = useState(false)
+  if (quick && !(full && roomLive)) setQuick(false)
+  const [sheet, setSheet] = useState(false)
+  const sheetShown = sheet && roomLive && !wide && !mini && !focus
+  const docked = focus && seated && focusChat
+  const fullChatShown = full && fullChat && roomLive && !mini
+  useDismiss(() => setSheet(false), sheetShown)
+  const chatSeen = roomLive && (full ? fullChat : focus ? focusChat : wide ? pageChat : sheetShown)
+  const unread = useUnread(room, chatSeen)
+  const playerBox = useRef<HTMLDivElement>(null)
+  const [playerHeight, setPlayerHeight] = useState(0)
+  const measured = !mini && !focus && (side || sheetShown)
+  useEffect(() => {
+    const el = playerBox.current
+    if (!el || !measured) return
+    const sizing = new ResizeObserver(() => setPlayerHeight(Math.round(el.getBoundingClientRect().height)))
+    sizing.observe(el)
+    return () => sizing.disconnect()
+  }, [measured])
+  const [sheetTop, setSheetTop] = useState(0)
+  useEffect(() => {
+    if (!sheetShown) return
+    const place = () => setSheetTop(Math.max(0, Math.round(playerBox.current?.getBoundingClientRect().bottom ?? 0)))
+    place()
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, { passive: true })
+    return () => {
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place)
+    }
+  }, [sheetShown, playerHeight])
   const trackers = useTrackers()
   const account = (provider: string) => trackers.data?.trackers.find((t) => t.provider === provider)?.user
   const trackerName = account('anilist') || account('mal') || ''
@@ -757,7 +799,8 @@ export function Watch({
   const sent = opened?.audio?.[opened.audioTrack ?? 0]
   const copiesMore =
     (!!opened?.plan?.videoCopy && !(opened.video?.codec === 'h264' && (opened.video.bitDepth ?? 8) <= 8)) ||
-    (!!opened?.plan?.audioCopy && !['aac', 'mp3'].includes(sent?.codec ?? 'aac'))
+    (!!opened?.plan?.audioCopy && !['aac', 'mp3'].includes(sent?.codec ?? 'aac')) ||
+    /^(hevc|av1)_/.test(opened?.plan?.videoCodec ?? '')
   const convertInstead = useCallback(() => {
     if (!copiesMore || strict || !source) return false
     if (lastPosition.current.source === source) setResumeAt({ source, at: lastPosition.current.at })
@@ -1108,6 +1151,117 @@ export function Watch({
       )}
     </section>
   )
+  const panelProps: RoomPanelProps = {
+    room,
+    invite,
+    canPick,
+    unshared,
+    onPickRelease: () => setPicking(true),
+    onLeave: leaveTogether,
+    onBrowse: () => {
+      if (document.fullscreenElement) void document.exitFullscreen().catch(() => {})
+      routerNavigate('/search')
+    },
+    onPlayPick: (pick: RoomPick) => together && navigate(`/watch/${pick.animeId}/${pick.episode}?together=${encodeURIComponent(together.href)}`),
+  }
+  const roomStart = (
+    <>
+      {startTogether.isError && (
+        <p className="flex flex-wrap items-center gap-2 text-sm text-red-300">
+          {(startTogether.error as Error).message}
+          {startTogether.error instanceof ApiError && (startTogether.error.body as { needs?: string })?.needs === 'cloudflared' && (
+            <TunnelDownload
+              onReady={() => {
+                startTogether.reset()
+                setNaming(true)
+              }}
+            />
+          )}
+        </p>
+      )}
+      {naming && !together && (
+        <JoinCard
+          host
+          title={showTitle}
+          name={roomName.name}
+          onName={roomName.remember}
+          onJoin={(name) => startTogether.mutateAsync(name).catch(() => {}).finally(() => setNaming(false))}
+          onCancel={() => setNaming(false)}
+        />
+      )}
+      {together && !seat && (
+        <JoinCard
+          title={showTitle}
+          name={roomName.name}
+          onName={roomName.remember}
+          onJoin={async (name) => {
+            const s = await joinRoom(together, name, await avatarForRoom())
+            session.sit(together, { member: s.member, token: s.token })
+          }}
+          onCancel={dropRoom}
+        />
+      )}
+    </>
+  )
+  const roomSlot = (
+    <>
+      {roomStart}
+      {seated &&
+        (!roomLive ? (
+          <RoomPanel {...panelProps} className="rounded-xl" />
+        ) : !wide ? (
+          <RoomRow room={room} unread={unread} onOpen={() => setSheet(true)} label="Open chat" />
+        ) : !pageChat ? (
+          <RoomRow room={room} unread={unread} onOpen={() => setPageChat(true)} />
+        ) : (
+          <RoomPanel
+            {...panelProps}
+            onHide={() => setPageChat(false)}
+            quiet={fullChatShown}
+            className="rounded-xl"
+            style={{ height: side ? Math.max(playerHeight, 384) : 416 }}
+          />
+        ))}
+    </>
+  )
+  const chatButton = (
+    <button
+      type="button"
+      onClick={() => setFullChat(!fullChat)}
+      aria-label={fullChat ? 'Hide chat' : `Show chat${unread ? `, ${unread} new` : ''}`}
+      aria-pressed={fullChat}
+      title={fullChat ? 'Hide chat' : 'Show chat'}
+      className={cx(
+        'tap relative grid size-9 place-items-center rounded-md text-white/90 transition-colors hover:bg-white/15 hover:text-white',
+        fullChat && 'bg-white/15',
+      )}
+    >
+      <ChatIcon />
+      {unread > 0 && !fullChat && (
+        <span className="absolute -top-1 -right-1 grid h-4.5 min-w-4.5 place-items-center rounded-full bg-accent-500 px-1 text-[11px] font-semibold text-on-accent">
+          {unread > 9 ? '9+' : unread}
+        </span>
+      )}
+    </button>
+  )
+  const fullExtra = roomLive ? (
+    <>
+      <button
+        type="button"
+        onMouseDown={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
+        onClick={() => setQuick((q) => !q)}
+        aria-pressed={quick}
+        className={cx(
+          'tap h-9 rounded-full px-3 text-sm text-white/90 transition-colors hover:bg-white/15 hover:text-white',
+          quick ? 'bg-accent-500 text-on-accent' : 'bg-white/10',
+        )}
+      >
+        Say something
+      </button>
+      {chatButton}
+    </>
+  ) : undefined
 
   return (
     <div
@@ -1128,9 +1282,15 @@ export function Watch({
           focus && 'flex min-h-full flex-col justify-center',
         )}
       >
-        <div className={cx(!mini && !focus && 'grid grid-cols-[minmax(0,1fr)] gap-4 xl:grid-cols-[minmax(0,1fr)_25rem] 2xl:grid-cols-[minmax(0,1fr)_28rem]')}>
-          <div className={cx('min-w-0', mini && 'max-sm:flex max-sm:items-center')}>
+        <div
+          className={cx(
+            !mini && !focus && 'grid grid-cols-[minmax(0,1fr)] gap-4 xl:grid-cols-[minmax(0,1fr)_25rem] 2xl:grid-cols-[minmax(0,1fr)_28rem]',
+            docked && 'flex min-h-dvh',
+          )}
+        >
+          <div className={cx('min-w-0', mini && 'max-sm:flex max-sm:items-center', docked && 'flex flex-1 flex-col justify-center')}>
             <div
+              ref={playerBox}
               className={cx(
                 'relative bg-black',
                 mini
@@ -1229,9 +1389,17 @@ export function Watch({
                   onPickRelease={() => setPicking(true)}
                   castBurn={flag('cast.burn_subtitles')}
                   mini={mini ? { onExpand: () => routerNavigate(watchHere) } : undefined}
+                  aside={
+                    roomLive && !mini ? (
+                      <RoomPanel {...panelProps} onHide={() => setFullChat(false)} hideIcon="x" quiet={!fullChat} className="h-full border-l border-white/10" />
+                    ) : undefined
+                  }
+                  asideOpen={fullChat}
+                  fullExtra={fullExtra}
                   overlay={<>
                     {networkNote}
-                    {inRoom && <TogetherToasts room={room} on={toasts && !mini} />}
+                    {inRoom && <TogetherToasts room={room} on={toasts && !mini && (full ? !fullChatShown : !docked)} />}
+                    {full && quick && roomLive && <QuickSay room={room} onDone={() => setQuick(false)} />}
                     {choice.card && !stream.data && !play.isError ? (
                       <MobileDataCard
                         card={choice.card}
@@ -1358,6 +1526,17 @@ export function Watch({
                     </Button>
                   )}
                   {nextButton}
+                  {seated && !focusChat && (
+                    <Button onClick={() => setFocusChat(true)} aria-label={`Show chat${unread ? `, ${unread} new` : ''}`}>
+                      <ChatIcon />
+                      Chat
+                      {unread > 0 && (
+                        <span className="grid h-5 min-w-5 place-items-center rounded-full bg-accent-500 px-1.5 text-xs font-semibold text-on-accent">
+                          {unread > 9 ? '9+' : unread}
+                        </span>
+                      )}
+                    </Button>
+                  )}
                   <Button variant="ghost" onClick={() => setFocused(false)} aria-pressed title="Back to the whole page (Esc)">
                     Exit focus
                     <kbd className="rounded bg-white/10 px-1.5 py-0.5 font-sans text-xs text-base-300">Esc</kbd>
@@ -1405,6 +1584,9 @@ export function Watch({
                   )}
                 </>
               )}
+
+              {!focus && !side && roomSlot}
+              {focus && <div className="space-y-4 px-4 pb-4 empty:hidden">{roomStart}</div>}
 
               {!focus && (
                 <div className="flex flex-wrap items-center gap-2 max-sm:items-stretch max-sm:*:min-w-[calc(25%-0.375rem)] max-sm:*:flex-1">
@@ -1486,55 +1668,6 @@ export function Watch({
                 </div>
               )}
 
-              {startTogether.isError && (
-                <p className="flex flex-wrap items-center gap-2 text-sm text-red-300">
-                  {(startTogether.error as Error).message}
-                  {startTogether.error instanceof ApiError && (startTogether.error.body as { needs?: string })?.needs === 'cloudflared' && (
-                    <TunnelDownload
-                      onReady={() => {
-                        startTogether.reset()
-                        setNaming(true)
-                      }}
-                    />
-                  )}
-                </p>
-              )}
-              {naming && !together && (
-                <JoinCard
-                  host
-                  title={showTitle}
-                  name={roomName.name}
-                  onName={roomName.remember}
-                  onJoin={(name) => startTogether.mutateAsync(name).catch(() => {}).finally(() => setNaming(false))}
-                  onCancel={() => setNaming(false)}
-                />
-              )}
-              {together && !seat && (
-                <JoinCard
-                  title={showTitle}
-                  name={roomName.name}
-                  onName={roomName.remember}
-                  onJoin={async (name) => {
-                    const s = await joinRoom(together, name, await avatarForRoom())
-                    session.sit(together, { member: s.member, token: s.token })
-                  }}
-                  onCancel={dropRoom}
-                />
-              )}
-              {together && seat && (
-                <TogetherPanel
-                  room={room}
-                  invite={invite}
-                  onLeave={leaveTogether}
-                  overlay={toasts}
-                  onOverlay={setToasts}
-                  canPick={canPick}
-                  unshared={unshared}
-                  onBrowse={() => routerNavigate('/search')}
-                  onPlayPick={(pick) => together && navigate(`/watch/${pick.animeId}/${pick.episode}?together=${encodeURIComponent(together.href)}`)}
-                />
-              )}
-
               {overBudget && (
                 <div
                   role="status"
@@ -1580,9 +1713,31 @@ export function Watch({
             )}
           </div>
 
-          {!mini && !focus && side && <aside className="pb-8">{episodesSection}</aside>}
+          {!mini && !focus && side && (
+            <aside className="space-y-4 pb-8">
+              {roomSlot}
+              {episodesSection}
+            </aside>
+          )}
+          {docked && (
+            <div className="sticky top-0 h-dvh w-[min(22rem,40vw)] shrink-0">
+              <RoomPanel {...panelProps} onHide={() => setFocusChat(false)} hideIcon="right" quiet={fullChatShown} className="h-full border-l border-line" />
+            </div>
+          )}
         </div>
       </div>
+
+      {sheetShown && (
+        <div className="fixed inset-x-0 bottom-0 z-50 flex flex-col" style={{ top: sheetTop || playerHeight }}>
+          <RoomPanel
+            {...panelProps}
+            onHide={() => setSheet(false)}
+            hideIcon="down"
+            quiet={fullChatShown}
+            className="h-full rounded-t-2xl shadow-panel ring-1 ring-white/10"
+          />
+        </div>
+      )}
 
       {!playerShown && anime4kDialog}
       {!playerShown && smoothDialog}

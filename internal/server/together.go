@@ -34,7 +34,7 @@ var (
 	roomSilence = 20 * time.Second
 )
 
-var togetherReactions = []string{"😂", "😮", "❤️", "👏"}
+var togetherReactions = []string{"😂", "😮", "😭", "🔥", "❤️", "👏"}
 
 type togetherState struct {
 	Playing  bool    `json:"playing"`

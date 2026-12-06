@@ -88,10 +88,11 @@ import { ActionRow, ChoiceRow, Choices, PanelGroup, SegmentRow } from './panel'
 import { SKIP_MODES, type SkipMode } from './skipMode'
 
 function toggleFullscreen(shell: HTMLElement | null, video: HTMLVideoElement | null, onNoLock?: () => void) {
+  const stage = shell?.parentElement ?? shell
   if (document.fullscreenElement) {
     void document.exitFullscreen().catch(() => {})
-  } else if (shell?.requestFullscreen) {
-    void shell
+  } else if (stage?.requestFullscreen) {
+    void stage
       .requestFullscreen()
       .then(() => {
         const o = screen.orientation as ScreenOrientation & { lock?: (to: string) => Promise<void> }
@@ -301,6 +302,9 @@ export interface PlayerProps {
   onSlowLink?: () => void
   onPickRelease?: () => void
   overlay?: ReactNode
+  aside?: ReactNode
+  asideOpen?: boolean
+  fullExtra?: ReactNode
   castBurn?: boolean
   mini?: { onExpand: () => void }
 }
@@ -350,6 +354,9 @@ export function Player({
   onSlowLink,
   onPickRelease,
   overlay,
+  aside,
+  asideOpen = false,
+  fullExtra,
   castBurn = false,
   mini: docked,
 }: PlayerProps) {
@@ -1327,6 +1334,10 @@ export function Player({
     document.addEventListener('fullscreenchange', changed)
     return () => document.removeEventListener('fullscreenchange', changed)
   }, [])
+  const staged = fullscreen && document.fullscreenElement === host
+  useLayoutEffect(() => {
+    host.className = staged ? 'flex size-full bg-black' : ''
+  }, [host, staged])
   const wide = useMediaQuery('(min-width: 40rem)')
   const touch = useMediaQuery('(pointer: coarse)')
   const sideways = useCallback(() => {
@@ -1548,7 +1559,7 @@ export function Player({
     return () => window.clearInterval(id)
   }, [waiting, stream, video])
 
-  const corners = pip.active || theatre ? '' : 'sm:rounded-xl'
+  const corners = pip.active || theatre || staged ? '' : 'sm:rounded-xl'
   const audioMenu =
     !pip.active && !saved && stream?.audio && stream.audio.length > 1
       ? { tracks: stream.audio, value: audioTrack, onChange: switchAudio }
@@ -1652,8 +1663,8 @@ export function Player({
       onTouchStart={nudge}
       onFocusCapture={nudge}
       className={cx(
-        'group/player relative w-full bg-black outline-none select-none',
-        pip.active ? 'h-full' : 'aspect-video',
+        'group/player @container/player relative w-full bg-black outline-none select-none',
+        pip.active ? 'h-full' : staged ? 'h-full min-w-0 flex-1' : 'aspect-video',
         corners,
         !controlsVisible && 'cursor-none',
       )}
@@ -1870,7 +1881,7 @@ export function Player({
       <div
         className={cx(
           'pointer-events-none absolute inset-x-0 bottom-0 bg-linear-to-t from-black/90 via-black/50 to-transparent px-3 pt-10 pb-2 transition-opacity duration-200 sm:px-4 sm:pb-3',
-          pip.active || theatre ? '' : 'sm:rounded-b-xl',
+          pip.active || theatre || staged ? '' : 'sm:rounded-b-xl',
           controlsVisible ? 'opacity-100' : 'opacity-0',
           (mini || (startingNow && !wide)) && 'hidden',
         )}
@@ -1934,6 +1945,7 @@ export function Player({
           </span>
 
           <div className="ml-auto flex items-center gap-1">
+            {staged && !pip.active && fullExtra}
             {(wide || pip.active) && avButton}
             {wide && soundMenu && <SoundPicker value={soundMenu.value} onChange={soundMenu.onChange} win={pip.window ?? undefined} />}
 
@@ -2130,7 +2142,23 @@ export function Player({
 
   return (
     <div ref={anchor} className="w-full">
-      {createPortal(body, host)}
+      {createPortal(
+        <>
+          {body}
+          {staged && aside && (
+            <div
+              inert={!asideOpen}
+              className={cx(
+                'h-full shrink-0 overflow-hidden transition-[width] duration-300 ease-out motion-reduce:transition-none',
+                asideOpen ? 'w-[min(22rem,42vw)] [@media(max-height:32rem)]:w-[17rem]' : 'w-0',
+              )}
+            >
+              <div className="h-full w-[min(22rem,42vw)] [@media(max-height:32rem)]:w-[17rem]">{aside}</div>
+            </div>
+          )}
+        </>,
+        host,
+      )}
     </div>
   )
 }
@@ -2488,7 +2516,7 @@ function AudioSubtitlesPanel({
         )}
       >
         <CaptionIcon />
-        <span className={cx(!label && 'max-[359px]:sr-only')}>Audio &amp; subtitles</span>
+        <span className={cx('whitespace-nowrap', label ? '@max-[54rem]/player:sr-only' : 'max-[359px]:sr-only')}>Audio &amp; subtitles</span>
       </button>
 
       {open && narrow && <div aria-hidden className="fixed inset-0 z-50 bg-black/50" onClick={close} />}
@@ -2819,7 +2847,7 @@ function SoundPicker({
         )}
       >
         <VoiceIcon />
-        <span className="max-w-32 truncate">{summary === 'Default' ? 'Sound' : summary}</span>
+        <span className="max-w-32 truncate @max-[54rem]/player:sr-only">{summary === 'Default' ? 'Sound' : summary}</span>
       </button>
 
       {open && (
@@ -3256,7 +3284,7 @@ function PlaybackInfo({
     rows.push(['Source', [...picture, ...sound].filter(Boolean).join(' · ')])
   }
   if (plan) {
-    const sentVideo = plan.videoCopy ? codecName(v?.codec) : 'H.264'
+    const sentVideo = plan.videoCopy ? codecName(v?.codec) : codecName(/^(hevc|av1)_/.exec(plan.videoCodec ?? '')?.[1] ?? 'h264')
     const layout = plan.channels === 2 ? 'stereo' : plan.channels ? `${plan.channels} ch` : ''
     const sentAudio = plan.audioCopy ? codecName(audio?.codec) : `${codecName(plan.audioCodec ?? 'aac')} ${layout}`.trim()
     rows.push(['Sent', [sentVideo, sentAudio].filter(Boolean).join(' · ')])

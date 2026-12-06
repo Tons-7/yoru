@@ -3949,14 +3949,17 @@ function ComponentsSection() {
           </Row>
         )
       })}
-      {setup.data.encoder && <ConvertingRow encoder={setup.data.encoder} toneMapper={setup.data.toneMapper ?? ''} />}
+      {setup.data.encoder && (
+        <ConvertingRow encoder={setup.data.encoder} toneMapper={setup.data.toneMapper ?? ''} formats={setup.data.formats ?? []} />
+      )}
     </Section>
   )
 }
 
-function ConvertingRow({ encoder, toneMapper }: { encoder: string; toneMapper: string }) {
+function ConvertingRow({ encoder, toneMapper, formats }: { encoder: string; toneMapper: string; formats: string[] }) {
   const software = encoder === 'libx264'
   const hdr = { libplacebo: 'on the graphics card', zscale: 'on the processor' }[toneMapper]
+  const newer = formats.map((f) => (f === 'av1' ? 'AV1' : 'HEVC')).join(' or ')
   return (
     <Row
       label="Converting"
@@ -3964,7 +3967,9 @@ function ConvertingRow({ encoder, toneMapper }: { encoder: string; toneMapper: s
       hint={[
         software
           ? 'No graphics card encoder works here, so the processor converts: slower, and seeking waits longer.'
-          : 'On the graphics card.',
+          : newer
+            ? `On the graphics card, in ${newer} for devices that play it: a sharper picture for the same data.`
+            : 'On the graphics card.',
         hdr ? `HDR is tone-mapped ${hdr}.` : "HDR can't be tone-mapped with this ffmpeg.",
       ].join(' ')}
     >

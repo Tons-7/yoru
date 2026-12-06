@@ -9,7 +9,7 @@ export class FhEngine {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Times the conv kernels of one configuration (5 to 15 s of GPU time; run it idle) and resolves with the table as
+     * Times the conv kernels of one configuration (seconds of GPU time; run it idle) and resolves with the table as
      * text for the `tune` session option; an empty string on a device without timestamp queries.
      */
     autotune(model: FhModel, options: any): Promise<any>;
@@ -34,8 +34,7 @@ export class FhEngine {
      * `{ code, entry }`: the WGSL and entry point of a kernel exactly as this device compiles it, or null for a name
      * that is not a kernel. Hand them to `device.createComputePipelineAsync({ layout: 'auto', compute: { module:
      * device.createShaderModule({ code }), entryPoint: entry } })` all at once: the browser compiles them in parallel
-     * off the thread that composites the page (a cold site: about 0.5 s for a stream's kernels instead of about 2 s
-     * one by one), and `precompile` and `stream` then find them in its cache.
+     * off the thread that composites the page, and `precompile` and `stream` then find them in its cache.
      */
     kernelSource(name: string): any;
     /**
@@ -44,9 +43,9 @@ export class FhEngine {
     loadModel(graph: string, manifest: string, weights: Uint8Array): FhModel;
     /**
      * Compiles the named kernels not compiled yet and returns how many; unknown names are skipped. Chrome compiles in
-     * the process that composites the page and caches per site: a stream's worth at once freezes the video for about a
-     * second on a new site. Pass a few names per animation frame (awaiting `device.queue.onSubmittedWorkDone()`
-     * between) before `stream`, which then finds them compiled; `kernelSource` first makes that a cache hit.
+     * the process that composites the page and caches per site, so a stream's worth at once freezes the video on a
+     * new site: pass a few names per animation frame (awaiting `device.queue.onSubmittedWorkDone()` between) before
+     * `stream`. `kernelSource` first makes each a cache hit.
      */
     precompile(names: string[]): number;
     report(): any;
@@ -218,9 +217,9 @@ export class FhStream {
     addOutput(): number;
     /**
      * Classifies the pair (`previous`, `slot`) before pushing it: resolves with `{ kind: 'motion' | 'cut' | 'hold',
-     * mean, max, black, motion, lost, astray, textured, sudden }` (`sudden`: a cut or flash, even one a burst kept as motion), or
-     * `{ kind: 'motion', busy: true }` when every readback is still in flight. In
-     * Firefox submit an empty command buffer every millisecond while it is pending (`device.queue.submit([])`).
+     * mean, max, black, motion, lost, astray, textured, sudden }` (`sudden`: a cut or flash, even one a burst kept as
+     * motion), or `{ kind: 'motion', busy: true }` when every readback is still in flight. In Firefox submit an empty
+     * command buffer every millisecond while it is pending (`device.queue.submit([])`).
      */
     classify(previous: number, slot: number): Promise<any>;
     /**

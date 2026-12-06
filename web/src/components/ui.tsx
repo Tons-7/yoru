@@ -7,6 +7,7 @@ import {
   type InputHTMLAttributes,
   type KeyboardEvent,
   type ReactNode,
+  type Ref,
 } from 'react'
 import { Link } from 'react-router-dom'
 import { cx, motion } from '../lib/format'
@@ -77,7 +78,7 @@ export const inputClass =
   'h-10 rounded-xl bg-base-800 px-3 text-sm text-base-100 transition-[box-shadow] placeholder:text-base-500 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-accent-400 disabled:opacity-50 pointer-coarse:h-12'
 
 
-export function TextInput({ className, ...props }: InputHTMLAttributes<HTMLInputElement>) {
+export function TextInput({ className, ...props }: InputHTMLAttributes<HTMLInputElement> & { ref?: Ref<HTMLInputElement> }) {
   const rowLabel = useContext(ControlLabel)
   return <input aria-label={rowLabel} className={cx(inputClass, className)} {...props} />
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -116,6 +117,7 @@ type Manager struct {
 	prober     *Prober
 	root       string
 	encoder    string
+	newer      map[string]string
 	tuned      map[string][]string
 	toneMapper string
 	onSeek     SeekHook
@@ -233,6 +235,9 @@ func (m *Manager) OpenBurned(ctx context.Context, id, source, probeSource string
 func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn *Burn, caps *Caps, want Want) (*Session, error) {
 	m.mu.Lock()
 	encoder, toneMapper := m.encoder, m.toneMapper
+	if usesHardware(encoder) {
+		caps = caps.withNewer(m.newer)
+	}
 	var info *MediaInfo
 	sibling := m.sibling(id, source)
 	if sibling != nil {
@@ -318,7 +323,7 @@ func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn
 		starts:   starts,
 		dir:      dir, encoder: encoder, ffmpeg: m.ffmpeg, log: m.log,
 		onSeek:     m.onSeek,
-		onFallback: m.softwareOnly,
+		onFallback: m.abandon,
 		headFrom:   -1,
 		touched:    time.Now(),
 		refs:       1,
@@ -377,7 +382,33 @@ func (m *Manager) SetEncoder(encoder string) {
 func (m *Manager) SetTuning(encoder string, tuning []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.tuned = map[string][]string{encoder: tuning}
+	tuned := maps.Clone(m.tuned)
+	if tuned == nil {
+		tuned = map[string][]string{}
+	}
+	tuned[encoder] = tuning
+	m.tuned = tuned
+}
+
+func (m *Manager) SetNewer(newer map[string]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.newer = newer
+}
+
+func (m *Manager) NewerFormats() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var formats []string
+	if !usesHardware(m.encoder) {
+		return formats
+	}
+	for _, format := range newerOrder {
+		if m.newer[format] != "" {
+			formats = append(formats, format)
+		}
+	}
+	return formats
 }
 
 func (m *Manager) SetToneMapper(name string) {
@@ -398,9 +429,18 @@ func (m *Manager) tools() (map[string][]string, string) {
 	return m.tuned, m.toneMapper
 }
 
-func (m *Manager) softwareOnly(codec string) {
+func (m *Manager) abandon(codec string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if format := Format(codec); format != "h264" {
+		if m.newer[format] == codec {
+			newer := maps.Clone(m.newer)
+			delete(newer, format)
+			m.newer = newer
+			m.log.Warn("newer format abandoned for this run", "encoder", codec)
+		}
+		return
+	}
 	if m.encoder == softwareEncoder {
 		return
 	}
@@ -1145,8 +1185,8 @@ func (s *Session) await(r *run) {
 		return
 	}
 
-	previous := s.switchToSoftware()
-	s.log.Warn("falling back to software encoding", "session", s.ID, "was", previous)
+	previous := s.stepDown()
+	s.log.Warn("falling back", "session", s.ID, "was", previous, "now", s.Plan.VideoCodec)
 	if s.onFallback != nil {
 		go s.onFallback(previous)
 	}
@@ -1160,9 +1200,14 @@ func (s *Session) await(r *run) {
 	go s.await(next)
 }
 
-func (s *Session) switchToSoftware() (previous string) {
+func (s *Session) stepDown() (previous string) {
 	previous = s.Plan.VideoCodec
-	s.Plan.VideoCodec, s.encoder, s.fellBack = softwareEncoder, softwareEncoder, true
+	if Format(previous) != "h264" && usesHardware(s.encoder) {
+		s.caps = s.caps.withNewer(nil)
+		s.Plan.VideoCodec = s.encoder
+	} else {
+		s.Plan.VideoCodec, s.encoder, s.fellBack = softwareEncoder, softwareEncoder, true
+	}
 	if fileReady(s.InitPath()) {
 		s.wipeOutput()
 		s.initStale = s.initServed

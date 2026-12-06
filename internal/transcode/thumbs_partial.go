@@ -389,7 +389,19 @@ func replaceFile(path string, data []byte) error {
 	if err := os.WriteFile(part, data, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(part, path)
+	return renameSoon(part, path)
+}
+
+func renameSoon(from, to string) error {
+	err := os.Rename(from, to)
+	for try := 0; err != nil && try < 20; try++ {
+		if _, gone := os.Stat(from); gone != nil {
+			return err
+		}
+		time.Sleep(100 * time.Millisecond)
+		err = os.Rename(from, to)
+	}
+	return err
 }
 
 func covered(have []Span, from, to int64) bool {

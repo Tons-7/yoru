@@ -672,7 +672,7 @@ func (s *Server) streamThumbnails(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case ready || isTorrentSource(local):
 	case s.sourceComplete(ctx, session):
-		s.thumbs.Generate(local, dir, duration, aspect)
+		s.thumbs.Generate(local, dir, duration, aspect, s.streams.Converting())
 	case !s.streams.Converting():
 		if loaded, ok := s.loadedBytes(ctx, session); ok {
 			have := make([]transcode.Span, len(loaded.Ranges))

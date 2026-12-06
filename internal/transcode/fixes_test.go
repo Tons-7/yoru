@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"yoru/internal/sound"
 )
 
 func TestSheetSkipsNonKeyframesAndRemembersFailure(t *testing.T) {
@@ -19,7 +21,7 @@ func TestSheetSkipsNonKeyframesAndRemembersFailure(t *testing.T) {
 
 	th := NewThumbnails(filepath.Join(t.TempDir(), "no-ffmpeg"), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	dir := t.TempDir()
-	th.Generate("ep.mkv", dir, 1400, 16.0/9)
+	th.Generate("ep.mkv", dir, 1400, 16.0/9, false)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		th.mu.Lock()
@@ -35,7 +37,7 @@ func TestSheetSkipsNonKeyframesAndRemembersFailure(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	th.Generate("ep.mkv", dir, 1400, 16.0/9)
+	th.Generate("ep.mkv", dir, 1400, 16.0/9, false)
 	th.mu.Lock()
 	_, running := th.running[dir]
 	th.mu.Unlock()
@@ -46,7 +48,7 @@ func TestSheetSkipsNonKeyframesAndRemembersFailure(t *testing.T) {
 	th.mu.Lock()
 	th.failed[dir] = time.Now().Add(-thumbRetry - time.Minute)
 	th.mu.Unlock()
-	th.Generate("ep.mkv", dir, 1400, 16.0/9)
+	th.Generate("ep.mkv", dir, 1400, 16.0/9, false)
 	th.mu.Lock()
 	_, running = th.running[dir]
 	th.mu.Unlock()
@@ -63,7 +65,7 @@ func TestSwitchToSoftwareDropsWhatTheHardwareEncoderWrote(t *testing.T) {
 		os.WriteFile(s.SegmentPath(n), []byte("x"), 0o644)
 	}
 
-	if was := s.switchToSoftware(); was != "h264_nvenc" || s.Plan.VideoCodec != softwareEncoder || !s.fellBack {
+	if was := s.stepDown(); was != "h264_nvenc" || s.Plan.VideoCodec != softwareEncoder || !s.fellBack {
 		t.Fatalf("was %s, plan %+v, fellBack %v", was, s.Plan, s.fellBack)
 	}
 	if fileReady(s.InitPath()) {
@@ -76,8 +78,34 @@ func TestSwitchToSoftwareDropsWhatTheHardwareEncoderWrote(t *testing.T) {
 	}
 
 	fresh := &Session{dir: t.TempDir(), Segments: 6, encoder: "h264_nvenc", Plan: Plan{VideoCodec: "h264_nvenc"}}
-	if fresh.switchToSoftware(); fresh.Plan.VideoCodec != softwareEncoder {
+	if fresh.stepDown(); fresh.Plan.VideoCodec != softwareEncoder {
 		t.Error("the switch did not happen")
+	}
+}
+
+func TestANewerFormatStepsDownToTheGraphicsCard(t *testing.T) {
+	hevc10 := &MediaInfo{Video: &Stream{Codec: "hevc", BitDepth: 10}, Audio: []Stream{{Codec: "aac", Channels: 2}}}
+	caps := ParseCaps("av1-hw").withNewer(map[string]string{"av1": "av1_nvenc"})
+	s := &Session{dir: t.TempDir(), Segments: 6, encoder: "h264_nvenc", Info: hevc10, caps: caps,
+		Plan: planFor(hevc10, "h264_nvenc", 0, sound.Options{}, caps)}
+	if s.Plan.VideoCodec != "av1_nvenc" {
+		t.Fatalf("plan %s, want av1_nvenc", s.Plan.VideoCodec)
+	}
+	if was := s.stepDown(); was != "av1_nvenc" || s.Plan.VideoCodec != "h264_nvenc" || s.fellBack {
+		t.Fatalf("was %s, now %s, fellBack %v; want h264_nvenc on the card", was, s.Plan.VideoCodec, s.fellBack)
+	}
+	if s.replan(); s.Plan.VideoCodec != "h264_nvenc" {
+		t.Errorf("a replan went back to %s", s.Plan.VideoCodec)
+	}
+	if s.stepDown(); s.Plan.VideoCodec != softwareEncoder || !s.fellBack {
+		t.Errorf("a second failure: %s, want the processor", s.Plan.VideoCodec)
+	}
+
+	m := &Manager{encoder: "h264_nvenc", newer: map[string]string{"av1": "av1_nvenc", "hevc": "hevc_nvenc"},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	m.abandon("av1_nvenc")
+	if m.encoder != "h264_nvenc" || m.newer["av1"] != "" || m.newer["hevc"] != "hevc_nvenc" {
+		t.Errorf("after AV1 failed: encoder %s, newer %v", m.encoder, m.newer)
 	}
 }
 

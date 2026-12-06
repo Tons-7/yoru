@@ -164,6 +164,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.streams != nil {
 		body["encoder"], body["toneMapper"] = s.streams.Converter()
+		body["formats"] = s.streams.NewerFormats()
 	}
 	if !fromHost(r) {
 		for _, key := range []string{"defaultDataDir", "configPath", "dataDir", "strayConfig", "binDir", "cacheDir"} {
@@ -420,7 +421,8 @@ type systemTool struct {
 
 func (s *Server) describeSystemFFmpeg(ctx context.Context, c *Component) {
 	path := s.cfg.Tool("ffmpeg")
-	if torrent.Within(s.cfg.BinDir, path) {
+	bundled := torrent.Within(s.cfg.BinDir, path)
+	if bundled && c.Version != "" {
 		return
 	}
 	info, err := os.Stat(path)
@@ -432,10 +434,9 @@ func (s *Server) describeSystemFFmpeg(ctx context.Context, c *Component) {
 	s.systemMu.Unlock()
 	if !ok || !t.modTime.Equal(info.ModTime()) {
 		probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-		t = systemTool{
-			modTime:   info.ModTime(),
-			version:   transcode.Version(probe, path),
-			canEncode: transcode.CanEncode(probe, path),
+		t = systemTool{modTime: info.ModTime(), version: transcode.Version(probe, path)}
+		if !bundled {
+			t.canEncode = transcode.CanEncode(probe, path)
 		}
 		cancel()
 		s.systemMu.Lock()
@@ -444,6 +445,10 @@ func (s *Server) describeSystemFFmpeg(ctx context.Context, c *Component) {
 		}
 		s.systemFF[path] = t
 		s.systemMu.Unlock()
+	}
+	if bundled {
+		c.Version, _, _ = strings.Cut(t.version, "-")
+		return
 	}
 	c.System = true
 	c.Version = t.version

@@ -22,7 +22,7 @@ func TestSheetFillsTheTilesAfterTheLastKeyframe(t *testing.T) {
 	}
 
 	const duration, aspect = 61.0, 16.0 / 9.0
-	NewThumbnails(ffmpeg, slog.New(slog.NewTextHandler(io.Discard, nil))).Generate(clip, dir, duration, aspect)
+	NewThumbnails(ffmpeg, slog.New(slog.NewTextHandler(io.Discard, nil))).Generate(clip, dir, duration, aspect, true)
 	var f *os.File
 	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 		if opened, err := os.Open(sheetPath(dir)); err == nil {

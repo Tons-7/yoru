@@ -791,6 +791,7 @@ export interface SetupState {
   ready: boolean
   encoder?: string
   toneMapper?: string
+  formats?: string[] | null
   indexers: number
   badIndexers?: string[]
   defaultDataDir?: string

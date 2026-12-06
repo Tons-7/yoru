@@ -629,6 +629,17 @@ func run(log *slog.Logger, out *logSink) error {
 		streams.SetToneMapper(transcode.ToneMapper(ctx, cfg.Tool("ffmpeg")))
 		finder.WithHardwareTranscode(transcode.IsHardwareEncoder(encoder))
 		log.Info("video encoder", "encoder", encoder, "tuning", strings.Join(tuning, " "))
+		if !transcode.IsHardwareEncoder(encoder) {
+			return
+		}
+		newer := transcode.DetectNewer(ctx, cfg.Tool("ffmpeg"), log)
+		for _, codec := range newer {
+			streams.SetTuning(codec, transcode.Tuning(ctx, cfg.Tool("ffmpeg"), codec))
+		}
+		streams.SetNewer(newer)
+		if len(newer) > 0 {
+			log.Info("newer video formats for devices that play them", "encoders", newer)
+		}
 	}
 	go detectEncoder(ctx)
 
@@ -797,9 +808,10 @@ func run(log *slog.Logger, out *logSink) error {
 	go api.AutoUpdate(ctx)
 
 	srv := &http.Server{
-		Handler:           api.Handler(),
+		Handler:           writesFinish(api.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	binder := &binder{srv: srv, log: log, claimed: claim}
 	secure := certs.New(filepath.Join(cfg.DataDir(), "certs"), server.PairingIP, log)
@@ -1010,6 +1022,15 @@ func relaunchSelf(exe string, cancel context.CancelFunc, log *slog.Logger) func(
 		}
 		cancel()
 	}
+}
+
+func writesFinish(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			r = r.WithContext(context.WithoutCancel(r.Context()))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func askToShow(base string) bool {

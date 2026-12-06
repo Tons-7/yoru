@@ -1,5 +1,5 @@
 import { spawn, spawnSync, execFileSync } from 'node:child_process'
-import { appendFileSync, copyFileSync, mkdirSync, rmSync,readFileSync, writeFileSync, existsSync, openSync, readdirSync } from 'node:fs'
+import { appendFileSync, copyFileSync, mkdirSync, rmSync,readFileSync, statSync, writeFileSync, existsSync, openSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -13,6 +13,7 @@ const PORT = process.env.PORT ?? '4399'
 const CHECK = process.argv[2] ?? process.env.CHECK ?? 'player-check.mjs'
 const ANIME = process.env.YORU_ANIME ?? '127230'
 const SKIP_BUILD = process.env.SKIP_BUILD === '1'
+const FORCE_BUILD = process.env.FORCE_BUILD === '1'
 const KEEP = process.env.KEEP === '1'
 const URL = `http://127.0.0.1:${PORT}`
 
@@ -79,6 +80,29 @@ const stage = (msg) => console.log(`\n▶ ${msg}`)
 const run = (cmd, args, opts = {}) => {
   const r = spawnSync(cmd, args, { stdio: 'inherit', ...opts })
   if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')} exited ${r.status ?? r.signal}`)
+}
+
+const mtime = (p) => {
+  try {
+    return statSync(p).mtimeMs
+  } catch {
+    return 0
+  }
+}
+
+function newest(paths) {
+  let most = 0
+  for (const p of paths) {
+    let s
+    try {
+      s = statSync(p)
+    } catch {
+      continue
+    }
+    most = Math.max(most, s.mtimeMs)
+    if (s.isDirectory()) most = Math.max(most, newest(readdirSync(p).map((n) => join(p, n))))
+  }
+  return most
 }
 
 function binOnlyPath() {
@@ -313,12 +337,18 @@ try {
   )
 
   if (!SKIP_BUILD) {
-    stage('building web (vite)')
-    run('pnpm run build', [], { cwd: webDir, shell: true })
-    stage('building server (go)')
-    mkdirSync(binCache, { recursive: true })
-    const gui = process.platform === 'win32' ? ['-ldflags', '-H windowsgui'] : []
-    run('go', ['build', ...gui, '-o', yoruExe, './cmd/yoru'], { cwd: repo })
+    const webInputs = ['src', 'public', 'index.html', 'package.json', 'pnpm-lock.yaml', 'vite.config.ts', 'tsconfig.json', 'tsconfig.app.json', 'tsconfig.node.json'].map((p) => join(webDir, p))
+    if (FORCE_BUILD || newest(webInputs) > mtime(join(webDir, 'dist', 'index.html'))) {
+      stage('building web (vite)')
+      run('pnpm run build', [], { cwd: webDir, shell: true })
+    } else stage('web build is current')
+    const goInputs = [join(repo, 'cmd'), join(repo, 'internal'), join(repo, 'go.mod'), join(repo, 'go.sum'), join(webDir, 'embed.go'), join(webDir, 'dist')]
+    if (FORCE_BUILD || newest(goInputs) > mtime(yoruExe)) {
+      stage('building server (go)')
+      mkdirSync(binCache, { recursive: true })
+      const gui = process.platform === 'win32' ? ['-ldflags', '-H windowsgui'] : []
+      run('go', ['build', ...gui, '-o', yoruExe, './cmd/yoru'], { cwd: repo })
+    } else stage('server build is current')
   }
   if (!existsSync(yoruExe)) throw new Error(`no Yoru binary at ${yoruExe}; run once without SKIP_BUILD`)
 
