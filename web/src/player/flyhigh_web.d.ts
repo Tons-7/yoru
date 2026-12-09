@@ -84,6 +84,12 @@ export class FhPacer {
      * settle window after a mode change).
      */
     costSample(now: number, stage: string, ms: number): boolean;
+    /**
+     * Until when generating `request` is still worth it (the clock of `tick`): for an in-between later than its
+     * `due_ms`, until the entry after it is due, for a re-time the slot of the source frame it replaces.
+     * Undefined once the pacer no longer waits for it.
+     */
+    deadline(request: number): number | undefined;
     delayMs(): number;
     factor(): number;
     /**
@@ -101,6 +107,11 @@ export class FhPacer {
      */
     constructor(options: any);
     options(): any;
+    /**
+     * After `sourceFrame` and the push of that frame: the requests from the new pair that are due soon, at once
+     * instead of with the next `tick`.
+     */
+    pairReady(now: number): any;
     penalty(): number;
     /**
      * Records every call from now on into a `trace v1` object named after `host` (a user agent, a page), with the
@@ -288,6 +299,11 @@ export class FhStream {
      */
     setMouseCaptured(captured: boolean): void;
     /**
+     * The camera warp's options (`{ hfovDeg, lockMargin, lockRel, lockStill, lockStillRel, lockConfirm }`, camelCase or
+     * snake_case; the ones not given are the defaults), at any time: before the first `mouse` they wait for it.
+     */
+    setWarpOptions(options: any): void;
+    /**
      * Video + cadence: resolves when the pending pair statistics are in (await it after a push with `statsPending`,
      * before the interval's first `generate`). Completions after reset or history eviction are discarded.
      */
@@ -297,6 +313,7 @@ export class FhStream {
      * `device.queue.onSubmittedWorkDone()` after it, before the first real frame.
      */
     warmUp(): void;
+    warpOptions(): any;
     /**
      * The frame about to be presented at `now` (input slot `slot`, or output slot `slot` when `output`) turned by the
      * mouse motion since the moment it shows, into output slot `out`. True: present `out`; false: the warp is off,
@@ -339,6 +356,7 @@ export interface InitOutput {
     readonly fhengine_stream: (a: number, b: number, c: any, d: any) => [number, number, number];
     readonly fhmodel_info: (a: number) => [number, number, number];
     readonly fhpacer_costSample: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly fhpacer_deadline: (a: number, b: number) => [number, number];
     readonly fhpacer_delayMs: (a: number) => number;
     readonly fhpacer_factor: (a: number) => number;
     readonly fhpacer_generated: (a: number, b: number, c: number, d: number) => void;
@@ -346,6 +364,7 @@ export interface InitOutput {
     readonly fhpacer_modeChange: (a: number, b: number) => void;
     readonly fhpacer_new: (a: any) => [number, number, number];
     readonly fhpacer_options: (a: number) => [number, number, number];
+    readonly fhpacer_pairReady: (a: number, b: number) => [number, number, number];
     readonly fhpacer_penalty: (a: number) => number;
     readonly fhpacer_record: (a: number, b: number, c: number) => void;
     readonly fhpacer_report: (a: number) => [number, number, number];
@@ -395,15 +414,17 @@ export interface InitOutput {
     readonly fhstream_report: (a: number) => [number, number, number];
     readonly fhstream_reset: (a: number) => void;
     readonly fhstream_setMouseCaptured: (a: number, b: number) => void;
+    readonly fhstream_setWarpOptions: (a: number, b: any) => [number, number];
     readonly fhstream_stats: (a: number) => any;
     readonly fhstream_warmUp: (a: number) => [number, number];
     readonly fhstream_warp: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly fhstream_warpOptions: (a: number) => [number, number, number];
     readonly fhstream_writeMask: (a: number, b: number, c: number) => [number, number];
     readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___js_sys_7a93c8954f80e4aa___Function_fn_wasm_bindgen_41c69659b19eddfc___JsValue_____wasm_bindgen_41c69659b19eddfc___sys__Undefined___js_sys_7a93c8954f80e4aa___Function_fn_wasm_bindgen_41c69659b19eddfc___JsValue_____wasm_bindgen_41c69659b19eddfc___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__76: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__77: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__78: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__80: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__81: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__82: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

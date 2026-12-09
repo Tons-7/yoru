@@ -830,6 +830,7 @@ async function start({
     }, 2000)
     slotViews.clear()
     shownGroups.clear()
+    outputFreeAt.length = OUTPUTS
     canvas.dataset.precise = '0'
     restart()
     stream.warmUp()
@@ -894,8 +895,10 @@ async function start({
       prev = slot
       recent.push(slot)
       while (recent.length > HISTORY) recent.shift()
+      if (p.statsPending) statsPending = true
+      const pushedAt = performance.now()
+      generate(pushedAt, pacer.pairReady(pushedAt) as Request[])
       if (p.statsPending) {
-        statsPending = true
         let landed = false
         try {
           await nudge(stream.stats())
