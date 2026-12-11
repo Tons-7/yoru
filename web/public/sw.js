@@ -43,7 +43,11 @@ let shellLookup = null
 
 function shell() {
   if (!shellLookup) {
-    shellLookup = findShell()
+    const lookup = findShell().then((cache) => {
+      if (!cache && shellLookup === lookup) shellLookup = null
+      return cache
+    })
+    shellLookup = lookup
     setTimeout(() => {
       shellLookup = null
     }, 2000)

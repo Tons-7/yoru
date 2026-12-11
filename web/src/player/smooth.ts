@@ -1067,11 +1067,14 @@ async function start({
     lag = 0
   }
   const speed = () => pacer.setOptions(performance.now(), { ...base, playback_rate: video.playbackRate })
+  const resettle = () => pacer.modeChange(performance.now())
   video.addEventListener('seeking', restart)
   video.addEventListener('ratechange', speed)
+  document.addEventListener('fullscreenchange', resettle)
   undo.push(() => {
     video.removeEventListener('seeking', restart)
     video.removeEventListener('ratechange', speed)
+    document.removeEventListener('fullscreenchange', resettle)
   })
 
   stream.warmUp()

@@ -106,6 +106,11 @@ export class FhPacer {
      * fpsLimit, minPresentIntervalMs, ... }`, camelCase or snake_case); unknown keys are rejected with the valid list.
      */
     constructor(options: any);
+    /**
+     * When to poll next unless a frame is generated before (the clock of `tick`, may be past); undefined with nothing
+     * queued.
+     */
+    nextDue(): number | undefined;
     options(): any;
     /**
      * After `sourceFrame` and the push of that frame: the requests from the new pair that are due soon, at once
@@ -113,6 +118,11 @@ export class FhPacer {
      */
     pairReady(now: number): any;
     penalty(): number;
+    /**
+     * Between ticks, for a host that presents at any moment: what is due now, shaped like `tick`. Poll after
+     * `generated` and at `nextDue`, and keep calling `tick` every tick.
+     */
+    poll(now: number): any;
     /**
      * Records every call from now on into a `trace v1` object named after `host` (a user agent, a page), with the
      * options in force: what a bug report attaches, and what `fh_pacer_replay` and `flyhigh-dev replay` reproduce.
@@ -363,9 +373,11 @@ export interface InitOutput {
     readonly fhpacer_hostStall: (a: number, b: number, c: number) => void;
     readonly fhpacer_modeChange: (a: number, b: number) => void;
     readonly fhpacer_new: (a: any) => [number, number, number];
+    readonly fhpacer_nextDue: (a: number) => [number, number];
     readonly fhpacer_options: (a: number) => [number, number, number];
     readonly fhpacer_pairReady: (a: number, b: number) => [number, number, number];
     readonly fhpacer_penalty: (a: number) => number;
+    readonly fhpacer_poll: (a: number, b: number) => [number, number, number];
     readonly fhpacer_record: (a: number, b: number, c: number) => void;
     readonly fhpacer_report: (a: number) => [number, number, number];
     readonly fhpacer_reset: (a: number, b: number) => void;
@@ -422,9 +434,9 @@ export interface InitOutput {
     readonly fhstream_writeMask: (a: number, b: number, c: number) => [number, number];
     readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___js_sys_7a93c8954f80e4aa___Function_fn_wasm_bindgen_41c69659b19eddfc___JsValue_____wasm_bindgen_41c69659b19eddfc___sys__Undefined___js_sys_7a93c8954f80e4aa___Function_fn_wasm_bindgen_41c69659b19eddfc___JsValue_____wasm_bindgen_41c69659b19eddfc___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__80: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__81: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__82: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__83: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__84: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

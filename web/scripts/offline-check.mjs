@@ -33,7 +33,11 @@ const kept = () =>
       segments: urls.filter((u) => /\/\d+\.mp4$/.test(u)).length,
       subtitles: urls.filter((u) => u.includes('/subtitle/')).length,
       info: urls.filter((u) => u.endsWith('/info.json')).length,
-      apps: (await caches.keys()).filter((k) => k.startsWith('yoru-shell-')).length,
+      apps: (
+        await Promise.all(
+          (await caches.keys()).filter((k) => k.startsWith('yoru-shell-')).map(async (k) => !!(await (await caches.open(k)).match('/__ready'))),
+        )
+      ).filter(Boolean).length,
     }
   })
 const position = async () => {

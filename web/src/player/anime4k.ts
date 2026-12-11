@@ -447,11 +447,6 @@ export function useAnime4K({
   }, [video, lowered, mode])
 
   const [generation, setGeneration] = useState(0)
-  useEffect(() => {
-    const restart = () => setGeneration((n) => n + 1)
-    document.addEventListener('fullscreenchange', restart)
-    return () => document.removeEventListener('fullscreenchange', restart)
-  }, [])
   const revived = useRef(0)
   useEffect(() => {
     revived.current = 0
