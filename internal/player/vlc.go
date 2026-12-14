@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 	"yoru/internal/sound"
@@ -111,7 +112,32 @@ func (v *VLC) args(opts Options, ctl control) []string {
 		args = append(args, "--sub-language="+slang)
 	}
 	args = append(args, sound.VLCArgs(opts.Sound)...)
+	args = append(args, v.driverArgs(opts)...)
 	return append(args, opts.URL)
+}
+
+var (
+	vlcUpscaleSince = [3]int{3, 0, 19}
+	vlcHDRSince     = [3]int{3, 0, 21}
+	vlcVersion      = fileVersion
+)
+
+func (v *VLC) driverArgs(opts Options) []string {
+	if !driverVideo || !opts.GPUUpscale && !opts.GPUHDR {
+		return nil
+	}
+	have, ok := vlcVersion(v.binary)
+	if !ok {
+		return nil
+	}
+	var out []string
+	if opts.GPUUpscale && atLeast(have, vlcUpscaleSince) {
+		out = append(out, "--d3d11-upscale-mode=super")
+	}
+	if opts.GPUHDR && atLeast(have, vlcHDRSince) && slices.ContainsFunc(graphicsCards(), isRTX) && displayHDR() {
+		out = append(out, "--d3d11-hdr-mode=generate")
+	}
+	return out
 }
 
 func newControl() (control, error) {

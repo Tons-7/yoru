@@ -56,6 +56,8 @@ type Options struct {
 	SoftwareDecode bool
 	Deband         bool
 	Soften         bool
+	GPUUpscale     bool
+	GPUHDR         bool
 	Extra          []string
 }
 
@@ -149,6 +151,7 @@ type MPV struct {
 
 	opts     Options
 	lastSkip float64
+	driver   driverState
 
 	listMu            sync.Mutex
 	options, profiles string
@@ -231,9 +234,11 @@ func (m *MPV) Play(ctx context.Context, opts Options) error {
 
 	events := make(chan Event, eventBuffer)
 	exited := make(chan struct{})
+	driver := m.driverFor(opts)
 	m.mu.Lock()
 	m.opts = opts
 	m.lastSkip = -1
+	m.driver = driver
 	m.events = events
 	m.exited = exited
 	m.socket = uniqueSocket(m.base, m.launches.Add(1))
@@ -243,7 +248,7 @@ func (m *MPV) Play(ctx context.Context, opts Options) error {
 		return fmt.Errorf("mpv not found at %s", m.binary)
 	}
 
-	cmd := exec.Command(m.binary, m.args(opts)...)
+	cmd := exec.Command(m.binary, m.launchArgs(opts, driver)...)
 	said := &tail{}
 	cmd.Stdout, cmd.Stderr = said, said
 	if err := cmd.Start(); err != nil {
@@ -284,13 +289,33 @@ func (m *MPV) Play(ctx context.Context, opts Options) error {
 	go m.readLoop(conn, events)
 	go m.reap(cmd, events, exited)
 
-	for i, prop := range []string{"time-pos", "duration", "pause"} {
+	props := []string{"time-pos", "duration", "pause"}
+	if driver.mode != "" {
+		props = append(props, "video-params", "video-target-params", "display-width", "display-height")
+	}
+	for i, prop := range props {
 		m.send(map[string]any{"command": []any{"observe_property", i + 1, prop}})
 	}
 	return nil
 }
 
+func (m *MPV) driverFor(opts Options) driverState {
+	if !driverVideo || !opts.GPUUpscale && !opts.GPUHDR {
+		return driverState{}
+	}
+	mode, adapter := mpvDriver(graphicsCards())
+	hdr := opts.GPUHDR && mode == "nvidia"
+	if mode == "" || !opts.GPUUpscale && !hdr {
+		return driverState{}
+	}
+	return driverState{mode: mode, adapter: adapter, upscale: opts.GPUUpscale, hdr: hdr}
+}
+
 func (m *MPV) args(opts Options) []string {
+	return m.launchArgs(opts, m.driverFor(opts))
+}
+
+func (m *MPV) launchArgs(opts Options, driver driverState) []string {
 	args := []string{
 		"--input-ipc-server=" + m.socket,
 		"--force-window=immediate",
@@ -327,14 +352,21 @@ func (m *MPV) args(opts Options) []string {
 	if opts.Deband {
 		args = append(args, "--deband=yes")
 	}
-	if opts.Anime4K {
+	next := driver.mode != ""
+	if opts.Anime4K && !(next && driver.upscale) {
 		if shaders := m.anime4kArgs(opts.Anime4KMode, opts.Anime4KSize); len(shaders) > 0 {
 			if p := m.profile("high-quality", "gpu-hq"); p != "" {
 				args = append(args, "--profile="+p)
 			}
-			args = append(args, "--vo=gpu-next")
+			next = true
 			args = append(args, shaders...)
 		}
+	}
+	if next {
+		args = append(args, "--vo=gpu-next")
+	}
+	if driver.mode != "" {
+		args = append(args, "--gpu-api=d3d11", "--d3d11-adapter="+driver.adapter)
 	}
 	args = append(args, opts.Extra...)
 	return append(args, opts.URL)
@@ -413,6 +445,10 @@ func (m *MPV) readLoop(conn net.Conn, events chan Event) {
 				var paused bool
 				json.Unmarshal(msg.Data, &paused)
 				emit(events, Event{Kind: EventPause, Paused: paused, Duration: duration})
+			case "video-params", "video-target-params", "display-width", "display-height":
+				if len(msg.Data) > 0 && string(msg.Data) != "null" {
+					m.screenChanged(msg.Name, msg.Data)
+				}
 			}
 		case "end-file":
 			deliver(events, Event{Kind: EventEnd, Duration: duration, Reason: msg.Rsn})
@@ -437,6 +473,60 @@ func (m *MPV) onPosition(events chan Event, pos, duration float64) {
 		m.log.Info("auto-skip", "kind", r.Kind, "to", r.End)
 		m.Seek(r.End)
 	}
+}
+
+func (m *MPV) screenChanged(name string, data json.RawMessage) {
+	switch name {
+	case "video-params":
+		var v struct {
+			W, H  int
+			Gamma string
+		}
+		json.Unmarshal(data, &v)
+		m.retune(func(d *driverState) { d.videoW, d.videoH, d.gamma = v.W, v.H, v.Gamma })
+	case "video-target-params":
+		var v struct {
+			Peak float64 `json:"max-luma"`
+		}
+		json.Unmarshal(data, &v)
+		m.retune(func(d *driverState) { d.peak = v.Peak })
+	case "display-width", "display-height":
+		var n int
+		json.Unmarshal(data, &n)
+		m.retune(func(d *driverState) {
+			if name == "display-width" {
+				d.screenW = n
+			} else {
+				d.screenH = n
+			}
+		})
+	}
+}
+
+func (m *MPV) retune(change func(*driverState)) {
+	m.mu.Lock()
+	if m.driver.mode == "" {
+		m.mu.Unlock()
+		return
+	}
+	change(&m.driver)
+	want := m.driver.filter()
+	if want == m.driver.applied {
+		m.mu.Unlock()
+		return
+	}
+	m.driver.applied = want
+	m.mu.Unlock()
+
+	cmd := []any{"vf", "add", driverLabel + ":" + want}
+	if want == "" {
+		cmd = []any{"vf", "remove", driverLabel}
+	}
+	if err := m.send(map[string]any{"command": cmd}); err != nil {
+		m.log.Warn("graphics card video", "err", err)
+		return
+	}
+	m.log.Info("graphics card video", "filter", want)
 }
 
 func skipTarget(ranges []SkipRange, pos, last float64) (SkipRange, bool) {

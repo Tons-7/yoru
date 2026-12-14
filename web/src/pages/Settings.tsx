@@ -33,6 +33,7 @@ import {
   type AccessDevice,
   type AccessState,
   type ApprovalMode,
+  type GPUVideo,
 } from '../lib/queries'
 import { ANIME4K_MODES, ANIME4K_SIZES } from '../lib/anime4k'
 import { RATE_NAMES, SMOOTH_RATES } from '../player/smooth'
@@ -1131,6 +1132,8 @@ function SoundTab() {
         </Row>
       </Section>
 
+      <GraphicsCardSection f={f} />
+
       <Section
         title="Smooth motion"
         hint="Browser player only."
@@ -1183,6 +1186,37 @@ function SoundTab() {
         </Row>
       </Section>
     </div>
+  )
+}
+
+function upscaleHint(gpu: GPUVideo): string {
+  if (gpu.upscale === 'nvidia' && gpu.upscaleOff)
+    return 'Super resolution is off in the NVIDIA App: turn it on under System, Video.'
+  if (gpu.upscale === 'nvidia') return 'Sharpens with RTX Video, in place of Anime4K in mpv.'
+  if (gpu.upscale === 'intel') return "Sharpens with Intel's video upscaling, in place of Anime4K in mpv."
+  if (gpu.vlc) return 'VLC only with this graphics card.'
+  return 'Needs an NVIDIA RTX, Intel Arc or AMD graphics card.'
+}
+
+function hdrHint(gpu: GPUVideo): string {
+  if (!gpu.rtx) return 'Needs an NVIDIA RTX graphics card.'
+  if (!gpu.hdr) return 'Turn on HDR in Windows first: press Win + Alt + B.'
+  if (gpu.hdrOff) return 'RTX Video HDR is off in the NVIDIA App: turn it on under System, Video.'
+  return 'Brighter highlights and richer colour with RTX Video HDR.'
+}
+
+function GraphicsCardSection({ f }: { f: ReturnType<typeof useFlag> }) {
+  const gpu = useSetup().data?.gpuVideo
+  if (!gpu) return null
+  return (
+    <Section title="Graphics card" hint="mpv and VLC only." keywords="nvidia rtx intel arc amd driver">
+      <Row label="Graphics card upscaling" hint={upscaleHint(gpu)} keywords="rtx video super resolution vsr upscale sharpen">
+        <Switch on={f.get('playback.gpu_upscale')} onChange={(v) => f.set('playback.gpu_upscale', String(v))} />
+      </Row>
+      <Row label="Convert to HDR" hint={hdrHint(gpu)} keywords="rtx video hdr truehdr sdr brightness">
+        <Switch on={f.get('playback.gpu_hdr')} onChange={(v) => f.set('playback.gpu_hdr', String(v))} />
+      </Row>
+    </Section>
   )
 }
 

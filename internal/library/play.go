@@ -1314,6 +1314,8 @@ func (p *Playback) launch(ctx context.Context, req PlayRequest, s *Session) erro
 	opts.SoftwareDecode = !prefs.Bool("playback.mpv_hwdec")
 	opts.Deband = prefs.Bool("playback.mpv_deband")
 	opts.Soften = prefs.Bool("playback.soften_flashing")
+	opts.GPUUpscale = prefs.Bool("playback.gpu_upscale")
+	opts.GPUHDR = prefs.Bool("playback.gpu_hdr")
 
 	var ending float64
 	if ranges, duration := p.skipRanges(ctx, req, opts.URL, prefs); len(ranges) > 0 {

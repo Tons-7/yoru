@@ -152,6 +152,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		"strayConfig":    s.cfg.StrayConfig(),
 		"unknownConfig":  s.cfg.UnknownKeys(),
 		"vlc":            player.ResolveVLC(s.cfg.VLCPath()),
+		"gpuVideo":       player.GPUVideoHere(),
 		"temporary":      s.cfg.Temporary(),
 		"binDir":         s.cfg.BinDir,
 		"cacheDir":       s.cfg.CacheDir,

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-const COMMON_RATES = [48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 180, 200, 240, 280, 360, 480]
+const COMMON_RATES = [48, 50, 60, 72, 75, 90, 100, 120, 144, 160, 165, 170, 175, 180, 185, 200, 240, 280, 300, 360, 390, 480]
 
 export function nearestRate(hz: number): number {
   const near = COMMON_RATES.reduce((a, b) => (Math.abs(b - hz) < Math.abs(a - hz) ? b : a))

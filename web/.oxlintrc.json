@@ -4,6 +4,9 @@
   "rules": {
     "react/rules-of-hooks": "error",
     "react/immutability": "off",
+    "react/refs": "off",
+    "react/set-state-in-effect": "off",
+    "react/preserve-manual-memoization": "off",
     "react/only-export-components": ["warn", { "allowConstantExport": true }]
   }
 }

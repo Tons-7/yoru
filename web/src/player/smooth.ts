@@ -545,7 +545,7 @@ async function start({
   const open = (): FhStream =>
     engine.stream(
       model,
-      { width: size.width, height: size.height, preciseMotion: precise, nearestSource: true },
+      { width: size.width, height: size.height, preciseMotion: precise, preciseIterations: 2, nearestSource: true },
       { mode: 'video', cadence: held, held_frames: { mean: 0.0033, max: 0.06 }, inputs: INPUTS, outputs: OUTPUTS },
     )
   let stream = open()

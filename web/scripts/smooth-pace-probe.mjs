@@ -175,7 +175,8 @@ async function measure(label, prefs, rateMode) {
         if (e.kind === 'cut') r.motions.push(`${['?', 'cut', 'flash', 'afterHold'][e.c.why ?? 0]}(mean${(e.c.mean ?? 0).toFixed(3)} flash${e.c.flash ?? '-'} before${(e.c.before ?? -1).toFixed(3)})`)
       } else {
         const r = row(Math.floor(e.v))
-        e.o ? r.made++ : r.orig++
+        if (e.o) r.made++
+        else r.orig++
       }
     }
     for (const s of Object.keys(by).map(Number).sort((a, b) => a - b)) {

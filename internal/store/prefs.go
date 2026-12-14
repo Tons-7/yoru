@@ -50,6 +50,9 @@ var Defaults = map[string]string{
 	"playback.mpv_hwdec":  "true",
 	"playback.mpv_deband": "false",
 
+	"playback.gpu_upscale": "false",
+	"playback.gpu_hdr":     "false",
+
 	"playback.soften_flashing": "false",
 
 	"playback.prepare_next": "true",

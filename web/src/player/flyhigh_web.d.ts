@@ -314,6 +314,12 @@ export class FhStream {
      */
     setWarpOptions(options: any): void;
     /**
+     * With `preciseMotion: 'auto'`: await after `warmUp`, before anything else on this stream. Measures the precise
+     * pair and keeps precise motion when it fits `preciseBudgetMs`, else rebuilds the stream's network with the plain
+     * pair stage (slots kept); `report().precise_motion` tells which. Await the queue after it, as after `warmUp`.
+     */
+    settlePrecise(): Promise<any>;
+    /**
      * Video + cadence: resolves when the pending pair statistics are in (await it after a push with `statsPending`,
      * before the interval's first `generate`). Completions after reset or history eviction are discarded.
      */
@@ -427,6 +433,7 @@ export interface InitOutput {
     readonly fhstream_reset: (a: number) => void;
     readonly fhstream_setMouseCaptured: (a: number, b: number) => void;
     readonly fhstream_setWarpOptions: (a: number, b: any) => [number, number];
+    readonly fhstream_settlePrecise: (a: number) => any;
     readonly fhstream_stats: (a: number) => any;
     readonly fhstream_warmUp: (a: number) => [number, number];
     readonly fhstream_warp: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
@@ -434,9 +441,9 @@ export interface InitOutput {
     readonly fhstream_writeMask: (a: number, b: number, c: number) => [number, number];
     readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___js_sys_7a93c8954f80e4aa___Function_fn_wasm_bindgen_41c69659b19eddfc___JsValue_____wasm_bindgen_41c69659b19eddfc___sys__Undefined___js_sys_7a93c8954f80e4aa___Function_fn_wasm_bindgen_41c69659b19eddfc___JsValue_____wasm_bindgen_41c69659b19eddfc___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__82: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__83: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__84: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__85: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

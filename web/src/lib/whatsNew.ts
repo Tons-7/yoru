@@ -27,6 +27,8 @@ const NEW_SETTINGS: NewSetting[] = [
   { label: 'Update automatically', since: '2026.11.12' },
   { label: 'Theme', since: '2026.12.02' },
   { label: 'Pure black background', since: '2026.12.02' },
+  { label: 'Graphics card upscaling', since: '2026.12.14' },
+  { label: 'Convert to HDR', since: '2026.12.14' },
 ]
 
 interface Change {

@@ -148,7 +148,7 @@ function runCheck([name, env = {}], port) {
 rmSync(logs, { recursive: true, force: true })
 mkdirSync(logs, { recursive: true })
 
-if (!only.length && process.env.SKIP_GO !== '1') (await step('go vet', 'go vet ./...', repo)) && (await step('go test', 'go test ./...', repo))
+if (!only.length && process.env.SKIP_GO !== '1' && (await step('go vet', 'go vet ./...', repo))) await step('go test', 'go test ./...', repo)
 if (!only.length) await step('format helpers', 'node scripts/format-check.mjs', webDir)
 if (!only.length) await step('release notes', 'node scripts/notes-check.mjs', webDir)
 if (!only.length) await step('library text', 'node scripts/library-text-check.mjs', webDir)

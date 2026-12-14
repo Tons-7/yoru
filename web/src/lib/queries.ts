@@ -786,6 +786,15 @@ export interface SetupProgress {
   unchecked?: boolean
 }
 
+export interface GPUVideo {
+  upscale: '' | 'nvidia' | 'intel'
+  vlc: boolean
+  rtx: boolean
+  hdr: boolean
+  upscaleOff?: boolean
+  hdrOff?: boolean
+}
+
 export interface SetupState {
   components: SetupComponent[]
   ready: boolean
@@ -798,6 +807,7 @@ export interface SetupState {
   configPath: string
   dataDir: string
   vlc?: string
+  gpuVideo?: GPUVideo | null
   strayConfig?: string
   unknownConfig?: string[]
   temporary: boolean
