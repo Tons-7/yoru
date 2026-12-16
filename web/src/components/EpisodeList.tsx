@@ -507,7 +507,7 @@ export function EpisodeList({
             failed={failedEps.has(episode.number)}
             listed={listed.has(episode.number)}
             onUpNext={() => toggleUpNext(episode.number)}
-            notFound={!allPlanned && !!episode.planned && !episode.onDisk && !episode.local}
+            notFound={!allPlanned && !!episode.planned && !episode.found && !episode.onDisk && !episode.local}
             guest={guest}
             here={
               savedHere.has(savedKey(animeId, episode.number))

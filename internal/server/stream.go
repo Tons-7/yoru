@@ -101,14 +101,9 @@ func (s *Server) streamOpen(w http.ResponseWriter, r *http.Request) {
 		s.streams.Close(session.ID)
 	}
 
-	if rec, found, err := s.store.TorrentForEpisode(r.Context(), animeID, strconv.Itoa(episode)); err == nil && found {
-		if err := s.store.PinPlaying(r.Context(), animeID, strconv.Itoa(episode), rec.InfoHash, rec.FileIndex); err != nil {
-			s.log.Warn("pin playing episode", "anime", animeID, "episode", episode, "err", err)
-		}
-	}
-
-	if s.holdWhileWatching(r.Context(), session) {
-		s.downloader.Hold(id)
+	if !s.keepOpened(r.Context(), session, animeID, episode) {
+		send(w, http.StatusConflict, map[string]any{"error": "The episode closed while it was opening. Try again."})
+		return
 	}
 
 	if want := r.URL.Query().Get("audio"); session.Holders() <= 1 && session.ApplyAudioPreference(want) {
@@ -627,6 +622,34 @@ func (s *Server) streamPictureSubtitle(w http.ResponseWriter, r *http.Request) {
 	serveFile(w, r, path, "application/octet-stream")
 }
 
+func (s *Server) keepOpened(ctx context.Context, session *transcode.Session, animeID, episode int) bool {
+	id := session.ID
+	if rec, found, err := s.store.TorrentForEpisode(ctx, animeID, strconv.Itoa(episode)); err == nil && found {
+		if err := s.store.PinPlaying(ctx, animeID, strconv.Itoa(episode), rec.InfoHash, rec.FileIndex); err != nil {
+			s.log.Warn("pin playing episode", "anime", animeID, "episode", episode, "err", err)
+		}
+	}
+	if s.holdWhileWatching(ctx, session) {
+		s.downloader.Hold(id)
+	}
+	current, ok := s.streams.Peek(id)
+	if ok && current == session {
+		return true
+	}
+	if ok {
+		s.log.Info("the stream was replaced while it was still opening", "id", id)
+		return false
+	}
+	s.log.Info("the stream closed while it was still opening; the episode is let go", "id", id)
+	s.downloader.Release(id)
+	if s.playback != nil {
+		left := context.WithoutCancel(ctx)
+		s.leftEpisode(left, id, animeID, episode)
+		s.playback.ResumeYielded(left)
+	}
+	return false
+}
+
 func (s *Server) holdWhileWatching(ctx context.Context, session *transcode.Session) bool {
 	if s.sourceComplete(ctx, session) {
 		return false
@@ -852,9 +875,11 @@ func (s *Server) SessionIdle(id string) {
 
 func (s *Server) leftEpisode(ctx context.Context, id string, animeID, episode int) {
 	if s.stillReading(ctx, animeID, episode) {
+		s.log.Info("left the episode; another open stream still reads its torrent, so it stays as it is", "anime", animeID, "episode", episode)
 		return
 	}
 	if !s.downloader.Downloading(id) {
+		s.log.Info("left the episode; no longer marked playing, its download rests", "anime", animeID, "episode", episode)
 		s.playback.Suspend(ctx, animeID, episode)
 		return
 	}
@@ -864,7 +889,9 @@ func (s *Server) leftEpisode(ctx context.Context, id string, animeID, episode in
 	}
 	if err := s.store.PinCache(ctx, hash, index, false); err != nil {
 		s.log.Warn("unpin left episode", "anime", animeID, "episode", episode, "err", err)
+		return
 	}
+	s.log.Info("left the episode; no longer marked playing, the queue keeps downloading it", "anime", animeID, "episode", episode)
 }
 
 func (s *Server) SessionGone(id string) {

@@ -33,6 +33,8 @@ var Defaults = map[string]string{
 
 	"playback.still_watching": "3",
 
+	"playback.ask_score": "true",
+
 	"display.spoilers": SpoilersAfterNext,
 
 	"playback.skip_filler": "false",
@@ -56,6 +58,7 @@ var Defaults = map[string]string{
 	"playback.soften_flashing": "false",
 
 	"playback.prepare_next": "true",
+	"playback.ready_next":   "true",
 
 	"audio.prefer": "sub",
 

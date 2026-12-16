@@ -13,7 +13,8 @@ import {
 } from '../lib/library'
 import { airedOf } from '../lib/libraryText'
 import { PopSheet } from './PopSheet'
-import { ConfirmInline, ScorePicker, Switch } from './ui'
+import { ScoreSync } from './Rating'
+import { ConfirmInline, StarRating, Switch } from './ui'
 
 export function QuickEdit({
   item,
@@ -85,7 +86,6 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
   const total = item.episodes || null
   const aired = airedOf(item)
   const ceiling = total ?? aired
-  const tens = Math.round(item.score / 10)
 
   const flush = () => {
     window.clearTimeout(timer.current)
@@ -164,11 +164,11 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
   const scoreTap = useRef(0)
   const setScore = useMutation({
     meta: { inline: true },
-    mutationFn: (n: number) => track(api.post('/api/score', { animeId: item.id, score: n * 10 })),
+    mutationFn: (n: number) => track(api.post('/api/score', { animeId: item.id, score: n })),
     onMutate: (n) => {
       setError(null)
       onChanged()
-      patchItem(qc, item.id, { score: n * 10 })
+      patchItem(qc, item.id, { score: n })
       return { before: item.score, tap: ++scoreTap.current }
     },
     onSuccess: () => refreshElsewhere(qc),
@@ -295,8 +295,12 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
       </section>
 
       <section aria-label="Your score">
-        <p className="mb-1.5 text-[13px] font-medium text-base-400">Your score</p>
-        <ScorePicker value={tens} onChange={(n) => setScore.mutate(n)} />
+        <StarRating
+          value={item.score}
+          onChange={(n) => setScore.mutate(n)}
+          title={<p className="text-[13px] font-medium text-base-400">Your score</p>}
+          note={<ScoreSync score={item.score} saving={setScore.isPending} saved={setScore.isSuccess} />}
+        />
       </section>
 
       <label className="flex min-h-11 cursor-pointer items-center justify-between gap-3 text-[15px] text-base-100">

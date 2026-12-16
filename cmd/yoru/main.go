@@ -568,6 +568,10 @@ func run(log *slog.Logger, out *logSink) error {
 		Name: "cache-sweep", Every: 2 * time.Minute,
 		Run: func(ctx context.Context) error { _, err := cache.Tidy(ctx); return err },
 	})
+	scheduler.Add(jobs.Job{
+		Name: "readied-sweep", Every: 5 * time.Minute, OnStart: true,
+		Run: func(ctx context.Context) error { _, err := playback.TidyReadied(ctx); return err },
+	})
 
 	scheduler.Add(jobs.Job{
 		Name: "anilist-sync", Every: 15 * time.Minute,

@@ -379,13 +379,24 @@ func PlanFor(info *MediaInfo, encoder string) Plan {
 	return planFor(info, encoder, 0, sound.Options{}, nil)
 }
 
-func planOf(info *MediaInfo, encoder string, track int, snd sound.Options, caps *Caps, want Want, burned bool) Plan {
+func planOf(info *MediaInfo, encoder string, track int, snd sound.Options, caps *Caps, want Want, burned, uncut bool) Plan {
 	plan := planWith(info, encoder, track, snd, caps, want)
-	if burned {
-		plan.VideoCopy = false
-		plan.VideoCodec = orDefault(encoder, "libx264")
-		plan.Reason = strings.TrimPrefix(plan.Reason+"; subtitles drawn in", "; ")
+	why := ""
+	switch {
+	case burned:
+		why = "subtitles drawn in"
+	case uncut && plan.VideoCopy:
+		why = "no keyframe index to cut a copied picture on"
+	default:
+		return plan
 	}
+	if info.Video == nil {
+		return plan
+	}
+	forced := want
+	forced.encode = true
+	plan = planWith(info, encoder, track, snd, caps, forced)
+	plan.Reason = strings.TrimPrefix(strings.TrimPrefix(plan.Reason, "remux only")+"; "+why, "; ")
 	return plan
 }
 
@@ -425,8 +436,11 @@ func planWith(info *MediaInfo, encoder string, track int, snd sound.Options, cap
 		if want.Height > 0 && (v.Height > want.Height || info.Bitrate > int64(want.Rate)*5/4) {
 			plan.Height, plan.MaxRate = min(v.Height, want.Height), want.Rate
 		}
-		encoded := !plan.VideoCopy || plan.Deinterlace || plan.Soften || plan.MaxRate > 0
+		encoded := want.encode || !plan.VideoCopy || plan.Deinterlace || plan.Soften || plan.MaxRate > 0
 		plan.ToneMap = v.HDR() && (encoded || caps == nil || !caps.HDR) || v.DVProfile == 5
+		if want.encode {
+			plan.VideoCopy = false
+		}
 		for _, change := range []struct {
 			on   bool
 			what string

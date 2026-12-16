@@ -95,9 +95,14 @@ const runs = list.locator('> li', { has: page.getByRole('list', { name: S2, exac
 check((await runs.count()) === 2, 'the show waits in two cards, split by the one between', String(await runs.count()))
 check(((await runs.first().innerText()).match(/Season 2/g) ?? []).length === 1, 'each card says the show once')
 check(/2 episodes/.test(await runs.first().innerText()), 'and how many wait')
-check(!/in line|Next in line/.test(await list.innerText()), 'the place in line is only on the handle')
-const places = await list.getByRole('button', { name: /^Drag to reorder/ }).allInnerTexts()
-check(places.map((p) => p.trim()).join(',') === '1,2,3,4,5', 'places run on across the cards', places.join(','))
+check(!/in line|Next in line/.test(await list.innerText()), 'rows do not spell out their place in line')
+const grips = list.getByRole('button', { name: /^Drag to reorder/ })
+const places = await grips.evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')?.match(/(\d+)\w\w in line/)?.[1]))
+check(places.join(',') === '1,2,3,4,5', 'places run on across the cards, told to screen readers', places.join(','))
+check((await grips.allInnerTexts()).every((t) => t.trim() === ''), 'no numbers drawn beside the rows')
+const gripBox = await grips.first().boundingBox()
+check(gripBox.width >= 44 && gripBox.height >= 44, 'the drag grip is a 44px target', JSON.stringify(gripBox))
+check(((await list.innerText()).match(/Next up/g) ?? []).length === 1, 'only the first in line says Next up')
 
 const nine = list.locator('li li', { hasText: 'Episode 9' })
 check(/Title hidden/.test(await nine.innerText()) && !/Title of 9/.test(await nine.innerText()), 'a spoiler title is hidden')
@@ -244,6 +249,39 @@ const offered = await page.getByRole('menuitem').allInnerTexts()
 check(['Change release', 'Download now', 'Pause', 'Remove from queue'].every((x) => offered.includes(x)), 'which has them all', offered.join(', '))
 await page.keyboard.press('Escape')
 await page.screenshot({ path: `${SHOTS}/downloads-look-phone.png`, fullPage: true })
+
+const goesAt = Date.now() + 52 * 60_000
+items.splice(0, items.length, download('r4', 5, 'Ready Show', 4, { percent: 2, bytesOnDisk: GB * 0.02, kept: false, paused: true, readiedUntil: goesAt }))
+shows = { ...shows, 5: { stills: true, episodes: { 4: ep(4) } } }
+queued.splice(0, queued.length)
+await page.setViewportSize({ width: 1440, height: 1400 })
+await page.reload({ waitUntil: 'domcontentloaded' })
+const ready = list.locator('li', { hasText: 'Ready Show' }).first()
+check(await until(() => ready.isVisible(), 10_000) && await list.getByText('Loaded ahead', { exact: true }).isVisible()
+  && await list.getByText('Next episodes with their start loaded, so they play at once.').isVisible(),
+  'a download Yoru added only for a fast start sits under Loaded ahead, saying why')
+check(!(await list.getByText('Waiting', { exact: true }).isVisible()) && !(await page.getByText('1 waiting').isVisible()),
+  'not in the waiting line or its count')
+const when = new Date(goesAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+const readyText = await ready.innerText()
+check(readyText.includes(`Starts at once · removed at ${when} if not watched`) && !/paused/i.test(readyText),
+  'and says when it goes if not watched, not just paused', readyText.replace(/\n/g, ' | '))
+check(await ready.getByRole('button', { name: 'Resume download' }).isVisible() && await ready.getByRole('button', { name: 'Keep Ready Show' }).isVisible(),
+  'and offers to download it in full or keep it')
+await page.screenshot({ path: `${SHOTS}/downloads-loaded-ahead.png` })
+await page.setViewportSize({ width: 390, height: 844 })
+await page.waitForTimeout(400)
+check(await list.getByText('Loaded ahead', { exact: true }).isVisible()
+  && (await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)) <= 0,
+  'on a phone too, without widening the page')
+const phoneArt = await ready.getByRole('link', { name: /^Play / }).first().boundingBox()
+const phoneStatus = await ready.locator('p:visible', { hasText: 'Starts at once' }).boundingBox()
+const phoneTitle = await ready.getByText('Ready Show', { exact: true }).boundingBox()
+check(!!phoneArt && !!phoneStatus && phoneStatus.y >= phoneArt.y + phoneArt.height - 1 && phoneStatus.x <= phoneArt.x + 1
+  && phoneTitle.y >= phoneArt.y && phoneTitle.y + phoneTitle.height <= phoneArt.y + phoneArt.height,
+  'on a phone the details run full width under the picture, leaving no gap beside it',
+  JSON.stringify({ art: phoneArt, status: phoneStatus, title: phoneTitle }))
+await page.screenshot({ path: `${SHOTS}/downloads-loaded-ahead-phone.png` })
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

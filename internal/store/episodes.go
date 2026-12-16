@@ -30,6 +30,7 @@ type EpisodeRow struct {
 	Display int `json:"display"`
 
 	Planned bool `json:"planned,omitempty"`
+	Found   bool `json:"found,omitempty"`
 
 	Filler    string   `json:"filler,omitempty"`
 	Recap     bool     `json:"recap"`
@@ -908,18 +909,36 @@ func (s *Store) EpisodesFromReleasesOnly(ctx context.Context, animeID int) bool 
 	return err == nil && described == 0
 }
 
+func (s *Store) dropBareBeyond(ctx context.Context, animeID, past int) (int64, error) {
+	res, err := s.w.ExecContext(ctx, `
+		DELETE FROM episode
+		WHERE anime_id = ? AND number > ? AND is_special = 0 AND `+bareEpisode+`
+		  AND NOT EXISTS (SELECT 1 FROM torrent_file tf
+		                  WHERE tf.anime_id = episode.anime_id AND tf.ep_key = episode.ep_key AND tf.selected = 1)
+		  AND NOT EXISTS (SELECT 1 FROM local_file lf
+		                  WHERE lf.anime_id = episode.anime_id AND lf.episode = episode.number AND lf.missing = 0)
+		  AND NOT EXISTS (SELECT 1 FROM playback p
+		                  WHERE p.anime_id = episode.anime_id AND p.ep_key = episode.ep_key)`,
+		animeID, past)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *Store) TrimPastTheCount(ctx context.Context, animeID int, eps []EpisodeRow) (bool, error) {
+	limit, firm := s.EpisodeLimit(ctx, animeID)
+	if !firm || limit <= 0 || !s.Finished(ctx, animeID) ||
+		!slices.ContainsFunc(eps, func(e EpisodeRow) bool { return e.Number > limit }) {
+		return false, nil
+	}
+	n, err := s.dropBareBeyond(ctx, animeID, limit)
+	return n > 0, err
+}
+
 func (s *Store) SaveDerivedEpisodes(ctx context.Context, animeID int, numbers []int) (int, error) {
 	if limit, firm := s.EpisodeLimit(ctx, animeID); limit > 0 {
-		if _, err := s.w.ExecContext(ctx, `
-			DELETE FROM episode
-			WHERE anime_id = ? AND number > ? AND is_special = 0 AND `+bareEpisode+`
-			  AND NOT EXISTS (SELECT 1 FROM torrent_file tf
-			                  WHERE tf.anime_id = episode.anime_id AND tf.ep_key = episode.ep_key AND tf.selected = 1)
-			  AND NOT EXISTS (SELECT 1 FROM local_file lf
-			                  WHERE lf.anime_id = episode.anime_id AND lf.episode = episode.number AND lf.missing = 0)
-			  AND NOT EXISTS (SELECT 1 FROM playback p
-			                  WHERE p.anime_id = episode.anime_id AND p.ep_key = episode.ep_key)`,
-			animeID, limit+Slack(firm)); err != nil {
+		if _, err := s.dropBareBeyond(ctx, animeID, limit+Slack(firm)); err != nil {
 			return 0, err
 		}
 	}

@@ -3,12 +3,28 @@ import { cx } from '../lib/format'
 import { useRoomToasts, type Room, type ToastLine } from '../lib/together'
 import { Button, TextInput } from './ui'
 
-export function RoomAvatar({ name, src, state }: { name: string; src?: string; state?: 'ready' | 'loading' | 'away' }) {
+export function RoomAvatar({
+  name,
+  src,
+  state,
+  big = false,
+}: {
+  name: string
+  src?: string
+  state?: 'ready' | 'loading' | 'away'
+  big?: boolean
+}) {
   const [broken, setBroken] = useState('')
   return (
-    <span aria-hidden className="relative grid size-8 shrink-0 place-items-center rounded-full bg-base-700 text-xs font-semibold text-base-100 uppercase">
+    <span
+      aria-hidden
+      className={cx(
+        'relative grid shrink-0 place-items-center rounded-full bg-base-700 font-semibold text-base-100 uppercase',
+        big ? 'size-10 text-sm' : 'size-8 text-xs',
+      )}
+    >
       {src && broken !== src ? (
-        <img src={src} alt="" draggable={false} onError={() => setBroken(src)} className="size-8 rounded-full object-cover" />
+        <img src={src} alt="" draggable={false} onError={() => setBroken(src)} className={cx('rounded-full object-cover', big ? 'size-10' : 'size-8')} />
       ) : (
         ([...name.trim()][0] ?? '?')
       )}
@@ -152,58 +168,79 @@ export function JoinCard({
   )
 }
 
-export function RoomToast({ room, line }: { room: Room; line: ToastLine }) {
+export function RoomToast({ room, line, big = false }: { room: Room; line: ToastLine; big?: boolean }) {
   if (line.kind === 'react' && (line.count ?? 1) > 1) {
     return (
-      <span className="animate-enter rounded-full bg-base-950/85 px-3 py-1 text-xl leading-tight text-white ring-1 ring-white/10 backdrop-blur-sm motion-reduce:animate-none">
-        {line.text} <span className="text-sm font-semibold tabular-nums">×{line.count}</span>
+      <span
+        className={cx(
+          'animate-enter rounded-full bg-base-950/85 px-3 py-1 text-xl leading-tight text-white ring-1 ring-white/10 backdrop-blur-sm motion-reduce:animate-none',
+          big && 'lg:px-4 lg:text-3xl',
+        )}
+      >
+        {line.text} <span className={cx('text-sm font-semibold tabular-nums', big && 'lg:text-base')}>×{line.count}</span>
       </span>
     )
   }
   if (line.kind === 'event') {
     return (
-      <span className="animate-enter rounded-full bg-base-950/85 px-3 py-1 text-xs text-white/85 ring-1 ring-white/10 backdrop-blur-sm motion-reduce:animate-none">
+      <span
+        className={cx(
+          'animate-enter rounded-full bg-base-950/85 px-3 py-1 text-xs text-white/85 ring-1 ring-white/10 backdrop-blur-sm motion-reduce:animate-none',
+          big && 'lg:px-4 lg:py-1.5 lg:text-sm',
+        )}
+      >
         {line.text}
       </span>
     )
   }
   return (
-    <span className="flex max-w-full animate-enter items-start gap-2 rounded-xl bg-base-950/90 py-1.5 pr-3 pl-1.5 text-left ring-1 ring-white/10 backdrop-blur-sm motion-reduce:animate-none">
-      <RoomAvatar name={line.from ?? '?'} src={room.avatarOf(line.member)} />
+    <span
+      className={cx(
+        'flex max-w-full animate-enter items-start gap-2 rounded-xl bg-base-950/90 py-1.5 pr-3 pl-1.5 text-left ring-1 ring-white/10 backdrop-blur-sm motion-reduce:animate-none',
+        big && 'lg:gap-2.5 lg:rounded-2xl lg:py-2 lg:pr-4 lg:pl-2',
+      )}
+    >
+      <RoomAvatar name={line.from ?? '?'} src={room.avatarOf(line.member)} big={big} />
       <span className="min-w-0">
-        <span className="block truncate text-xs font-semibold text-accent-300">{line.from}</span>
+        <span className={cx('block truncate text-xs font-semibold text-accent-300', big && 'lg:text-sm')}>{line.from}</span>
         {line.kind === 'react' ? (
-          <span className="block text-2xl leading-tight">{line.text}</span>
+          <span className={cx('block text-2xl leading-tight', big && 'lg:text-4xl')}>{line.text}</span>
         ) : (
-          <span className="line-clamp-4 text-sm leading-snug break-words text-white">{line.text}</span>
+          <span className={cx('line-clamp-4 text-sm leading-snug break-words text-white', big && 'lg:text-lg')}>{line.text}</span>
         )}
       </span>
     </span>
   )
 }
 
-export function TogetherToasts({ room, on }: { room: Room; on: boolean }) {
+export function TogetherToasts({ room, on, big = false }: { room: Room; on: boolean; big?: boolean }) {
   const { lines, more } = useRoomToasts(room, on)
   const waiting = room.view?.state.waiting && room.waitingFor.length > 0
   return (
-    <div aria-hidden className="pointer-events-none absolute top-16 right-3 z-10 flex w-72 max-w-[70%] flex-col items-end gap-1.5 sm:top-4 sm:right-4">
+    <div
+      aria-hidden
+      className={cx(
+        'pointer-events-none absolute top-16 right-3 z-10 flex w-72 max-w-[70%] flex-col items-end gap-1.5 sm:top-4 sm:right-4',
+        big && 'lg:top-6 lg:right-6 lg:w-[26rem] lg:max-w-[40%] lg:gap-2',
+      )}
+    >
       {waiting && (
-        <span className="rounded-full bg-base-950/75 px-3 py-1 text-xs text-amber-200 backdrop-blur-sm">
+        <span className={cx('rounded-full bg-base-950/75 px-3 py-1 text-xs text-amber-200 backdrop-blur-sm', big && 'lg:px-4 lg:py-1.5 lg:text-sm')}>
           Waiting for {room.waitingFor.length === 1 ? room.waitingFor[0] : `${room.waitingFor.length} people`}…
         </span>
       )}
       {lines.map((line) => (
-        <RoomToast key={line.id} room={room} line={line} />
+        <RoomToast key={line.id} room={room} line={line} big={big} />
       ))}
-      <MoreToasts more={more} />
+      <MoreToasts more={more} big={big} />
     </div>
   )
 }
 
-export function MoreToasts({ more }: { more: number }) {
+export function MoreToasts({ more, big = false }: { more: number; big?: boolean }) {
   if (more <= 0) return null
   return (
-    <span className="rounded-full bg-base-950/75 px-3 py-1 text-xs text-white/80 backdrop-blur-sm">
+    <span className={cx('rounded-full bg-base-950/75 px-3 py-1 text-xs text-white/80 backdrop-blur-sm', big && 'lg:px-4 lg:py-1.5 lg:text-sm')}>
       +{more} more in the chat
     </span>
   )

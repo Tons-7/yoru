@@ -218,6 +218,29 @@ const unexpected = failed.filter((f) => !/404 GET \/api\/stream\/[^/]+\/playlist
 check(unexpected.length === 0, 'no failed requests beyond the reaped playlist', unexpected.join(' | '))
 check(errors.filter((e) => !/404/.test(e)).length === 0, 'no console errors', [...new Set(errors)].slice(0, 4).join(' | '))
 
+console.log('\n-- the first subtitle load fails --')
+let refused = 0
+await page.route(/\/subtitle\//, (route) => {
+  if (refused === 0 && !/[?&]fill=/.test(route.request().url())) {
+    refused++
+    return route.fulfill({ status: 503, body: 'busy' })
+  }
+  return route.fallback()
+})
+await page.reload({ waitUntil: 'domcontentloaded' })
+check(await until(() => video.evaluate((v) => v.currentTime > 2 && !v.paused).catch(() => false), 60000), 'reloaded, the episode plays')
+check(refused === 1, 'and its first subtitle load was refused', `${refused}`)
+check(
+  await until(async () => {
+    const r = await readSubtitle()
+    return r.ok && !r.blank
+  }, 30000),
+  'the subtitles still come, from the next fill',
+)
+m = await measure('after a failed first load')
+check(m.worst !== null && m.worst < 1.6, 'and they are in sync', `${m.worst}`)
+check(m.canvases === 1, 'with one subtitle canvas', `${m.canvases}`)
+
 await browser.close()
 console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)
 process.exit(failures === 0 ? 0 : 1)

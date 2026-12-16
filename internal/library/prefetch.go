@@ -985,6 +985,86 @@ func (p *Prefetcher) stop(ctx context.Context, id, fileIndex int, claimed bool, 
 	}
 }
 
+func (p *Prefetcher) aheadCovers(playing int, next store.Pick, fromList bool) bool {
+	count, sequels := p.ahead()
+	return count > 0 && (sequels || fromList || next.AnimeID == playing)
+}
+
+type readyBefore struct {
+	paused   bool
+	included bool
+}
+
+func (p *Prefetcher) leaveRunning(ctx context.Context, id, fileIndex int) (bool, readyBefore) {
+	st, err := p.torrent.Stats(ctx, id)
+	if err != nil || st.Finished {
+		return true, readyBefore{}
+	}
+	included := fileIndex < 0 || fileIndex >= len(st.FileIncluded) || st.FileIncluded[fileIndex]
+	if st.State == "paused" {
+		return false, readyBefore{paused: true, included: included}
+	}
+	return included, readyBefore{included: included}
+}
+
+func (p *Prefetcher) filePlaying(ctx context.Context, rec store.TorrentRecord) bool {
+	entries, err := p.store.CacheEntries(ctx)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.Pinned && strings.EqualFold(e.InfoHash, rec.InfoHash) && (e.FileIndex == rec.FileIndex || e.FileIndex == store.WholeTorrent) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Prefetcher) rest(ctx context.Context, id int, rec store.TorrentRecord, loaded bool, was readyBefore) bool {
+	shared := p.playing(ctx, id) || p.claims(rec.InfoHash) > 0
+	if !shared && rec.FileIndex >= 0 {
+		d, derr := p.torrent.Details(ctx, id)
+		st, serr := p.torrent.Stats(ctx, id)
+		shared = derr == nil && serr == nil && otherWanted(st, d.Files, rec.FileIndex)
+	}
+	alone := false
+	switch {
+	case was.paused:
+		if !was.included && rec.FileIndex >= 0 {
+			if err := p.torrent.IncludeFile(ctx, id, rec.FileIndex, false); err != nil {
+				p.log.Debug("put the readied episode of a pack back", "torrent", id, "err", err)
+				return false
+			}
+		}
+		if err := p.torrent.Pause(ctx, id); err != nil {
+			p.log.Debug("put the readied download back to paused", "torrent", id, "err", err)
+			return false
+		}
+		alone = !shared
+	case !shared:
+		if err := p.torrent.Pause(ctx, id); err != nil {
+			p.log.Debug("rest the readied episode", "torrent", id, "err", err)
+			return false
+		}
+		alone = true
+	case rec.FileIndex >= 0:
+		if err := p.torrent.IncludeFile(ctx, id, rec.FileIndex, false); err != nil {
+			p.log.Debug("rest the readied episode of a pack", "torrent", id, "err", err)
+			return false
+		}
+	default:
+		return false
+	}
+	if !loaded {
+		p.log.Info("next episode's start did not load in time; it waits until it plays",
+			"anime", rec.AnimeID, "episode", rec.EpKey, "torrent", id)
+		return alone
+	}
+	p.log.Info("next episode's start is loaded; the rest waits until it plays",
+		"anime", rec.AnimeID, "episode", rec.EpKey, "torrent", id)
+	return alone
+}
+
 func (p *Prefetcher) playing(ctx context.Context, id int) bool {
 	d, err := p.torrent.Details(ctx, id)
 	if err != nil || d.InfoHash == "" {
@@ -1159,6 +1239,7 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 			InfoHash:  best.Torrent.InfoHash,
 			EngineID:  added.ID,
 			Name:      inspected.Details.Name,
+			Title:     best.Torrent.Title,
 			TotalSize: file.Length,
 			AnimeID:   animeID,
 			EpKey:     epKey(episode),

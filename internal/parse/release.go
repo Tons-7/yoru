@@ -345,6 +345,15 @@ func NumeralSeason(title string) (season int, roman bool) {
 	return n, false
 }
 
+func HasNumeral(title string, n int) bool {
+	for _, word := range strings.FieldsFunc(title, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+		if romanSeasons[strings.ToUpper(word)] == n || word == strconv.Itoa(n) {
+			return true
+		}
+	}
+	return false
+}
+
 func partNumber(work string) int {
 	all := partOnly.FindAllStringSubmatch(work, -1)
 	if len(all) == 0 || recapWord.MatchString(work) {

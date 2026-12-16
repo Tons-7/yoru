@@ -209,6 +209,7 @@ func (p *Playback) Start(ctx context.Context, req PlayRequest) (*Session, error)
 		InfoHash:  release.Torrent.InfoHash,
 		EngineID:  live.ID,
 		Name:      added.Details.Name,
+		Title:     release.Torrent.Title,
 		TotalSize: file.Length,
 		AnimeID:   req.AnimeID,
 		EpKey:     epKey(req.Episode),
@@ -400,7 +401,7 @@ func (p *Playback) reattach(ctx context.Context, req PlayRequest) (*Session, boo
 	}
 
 	if err := p.store.RecordTorrent(ctx, store.TorrentRecord{
-		InfoHash: rec.InfoHash, EngineID: id, Name: rec.Name, TotalSize: rec.TotalSize,
+		InfoHash: rec.InfoHash, EngineID: id, Name: rec.Name, Title: rec.Title, TotalSize: rec.TotalSize,
 		AnimeID: req.AnimeID, EpKey: epKey(req.Episode),
 		FileIndex: rec.FileIndex, FilePath: rec.FilePath, Manual: rec.Manual,
 	}); err != nil {

@@ -58,12 +58,31 @@ export interface RoomView {
 }
 
 
+export interface Reactor {
+  member: string
+  name: string
+}
+
+export interface LineReact {
+  emoji: string
+  by: Reactor[]
+}
+
 export interface RoomLine {
   id: number
   kind: 'chat' | 'react' | 'event'
   from?: string
   member?: string
   text: string
+  ref?: number
+  reacts?: LineReact[]
+}
+
+function toggleReact(reacts: LineReact[], emoji: string, me: Reactor): LineReact[] {
+  const r = reacts.find((x) => x.emoji === emoji)
+  if (!r) return [...reacts, { emoji, by: [me] }]
+  const by = r.by.some((b) => b.member === me.member) ? r.by.filter((b) => b.member !== me.member) : [...r.by, me]
+  return by.length ? reacts.map((x) => (x === r ? { ...x, by } : x)) : reacts.filter((x) => x !== r)
 }
 
 export interface Seat {
@@ -83,10 +102,38 @@ async function answer<T>(res: Response): Promise<T> {
 
 export const roomInfo = async (link: TogetherLink) => answer<RoomView>(await api(link, ''))
 
+export function focusComposer() {
+  requestAnimationFrame(() => {
+    const boxes = document.querySelectorAll<HTMLInputElement>('input[data-composer]')
+    ;[...boxes].find((el) => !el.disabled && (el.checkVisibility?.() ?? el.getClientRects().length > 0))?.focus()
+  })
+}
+
+export const UNREACHABLE = "Couldn't reach this room. Ask the host to send the link again."
+const FIND_TRIES = 3
+const FIND_GAP_MS = 2000
+
+export async function findRoom(link: TogetherLink): Promise<RoomView> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await roomInfo(link)
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err
+      if (attempt >= FIND_TRIES) throw new Error(UNREACHABLE)
+      await new Promise((r) => setTimeout(r, FIND_GAP_MS))
+    }
+  }
+}
+
 export async function joinRoom(link: TogetherLink, name: string, avatar?: string): Promise<Seat & { admitted: boolean }> {
-  return answer(
-    await api(link, '/join', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, avatar }) }),
-  )
+  const sent = await api(link, '/join', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, avatar }),
+  }).catch((err: unknown) => {
+    throw err instanceof TypeError ? new Error(UNREACHABLE) : err
+  })
+  return answer(sent)
 }
 
 const seatKey = (link: TogetherLink) => `yoru.together.${link.code}`
@@ -247,8 +294,20 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
         }
         case 'chat':
         case 'react':
-          push({ kind: event.type, from: event.from as string, member: event.member as string | undefined, text: event.text as string })
+          push({
+            kind: event.type,
+            from: event.from as string,
+            member: event.member as string | undefined,
+            text: event.text as string,
+            ref: typeof event.id === 'number' ? event.id : undefined,
+          })
           break
+        case 'reacts': {
+          const ref = event.id
+          const reacts = (event.reacts as LineReact[] | null) ?? []
+          setLines((was) => was.map((l) => (l.ref === ref && l.kind === 'chat' ? { ...l, reacts } : l)))
+          break
+        }
         case 'link': {
           const fresh = typeof event.link === 'string' ? event.link : ''
           if (!fresh) break
@@ -347,6 +406,23 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
   )
 
   const me = view?.members.find((m) => m.id === seat?.member)
+  const myName = me?.name ?? ''
+  const reactTo = useCallback(
+    (line: RoomLine, emoji: string) => {
+      if (line.ref === undefined || !seat) return
+      const ref = line.ref
+      const flip = (l: RoomLine) =>
+        l.ref === ref && l.kind === 'chat' ? { ...l, reacts: toggleReact(l.reacts ?? [], emoji, { member: seat.member, name: myName }) } : l
+      const mine = (l: RoomLine) => !!l.reacts?.some((x) => x.emoji === emoji && x.by.some((b) => b.member === seat.member))
+      const had = mine(line)
+      setLines((was) => was.map(flip))
+      void act('reaction', { message: ref, text: emoji }).catch((err: unknown) => {
+        setLines((was) => was.map((l) => (l.ref === ref && l.kind === 'chat' && mine(l) !== had ? flip(l) : l)))
+        toast(err instanceof Error && err.message ? err.message : "That didn't reach the room.")
+      })
+    },
+    [act, seat, myName],
+  )
   const avatarOf = (member?: string): string | undefined => {
     const m = member ? view?.members.find((o) => o.id === member) : undefined
     return link && m?.avatar
@@ -354,7 +430,7 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
       : undefined
   }
   return {
-    view, status, lines, knocks, waitingFor, act, answerKnock, me, avatarOf,
+    view, status, lines, knocks, waitingFor, act, answerKnock, me, avatarOf, reactTo,
     position: () => {
       const st = view?.state
       if (!st) return 0
@@ -491,6 +567,14 @@ export function useFullscreenOn(): boolean {
   return on
 }
 
+const END_SLACK = 0.5
+
+function pastTheEnd(video: HTMLVideoElement, at: number) {
+  const end = video.duration
+  if (!Number.isFinite(end) || end <= 0) return false
+  return at >= end - END_SLACK || (video.ended && at >= end - DRIFT_JUMP)
+}
+
 export function useTogetherSync(video: HTMLVideoElement | null, room: Room | null) {
   const roomRef = useRef(room)
   roomRef.current = room
@@ -503,6 +587,11 @@ export function useTogetherSync(video: HTMLVideoElement | null, room: Room | nul
     const r = roomRef.current
     if (!video || !state || !r) return
     const at = r.position()
+    if (pastTheEnd(video, at)) {
+      video.playbackRate = 1
+      if (!video.ended && video.currentTime < video.duration - END_SLACK) video.currentTime = video.duration
+      return
+    }
     if (Math.abs(video.currentTime - at) > (state.playing ? 1 : 0.25)) video.currentTime = at
     if (state.playing && video.paused) void video.play().catch(() => {})
     if (!state.playing && !video.paused) video.pause()
@@ -588,7 +677,7 @@ export function useTogetherSync(video: HTMLVideoElement | null, room: Room | nul
     const id = window.setInterval(() => {
       const r = roomRef.current
       const st = r?.view?.state
-      if (!r || !st?.playing || video.paused || video.seeking) return
+      if (!r || !st?.playing || video.paused || video.seeking || pastTheEnd(video, r.position())) return
       const diff = video.currentTime - r.position()
       if (Math.abs(diff) > DRIFT_JUMP) video.currentTime = r.position()
       else if (Math.abs(diff) > DRIFT_START) video.playbackRate = diff > 0 ? 1 - DRIFT_RATE : 1 + DRIFT_RATE

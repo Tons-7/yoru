@@ -16,6 +16,7 @@ type TorrentRecord struct {
 	InfoHash  string
 	EngineID  int
 	Name      string
+	Title     string
 	TotalSize int64
 	AnimeID   int
 	EpKey     string
@@ -103,12 +104,13 @@ func (s *Store) recordTorrent(ctx context.Context, t TorrentRecord, allowed []st
 
 	now := time.Now().Unix()
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO torrent (info_hash, engine_id, name, total_bytes, state, added_at, manual)
-		VALUES (?,?,?,?,'live',?,?)
+		INSERT INTO torrent (info_hash, engine_id, name, title, total_bytes, state, added_at, manual)
+		VALUES (?,?,?,?,?,'live',?,?)
 		ON CONFLICT(info_hash) DO UPDATE SET
-		    engine_id=excluded.engine_id, state='live',
+		    engine_id=excluded.engine_id, state='live', readied_at=NULL,
+		    title=CASE WHEN excluded.title <> '' THEN excluded.title ELSE torrent.title END,
 		    manual=max(torrent.manual, excluded.manual)`,
-		t.InfoHash, t.EngineID, t.Name, t.TotalSize, now, boolInt(t.Manual)); err != nil {
+		t.InfoHash, t.EngineID, t.Name, t.Title, t.TotalSize, now, boolInt(t.Manual)); err != nil {
 		return err
 	}
 
@@ -162,7 +164,7 @@ func (s *Store) TorrentForEpisode(ctx context.Context, animeID int, epKey string
 	var t TorrentRecord
 	var manual int
 	err := s.r.QueryRowContext(ctx, `
-		SELECT f.info_hash, coalesce(t.engine_id, 0), coalesce(t.name, ''),
+		SELECT f.info_hash, coalesce(t.engine_id, 0), coalesce(t.name, ''), t.title,
 		       coalesce(f.size_bytes, 0), f.file_index, coalesce(f.path, ''),
 		       coalesce(t.manual, 0)
 		FROM torrent_file f
@@ -170,7 +172,7 @@ func (s *Store) TorrentForEpisode(ctx context.Context, animeID int, epKey string
 		WHERE f.anime_id = ? AND f.ep_key = ? AND f.selected = 1
 		ORDER BY t.engine_id IS NULL, t.added_at DESC
 		LIMIT 1`, animeID, epKey).
-		Scan(&t.InfoHash, &t.EngineID, &t.Name, &t.TotalSize, &t.FileIndex, &t.FilePath, &manual)
+		Scan(&t.InfoHash, &t.EngineID, &t.Name, &t.Title, &t.TotalSize, &t.FileIndex, &t.FilePath, &manual)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TorrentRecord{}, false, nil
 	}
@@ -278,6 +280,7 @@ type Download struct {
 	Percent    float64  `json:"percent"`
 	Pinned     bool     `json:"pinned"`
 	Kept       bool     `json:"kept"`
+	Readied    int64    `json:"readiedUntil,omitempty"`
 	State      string   `json:"state"`
 	Paused     bool     `json:"paused"`
 	Checking   bool     `json:"checking"`
@@ -300,7 +303,7 @@ func (s *Store) DownloadStatus(ctx context.Context) ([]Download, error) {
 		       coalesce(max(f.anime_id), 0),
 		       coalesce(group_concat(f.ep_key, ','), ''),
 		       coalesce(sum(c.bytes_on_disk), 0), max(coalesce(c.pinned, 0)), max(coalesce(c.kept, 0)),
-		       max(a.title_romaji), max(a.title_english), max(a.cover_url)
+		       max(a.title_romaji), max(a.title_english), max(a.cover_url), coalesce(t.readied_at, 0)
 		FROM torrent t
 		JOIN (
 		    SELECT info_hash, file_index, anime_id, ep_key, size_bytes FROM torrent_file
@@ -322,12 +325,16 @@ func (s *Store) DownloadStatus(ctx context.Context) ([]Download, error) {
 		var pinned, kept int
 		var episodes string
 		var romaji, english *string
+		var readied int64
 		if err := rows.Scan(&d.InfoHash, &d.Name, &d.State, &d.TotalSize,
 			&d.AnimeID, &episodes, &d.OnDisk, &pinned, &kept,
-			&romaji, &english, &d.Cover); err != nil {
+			&romaji, &english, &d.Cover, &readied); err != nil {
 			return nil, err
 		}
 		d.Pinned, d.Kept = pinned == 1, kept == 1
+		if readied > 0 && pinned == 0 && kept == 0 {
+			d.Readied = time.Unix(readied, 0).Add(ReadiedKeep).UnixMilli()
+		}
 		d.Episodes = []string{}
 		if episodes != "" {
 			d.Episodes = strings.Split(episodes, ",")
@@ -563,7 +570,7 @@ func (s *Store) PlayableForEpisode(ctx context.Context, animeID int, epKey strin
 	var t TorrentRecord
 	var manual int
 	err := s.r.QueryRowContext(ctx, `
-		SELECT f.info_hash, coalesce(t.engine_id, 0), coalesce(t.name, ''),
+		SELECT f.info_hash, coalesce(t.engine_id, 0), coalesce(t.name, ''), t.title,
 		       coalesce(f.size_bytes, 0), f.file_index, coalesce(f.path, ''),
 		       coalesce(t.manual, 0)
 		FROM torrent_file f
@@ -573,7 +580,7 @@ func (s *Store) PlayableForEpisode(ctx context.Context, animeID int, epKey strin
 		  AND (f.selected = 1 OR (coalesce(c.complete, 0) = 1 AND t.engine_id IS NOT NULL))
 		ORDER BY coalesce(c.complete, 0) = 0, f.selected = 0, t.engine_id IS NULL, t.added_at DESC
 		LIMIT 1`, animeID, epKey).
-		Scan(&t.InfoHash, &t.EngineID, &t.Name, &t.TotalSize, &t.FileIndex, &t.FilePath, &manual)
+		Scan(&t.InfoHash, &t.EngineID, &t.Name, &t.Title, &t.TotalSize, &t.FileIndex, &t.FilePath, &manual)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TorrentRecord{}, false, nil
 	}

@@ -39,6 +39,7 @@ import {
   type Season,
 } from '../lib/queries'
 import {
+  focusComposer,
   joinRoom,
   parseTogether,
   roomInfo,
@@ -77,10 +78,11 @@ import { ReleasePicker } from '../components/ReleasePicker'
 import { OpenInApp } from '../components/OpenInApp'
 import { historyIndex } from '../components/places'
 import { StatusMenu } from '../components/StatusMenu'
-import { Button, ErrorState, LinkButton, ScorePicker } from '../components/ui'
+import { Button, ErrorState, LinkButton } from '../components/ui'
+import { RateDialog } from '../components/Rating'
 import { PopSheet } from '../components/PopSheet'
 import { Sheet } from '../components/Sheet'
-import { useDismiss, useDocumentTitle, useMediaQuery } from '../lib/hooks'
+import { useCardSize, useDismiss, useDocumentTitle, useEscapeLayer, useMediaQuery, type CardSize } from '../lib/hooks'
 import { buttonClass, overlayButton as button } from '../lib/ui'
 import { getSleep, noteAutoStart, noteInput, setSleep, unattendedRun, useSleep, type Unattended } from '../lib/watching'
 
@@ -176,7 +178,7 @@ export function Watch({
     if (!focus) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented || document.fullscreenElement) return
-      if (document.querySelector('[role="menu"], [role="dialog"], [role="listbox"]')) return
+      if (document.querySelector('[role="menu"], [role="dialog"], [role="listbox"], [data-end-screen]')) return
       setFocused(false)
     }
     window.addEventListener('keydown', onKey, true)
@@ -604,7 +606,6 @@ export function Watch({
         notify?: FollowState
         status?: string
         episodes?: number
-        coverImage?: { large?: string; extraLarge?: string }
         cover?: string
       }>(`/api/anime/${id}`),
     staleTime: 5 * 60_000,
@@ -632,6 +633,9 @@ export function Watch({
   const upcoming = next ? undefined : list.find((e) => e.number > ep && isUnaired(e, now))
   const total = detail.data?.episodes ?? 0
   const finale = !fromList && !next && !upcoming && total > 0 && ep >= total
+  const lastOne = !upcoming && total > 0 && ep >= total
+  const askScore = flag('playback.ask_score') && !detail.data?.score
+
   const seasons = franchise.data?.seasons ?? []
   const thisSeason = seasons.find((s) => s.id === id)
   const sequel =
@@ -748,10 +752,13 @@ export function Watch({
   const stillLimit = Number(effective['playback.still_watching'] ?? '3')
   const [asked, setAsked] = useState<{ key: string; run: Unattended[] } | null>(null)
   const askedRun = asked?.key === `${id}-${ep}` ? asked.run : null
-  const counting = autoNext && sleep.kind !== 'fired' && sleep.kind !== 'episode' && !askedRun
+  const [rateKey, setRateKey] = useState<string | null>(null)
+  const rating = ended && rateKey === `${id}-${ep}`
+  const counting = autoNext && sleep.kind !== 'fired' && sleep.kind !== 'episode' && !askedRun && !(rating && !mini)
   const onEnded = useCallback(() => {
     endedAt.current = Date.now()
     setEndedKey(`${id}-${ep}`)
+    if (lastOne && askScore) setRateKey(`${id}-${ep}`)
     saveNextAfter(id, ep)
     if (getSleep().kind === 'episode') setSleep({ kind: 'fired' })
     const run = unattendedRun()
@@ -764,7 +771,7 @@ export function Watch({
       episodes: list.length,
       unattended: run.length,
     })
-  }, [id, ep, card, next, fromList, autoNext, stillLimit, list.length, note])
+  }, [id, ep, card, next, fromList, autoNext, stillLimit, list.length, note, lastOne, askScore])
 
   useEffect(() => {
     const seen = (e: Event) => {
@@ -936,7 +943,7 @@ export function Watch({
       : undefined
 
   const playerShown = !(play.isError && !streamed) && !(play.isPending && !streamed) && !playingInMpv
-  const cover = detail.data?.coverImage?.extraLarge ?? detail.data?.coverImage?.large ?? detail.data?.cover
+  const cover = detail.data?.cover
   const cancelStart = () => routerNavigate(`/anime/${id}`)
   const minutes = episodeLength ? Math.round(episodeLength / 60) : current?.runtime
   const height = opened?.plan?.maxRate ? opened.plan.height : opened?.video?.height
@@ -1230,7 +1237,7 @@ export function Watch({
       onClick={() => setFullChat(!fullChat)}
       aria-label={fullChat ? 'Hide chat' : `Show chat${unread ? `, ${unread} new` : ''}`}
       aria-pressed={fullChat}
-      title={fullChat ? 'Hide chat' : 'Show chat'}
+      title={`${fullChat ? 'Hide chat' : 'Show chat'} (${keyHint('chat')})`}
       className={cx(
         'tap relative grid size-9 place-items-center rounded-md text-white/90 transition-colors hover:bg-white/15 hover:text-white',
         fullChat && 'bg-white/15',
@@ -1250,8 +1257,9 @@ export function Watch({
         type="button"
         onMouseDown={(e) => e.stopPropagation()}
         onTouchStart={(e) => e.stopPropagation()}
-        onClick={() => setQuick((q) => !q)}
+        onClick={() => (fullChatShown ? focusComposer() : setQuick((q) => !q))}
         aria-pressed={quick}
+        title={`Say something (${keyHint('say')})`}
         className={cx(
           'tap h-9 rounded-full px-3 text-sm text-white/90 transition-colors hover:bg-white/15 hover:text-white',
           quick ? 'bg-accent-500 text-on-accent' : 'bg-white/10',
@@ -1262,6 +1270,96 @@ export function Watch({
       {chatButton}
     </>
   ) : undefined
+  const sayKey = () => {
+    if (full) {
+      if (fullChatShown) focusComposer()
+      else setQuick(true)
+      return
+    }
+    if (focus) setFocusChat(true)
+    else if (wide) setPageChat(true)
+    else setSheet(true)
+    focusComposer()
+  }
+  const chatKey = () => {
+    if (full) setFullChat(!fullChat)
+    else if (focus) setFocusChat(!focusChat)
+    else if (wide) setPageChat(!pageChat)
+    else setSheet(!sheetShown)
+  }
+
+  const cancelEnd = () => clearEnded('cancel')
+  const sequelName = sequel ? `Next ${partName(sequel.format)}` : ''
+  const endCard = !ended ? null : askedRun && hasNext ? (
+    <StillWatching
+      run={askedRun}
+      onKeep={() => {
+        setAsked(null)
+        advance('card')
+      }}
+      onStop={() => {
+        setAsked(null)
+        clearEnded('still-watching')
+      }}
+    />
+  ) : fromList ? (
+    <UpNext
+      key={`list-${fromList.animeId}-${fromList.episode}`}
+      label={nextText ?? `Up next: ${fromList.title}`}
+      line={
+        fromList.episodeTitle && !endHides(fromList.animeId, fromList.episode, fromList.spoiler)
+          ? fromList.episodeTitle
+          : 'From your Up next list'
+      }
+      thumb={
+        fromList.animeId !== id
+          ? fromList.cover
+          : listed?.still && !endHides(id, listed.number, listed.spoiler)
+            ? listed.still
+            : undefined
+      }
+      poster={fromList.animeId !== id && !!fromList.cover}
+      then={after.data?.then && `Then ${after.data.then.title} · Ep ${after.data.then.episode}`}
+      auto={counting}
+      stopped={sleep.kind === 'fired' && autoNext}
+      onPlay={advance}
+      onCancel={cancelEnd}
+    />
+  ) : next ? (
+    <UpNext
+      key={`next-${next.number}`}
+      label={`Next: Episode ${next.display || next.number}`}
+      line={next.titleEn && !endHides(id, next.number, next.spoiler) ? next.titleEn : undefined}
+      thumb={next.still && !endHides(id, next.number, next.spoiler) ? next.still : undefined}
+      auto={counting}
+      stopped={sleep.kind === 'fired' && autoNext}
+      onPlay={advance}
+      onCancel={cancelEnd}
+    />
+  ) : sequelPath && sequel ? (
+    <UpNext
+      key={`sequel-${sequel.id}`}
+      label={sequelName}
+      line={sequel.episodes === 1 ? sequelTitle : `${sequelTitle} · Episode 1`}
+      thumb={sequel.cover ?? undefined}
+      poster={!!sequel.cover}
+      auto={counting}
+      stopped={sleep.kind === 'fired' && autoNext}
+      onPlay={advance}
+      onCancel={cancelEnd}
+    />
+  ) : finale || upcoming ? (
+    <EndOfAired
+      animeId={id}
+      film={thisSeason?.format === 'MOVIE'}
+      upcoming={upcoming}
+      sequel={finale ? sequel : undefined}
+      alerting={!!detail.data?.notify?.on}
+      onClose={cancelEnd}
+    />
+  ) : null
+  const finishedText =
+    thisSeason?.format === 'MOVIE' ? 'You finished the film' : total > 1 ? `You watched all ${total} episodes` : 'You finished it'
 
   return (
     <div
@@ -1375,7 +1473,7 @@ export function Watch({
                   sound={soundProp}
                   title={showTitle}
                   subtitle={episodeLabel}
-                  artwork={detail.data?.coverImage?.large ?? detail.data?.coverImage?.extraLarge ?? detail.data?.cover}
+                  artwork={cover}
                   onProgress={reportProgress}
                   onEnded={onEnded}
                   onNext={hasNext ? goNext : undefined}
@@ -1396,9 +1494,22 @@ export function Watch({
                   }
                   asideOpen={fullChat}
                   fullExtra={fullExtra}
+                  barTaken={full && quick && roomLive}
+                  onSay={roomLive ? sayKey : undefined}
+                  onChat={roomLive ? chatKey : undefined}
+                  endScreen={endCard && <EndScreen onEscape={askedRun ? undefined : cancelEnd}>{endCard}</EndScreen>}
                   overlay={<>
+                    {rating && !mini && (
+                      <RateDialog
+                        animeId={id}
+                        title={showTitle}
+                        cover={detail.data?.cover}
+                        what={finishedText}
+                        onClose={() => setRateKey(null)}
+                      />
+                    )}
                     {networkNote}
-                    {inRoom && <TogetherToasts room={room} on={toasts && !mini && (full ? !fullChatShown : !docked)} />}
+                    {inRoom && <TogetherToasts room={room} on={toasts && !mini && (full ? !fullChatShown : !docked)} big={full} />}
                     {full && quick && roomLive && <QuickSay room={room} onDone={() => setQuick(false)} />}
                     {choice.card && !stream.data && !play.isError ? (
                       <MobileDataCard
@@ -1436,71 +1547,6 @@ export function Watch({
                         onRetry={() => stream.refetch()}
                         onPick={() => setPicking(true)}
                       />
-                    ) : ended && askedRun && hasNext ? (
-                      <StillWatching
-                        run={askedRun}
-                        onKeep={() => {
-                          setAsked(null)
-                          advance('card')
-                        }}
-                        onStop={() => {
-                          setAsked(null)
-                          clearEnded('still-watching')
-                        }}
-                      />
-                    ) : ended && fromList ? (
-                      <UpNext
-                        key={`list-${fromList.animeId}-${fromList.episode}`}
-                        label={nextText ?? `Up next: ${fromList.title}`}
-                        line={
-                          fromList.episodeTitle && !endHides(fromList.animeId, fromList.episode, fromList.spoiler)
-                            ? fromList.episodeTitle
-                            : 'From your Up next list'
-                        }
-                        thumb={
-                          fromList.animeId !== id
-                            ? fromList.cover
-                            : listed?.still && !endHides(id, listed.number, listed.spoiler)
-                              ? listed.still
-                              : undefined
-                        }
-                        then={after.data?.then && `Then ${after.data.then.title} · Ep ${after.data.then.episode}`}
-                        auto={counting}
-                        stopped={sleep.kind === 'fired' && autoNext}
-                        onPlay={advance}
-                        onCancel={() => clearEnded('cancel')}
-                      />
-                    ) : ended && next ? (
-                      <UpNext
-                        key={`next-${next.number}`}
-                        label={`Next: Episode ${next.display || next.number}`}
-                        line={next.titleEn && !endHides(id, next.number, next.spoiler) ? next.titleEn : undefined}
-                        thumb={next.still && !endHides(id, next.number, next.spoiler) ? next.still : undefined}
-                        auto={counting}
-                        stopped={sleep.kind === 'fired' && autoNext}
-                        onPlay={advance}
-                        onCancel={() => clearEnded('cancel')}
-                      />
-                    ) : ended && sequelPath && sequel ? (
-                      <UpNext
-                        key={`sequel-${sequel.id}`}
-                        label="Next season"
-                        line={`${sequelTitle} · Episode 1`}
-                        thumb={sequel.cover ?? undefined}
-                        auto={counting}
-                        stopped={sleep.kind === 'fired' && autoNext}
-                        onPlay={advance}
-                        onCancel={() => clearEnded('cancel')}
-                      />
-                    ) : ended && (finale || upcoming) ? (
-                      <EndOfAired
-                        animeId={id}
-                        upcoming={upcoming}
-                        sequel={finale ? sequel : undefined}
-                        score={detail.data?.score ?? 0}
-                        alerting={!!detail.data?.notify?.on}
-                        onClose={() => clearEnded('cancel')}
-                      />
                     ) : null}
                     {anime4kDialog}
                     {smoothDialog}
@@ -1527,7 +1573,11 @@ export function Watch({
                   )}
                   {nextButton}
                   {seated && !focusChat && (
-                    <Button onClick={() => setFocusChat(true)} aria-label={`Show chat${unread ? `, ${unread} new` : ''}`}>
+                    <Button
+                      onClick={() => setFocusChat(true)}
+                      aria-label={`Show chat${unread ? `, ${unread} new` : ''}`}
+                      title={`Show chat (${keyHint('chat')})`}
+                    >
                       <ChatIcon />
                       Chat
                       {unread > 0 && (
@@ -2174,8 +2224,9 @@ function UpNext({
   label,
   line,
   thumb,
+  poster = false,
   then,
-  auto,
+  auto: counting,
   stopped,
   onPlay,
   onCancel,
@@ -2183,12 +2234,16 @@ function UpNext({
   label: string
   line?: string
   thumb?: string
+  poster?: boolean
   then?: string
   auto: boolean
   stopped?: boolean
   onPlay: (by: 'countdown' | 'card') => void
   onCancel: () => void
 }) {
+  const box = useRef<HTMLDivElement>(null)
+  const size = useCardSize(box)
+  const auto = counting
   const [left, setLeft] = useState(UP_NEXT_SECONDS)
   const [wasAuto, setWasAuto] = useState(auto)
   if (auto !== wasAuto) {
@@ -2205,47 +2260,151 @@ function UpNext({
     return () => window.clearTimeout(id)
   }, [auto, left, onPlay])
 
+  const roomy = size !== 'md'
+  const ring = auto && <CountdownRing left={left} total={UP_NEXT_SECONDS} size={size} />
+  const buttons = (
+    <div className={cx('flex items-center', size === '2xl' ? 'mt-7 gap-4' : roomy ? 'mt-5 gap-3' : 'mt-4 gap-2')}>
+      <button
+        onClick={() => onPlay('card')}
+        aria-keyshortcuts={keyHint('next')}
+        className={cx('flex-1 rounded-xl bg-white px-4 font-semibold text-base-950 transition-colors hover:bg-base-100', endButtonText[size])}
+      >
+        Play now
+        {roomy && <kbd aria-hidden className={cx(upNextKey, 'text-base-500')}>{keyHint('next')}</kbd>}
+      </button>
+      <button
+        onClick={onCancel}
+        aria-keyshortcuts="Escape"
+        className={cx('flex-1 rounded-xl bg-white/10 px-4 font-medium text-white transition-colors hover:bg-white/20', endButtonText[size])}
+      >
+        {auto ? 'Cancel' : 'Dismiss'}
+        {roomy && <kbd aria-hidden className={cx(upNextKey, 'text-white/50')}>Esc</kbd>}
+      </button>
+    </div>
+  )
+
   return (
     <div
+      ref={box}
       role="region"
       aria-label="Up next"
-      className="absolute right-3 bottom-16 z-20 w-[23rem] max-w-[calc(100%-1.5rem)] animate-rise rounded-sheet bg-base-950/90 p-3 shadow-xl shadow-black/60 ring-1 ring-white/10 backdrop-blur-sm sm:right-4 sm:bottom-20"
+      className={cx(
+        'w-full animate-rise rounded-sheet bg-base-950/90 shadow-2xl shadow-black/60 ring-1 ring-white/10',
+        upNextCard[size],
+      )}
     >
-      <div className="flex items-start gap-3">
-        {thumb && (
-          <img src={thumb} alt="" className="hidden h-[72px] w-32 shrink-0 rounded-md object-cover ring-1 ring-white/10 sm:block" />
+      <div className={cx('flex', upNextGap[size])}>
+        {roomy && (
+          <div
+            className={cx(
+              'relative shrink-0 self-center overflow-hidden rounded-xl bg-base-800 ring-1 ring-white/10',
+              poster ? cx('aspect-[2/3]', upNextPoster[size]) : cx('aspect-video', upNextStill[size]),
+            )}
+          >
+            {thumb ? (
+              <img src={thumb} alt="" className="size-full object-cover" />
+            ) : (
+              !ring && (
+                <svg viewBox="0 0 24 24" className="absolute inset-0 m-auto size-10 text-base-500" fill="currentColor" aria-hidden>
+                  <path d="M8 5.5v13l11-6.5z" />
+                </svg>
+              )
+            )}
+            {ring && <div className="absolute inset-0 grid place-items-center bg-black/40">{ring}</div>}
+          </div>
         )}
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-semibold text-white" aria-live="polite">{label}</p>
-          {line && <p className="mt-0.5 line-clamp-2 text-[13px] text-base-300">{line}</p>}
-          {then && <p className="mt-0.5 truncate text-xs text-base-400">{then}</p>}
-          {stopped && <p className="mt-1 text-xs text-base-400">The sleep timer stopped auto next.</p>}
+        <div className="flex min-w-0 flex-1 flex-col justify-center">
+          <p className={cx('truncate font-semibold text-white', upNextTitle[size])} aria-live="polite">
+            {label}
+          </p>
+          {line && (
+            <p className={cx('mt-1 text-base-300', roomy ? 'line-clamp-2' : 'truncate', upNextLine[size])}>
+              {line}
+            </p>
+          )}
+          {then && <p className={cx('mt-1 truncate text-base-400', size === '2xl' ? 'text-base' : 'text-sm')}>{then}</p>}
+          {stopped && <p className={cx('mt-1 text-base-400', size === '2xl' ? 'text-base' : 'text-sm')}>The sleep timer stopped auto next.</p>}
+          {roomy && buttons}
         </div>
-        {auto && <CountdownRing left={left} total={UP_NEXT_SECONDS} />}
+        {!roomy && ring}
       </div>
-      <div className="mt-2.5 flex items-center gap-2">
-        <button
-          onClick={() => onPlay('card')}
-          className="min-h-11 flex-1 rounded-xl bg-white px-4 text-sm font-semibold text-base-950 transition-colors hover:bg-base-100"
-        >
-          Play now
-        </button>
-        <button
-          onClick={onCancel}
-          className="min-h-11 rounded-xl px-4 text-sm text-base-200 transition-colors hover:bg-base-800 hover:text-white"
-        >
-          {auto ? 'Cancel' : 'Dismiss'}
-        </button>
-      </div>
+      {!roomy && buttons}
     </div>
   )
 }
 
-function CountdownRing({ left, total }: { left: number; total: number }) {
+function partName(format?: string | null): string {
+  if (format === 'MOVIE') return 'film'
+  if (!format || format === 'TV' || format === 'TV_SHORT') return 'season'
+  return 'part'
+}
+
+const upNextKey = 'ml-2 font-sans text-[0.8em] font-medium pointer-coarse:hidden'
+const upNextCard: Record<CardSize, string> = {
+  md: 'max-w-[24rem] p-4',
+  lg: 'max-w-[37rem] p-5',
+  xl: 'max-w-[46rem] p-6',
+  '2xl': 'max-w-[62rem] p-8',
+}
+const upNextGap: Record<CardSize, string> = { md: 'items-center gap-3', lg: 'gap-5', xl: 'gap-6', '2xl': 'gap-8' }
+const upNextPoster: Record<CardSize, string> = { md: 'h-[135px]', lg: 'h-[135px]', xl: 'h-[180px]', '2xl': 'h-[252px]' }
+const upNextStill: Record<CardSize, string> = { md: 'w-60', lg: 'w-60', xl: 'w-80', '2xl': 'w-[28rem]' }
+const upNextTitle: Record<CardSize, string> = { md: 'text-base', lg: 'text-xl', xl: 'text-2xl', '2xl': 'text-3xl' }
+const upNextLine: Record<CardSize, string> = { md: 'text-sm', lg: 'text-base', xl: 'text-lg', '2xl': 'text-xl' }
+const endTitleText: Record<CardSize, string> = { md: 'text-base', lg: 'text-lg', xl: 'text-xl', '2xl': 'text-2xl' }
+const endLineText: Record<CardSize, string> = { md: 'text-sm', lg: 'text-[15px]', xl: 'text-base', '2xl': 'text-lg' }
+const endButtonText: Record<CardSize, string> = {
+  md: 'min-h-11 text-sm',
+  lg: 'min-h-11 text-[15px]',
+  xl: 'min-h-12 text-base',
+  '2xl': 'min-h-14 text-lg',
+}
+const endCardWidth: Record<CardSize, string> = {
+  md: 'max-w-[24rem] p-3',
+  lg: 'max-w-[30rem] p-4',
+  xl: 'max-w-[34rem] p-5',
+  '2xl': 'max-w-[44rem] p-7',
+}
+const ringBox: Record<CardSize, string> = { md: 'size-11', lg: 'size-12', xl: 'size-14', '2xl': 'size-20' }
+const ringNumber: Record<CardSize, string> = { md: 'text-sm', lg: 'text-sm', xl: 'text-lg', '2xl': 'text-2xl' }
+
+function endCardClass(size: CardSize) {
+  return cx(
+    'w-full animate-rise rounded-sheet bg-base-950/90 shadow-2xl shadow-black/60 ring-1 ring-white/10',
+    endCardWidth[size],
+  )
+}
+
+function EndScreen({ onEscape, children }: { onEscape?: () => void; children: React.ReactNode }) {
+  const layer = useRef<HTMLDivElement>(null)
+  useEscapeLayer(
+    !!onEscape,
+    () => onEscape?.(),
+    () =>
+      !layer.current ||
+      layer.current.getClientRects().length === 0 ||
+      !!document.querySelector('[role="menu"], [role="listbox"], [data-portal-menu]'),
+  )
+  return (
+    <div
+      ref={layer}
+      data-end-screen
+      className="absolute inset-0 animate-fade-in overflow-y-auto overscroll-contain bg-black/70 scrollbar-thin @max-[44rem]/player:z-20"
+    >
+      <div className="grid min-h-full place-items-center p-3 sm:p-4 @min-[44rem]/player:pb-24">{children}</div>
+    </div>
+  )
+}
+
+function CountdownRing({ left, total, size }: { left: number; total: number; size: CardSize }) {
   const r = 15
   const around = 2 * Math.PI * r
   return (
-    <span role="timer" aria-label={`Plays in ${left} seconds`} className="relative grid size-11 shrink-0 place-items-center">
+    <span
+      role="timer"
+      aria-label={`Plays in ${left} seconds`}
+      className={cx('relative grid shrink-0 place-items-center', ringBox[size])}
+    >
       <svg viewBox="0 0 36 36" className="absolute inset-0 size-full -rotate-90" aria-hidden>
         <circle cx="18" cy="18" r={r} fill="none" stroke="rgb(255 255 255 / 0.15)" strokeWidth="3" />
         <circle
@@ -2261,27 +2420,29 @@ function CountdownRing({ left, total }: { left: number; total: number }) {
           className="transition-[stroke-dashoffset] duration-1000 ease-linear"
         />
       </svg>
-      <span className="text-sm font-semibold text-white tabular-nums">{left}</span>
+      <span className={cx('font-semibold text-white tabular-nums', ringNumber[size])}>{left}</span>
     </span>
   )
 }
 
 function EndOfAired({
   animeId,
+  film = false,
   upcoming,
   sequel,
-  score,
   alerting,
   onClose,
 }: {
   animeId: number
+  film?: boolean
   upcoming?: Episode
   sequel?: Season
-  score: number
   alerting: boolean
   onClose: () => void
 }) {
   const qc = useQueryClient()
+  const box = useRef<HTMLDivElement>(null)
+  const size = useCardSize(box)
   const alertFor = upcoming ? animeId : sequel?.id
   const alert = useSetNotify(alertFor ?? 0)
   const alertsOff = useAlertsOff()
@@ -2290,46 +2451,33 @@ function EndOfAired({
     mutationFn: () => api.post('/api/status', { animeId: sequel!.id, status: 'PLANNING' }),
     onSuccess: () => refreshListState(qc),
   })
-  const rate = useMutation({
-    meta: { inline: true },
-    mutationFn: (tens: number) => api.post('/api/score', { animeId, score: tens * 10 }),
-    onSuccess: (_, tens) => {
-      void qc.invalidateQueries({ queryKey: ['anime', animeId] })
-      void qc.invalidateQueries({ queryKey: ['library'] })
-      const before = Math.round(score / 10)
-      if (before > 0 && before !== tens) {
-        toast(`Score changed from ${before} to ${tens}`, 'info', { label: 'Undo', run: () => rate.mutate(before) })
-      }
-    },
-  })
   const theEnd = !upcoming && !sequel
+  const cardButton = cx('rounded-xl px-4', endButtonText[size])
   const recs = useRecommendations(theEnd ? animeId : undefined)
-  const scored = rate.isError ? Math.round(score / 10) : (rate.variables ?? Math.round(score / 10))
-  const failed = [alert, plan, rate].find((m) => m.isError)?.error as Error | undefined
+  const failed = [alert, plan].find((m) => m.isError)?.error as Error | undefined
+  const finaleName = film ? 'End of the film' : 'Season finale'
 
   return (
-    <div
-      role="dialog"
-      aria-label={upcoming ? 'Next episode' : 'Season finale'}
-      className="absolute right-4 bottom-20 z-20 w-[22rem] max-w-[calc(100%-2rem)] max-h-[calc(100%-6rem)] overflow-y-auto overscroll-contain max-sm:inset-x-2 max-sm:bottom-2 max-sm:w-auto max-sm:max-w-none max-sm:max-h-[calc(100%-1rem)] animate-rise rounded-sheet bg-base-950/90 p-3 shadow-xl shadow-black/60 ring-1 ring-white/10 backdrop-blur-sm"
-    >
-      <p className="text-[13px] font-semibold text-base-400">
-        {upcoming ? 'Up next' : sequel ? 'Season finale' : 'The end'}
+    <div ref={box} role="dialog" aria-label={upcoming ? 'Next episode' : finaleName} className={endCardClass(size)}>
+      <p className={cx('font-semibold text-base-400', size === 'md' ? 'text-[13px]' : size === '2xl' ? 'text-base' : 'text-sm')}>
+        {upcoming ? 'Up next' : sequel ? finaleName : 'The end'}
       </p>
-      <p className="mt-0.5 text-sm text-base-100">
+      <p className={cx('mt-0.5 font-semibold text-white', endTitleText[size])}>
         {upcoming
           ? `Episode ${upcoming.display || upcoming.number} airs ${upcoming.airDate ? relativeTime(upcoming.airDate) : 'later'}`
           : sequel
             ? `${sequel.english || sequel.romaji} · ${sequel.year ? `coming ${sequel.year}` : 'announced'}`
-            : "You've seen every episode."}
+            : film
+              ? "You've seen it all."
+              : "You've seen every episode."}
       </p>
 
-      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+      <div className={cx('flex flex-wrap items-center gap-2', size === 'md' ? 'mt-3' : 'mt-4')}>
         {sequel && !upcoming && !sequel.onList && (
           <button
             onClick={() => plan.mutate()}
             disabled={plan.isPending || plan.isSuccess}
-            className={cx(button, 'bg-white font-semibold text-base-950 hover:bg-base-100 disabled:opacity-60')}
+            className={cx(cardButton, 'bg-white font-semibold text-base-950 hover:bg-base-100 disabled:opacity-60')}
           >
             {plan.isSuccess ? 'In Planning' : 'Add to Planning'}
           </button>
@@ -2343,25 +2491,16 @@ function EndOfAired({
             <button
               onClick={() => alert.mutate(true)}
               disabled={alert.isPending || alert.isSuccess}
-              className={cx(button, 'bg-base-800 text-base-100 hover:bg-base-700 disabled:opacity-60')}
+              className={cx(cardButton, 'bg-base-800 text-base-100 hover:bg-base-700 disabled:opacity-60')}
             >
               {alert.isSuccess ? "You'll get an alert" : "Alert me when it's out"}
             </button>
           )
         )}
-        <button onClick={onClose} className={cx(button, 'text-base-300 hover:bg-base-800 hover:text-white')}>
+        <button onClick={onClose} className={cx(cardButton, 'text-base-300 hover:bg-base-800 hover:text-white')}>
           Dismiss
         </button>
       </div>
-
-      {!upcoming && (
-        <div className="mt-3 border-t border-base-800 pt-2">
-          <p className="text-xs text-base-400">Your score</p>
-          <div className="mt-1">
-            <ScorePicker value={scored ?? 0} onChange={(n) => rate.mutate(n)} pending={rate.isPending} small />
-          </div>
-        </div>
-      )}
 
       {theEnd && newToYou(recs.data?.items ?? [], 3).length > 0 && (
         <div className="mt-3 border-t border-base-800 pt-2">
@@ -2388,6 +2527,8 @@ function EndOfAired({
 
 function StillWatching({ run, onKeep, onStop }: { run: Unattended[]; onKeep: () => void; onStop: () => void }) {
   const qc = useQueryClient()
+  const box = useRef<HTMLDivElement>(null)
+  const size = useCardSize(box)
   const firsts = [...new Map(run.map((e) => [e.animeId, e])).keys()].map((animeId) => ({
     animeId,
     episode: Math.min(...run.filter((e) => e.animeId === animeId).map((e) => e.episode)),
@@ -2403,24 +2544,26 @@ function StillWatching({ run, onKeep, onStop }: { run: Unattended[]; onKeep: () 
   const unmarkLabel = one ? `Unmark episode${run.length > 1 ? 's' : ''} ${span}` : `Unmark these ${run.length}`
 
   return (
-    <div
-      role="dialog"
-      aria-label="Still watching?"
-      className="absolute right-4 bottom-20 z-20 w-80 max-w-[calc(100%-2rem)] max-h-[calc(100%-6rem)] overflow-y-auto overscroll-contain max-sm:inset-x-2 max-sm:bottom-2 max-sm:w-auto max-sm:max-w-none max-sm:max-h-[calc(100%-1rem)] animate-rise rounded-sheet bg-base-950/90 p-3 shadow-xl shadow-black/60 ring-1 ring-white/10 backdrop-blur-sm"
-    >
-      <p className="text-sm font-semibold text-base-100">Still watching?</p>
-      <p className="mt-0.5 text-xs text-base-400">
+    <div ref={box} role="dialog" aria-label="Still watching?" className={endCardClass(size)}>
+      <p className={cx('font-semibold text-white', endTitleText[size])}>Still watching?</p>
+      <p className={cx('mt-0.5 text-base-300', endLineText[size])}>
         Paused after {run.length} episode{run.length === 1 ? '' : 's'} in a row with no one touching anything.
       </p>
-      <div className="mt-2.5 flex flex-wrap items-center gap-2">
-        <button onClick={onKeep} className={cx(button, 'bg-white font-semibold text-base-950 hover:bg-base-100')}>
+      <div className={cx('flex items-center gap-2', size === 'md' ? 'mt-3' : 'mt-4')}>
+        <button
+          onClick={onKeep}
+          className={cx('flex-1 rounded-xl bg-white px-4 font-semibold text-base-950 transition-colors hover:bg-base-100', endButtonText[size])}
+        >
           Keep watching
         </button>
-        <button onClick={onStop} className={cx(button, 'text-base-300 hover:bg-base-800 hover:text-white')}>
+        <button
+          onClick={onStop}
+          className={cx('flex-1 rounded-xl bg-white/10 px-4 font-medium text-white transition-colors hover:bg-white/20', endButtonText[size])}
+        >
           Stop here
         </button>
       </div>
-      <div className="mt-2 border-t border-base-800 pt-2">
+      <div className="mt-3 border-t border-base-800 pt-2">
         {unmark.isSuccess ? (
           <p className="text-xs text-base-400">Unmarked, and your tracker is told.</p>
         ) : (

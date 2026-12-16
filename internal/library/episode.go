@@ -635,6 +635,9 @@ func (f *Finder) defaultSeason(ctx context.Context, animeID int, titles []string
 			return n
 		}
 	}
+	if f.firstSeries(ctx, animeID, titles) {
+		return 1
+	}
 	for _, t := range titles {
 		n, roman := parse.NumeralSeason(t)
 		if n == 0 {
@@ -672,6 +675,32 @@ func (f *Finder) franchiseSeason(ctx context.Context, animeID int) int {
 		}
 	}
 	return 0
+}
+
+func (f *Finder) firstSeries(ctx context.Context, animeID int, titles []string) bool {
+	franchise, err := f.franchiseOf(ctx, animeID)
+	if err != nil || len(franchise.Seasons) < 2 || f.franchiseSeason(ctx, animeID) != 1 {
+		return false
+	}
+	n := 0
+	for _, t := range titles {
+		if n, _ = parse.NumeralSeason(t); n > 0 {
+			break
+		}
+	}
+	for _, s := range franchise.Seasons {
+		if s.ID == animeID || n == 0 {
+			return true
+		}
+		english := ""
+		if s.English != nil {
+			english = *s.English
+		}
+		if !parse.HasNumeral(s.Romaji, n) && !parse.HasNumeral(english, n) {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *Finder) laterSeason(ctx context.Context, animeID int) bool {
@@ -992,8 +1021,8 @@ func numeralSeason(rel parse.Release, req Request) int {
 	if rel.Season > 0 || rel.Part > 0 {
 		return 0
 	}
-	n, roman := parse.NumeralSeason(rel.Title)
-	if n < 2 || (!roman && slices.Contains(req.Numerals, n) && req.Season != n) {
+	n, _ := parse.NumeralSeason(rel.Title)
+	if n < 2 || (slices.Contains(req.Numerals, n) && req.Season != n) {
 		return 0
 	}
 	return n

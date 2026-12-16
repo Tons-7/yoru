@@ -396,6 +396,44 @@ func TestKeepAndUnkeepADownload(t *testing.T) {
 	}
 }
 
+func TestResumeTakesADownloadOutOfLoadedAhead(t *testing.T) {
+	h, _ := downloadsHarness(t)
+	ctx := context.Background()
+	loadedAhead := func(t *testing.T) bool {
+		t.Helper()
+		list, err := h.store.ReadiedTorrents(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(list) == 1
+	}
+	mark := func(t *testing.T) {
+		t.Helper()
+		if err := h.store.MarkReadied(ctx, heldHash, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+		if !loadedAhead(t) {
+			t.Fatal("the download was not marked as loaded ahead")
+		}
+	}
+
+	mark(t)
+	if code, body := h.call(t, "POST", "/api/downloads/"+heldHash+"/resume", ""); code != http.StatusOK {
+		t.Fatalf("resume answered %d %v", code, body)
+	}
+	if loadedAhead(t) {
+		t.Error("Resume left the download set to go within the hour")
+	}
+
+	mark(t)
+	if code, body := h.call(t, "POST", "/api/downloads/"+heldHash+"/files/0/resume", ""); code != http.StatusOK {
+		t.Fatalf("resuming its episode answered %d %v", code, body)
+	}
+	if loadedAhead(t) {
+		t.Error("resuming its episode left the download set to go within the hour")
+	}
+}
+
 func TestRemoveRefusesWhatIsPlayingThenDeletes(t *testing.T) {
 	h, eng := downloadsHarness(t)
 	ctx := context.Background()

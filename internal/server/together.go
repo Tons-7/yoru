@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/net/websocket"
@@ -34,7 +35,7 @@ var (
 	roomSilence = 20 * time.Second
 )
 
-var togetherReactions = []string{"😂", "😮", "😭", "🔥", "❤️", "👏"}
+var togetherReactions = []string{"👍", "👎", "😂", "😮", "😭", "🔥", "❤️", "👏"}
 
 type togetherState struct {
 	Playing  bool    `json:"playing"`
@@ -90,6 +91,66 @@ type togetherRoom struct {
 	picks     []togetherPick
 	picked    int
 	shown     string
+	said      int
+	chats     []togetherChat
+}
+
+const (
+	togetherChatsKept        = 200
+	togetherReactsPerMessage = 20
+)
+
+type togetherChat struct {
+	ID     int
+	Reacts []togetherReact
+}
+
+type togetherReact struct {
+	Emoji string            `json:"emoji"`
+	By    []togetherReactor `json:"by"`
+}
+
+type togetherReactor struct {
+	Member string `json:"member"`
+	Name   string `json:"name"`
+}
+
+func (c *togetherChat) toggle(emoji string, m *togetherMember) bool {
+	i := slices.IndexFunc(c.Reacts, func(r togetherReact) bool { return r.Emoji == emoji })
+	if i < 0 {
+		if len(c.Reacts) >= togetherReactsPerMessage {
+			return false
+		}
+		c.Reacts = append(c.Reacts, togetherReact{Emoji: emoji, By: []togetherReactor{{Member: m.ID, Name: m.Name}}})
+		return true
+	}
+	r := &c.Reacts[i]
+	if j := slices.IndexFunc(r.By, func(b togetherReactor) bool { return b.Member == m.ID }); j >= 0 {
+		r.By = slices.Delete(r.By, j, j+1)
+		if len(r.By) == 0 {
+			c.Reacts = slices.Delete(c.Reacts, i, i+1)
+		}
+		return true
+	}
+	r.By = append(r.By, togetherReactor{Member: m.ID, Name: m.Name})
+	return true
+}
+
+func reactionEmoji(s string) bool {
+	if s == "" || len(s) > 32 || !utf8.ValidString(s) {
+		return false
+	}
+	symbol := false
+	for _, r := range s {
+		switch {
+		case unicode.IsLetter(r), unicode.IsSpace(r), unicode.IsControl(r):
+			return false
+		case unicode.Is(unicode.Cf, r) && r != 0x200D && (r < 0xE0020 || r > 0xE007F):
+			return false
+		}
+		symbol = symbol || unicode.Is(unicode.So, r) || r == 0x20E3
+	}
+	return symbol
 }
 
 type togetherPick struct {
@@ -688,6 +749,7 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 		Title    string  `json:"title"`
 		Audio    string  `json:"audio"`
 		Pick     int     `json:"pick"`
+		Message  int     `json:"message"`
 		Browsing bool    `json:"browsing"`
 
 		Ask    *bool  `json:"ask"`
@@ -849,7 +911,37 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 		if utf8.RuneCountInString(text) > 500 {
 			text = string([]rune(text)[:500])
 		}
-		room.send(map[string]any{"type": body.Type, "from": m.Name, "member": m.ID, "text": text})
+		event := map[string]any{"type": body.Type, "from": m.Name, "member": m.ID, "text": text}
+		if body.Type == "chat" {
+			room.said++
+			room.chats = append(room.chats, togetherChat{ID: room.said})
+			if extra := len(room.chats) - togetherChatsKept; extra > 0 {
+				room.chats = slices.Delete(room.chats, 0, extra)
+			}
+			event["id"] = room.said
+		}
+		room.send(event)
+	case "reaction":
+		emoji := strings.TrimSpace(body.Text)
+		if !reactionEmoji(emoji) {
+			send(w, http.StatusBadRequest, map[string]any{"error": "Pick an emoji."})
+			return
+		}
+		i := slices.IndexFunc(room.chats, func(c togetherChat) bool { return c.ID == body.Message })
+		if i < 0 {
+			send(w, http.StatusNotFound, map[string]any{"error": "That message is too old to react to."})
+			return
+		}
+		chat := &room.chats[i]
+		if !chat.toggle(emoji, m) {
+			send(w, http.StatusConflict, map[string]any{"error": "That message has all the reactions it can take."})
+			return
+		}
+		reacts := chat.Reacts
+		if reacts == nil {
+			reacts = []togetherReact{}
+		}
+		room.send(map[string]any{"type": "reacts", "id": chat.ID, "reacts": reacts})
 	case "settings", "admit":
 		if !m.Host {
 			send(w, http.StatusForbidden, map[string]any{"error": "Only the room's host can change that."})

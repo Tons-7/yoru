@@ -39,6 +39,7 @@ type Want struct {
 	Height, Rate int
 	Soften       bool
 	Keep         bool
+	encode       bool
 }
 
 var Steps = map[string][2]int{"1080": {1080, 6_000_000}, "720": {720, 3_000_000}, "480": {480, 1_200_000}}

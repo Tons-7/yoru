@@ -1,18 +1,41 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react'
 import { copyText } from '../lib/downloads'
 import { cx } from '../lib/format'
 import { useDismiss, walkMenu, menuItems } from '../lib/hooks'
-import { isMine, memberState, memberStatus, setOverlay, useOverlay, type Room, type RoomLine, type RoomMember, type RoomPick } from '../lib/together'
+import { keyHint } from '../lib/keymap'
+import {
+  isMine,
+  memberState,
+  memberStatus,
+  setOverlay,
+  useOverlay,
+  type LineReact,
+  type Room,
+  type RoomLine,
+  type RoomMember,
+  type RoomPick,
+} from '../lib/together'
 import { toast } from '../lib/toast'
-import { Badge, Button, Switch, TextInput } from './ui'
+import { focusRing } from '../lib/ui'
+import { Badge, Button, inputClass, Switch } from './ui'
 import { RoomAvatar } from './Together'
 
-const REACTIONS = ['😂', '😮', '😭', '🔥', '❤️', '👏']
+const REACTIONS = ['👍', '👎', '😂', '😮', '😭', '🔥', '❤️', '👏']
 
 const EMOJI = [
+  '👍', '👎', '👌', '🤝', '👋', '🫡',
   '😂', '🤣', '😅', '🥲', '😭', '😢',
   '😮', '😱', '🤯', '😳', '🤔', '👀',
-  '😍', '🥰', '❤️', '😡', '😴', '💀',
+  '😍', '🥰', '❤️', '🥹', '💔', '💀',
+  '😬', '🤨', '😡', '😴', '🙈', '🍿',
   '🔥', '💯', '👏', '🙌', '🙏', '🎉',
 ]
 
@@ -157,7 +180,7 @@ export function RoomPanel({
               type="button"
               onClick={onHide}
               aria-label="Hide chat"
-              title="Hide chat"
+              title={`Hide chat (${keyHint('chat')})`}
               className="tap grid size-11 shrink-0 place-items-center rounded-lg text-base-300 transition-colors hover:bg-base-850 hover:text-white"
             >
               <HideGlyph icon={hideIcon} />
@@ -538,6 +561,12 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
   useEffect(() => {
     if (atEnd.current || sentByMe) feed.current?.scrollTo({ top: feed.current.scrollHeight })
   }, [last, sentByMe])
+  useEffect(() => {
+    if (atEnd.current) feed.current?.scrollTo({ top: feed.current.scrollHeight })
+  }, [room.lines])
+  const [picking, setPicking] = useState<number | null>(null)
+  const picked = picking === null ? undefined : room.lines.find((l) => l.id === picking)
+  const lastReactable = room.lines.findLast((l) => l.kind === 'chat' && l.ref !== undefined)?.id
   const heard = room.lines.findLast((l) => l.kind === 'chat' && !isMine(room, l))
   const below = leftAt === null ? 0 : room.lines.filter((l) => l.id > leftAt && l.kind !== 'event' && !isMine(room, l)).length
   const sender = (l: RoomLine) => (l.kind === 'event' ? '' : (l.member ?? l.from ?? ''))
@@ -546,6 +575,17 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
       <ol
         ref={feed}
         aria-label="Room messages"
+        onKeyDown={(e) => {
+          if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
+          const from = e.target as HTMLElement
+          if (!from.matches('[data-react-more]')) return
+          const all = [...e.currentTarget.querySelectorAll<HTMLElement>('[data-react-more]')]
+          const to = all[all.indexOf(from) + (e.key === 'ArrowUp' ? -1 : 1)]
+          if (!to) return
+          e.preventDefault()
+          to.focus({ preventScroll: true })
+          to.closest('li')?.scrollIntoView({ block: 'nearest' })
+        }}
         onScroll={(e) => {
           const el = e.currentTarget
           const end = el.scrollHeight - el.scrollTop - el.clientHeight < 24
@@ -553,20 +593,34 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
           if (end && leftAt !== null) setLeftAt(null)
           if (!end && leftAt === null) setLeftAt(last)
         }}
-        className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain px-3 py-3 text-sm scrollbar-thin"
+        className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain px-3 py-3 text-base scrollbar-thin"
       >
         {room.lines.length === 0 ? (
-          <li className="grid h-full place-items-center py-6 text-center text-xs text-base-500">
+          <li className="grid h-full place-items-center py-6 text-center text-sm text-base-500">
             No messages yet. Pauses and jumps show up here too.
           </li>
         ) : (
           room.lines.map((l, i) => {
             const before = room.lines[i - 1]
             const cont = !!before && l.kind !== 'event' && sender(before) === sender(l)
-            return <Line key={l.id} line={l} mine={isMine(room, l)} src={room.avatarOf(l.member)} cont={cont} />
+            return (
+              <Line
+                key={l.id}
+                line={l}
+                mine={isMine(room, l)}
+                src={room.avatarOf(l.member)}
+                cont={cont}
+                me={room.me?.id}
+                onReact={(emoji) => room.reactTo(l, emoji)}
+                onPick={() => setPicking(l.id)}
+                picking={picking === l.id}
+                tabbable={l.id === lastReactable}
+              />
+            )
           })
         )}
       </ol>
+      {picked && <ReactSheet line={picked} me={room.me?.id} onReact={(emoji) => room.reactTo(picked, emoji)} onClose={() => setPicking(null)} />}
       {below > 0 && (
         <button
           type="button"
@@ -585,23 +639,265 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
   )
 }
 
-export function Line({ line, mine, src, cont = false }: { line: RoomLine; mine: boolean; src?: string; cont?: boolean }) {
-  if (line.kind === 'event') return <li className="py-1 text-center text-xs text-base-500">{line.text}</li>
+const QUICK = ['👍', '😂', '❤️']
+const HOLD_MS = 450
+
+function useHold(onHold?: () => void) {
+  const timer = useRef(0)
+  const from = useRef<{ x: number; y: number } | null>(null)
+  const held = useRef(false)
+  if (!onHold) return undefined
+  const stop = () => {
+    window.clearTimeout(timer.current)
+    from.current = null
+  }
+  return {
+    onPointerDown: (e: ReactPointerEvent) => {
+      held.current = false
+      if (e.pointerType === 'mouse') return
+      stop()
+      from.current = { x: e.clientX, y: e.clientY }
+      timer.current = window.setTimeout(() => {
+        from.current = null
+        held.current = true
+        navigator.vibrate?.(10)
+        onHold()
+      }, HOLD_MS)
+    },
+    onPointerMove: (e: ReactPointerEvent) => {
+      const at = from.current
+      if (at && Math.hypot(e.clientX - at.x, e.clientY - at.y) > 10) stop()
+    },
+    onPointerUp: stop,
+    onPointerCancel: stop,
+    onClickCapture: (e: ReactMouseEvent) => {
+      if (!held.current) return
+      held.current = false
+      e.preventDefault()
+      e.stopPropagation()
+    },
+    onContextMenu: (e: ReactMouseEvent) => {
+      if (window.getSelection()?.toString()) return
+      e.preventDefault()
+      onHold()
+    },
+  }
+}
+
+const reactorNames = (r: LineReact, me?: string) => r.by.map((b) => (b.member === me ? 'you' : b.name)).join(', ')
+
+function Pills({ reacts, me, onReact }: { reacts: LineReact[]; me?: string; onReact: (emoji: string) => void }) {
+  return (
+    <span className="mt-1 flex flex-wrap gap-1">
+      {reacts.map((r) => {
+        const mineToo = r.by.some((b) => b.member === me)
+        const who = reactorNames(r, me)
+        return (
+          <button
+            key={r.emoji}
+            type="button"
+            onClick={() => onReact(r.emoji)}
+            aria-pressed={mineToo}
+            aria-label={`${r.emoji} ${r.by.length}, from ${who}`}
+            title={who}
+            className={cx(
+              'tap relative flex h-7 items-center gap-1 rounded-full px-2 text-sm font-medium tabular-nums ring-1 transition-colors',
+              mineToo ? 'bg-accent-500/20 text-accent-200 ring-accent-400/60 hover:bg-accent-500/30' : 'bg-base-850 text-base-300 ring-white/10 hover:bg-base-800',
+            )}
+          >
+            <span className="text-base leading-none">{r.emoji}</span>
+            {r.by.length}
+          </button>
+        )
+      })}
+    </span>
+  )
+}
+
+function HoverBar({ onReact, onPick, shown, tabbable }: { onReact: (emoji: string) => void; onPick: () => void; shown: boolean; tabbable: boolean }) {
+  return (
+    <span
+      className={cx(
+        'absolute top-0.5 right-1 z-10 flex gap-0.5 rounded-lg bg-base-800 p-0.5 shadow-panel ring-1 ring-white/10 transition-opacity pointer-coarse:hidden',
+        shown
+          ? 'opacity-100'
+          : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100',
+      )}
+    >
+      {QUICK.map((e) => (
+        <button
+          key={e}
+          type="button"
+          tabIndex={-1}
+          onClick={() => onReact(e)}
+          aria-label={`Add ${e}`}
+          className="grid size-8 place-items-center rounded-md text-lg transition-colors hover:bg-base-750"
+        >
+          {e}
+        </button>
+      ))}
+      <button
+        type="button"
+        data-react-more
+        tabIndex={tabbable ? 0 : -1}
+        onClick={onPick}
+        aria-label="Add a reaction"
+        aria-haspopup="dialog"
+        className={cx('grid size-8 place-items-center rounded-md text-base-300 transition-colors hover:bg-base-750 hover:text-white', focusRing)}
+      >
+        <SmileIcon />
+      </button>
+    </span>
+  )
+}
+
+export function Line({
+  line,
+  mine,
+  src,
+  cont = false,
+  me,
+  onReact,
+  onPick,
+  picking = false,
+  tabbable = false,
+}: {
+  line: RoomLine
+  mine: boolean
+  src?: string
+  cont?: boolean
+  me?: string
+  onReact?: (emoji: string) => void
+  onPick?: () => void
+  picking?: boolean
+  tabbable?: boolean
+}) {
+  const reactable = line.kind === 'chat' && line.ref !== undefined && !!onReact && !!onPick
+  const hold = useHold(reactable ? onPick : undefined)
+  if (line.kind === 'event') return <li className="py-1 text-center text-sm text-base-500">{line.text}</li>
   const body =
     line.kind === 'react' ? (
-      <span className="text-xl leading-none">{line.text}</span>
+      <span className="block text-3xl leading-tight">{line.text}</span>
     ) : (
       <span className="break-words text-base-100">{line.text}</span>
     )
-  if (cont) return <li className="pl-[2.625rem]">{body}</li>
+  const pills = reactable && line.reacts?.length ? <Pills reacts={line.reacts} me={me} onReact={onReact} /> : null
+  const bar = reactable ? <HoverBar onReact={onReact} onPick={onPick} shown={picking} tabbable={tabbable} /> : null
+  const shell = cx(
+    'group relative -mx-1.5 rounded-lg px-1.5',
+    reactable && 'hover:bg-white/[0.03] pointer-coarse:select-none [-webkit-touch-callout:none]',
+    picking && 'bg-white/[0.06]',
+  )
+  if (cont)
+    return (
+      <li className={cx(shell, 'pl-14')} {...hold}>
+        <span className="block min-w-0">{body}</span>
+        {pills}
+        {bar}
+      </li>
+    )
   return (
-    <li className="flex items-start gap-2.5 pt-1.5">
-      <RoomAvatar name={line.from ?? '?'} src={src} />
-      <span className="min-w-0">
-        <span className={cx('block text-xs font-semibold', mine ? 'text-accent-300' : 'text-base-300')}>{line.from}</span>
+    <li className={cx(shell, 'flex items-start gap-2.5 pt-2')} {...hold}>
+      <RoomAvatar name={line.from ?? '?'} src={src} big />
+      <span className="min-w-0 flex-1">
+        <span className={cx('block text-sm font-semibold', mine ? 'text-accent-300' : 'text-base-300')}>{line.from}</span>
         {body}
+        {pills}
       </span>
+      {bar}
     </li>
+  )
+}
+
+function ReactSheet({
+  line,
+  me,
+  onReact,
+  onClose,
+}: {
+  line: RoomLine
+  me?: string
+  onReact: (emoji: string) => void
+  onClose: () => void
+}) {
+  const ref = useDismiss<HTMLDivElement>(onClose)
+  const first = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    const back = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
+    first.current?.focus({ preventScroll: true })
+    return () => {
+      if (back?.isConnected && (!document.activeElement || document.activeElement === document.body)) back.focus({ preventScroll: true })
+    }
+  }, [])
+  const mineToo = (e: string) => !!line.reacts?.some((r) => r.emoji === e && r.by.some((b) => b.member === me))
+  const pick = (e: string, more: boolean) => {
+    onReact(e)
+    if (!more) onClose()
+  }
+  const emojiButton = (e: string, i: number, quick: boolean) => (
+    <button
+      key={e}
+      ref={quick && i === 0 ? first : undefined}
+      type="button"
+      onClick={(ev) => pick(e, ev.shiftKey)}
+      aria-pressed={mineToo(e)}
+      aria-label={e}
+      title={quick ? 'Hold Shift to add more' : undefined}
+      className={cx(
+        'grid h-11 min-w-0 place-items-center text-2xl transition-colors',
+        quick ? 'rounded-full' : 'rounded-lg',
+        mineToo(e) ? 'bg-accent-500/25 ring-1 ring-accent-400/60' : quick ? 'bg-base-850 hover:bg-base-750' : 'hover:bg-base-750',
+        focusRing,
+      )}
+    >
+      {e}
+    </button>
+  )
+  return (
+    <div
+      ref={ref}
+      role="dialog"
+      aria-label={`React to ${line.from ?? 'this'}'s message`}
+      className="absolute inset-x-2 bottom-2 z-20 animate-rise space-y-2 rounded-xl bg-base-800 p-2 shadow-panel ring-1 ring-white/10"
+    >
+      <p className="truncate px-1 text-sm text-base-400">
+        <span className="font-semibold text-base-200">{line.from}</span> {line.text}
+      </p>
+      <div className="grid grid-cols-8 gap-1 pointer-coarse:@max-[25rem]:grid-cols-4" role="group" aria-label="Reactions">
+        {REACTIONS.map((e, i) => emojiButton(e, i, true))}
+      </div>
+      <div
+        className="grid max-h-[6.25rem] grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 overflow-y-auto overscroll-contain scrollbar-thin"
+        role="group"
+        aria-label="More emoji"
+      >
+        {EMOJI.filter((e) => !REACTIONS.includes(e)).map((e, i) => emojiButton(e, i, false))}
+      </div>
+      {!!line.reacts?.length && (
+        <ul aria-label="Who reacted" className="space-y-1 border-t border-white/10 px-1 pt-2 text-sm text-base-300">
+          {line.reacts.map((r) => (
+            <li key={r.emoji} className="flex items-start gap-2">
+              <span className="text-base leading-5">{r.emoji}</span>
+              <span className="min-w-0 break-words">{reactorNames(r, me)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex justify-end gap-2">
+        <Button
+          size="sm"
+          onClick={() => {
+            void copyText(line.text).then((ok) => toast(ok ? 'Message copied' : "Couldn't copy that", ok ? 'info' : 'error'))
+            onClose()
+          }}
+        >
+          Copy text
+        </Button>
+        <Button size="sm" onClick={onClose}>
+          Close
+        </Button>
+      </div>
+    </div>
   )
 }
 
@@ -642,7 +938,7 @@ function EmojiButton({ onPick, disabled = false, dark = false }: { onPick: (emoj
         <div
           role="dialog"
           aria-label="Emoji"
-          className="absolute bottom-full left-2 z-20 mb-2 grid animate-rise grid-cols-6 gap-1 rounded-xl bg-base-800 p-1.5 shadow-panel ring-1 ring-white/10"
+          className="absolute bottom-full left-2 z-20 mb-2 grid max-h-[13rem] animate-rise grid-cols-6 gap-1 overflow-y-auto overscroll-contain rounded-xl bg-base-800 p-1.5 shadow-panel ring-1 ring-white/10 scrollbar-thin [scrollbar-gutter:stable]"
         >
           {EMOJI.map((e) => (
             <button
@@ -650,7 +946,7 @@ function EmojiButton({ onPick, disabled = false, dark = false }: { onPick: (emoj
               type="button"
               onClick={() => onPick(e)}
               aria-label={e}
-              className="tap grid size-10 place-items-center rounded-lg text-xl transition-colors hover:bg-base-750 pointer-coarse:size-11"
+              className="tap grid size-11 place-items-center rounded-lg text-2xl transition-colors hover:bg-base-750"
             >
               {e}
             </button>
@@ -673,7 +969,7 @@ export function Composer({ room, away = false, reactions = true }: { room: Room;
   return (
     <div className="relative shrink-0 space-y-2 border-t border-line px-2.5 py-2.5">
       {reactions && (
-        <div className="flex gap-1" role="group" aria-label="Reactions">
+        <div className="grid grid-cols-8 gap-1 pointer-coarse:@max-[25rem]:grid-cols-4" role="group" aria-label="Reactions">
           {REACTIONS.map((r) => (
             <button
               key={r}
@@ -681,7 +977,7 @@ export function Composer({ room, away = false, reactions = true }: { room: Room;
               disabled={away}
               onClick={() => void room.act('react', { text: r }).catch(() => toast("That didn't reach the room."))}
               aria-label={`React ${r}`}
-              className="tap grid size-9 place-items-center rounded-full bg-base-850 text-lg transition-colors hover:bg-base-800 disabled:opacity-50 pointer-coarse:size-11"
+              className="tap grid h-11 min-w-0 place-items-center rounded-full bg-base-850 text-2xl transition-colors hover:bg-base-800 disabled:opacity-50"
             >
               {r}
             </button>
@@ -696,19 +992,28 @@ export function Composer({ room, away = false, reactions = true }: { room: Room;
         }}
       >
         <EmojiButton disabled={away} onPick={(e) => insertAt(box.current, text, e, setText)} />
-        <TextInput
+        <input
           ref={box}
           value={text}
           onChange={(e) => setText(e.target.value)}
           placeholder={away ? "Messages send once you're back" : 'Message the room'}
           aria-label="Message"
+          data-composer
           maxLength={500}
           disabled={away}
-          className="min-w-0 flex-1"
+          className={cx(inputClass.replace('text-sm', 'text-base'), 'min-w-0 flex-1')}
         />
-        <Button type="submit" variant="primary" aria-label="Send" disabled={!text.trim() || away} className="size-10 px-0 pointer-coarse:size-11">
-          <SendIcon />
-        </Button>
+        <button
+          type="submit"
+          aria-label="Send"
+          disabled={!text.trim() || away}
+          className={cx(
+            'press grid size-10 shrink-0 place-items-center rounded-full bg-accent-500 text-on-accent transition-colors hover:bg-accent-600 disabled:bg-base-800 disabled:text-base-500 pointer-coarse:size-11',
+            focusRing,
+          )}
+        >
+          <SendIcon className="size-[1.375rem] pointer-coarse:size-6" />
+        </button>
       </form>
     </div>
   )
@@ -720,7 +1025,11 @@ const svg = (d: string, w = 2) => (
   </svg>
 )
 const InviteIcon = () => svg('M9 11.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7ZM3 20c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5M19 8v6M16 11h6')
-const SendIcon = () => svg('M5 12h14M13 6l6 6-6 6', 2.2)
+const SendIcon = ({ className = 'size-6' }: { className?: string }) => (
+  <svg viewBox="0 0 24 24" className={cx('shrink-0', className)} fill="none" stroke="currentColor" strokeWidth={2.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d="M12 20.75V3.5M4.25 11.25 12 3.5l7.75 7.75" />
+  </svg>
+)
 const MoreIcon = () => (
   <svg viewBox="0 0 24 24" className="size-5" fill="currentColor" aria-hidden>
     <circle cx="5" cy="12" r="1.8" />
@@ -786,17 +1095,36 @@ export function RoomRow({
   )
 }
 
+function useKeyboardHeight() {
+  const [height, setHeight] = useState(0)
+  useEffect(() => {
+    const view = window.visualViewport
+    if (!view) return
+    const place = () => setHeight(Math.max(0, Math.round(window.innerHeight - view.height - view.offsetTop)))
+    place()
+    view.addEventListener('resize', place)
+    view.addEventListener('scroll', place)
+    return () => {
+      view.removeEventListener('resize', place)
+      view.removeEventListener('scroll', place)
+    }
+  }, [])
+  return height
+}
+
 export function QuickSay({ room, onDone }: { room: Room; onDone: () => void }) {
   const [text, setText] = useState('')
   const ref = useDismiss<HTMLFormElement>(onDone)
   const box = useRef<HTMLInputElement>(null)
   const [sending, setSending] = useState(false)
-  const send = (kind: 'chat' | 'react', t: string) => {
+  const keyboard = useKeyboardHeight()
+  const send = (kind: 'chat' | 'react', t: string, more = false) => {
     if (!t.trim() || sending) return
     const sent = room.act(kind, { text: t.trim() })
     if (kind === 'react') {
       void sent.catch(() => toast("That didn't reach the room."))
-      onDone()
+      if (more) box.current?.focus({ preventScroll: true })
+      else onDone()
       return
     }
     setSending(true)
@@ -808,19 +1136,22 @@ export function QuickSay({ room, onDone }: { room: Room; onDone: () => void }) {
   return (
     <form
       ref={ref}
+      data-covers-subtitles
       onSubmit={(e) => {
         e.preventDefault()
         send('chat', text)
       }}
-      className="pointer-events-auto absolute bottom-24 left-1/2 z-20 flex w-[min(40rem,calc(100%-2rem))] -translate-x-1/2 animate-rise items-center gap-1.5 rounded-full bg-base-950/90 p-1.5 ring-1 ring-white/15 backdrop-blur-md"
+      style={{ bottom: `calc(${keyboard}px + max(0.75rem, env(safe-area-inset-bottom)))` }}
+      className="pointer-events-auto absolute left-1/2 z-20 flex w-[min(46rem,calc(100%-2rem))] -translate-x-1/2 animate-rise items-center gap-1.5 rounded-full bg-base-950/90 p-1.5 ring-1 ring-white/15 backdrop-blur-md"
     >
       {REACTIONS.map((r) => (
         <button
           key={r}
           type="button"
-          onClick={() => send('react', r)}
+          onClick={(e) => send('react', r, e.shiftKey)}
           aria-label={`React ${r}`}
-          className="tap grid size-11 shrink-0 place-items-center rounded-full bg-white/10 text-xl transition-colors hover:bg-white/20 max-sm:hidden [@media(max-height:32rem)]:hidden"
+          title="Hold Shift to send more"
+          className="tap grid size-11 shrink-0 place-items-center rounded-full bg-white/10 text-2xl transition-colors hover:bg-white/20 max-md:hidden [@media(max-height:32rem)]:hidden"
         >
           {r}
         </button>
@@ -840,9 +1171,18 @@ export function QuickSay({ room, onDone }: { room: Room; onDone: () => void }) {
         type="submit"
         aria-label="Send"
         disabled={!text.trim() || sending}
-        className="tap grid size-11 shrink-0 place-items-center rounded-full bg-accent-500 text-on-accent disabled:opacity-50"
+        className="tap grid size-11 shrink-0 place-items-center rounded-full bg-accent-500 text-on-accent transition-[background-color,opacity] hover:bg-accent-400 disabled:bg-white/15 disabled:text-white/60"
       >
         <SendIcon />
+      </button>
+      <button
+        type="button"
+        onClick={onDone}
+        aria-label="Close"
+        title="Close (Esc)"
+        className="tap grid size-11 shrink-0 place-items-center rounded-full text-white/70 transition-colors hover:bg-white/10 hover:text-white"
+      >
+        <HideGlyph icon="x" />
       </button>
     </form>
   )

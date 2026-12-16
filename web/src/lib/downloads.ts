@@ -28,11 +28,13 @@ export interface EpisodeRow extends Download {
   files?: number
   part?: DownloadPart
   whole?: Download
+  after?: string
 }
 
 export interface DownloadSections {
   active: EpisodeRow[]
   held: EpisodeRow[]
+  ahead: EpisodeRow[]
   finished: EpisodeRow[]
   searching: Queued[]
   waitingQueue: Queued[]
@@ -40,28 +42,46 @@ export interface DownloadSections {
   line: ({ d: EpisodeRow; q?: Queued } | { q: Queued; d?: undefined })[]
 }
 
+const STILL_MS = 10_000
+const partGrew = new Map<string, { done: number; at: number }>()
+
+function receiving(key: string, done: number, now: number) {
+  const seen = partGrew.get(key)
+  if (!seen) partGrew.set(key, { done, at: done > 0 ? now : 0 })
+  else if (done > seen.done) partGrew.set(key, { done, at: now })
+  return now - (partGrew.get(key)?.at ?? 0) < STILL_MS
+}
+
 function byEpisode(items: Download[]): EpisodeRow[] {
+  const now = Date.now()
   return items.flatMap((d): EpisodeRow[] => {
     const parts = (d as Download & { parts?: DownloadPart[] }).parts ?? []
     const own = (p?: DownloadPart) =>
       p?.animeId ? { animeId: p.animeId, title: p.title ?? d.title, cover: p.cover ?? d.cover } : {}
     const pack = parts.length > 1 || (parts.length === 1 && ((d as EpisodeRow).files ?? 0) > 1)
     if (!pack) return [{ ...d, ...own(parts[0]), key: d.infoHash }]
-    return parts.map((p) => ({
-      ...d,
-      ...own(p),
-      key: `${d.infoHash}:${p.fileIndex}`,
-      episodes: [p.epKey],
-      episode: p.epKey,
-      totalBytes: p.size,
-      bytesOnDisk: p.done,
-      percent: p.complete ? 100 : p.size > 0 ? Math.min(99.9, (p.done / p.size) * 100) : 0,
-      kept: p.kept,
-      pinned: p.pinned,
-      paused: !!d.paused || p.paused,
-      part: p,
-      whole: d,
-    }))
+    const going = parts.filter((p) => !p.complete && !p.paused).sort((a, b) => a.fileIndex - b.fileIndex)
+    return parts.map((p) => {
+      const key = `${d.infoHash}:${p.fileIndex}`
+      const waiting = !d.paused && !p.complete && !p.paused && !receiving(key, p.done, now)
+      const ahead = waiting ? going.findLast((g) => g.fileIndex < p.fileIndex) : undefined
+      return {
+        ...d,
+        ...own(p),
+        key,
+        episodes: [p.epKey],
+        episode: p.epKey,
+        totalBytes: p.size,
+        bytesOnDisk: p.done,
+        percent: p.complete ? 100 : p.size > 0 ? Math.min(99.9, (p.done / p.size) * 100) : 0,
+        kept: p.kept,
+        pinned: p.pinned,
+        paused: !!d.paused || p.paused,
+        part: p,
+        whole: d,
+        ...(ahead && { after: ahead.epKey, mbps: 0, peers: 0 }),
+      }
+    })
   })
 }
 
@@ -88,7 +108,8 @@ export function sortDownloads(items: Download[], allQueued: Queued[], hidden?: R
   const current = paired.filter((d) => !superseded(d))
   const started = new Set(current.filter((d) => !absorbed(d)).flatMap((d) => d.episodes.map((e) => `${d.animeId}-${e}`)))
   const unstarted = (q: Queued) => !started.has(`${q.animeId}-${q.epKey}`)
-  const held = current.filter((d) => d.percent < 100 && d.paused && !absorbed(d))
+  const loadedAhead = (d: EpisodeRow) => !!d.readiedUntil && !d.queued && d.percent < 100 && !!d.paused
+  const held = current.filter((d) => d.percent < 100 && d.paused && !absorbed(d) && !loadedAhead(d))
   const waitingQueue = queued.filter((q) => (q.state === 'pending' || q.state === 'paused') && unstarted(q))
   const placed = new Set<EpisodeRow>()
   const line: DownloadSections['line'] = []
@@ -107,6 +128,7 @@ export function sortDownloads(items: Download[], allQueued: Queued[], hidden?: R
     line,
     active: current.filter((d) => d.percent < 100 && !d.paused),
     held,
+    ahead: current.filter(loadedAhead),
     finished: paired.filter((d) => d.percent >= 100),
     searching: queued.filter((q) => q.state === 'active' && unstarted(q)),
     waitingQueue,
@@ -121,7 +143,7 @@ export function sortDownloads(items: Download[], allQueued: Queued[], hidden?: R
 
 export function totalSpeed(rows: Download[]): number {
   const seen = new Map<string, number>()
-  for (const d of rows) seen.set(d.infoHash, d.mbps ?? 0)
+  for (const d of rows) seen.set(d.infoHash, Math.max(seen.get(d.infoHash) ?? 0, d.mbps ?? 0))
   return [...seen.values()].reduce((n, v) => n + v, 0)
 }
 
@@ -130,18 +152,25 @@ export function retryNote(q: Queued | undefined): string {
   return `tries again at ${new Date(q.retryAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
 }
 
+export function readiedNote(until: number): string {
+  return `starts at once · removed at ${new Date(until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} if not watched`
+}
+
 export function downloadLabel(d: Download): string {
   if (!d.title) return d.name
   return d.episodes.length > 0 ? `${d.title} episode${d.episodes.length > 1 ? 's' : ''} ${d.episode}` : d.title
 }
 
-export function downloadProgress(d: Download, unit?: SpeedUnit): string {
+export function downloadProgress(d: EpisodeRow | Download, unit?: SpeedUnit): string {
+  const after = 'after' in d ? d.after : undefined
   return [
+    after ? `next in this pack, after episode ${after}` : '',
     `${Math.round(d.percent)}%`,
     `${bytes(d.bytesOnDisk)} of ${bytes(d.totalBytes)}`,
     !d.paused && d.mbps ? speed(d.mbps, unit) : '',
     !d.paused && d.peers ? `${d.peers} ${d.peers === 1 ? 'peer' : 'peers'}` : '',
-    d.paused ? 'paused' : '',
+    d.paused && !d.readiedUntil ? 'paused' : '',
+    d.readiedUntil ? readiedNote(d.readiedUntil) : '',
     d.checking ? 'checking file' : '',
   ]
     .filter(Boolean)
@@ -163,6 +192,7 @@ export function downloadsReport(s: DownloadSections, unit?: SpeedUnit): string {
     '',
     ...section('Downloading', [...s.searching.map((q) => `${queuedLine(q)} · finding a release`), ...s.active.map(downloadLine)]),
     ...section('Waiting', [...s.held.map(downloadLine), ...s.waitingQueue.map(queuedLine)]),
+    ...section('Loaded ahead', s.ahead.map(downloadLine)),
     ...section('Failed', s.failed.map(queuedLine)),
     ...section('On disk', s.finished.map((d) => `- ${downloadLabel(d)} · ${bytes(d.bytesOnDisk)}${d.kept ? ' · kept' : ''}`)),
   ]

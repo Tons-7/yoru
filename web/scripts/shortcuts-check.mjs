@@ -138,6 +138,8 @@ check(await help.waitFor({ timeout: 3000 }).then(() => true, () => false), '? op
 const listed = await help.innerText().catch(() => '')
 check(/Play or pause/.test(listed) && /Skip the opening/.test(listed) && /Show or hide downloads/.test(listed) && /Subtitles earlier/.test(listed), 'it lists the player keys and the new ones')
 check(/Next episode/.test(listed) && /Playback info/.test(listed) && /Mark where the opening or ending starts/.test(listed), 'and N, I, and the marking keys')
+check(/Watch together\s+Say something to the room\s+Y\s+Show or hide the chat\s+H\s+Send more than one reaction\s+Shift\s+\+ click/i.test(listed),
+  'and the watch together keys, Y, H and Shift-click for more than one reaction, under their own heading', listed.slice(-400))
 await sleep(600)
 await page.screenshot({ path: `${SHOTS}/shortcuts-list.png` })
 

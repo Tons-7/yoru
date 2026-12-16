@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom'
 import { statusLabel, type LibraryItem } from '../lib/api'
-import { cx } from '../lib/format'
+import { cx, scoreText } from '../lib/format'
 import { statusWord, useProgress } from '../lib/library'
 import { lastWatched, seasonOf } from '../lib/libraryText'
 import { useNow } from '../lib/queries'
@@ -108,7 +108,7 @@ export function LibraryTable({
 function TableRow({ item, now }: { item: LibraryItem; now: number }) {
   const p = useProgress(item)
   const { name, season } = seasonOf(item.title, item.format)
-  const tens = Math.round(item.score / 10)
+  const tens = item.score > 0 ? scoreText(item.score) : ''
   const total = item.episodes ?? p.aired
   const when = lastWatched(item.resume?.lastPlayed, now)
   return (

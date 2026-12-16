@@ -32,6 +32,13 @@ const items = [
     parts: [{ ...part(4, 180 * MB, 12 * MB), fileIndex: 3 }],
   },
 ]
+const pack = {
+  infoHash: 'pack', animeId: 5, title: 'Lighthouse Keepers', name: '[Kametsu] Lighthouse Keepers (BD 1080p Hi10 FLAC)',
+  episodes: ['1', '2'], episode: '1-2', totalBytes: 2400 * MB, bytesOnDisk: 600 * MB, percent: 25, pinned: false, kept: true,
+  state: 'live', paused: false, mbps: 8, peers: 12, group: 'Kametsu', resolution: '1080p', files: 2,
+  parts: [{ ...part(5, 1200 * MB, 600 * MB) }, { ...part(5, 1200 * MB, 0), epKey: '2', fileIndex: 1 }],
+}
+items.push(pack)
 const queued = [
   { animeId: 1, epKey: '1', episode: 1, state: 'active', title: 'Crown Handler 1' },
   {
@@ -45,8 +52,12 @@ const browser = await chromium.launch()
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
 const errors = []
 page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
-await page.route('**/api/download/queue', (route) => route.fulfill({ json: { items: queued, waiting: {}, paused: false } }))
-await page.route('**/api/downloads', (route) => route.fulfill({ json: { items, count: items.length } }))
+const shown = { items, queued }
+await page.route('**/api/download/queue', (route) => route.fulfill({ json: { items: shown.queued, waiting: {}, paused: false } }))
+await page.route('**/api/downloads', (route) => {
+  for (const p of shown.growing ?? []) p.done += 20 * MB
+  return route.fulfill({ json: { items: shown.items, count: shown.items.length } })
+})
 const calls = []
 await page.route(/\/api\/downloads\/pdpd\//, (route) => {
   calls.push(new URL(route.request().url()).pathname)
@@ -83,6 +94,44 @@ check(await until(() => pace.innerText().then((t) => /Up to 3 at a time/.test(t)
 check(await until(() => main.getByText(/alongside/).count().then((n) => n === 0)), 'three downloads under a pace of three are no longer extra')
 const saved = await (await page.request.get(`${BASE}/api/prefs`)).json()
 check(saved.effective?.['downloads.parallel'] === '3', 'the setting itself changed', JSON.stringify(saved.effective?.['downloads.parallel']))
+
+const packRow = (n) => main.locator('li').filter({ hasText: 'Lighthouse Keepers' }).filter({ hasText: new RegExp(`Episode ${n}(?!\\d)`) }).last()
+const second = await packRow(2).innerText({ timeout: 5000 }).catch(async () => `no row; page: ${(await main.innerText()).replace(/\s+/g, ' ').slice(0, 900)}`)
+check(/Next in this pack, after episode 1/.test(second), "a pack's second episode says it comes after the first", second.replace(/\s+/g, ' ').slice(0, 900))
+check(!/peers?\b/.test(second) && !/about .* left/i.test(second), 'and shows no speed, peers or time left it is not getting', second.replace(/\s+/g, ' ').slice(0, 160))
+const first = await packRow(1).innerText({ timeout: 5000 }).catch(() => 'no row')
+check(/12 peers/.test(first) && /Downloading/.test(first), 'the first episode carries the pack\'s speed and peers', first.replace(/\s+/g, ' ').slice(0, 160))
+
+shown.items = [pack]
+shown.queued = []
+await page.reload({ waitUntil: 'domcontentloaded' })
+await main.getByText('Lighthouse Keepers').first().waitFor({ timeout: 10_000 })
+check(await until(() => main.getByText('Downloading', { exact: true }).isVisible()), 'a download outside the queue, like a playing episode or the next one fetched ahead, still sits under Downloading')
+check(await until(() => pace.isVisible()), 'with the downloads-at-once control')
+
+const firstPart = { ...pack.parts[0] }
+const secondPart = { ...pack.parts[1], done: 40 * MB }
+shown.items = [{ ...pack, parts: [firstPart, secondPart] }]
+shown.growing = [firstPart, secondPart]
+await page.reload({ waitUntil: 'domcontentloaded' })
+await main.getByText('Lighthouse Keepers').first().waitFor({ timeout: 10_000 })
+await packRow(2).waitFor({ timeout: 10_000 })
+const firstSight = await packRow(2).innerText().catch(() => 'no row')
+check(!/Next in this pack/.test(firstSight), 'a later episode that already has data is not called waiting the moment the page opens',
+  firstSight.replace(/\s+/g, ' ').slice(0, 160))
+await page.waitForTimeout(11_000)
+const fed = await packRow(2).innerText().catch(() => 'no row')
+check(!/Next in this pack/.test(fed) && /12 peers/.test(fed), 'a later episode that is getting data too shows its own progress, not a wait',
+  fed.replace(/\s+/g, ' ').slice(0, 160))
+shown.growing = [firstPart]
+check(await until(async () => /Next in this pack, after episode 1/.test(await packRow(2).innerText()), 20_000),
+  'once its data stops growing for 10 s, it says it comes after the first', (await packRow(2).innerText().catch(() => 'no row')).replace(/\s+/g, ' ').slice(0, 160))
+
+shown.items = []
+shown.queued = [{ animeId: 3, epKey: '1', episode: 1, state: 'pending', title: 'Crown Handler 3' }]
+await page.reload({ waitUntil: 'domcontentloaded' })
+await main.getByText('Crown Handler 3').first().waitFor({ timeout: 10_000 })
+check(await until(() => pace.isVisible()), 'with nothing downloading, the control sits on Waiting')
 
 await setPace('1')
 check(errors.length === 0, 'no page errors', errors.join(' | '))

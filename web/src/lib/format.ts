@@ -169,6 +169,18 @@ export function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(' ')
 }
 
+export function scoreText(score: number): string {
+  const tens = Math.round(score / 5) / 2
+  return Number.isInteger(tens) ? String(tens) : tens.toFixed(1)
+}
+
+const SCORE_WORDS = ['Appalling', 'Horrible', 'Very bad', 'Bad', 'Average', 'Fine', 'Good', 'Very good', 'Great', 'Masterpiece']
+
+export function scoreWord(score: number): string {
+  if (score <= 0) return ''
+  return SCORE_WORDS[Math.min(9, Math.max(0, Math.floor(score / 10) - 1))]
+}
+
 const BIBLIOGRAPHIC: Record<string, string> = {
   ger: 'de', fre: 'fr', dut: 'nl', gre: 'el', chi: 'zh', cze: 'cs',
   ice: 'is', mac: 'mk', mao: 'mi', may: 'ms', per: 'fa', rum: 'ro',

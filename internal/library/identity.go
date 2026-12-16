@@ -109,8 +109,8 @@ func heldStands(ctx context.Context, st *store.Store, f *Finder, animeID, episod
 	if st.SeaDexListed(ctx, animeID, rec.InfoHash) {
 		return true
 	}
-	return heldNamesShow(ctx, st, animeID, rec.Name) &&
-		!f.anotherFilm(ctx, animeID, episode, rec.Name, parse.BaseName(rec.FilePath))
+	named := heldNamesShow(ctx, st, animeID, rec.Name) || (rec.Title != "" && heldNamesShow(ctx, st, animeID, rec.Title))
+	return named && !f.anotherFilm(ctx, animeID, episode, rec.Name, parse.BaseName(rec.FilePath))
 }
 
 func heldNamesShow(ctx context.Context, st *store.Store, animeID int, name string) bool {

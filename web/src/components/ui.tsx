@@ -4,13 +4,15 @@ import {
   useRef,
   useState,
   type ButtonHTMLAttributes,
+  type CSSProperties,
   type InputHTMLAttributes,
   type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type Ref,
 } from 'react'
 import { Link } from 'react-router-dom'
-import { cx, motion } from '../lib/format'
+import { cx, motion, scoreText, scoreWord } from '../lib/format'
 import { buttonClass, ControlLabel, type ButtonSize, type ButtonVariant } from '../lib/ui'
 
 export function Button({
@@ -603,52 +605,213 @@ export function CloseButton({ onClick, label = 'Close' }: { onClick: () => void;
   )
 }
 
-export function ScorePicker({
+const STAR_PATH = 'm12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9L12 3Z'
+const STAR_STEPS: Record<string, number> = { ArrowRight: 5, ArrowUp: 5, ArrowLeft: -5, ArrowDown: -5, PageUp: 10, PageDown: -10 }
+
+function StarRow({ className, style }: { className: string; style?: CSSProperties }) {
+  return (
+    <span aria-hidden className={cx('pointer-events-none absolute inset-0 flex', className)} style={style}>
+      {Array.from({ length: 10 }, (_, i) => (
+        <svg key={i} viewBox="2 1.5 20 20" className="h-full min-w-0 flex-1">
+          <path d={STAR_PATH} fill="currentColor" />
+        </svg>
+      ))}
+    </span>
+  )
+}
+
+export function StarRating({
   value,
   onChange,
-  pending = false,
-  small = false,
+  title,
+  note,
   label = 'Your score',
+  size = 'md',
+  disabled = false,
+  centered = false,
+  onTouch,
 }: {
   value: number
   onChange: (score: number) => void
-  pending?: boolean
-  small?: boolean
+  title?: ReactNode
+  note?: ReactNode
   label?: string
+  size?: 'md' | 'lg' | 'xl'
+  disabled?: boolean
+  centered?: boolean
+  onTouch?: () => void
 }) {
-  const cell = small ? 'h-8 text-xs pointer-coarse:h-11' : 'h-10 text-sm pointer-coarse:h-11'
+  const [shown, setShown] = useState<number | null>(null)
+  const strip = useRef<HTMLDivElement>(null)
+  const dragging = useRef<number | null>(null)
+  const waiting = useRef<{ timer: number; score: number } | null>(null)
+  const latest = useRef({ value, onChange })
+  useEffect(() => {
+    latest.current = { value, onChange }
+  })
+  useEffect(
+    () => () => {
+      const left = waiting.current
+      if (!left) return
+      window.clearTimeout(left.timer)
+      if (left.score !== latest.current.value) latest.current.onChange(left.score)
+    },
+    [],
+  )
+  const at = shown ?? value
+  const previewing = shown !== null && shown !== value
+
+  const commit = (score: number) => {
+    if (waiting.current) window.clearTimeout(waiting.current.timer)
+    waiting.current = null
+    setShown(null)
+    if (score !== latest.current.value) latest.current.onChange(score)
+  }
+  const fromX = (x: number) => {
+    const r = strip.current?.getBoundingClientRect()
+    if (!r || r.width === 0) return at
+    return Math.min(20, Math.max(1, Math.ceil(((x - r.left) / r.width) * 20))) * 5
+  }
+  const slideTo = (e: ReactPointerEvent, score: number) => {
+    if (score !== at && e.pointerType !== 'mouse') navigator.vibrate?.(6)
+    setShown(score)
+  }
+  const word = at > 0 ? scoreWord(at) : ''
+
   return (
-    <div role="group" aria-label={label} className="grid grid-cols-5 gap-1.5">
-      {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
-        <button
-          key={n}
-          type="button"
-          aria-pressed={n === value}
-          aria-label={`Score ${n}`}
-          disabled={pending}
-          onClick={() => onChange(n === value ? 0 : n)}
-          className={cx(
-            'rounded-lg font-semibold tabular-nums transition-colors',
-            cell,
-            n === value ? 'bg-accent-500 text-on-accent' : 'bg-base-800 text-base-100 hover:bg-base-700',
-          )}
-        >
-          {n}
-        </button>
-      ))}
-      <button
-        type="button"
-        aria-pressed={value === 0}
-        disabled={pending}
-        onClick={() => onChange(0)}
+    <div className={cx(disabled && 'opacity-60')}>
+      <div className={cx('flex items-end gap-3', centered ? 'justify-center' : 'justify-between')}>
+        {!centered && <div className="min-w-0">{title}</div>}
+        {centered && at === 0 ? (
+          <p
+            data-star-hint
+            aria-hidden
+            className={cx('flex items-center text-base-300', size === 'xl' ? 'h-10 text-base' : size === 'lg' ? 'h-8 text-sm' : 'h-7 text-sm')}
+          >
+            <span className="pointer-coarse:hidden">Click a star, its left half for .5</span>
+            <span className="hidden pointer-coarse:inline">Tap or slide across the stars</span>
+          </p>
+        ) : (
+          <p
+            className={cx(
+              'flex shrink-0 items-end leading-none',
+              centered && (size === 'xl' ? 'h-10' : size === 'lg' ? 'h-8' : 'h-7'),
+              at === 0 && 'invisible',
+            )}
+            aria-hidden
+          >
+            <span>
+              <span
+                className={cx('font-bold text-amber-300 tabular-nums', size === 'lg' ? 'text-3xl' : size === 'xl' ? 'text-4xl' : 'text-2xl')}
+              >
+                {at > 0 ? scoreText(at) : '0'}
+              </span>
+              <span className={cx('font-medium text-base-400', size === 'xl' ? 'text-base' : 'text-sm')}>/10</span>
+              {centered && word && (
+                <span className={cx('ml-2.5 font-medium text-base-200', size === 'xl' ? 'text-lg' : 'text-base')}>{word}</span>
+              )}
+            </span>
+          </p>
+        )}
+      </div>
+      <div
+        ref={strip}
+        role="slider"
+        tabIndex={disabled ? -1 : 0}
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={10}
+        aria-valuenow={at / 10}
+        aria-valuetext={at > 0 ? `${scoreText(at)} out of 10, ${word}` : 'Not rated'}
+        aria-disabled={disabled || undefined}
+        data-own-keys
         className={cx(
-          'col-span-5 rounded-lg font-medium transition-colors',
-          cell,
-          value === 0 ? 'bg-base-700 text-base-100' : 'bg-base-800 text-base-300 hover:bg-base-700',
+          'relative mt-1.5 w-full cursor-pointer touch-pan-y rounded-lg select-none [-webkit-tap-highlight-color:transparent]',
+          size === 'lg' ? 'h-12' : size === 'xl' ? 'h-14' : 'h-11',
+          'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-400',
+          disabled && 'pointer-events-none',
+        )}
+        onPointerDown={(e) => {
+          if (disabled || e.button !== 0) return
+          onTouch?.()
+          dragging.current = e.pointerId
+          e.currentTarget.setPointerCapture(e.pointerId)
+          slideTo(e, fromX(e.clientX))
+        }}
+        onPointerMove={(e) => {
+          if (disabled) return
+          if (dragging.current === e.pointerId || (dragging.current === null && e.pointerType === 'mouse')) slideTo(e, fromX(e.clientX))
+        }}
+        onPointerUp={(e) => {
+          if (dragging.current !== e.pointerId) return
+          dragging.current = null
+          commit(fromX(e.clientX))
+        }}
+        onPointerCancel={() => {
+          dragging.current = null
+          setShown(null)
+        }}
+        onPointerLeave={(e) => {
+          if (dragging.current === null && e.pointerType === 'mouse') setShown(null)
+        }}
+        onKeyDown={(e) => {
+          if (disabled) return
+          if (e.key === 'Enter') {
+            if (shown !== null) commit(shown)
+            return
+          }
+          const step = STAR_STEPS[e.key]
+          const next = step !== undefined ? Math.min(100, Math.max(0, at + step)) : e.key === 'Home' ? 0 : e.key === 'End' ? 100 : null
+          if (next === null) return
+          e.preventDefault()
+          onTouch?.()
+          setShown(next)
+          if (waiting.current) window.clearTimeout(waiting.current.timer)
+          waiting.current = { score: next, timer: window.setTimeout(() => commit(next), 800) }
+        }}
+        onBlur={() => {
+          if (waiting.current) commit(waiting.current.score)
+        }}
+      >
+        <StarRow className="text-white/15" />
+        <StarRow
+          className={previewing ? 'text-amber-200' : 'text-amber-400'}
+          style={{ clipPath: `inset(0 ${100 - at}% 0 0)` }}
+        />
+      </div>
+      <div
+        className={cx(
+          'flex items-center gap-3',
+          centered && value === 0 && !note ? 'h-0 overflow-hidden' : 'mt-1 min-h-6',
+          centered ? 'flex-wrap justify-center text-center' : 'justify-between',
+          size === 'xl' ? 'text-sm' : size === 'lg' ? 'text-[13px]' : 'text-xs',
         )}
       >
-        No score
-      </button>
+        <p className="min-w-0 text-base-400">
+          {!centered && (
+            <span aria-hidden>
+              {at > 0 ? (
+                <span className="font-medium text-base-200">{word}</span>
+              ) : (
+                <>
+                  <span className="pointer-coarse:hidden">Click a star, its left half for .5</span>
+                  <span className="hidden pointer-coarse:inline">Tap or slide across the stars</span>
+                </>
+              )}
+            </span>
+          )}
+          <span aria-live="polite">{note}</span>
+        </p>
+        {value > 0 && !disabled && (
+          <button
+            type="button"
+            onClick={() => commit(0)}
+            className="tap relative shrink-0 rounded px-1 text-base-400 hover:text-white focus-visible:outline-2 focus-visible:outline-accent-400"
+          >
+            Remove
+          </button>
+        )}
+      </div>
     </div>
   )
 }

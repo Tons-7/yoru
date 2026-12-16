@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"yoru/internal/match"
 	"yoru/internal/parse"
 	"yoru/internal/score"
+	"yoru/internal/store"
 )
 
 type indexHolder struct {
@@ -119,6 +121,14 @@ func (s *Server) episodes(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, "episodes", err)
 		return
 	}
+	if trimmed, err := s.store.TrimPastTheCount(r.Context(), id, eps); err != nil {
+		s.log.Warn("trim episodes past the count", "anime", id, "err", err)
+	} else if trimmed {
+		if eps, err = s.store.Episodes(r.Context(), id); err != nil {
+			s.fail(w, "episodes", err)
+			return
+		}
+	}
 
 	if len(eps) == 0 && s.importer != nil {
 		if _, err := s.importer.Hydrate(r.Context(), []int{id}); err != nil {
@@ -132,8 +142,30 @@ func (s *Server) episodes(w http.ResponseWriter, r *http.Request) {
 	if len(eps) > 0 && (eps[0].Planned || !s.store.Finished(r.Context(), id) && s.store.EpisodesFromReleasesOnly(r.Context(), id)) {
 		s.deriveEpisodesAsync(id)
 	}
+	s.markFound(r.Context(), id, eps)
 
-	send(w, http.StatusOK, map[string]any{"items": eps, "count": len(eps), "titlesPending": titlesPending, "airingDue": airingDue})
+	send(w, http.StatusOK, map[string]any{"items": eps, "count": len(eps), "titlesPending": titlesPending, "airingDue": airingDue,
+		"derivePending": s.derivingNow(id)})
+}
+
+func (s *Server) markFound(ctx context.Context, animeID int, eps []store.EpisodeRow) {
+	if !slices.ContainsFunc(eps, func(e store.EpisodeRow) bool { return e.Planned }) {
+		return
+	}
+	ready, err := s.store.ReadyEpisodes(ctx, []int{animeID})
+	if err != nil {
+		return
+	}
+	for i := range eps {
+		eps[i].Found = eps[i].Planned && ready[[2]int{animeID, eps[i].Number}]
+	}
+}
+
+func (s *Server) derivingNow(animeID int) bool {
+	s.derivingMu.Lock()
+	defer s.derivingMu.Unlock()
+	_, busy := s.deriving[animeID]
+	return busy
 }
 
 const deriveRetry = 10 * time.Minute
@@ -161,9 +193,8 @@ func (s *Server) deriveEpisodesAsync(animeID int) {
 		ctx, cancel := detached(5 * time.Minute)
 		defer cancel()
 
-		numbers, err := s.finder.EpisodeNumbers(ctx, animeID)
-		if err != nil {
-			s.log.Warn("derive episodes", "anime", animeID, "err", err)
+		failed := func(what string, err error) {
+			s.log.Warn(what, "anime", animeID, "err", err)
 			s.derivingMu.Lock()
 			if s.deriveFailed == nil {
 				s.deriveFailed = map[int]time.Time{}
@@ -171,11 +202,15 @@ func (s *Server) deriveEpisodesAsync(animeID int) {
 			maps.DeleteFunc(s.deriveFailed, func(_ int, at time.Time) bool { return time.Since(at) >= deriveRetry })
 			s.deriveFailed[animeID] = time.Now()
 			s.derivingMu.Unlock()
+		}
+		numbers, err := s.finder.EpisodeNumbers(ctx, animeID)
+		if err != nil {
+			failed("derive episodes", err)
 			return
 		}
 		saved, err := s.store.SaveDerivedEpisodes(ctx, animeID, numbers)
 		if err != nil {
-			s.log.Warn("save derived episodes", "anime", animeID, "err", err)
+			failed("save derived episodes", err)
 			return
 		}
 		if saved > 0 {

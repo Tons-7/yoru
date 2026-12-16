@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import type { LibraryItem } from '../lib/api'
 import { toCard } from '../lib/cards'
-import { cx, playLabel, posterSet, tint } from '../lib/format'
+import { cx, playLabel, posterSet, scoreText, tint } from '../lib/format'
 import { statusWord, usePlusOne, useProgress } from '../lib/library'
 import { seasonOf, type LibraryProgress } from '../lib/libraryText'
 import { HoverInfo } from './HoverInfo'
@@ -14,7 +14,7 @@ export function LibraryCard({ item, showStatus = false }: { item: LibraryItem; s
   const { name, season } = seasonOf(item.title, item.format)
   const href = `/anime/${item.id}`
   const [loaded, setLoaded] = useState(false)
-  const tens = Math.round(item.score / 10)
+  const tens = item.score > 0 ? item.score / 10 : 0
 
   return (
     <div className="group/card relative">
@@ -97,7 +97,7 @@ export function LibraryCard({ item, showStatus = false }: { item: LibraryItem; s
           {season && <span className="min-w-0 truncate">{season}</span>}
           {tens > 0 && (
             <span className="ml-auto shrink-0 text-accent-300 tabular-nums" title="Your score">
-              ★ {tens}/10
+              ★ {scoreText(item.score)}/10
             </span>
           )}
         </p>

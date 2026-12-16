@@ -37,18 +37,19 @@ type fakeEngine struct {
 	filed    []string
 	next     int
 
-	trickle map[string]time.Duration
-	stuck   map[string]bool
-	addedAt map[string]time.Time
-	paused  map[int]bool
-	onAdd   func(hash string)
+	trickle  map[string]time.Duration
+	stuck    map[string]bool
+	addedAt  map[string]time.Time
+	paused   map[int]bool
+	included map[int][]bool
+	onAdd    func(hash string)
 }
 
 func newFakeEngine(dead ...string) *fakeEngine {
 	f := &fakeEngine{dead: map[string]bool{}, slow: map[string]time.Duration{},
 		ids: map[int]string{}, finished: map[string]bool{},
 		trickle: map[string]time.Duration{}, stuck: map[string]bool{}, addedAt: map[string]time.Time{},
-		paused: map[int]bool{}}
+		paused: map[int]bool{}, included: map[int][]bool{}}
 	for _, h := range dead {
 		f.dead[h] = true
 	}
@@ -117,6 +118,7 @@ func (f *fakeEngine) handler() http.Handler {
 		done := f.finished[hash]
 		trickling, stuck := f.trickle[hash] > 0, f.stuck[hash]
 		since := time.Since(f.addedAt[hash])
+		included := f.included[id]
 		f.mu.Unlock()
 		state := "live"
 		if f.isPaused(id) {
@@ -124,6 +126,9 @@ func (f *fakeEngine) handler() http.Handler {
 		}
 		out := map[string]any{
 			"state": state, "progress_bytes": 0, "total_bytes": 1 << 30, "finished": done,
+		}
+		if included != nil {
+			out["file_included"] = included
 		}
 		if trickling || stuck {
 			fetched := int64(0)

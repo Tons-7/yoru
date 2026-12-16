@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { api, ApiError } from '../lib/api'
 import { showLink } from '../lib/showLink'
-import { parseTogether, roomInfo } from '../lib/together'
+import { findRoom, parseTogether } from '../lib/together'
 import { Button, LinkButton, Spinner } from '../components/ui'
 
 export function Open() {
@@ -15,7 +15,7 @@ export function Open() {
     const together = parseTogether(shared)
     if (together) {
       let cancelled = false
-      roomInfo(together)
+      findRoom(together)
         .then(({ state }) => {
           if (cancelled) return
           const q = new URLSearchParams({ together: together.href, ...(state.infoHash ? { hash: state.infoHash } : {}) })

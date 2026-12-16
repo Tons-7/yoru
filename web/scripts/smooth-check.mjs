@@ -104,7 +104,7 @@ async function shown(page, tries = 30) {
   for (let i = 0; i < tries; i++) {
     const size = await page.evaluate(() => {
       const canvas = document.querySelector('video')?.previousElementSibling
-      return canvas instanceof HTMLCanvasElement && getComputedStyle(canvas).opacity === '1' ? `${canvas.width}x${canvas.height}` : ''
+      return canvas?.tagName === 'CANVAS' && getComputedStyle(canvas).opacity === '1' ? `${canvas.width}x${canvas.height}` : ''
     })
     if (size) return size
     await sleep(500)
@@ -132,7 +132,7 @@ const frames = (page, ms = 3000) =>
         ticks++
         if (now >= nextSample) {
           nextSample += 1000
-          shown.push(canvas instanceof HTMLCanvasElement ? Number(canvas.dataset.shown ?? 0) : 0)
+          shown.push(canvas?.tagName === 'CANVAS' ? Number(canvas.dataset.shown ?? 0) : 0)
         }
         if (now - t0 < ms) requestAnimationFrame(step)
         else done()
@@ -142,7 +142,7 @@ const frames = (page, ms = 3000) =>
     video.cancelVideoFrameCallback(handle)
     const s = (performance.now() - t0) / 1000
     const canvasRate = shown.length ? shown.reduce((a, b) => a + b, 0) / shown.length : 0
-    return { canvas: canvasRate, video: videoFrames / s, display: ticks / s }
+    return { canvas: canvasRate, lowest: shown.length ? Math.min(...shown) : 0, video: videoFrames / s, display: ticks / s }
   }, ms)
 const rate = (f) => `${f.canvas.toFixed(1)}/s on screen, ${f.video.toFixed(1)}/s new pictures in the video, ${f.display.toFixed(0)} Hz`
 
@@ -393,18 +393,48 @@ if (gpu && status.ready) {
     const pip = await opened
     check(!!pip, 'picture-in-picture opens')
     if (pip) {
-      await sleep(3000)
-      const inPip = await pip.evaluate(() => {
-        const v = document.querySelector('video')
-        const canvas = v?.previousElementSibling
-        return { playing: !!v && !v.paused, plain: !(canvas instanceof HTMLCanvasElement) || getComputedStyle(canvas).opacity !== '1' }
-      })
+      const inPip = await shown(pip)
+      await sleep(2000)
+      const there = await frames(pip, 3000)
       const pipDelay = await delayMs(s.page)
-      check(inPip.playing && inPip.plain && pipDelay <= 5, 'in picture-in-picture it stands aside and the sound is not held back', `${JSON.stringify(inPip)} ${pipDelay} ms`)
+      check(!!inPip && there.canvas > there.video * 1.4 && pipDelay > 5, 'in picture-in-picture it carries on, sound still matched',
+        `${inPip} ${rate(there)} ${pipDelay} ms`)
+
+      const cdp = await s.context.newCDPSession(s.page)
+      const { windowId } = await cdp.send('Browser.getWindowForTarget')
+      await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } })
+      await sleep(2500)
+      const { bounds } = await cdp.send('Browser.getWindowBounds', { windowId })
+      const away = await frames(pip, 3000)
+      check(bounds.windowState === 'minimized' && away.canvas > away.video * 1.4, "with Yoru's own window minimized it keeps going in picture-in-picture",
+        `window ${bounds.windowState}, ${rate(away)}`)
+      await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } })
+      await sleep(1000)
+
+      const outside = (act) =>
+        s.page.evaluate((act) => {
+          const v = window.documentPictureInPicture?.window?.document.querySelector('video')
+          if (!v) return false
+          if (act === 'pause') v.pause()
+          if (act === 'play') void v.play()
+          if (act === 'seek') v.currentTime = Math.min(v.duration - 20, v.currentTime + 10)
+          return true
+        }, act)
+      await outside('pause')
+      await sleep(1500)
+      const held = await frames(pip, 1500)
+      check(held.canvas <= 2, 'paused from outside (media keys, the browser): the picture holds still there', `${held.canvas.toFixed(1)}/s`)
+      await outside('seek')
+      await outside('play')
+      await sleep(2500)
+      const resumed = await frames(pip, 3000)
+      check(resumed.canvas > resumed.video * 1.2, 'sought and played from outside: it picks up again', rate(resumed))
+
       await pip.close()
       await sleep(4000)
       const pipBack = await shown(s.page)
-      check(!!pipBack, 'back from picture-in-picture it comes back', pipBack)
+      const home = await frames(s.page, 3000)
+      check(!!pipBack && home.canvas > home.video * 1.4, 'closed with Back to tab or its close button, it carries on in Yoru', `${pipBack} ${rate(home)}`)
     }
   } else {
     console.log('SKIP picture-in-picture is not in this browser build')
@@ -432,6 +462,42 @@ if (gpu && status.ready) {
       lit.both = await brightness(both.page)
       await both.page.keyboard.press('f')
       await sleep(2000)
+
+      const steady = await frames(both.page, 3000)
+      const [switching] = await Promise.all([
+        frames(both.page, 7000),
+        (async () => {
+          for (let i = 0; i < 4; i++) {
+            await sleep(1500)
+            await both.page.keyboard.press('f')
+          }
+        })(),
+      ])
+      check(switching.canvas >= steady.canvas * 0.92 && switching.lowest >= steady.canvas * 0.85,
+        'switching full screen on and off keeps the same rate, no dip while it resettles',
+        `${switching.canvas.toFixed(1)}/s average, lowest second ${switching.lowest}, against ${steady.canvas.toFixed(1)}/s steady`)
+      await sleep(1500)
+
+      if (await both.page.evaluate(() => 'documentPictureInPicture' in window)) {
+        const opened = both.context.waitForEvent('page', { timeout: 15000 }).catch(() => null)
+        const box = await both.page.locator('video').boundingBox()
+        if (box) await both.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+        await both.page.getByRole('button', { name: 'Picture in picture' }).click({ timeout: 10000 }).catch(() => {})
+        const pip = await opened
+        if (pip) {
+          const there = await shown(pip)
+          await sleep(2500)
+          const fp = await frames(pip, 3000)
+          check(!!there && fp.canvas > fp.video * 1.4, 'with Anime4K, in picture-in-picture it carries on', `${there} ${rate(fp)}`)
+          await pip.close()
+          await sleep(4000)
+          const back = await shown(both.page)
+          const fh = await frames(both.page, 3000)
+          check(back === bothSize && fh.canvas > fh.video * 1.4, 'with Anime4K, back from picture-in-picture it carries on at full size', `${back} ${rate(fh)}`)
+        } else {
+          check(false, 'with Anime4K, picture-in-picture opens')
+        }
+      }
     }
     check(both.errors.length === 0, `with Anime4K ${tier}: no errors`, both.errors.join(' | '))
     await both.context.close()

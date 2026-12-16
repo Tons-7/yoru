@@ -69,6 +69,7 @@ type Session struct {
 	initStale    bool
 	liveSubs     bool
 	burned       bool
+	uncut        bool
 	burnPictures int
 	burnDelay    float64
 	finished     *run
@@ -248,14 +249,17 @@ func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn
 		s.touch()
 		s.mu.Lock()
 		s.refs++
+		holders := s.refs
 		s.mu.Unlock()
 		m.mu.Unlock()
+		m.log.Info("stream session joined", "id", id, "holders", holders)
 		return s, nil
 	}
 	stale := m.otherSources(id, source)
 	m.mu.Unlock()
 
 	for _, old := range stale {
+		m.log.Info("stream session replaced by a new source", "id", old, "for", id)
 		m.discard(old)
 		if old != id && m.onIdle != nil {
 			m.onIdle(old)
@@ -291,15 +295,17 @@ func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn
 	if existing, ok := m.sessions[id]; ok && existing.Source == source {
 		existing.mu.Lock()
 		existing.refs++
+		holders := existing.refs
 		existing.mu.Unlock()
 		m.mu.Unlock()
 		existing.touch()
 		os.RemoveAll(dir)
+		m.log.Info("stream session joined", "id", id, "holders", holders, "while", "both were opening")
 		return existing, nil
 	}
 	m.mu.Unlock()
 
-	plan := planOf(plannable(info, toneMapper), encoder, 0, sound.Options{}, caps, want, burn != nil)
+	plan := planOf(plannable(info, toneMapper), encoder, 0, sound.Options{}, caps, want, burn != nil, false)
 	if burn != nil {
 		if err := burn.into(dir); err != nil {
 			os.RemoveAll(dir)
@@ -310,7 +316,11 @@ func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn
 	if sibling != nil && sibling.starts != nil && plan.VideoCopy {
 		starts = sibling.starts
 	} else {
-		starts = m.indexKeyframes(ctx, id, probeSource, info, plan)
+		starts = m.indexKeyframes(ctx, id, info, plan, probeSource, source)
+	}
+	uncut := plan.VideoCopy && starts == nil && segmentCount(info.Duration) > 1
+	if uncut {
+		plan = planOf(plannable(info, toneMapper), encoder, 0, sound.Options{}, caps, want, burn != nil, true)
 	}
 	segments := segmentCount(info.Duration)
 	if starts != nil {
@@ -329,6 +339,7 @@ func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn
 		refs:       1,
 		liveSubs:   burn == nil && liveSubtitlesWanted(source),
 		burned:     burn != nil,
+		uncut:      uncut,
 		caps:       caps,
 		want:       want,
 	}
@@ -533,6 +544,7 @@ func (m *Manager) Close(id string) bool {
 
 	s.mu.Lock()
 	s.refs--
+	holders := s.refs
 	last := s.refs <= 0
 	if last {
 		s.closed = true
@@ -545,8 +557,10 @@ func (m *Manager) Close(id string) bool {
 	m.mu.Unlock()
 
 	if !last {
+		m.log.Info("stream session still held", "id", id, "holders", holders)
 		return false
 	}
+	m.log.Info("stream session closed", "id", id)
 	return m.teardown(id, s)
 }
 
@@ -962,7 +976,7 @@ func (s *Session) Speed() float64 {
 }
 
 func (s *Session) replan() {
-	s.Plan = planOf(plannable(s.Info, s.toneMapper), s.encoder, s.audioTrack, s.sound, s.caps, s.want, s.burned)
+	s.Plan = planOf(plannable(s.Info, s.toneMapper), s.encoder, s.audioTrack, s.sound, s.caps, s.want, s.burned, s.uncut)
 }
 
 func (s *Session) CurrentPlan() Plan {

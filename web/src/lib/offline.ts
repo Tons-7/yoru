@@ -412,7 +412,6 @@ interface ShowCard {
   title: string
   status?: string
   episodes?: number
-  coverImage?: { large?: string; extraLarge?: string }
   cover?: string
 }
 
@@ -524,7 +523,7 @@ async function run(job: Job) {
       .get<{ ranges: SkipRange[] }>(`/api/episode/skips${query({ anime: job.animeId, episode: job.episode, duration: Math.round(stream.duration) })}`)
       .then((r) => r.ranges, () => [])
     let cover: string | undefined
-    const art = show.coverImage?.large ?? show.coverImage?.extraLarge ?? show.cover
+    const art = show.cover
     if (art) {
       try {
         const res = await fetch(art, { mode: 'cors' })

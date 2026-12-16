@@ -156,6 +156,15 @@ func (s *Store) RecordFetched(ctx context.Context, infoHash string, animeID, epi
 	return s.recordRelease(ctx, infoHash, animeID, episode, false)
 }
 
+func (s *Store) ReleasesStamp(ctx context.Context) string {
+	var count, newest int64
+	if err := s.r.QueryRowContext(ctx,
+		`SELECT count(*), coalesce(max(created_at), 0) FROM notified_release`).Scan(&count, &newest); err != nil {
+		return ""
+	}
+	return strconv.FormatInt(count, 10) + "-" + strconv.FormatInt(newest, 10)
+}
+
 func (s *Store) EpisodeFetched(ctx context.Context, animeID, episode int) bool {
 	var one int
 	return s.r.QueryRowContext(ctx,

@@ -3,6 +3,7 @@ package library
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"yoru/internal/parse"
@@ -101,6 +102,70 @@ func TestNameNumeralIsNotASeason(t *testing.T) {
 	}
 	if !verifies(parse.Parse("[SubsPlease] Kaiju No. 8 - 05 (1080p)"), req) {
 		t.Error("the show's own number was read as a season")
+	}
+}
+
+func TestNameNumeralAfterASpecialIsNotASeason(t *testing.T) {
+	st := prefetchStore(t)
+	ctx := context.Background()
+	tv, special := "TV", "SPECIAL"
+	one, thirteen := 1, 13
+	english := "Lord El-Melloi II's Case Files {Rail Zeppelin} Grace note"
+	anime := []store.Anime{
+		{ID: 1, Romaji: "Lord El-Melloi II-sei no Jikenbo: Rail Zeppelin Grace Note - Hakamori to Neko to Majutsu-shi", Format: &special,
+			StartDate: "2018-12-31", Episodes: &one, Synonyms: "[]", Genres: "[]"},
+		{ID: 2, Romaji: "Lord El-Melloi II-sei no Jikenbo: Rail Zeppelin Grace Note", English: &english, Format: &tv,
+			StartDate: "2019-07-07", Episodes: &thirteen, Synonyms: `["Lord El-Melloi II Case Files", "Досье лорда Эль-Меллоя II"]`, Genres: "[]"},
+		{ID: 3, Romaji: "Lord El-Melloi II-sei no Jikenbo: Rail Zeppelin Grace Note Tokubetsu-hen", Format: &special,
+			StartDate: "2021-12-31", Episodes: &one, Synonyms: "[]", Genres: "[]"},
+	}
+	if _, err := st.ImportList(ctx, anime, nil, store.ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	rels := []store.Relation{{AnimeID: 1, RelatedID: 2, Kind: "SEQUEL"}, {AnimeID: 2, RelatedID: 3, Kind: "SEQUEL"}}
+	if err := st.SaveRelations(ctx, nil, rels); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RebuildFranchisesFor(ctx, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	russian := []store.CorpusTitle{{Text: "Досье лорда Эль-Меллоя II", Kind: "synonym", Lang: "ru"}}
+	if _, err := st.SaveCorpus(ctx, []store.CorpusEntry{{AniListID: 2, Kind: "TV", Episodes: 13, Titles: russian}}); err != nil {
+		t.Fatal(err)
+	}
+	req := request(t, st, 2, 13)
+	if req.Season != 1 {
+		t.Fatalf("season = %d; the II is in the name, and only a special came before", req.Season)
+	}
+	pack := parse.Parse("[GHOST] Lord El-Melloi II Case Files -Rail Zeppelin Grace Note (BD 1080p HEVC 10bit Dual Audio AC3)")
+	if numbers := numbersFor(pack, req); !slices.Contains(numbers, 13) {
+		t.Fatalf("numbers = %v; the pack's file 13 is episode 13", numbers)
+	}
+	if !verifies(parse.Parse("[Some-Raws] Lord El-Melloi II - 13 (1080p)"), req) {
+		t.Error("a release named by the show's own II was read as season two's")
+	}
+}
+
+func TestNumeralAfterAnOVAWithoutItIsASeason(t *testing.T) {
+	st := prefetchStore(t)
+	ctx := context.Background()
+	tv, ova := "TV", "OVA"
+	two, twelve := 2, 12
+	anime := []store.Anime{
+		{ID: 1, Romaji: "Hoshizora Keibitai", Format: &ova, StartDate: "2015-04-01", Episodes: &two, Synonyms: "[]", Genres: "[]"},
+		{ID: 2, Romaji: "Hoshizora Keibitai II", Format: &tv, StartDate: "2017-04-01", Episodes: &twelve, Synonyms: "[]", Genres: "[]"},
+	}
+	if _, err := st.ImportList(ctx, anime, nil, store.ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveRelations(ctx, nil, []store.Relation{{AnimeID: 1, RelatedID: 2, Kind: "SEQUEL"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RebuildFranchisesFor(ctx, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if req := request(t, st, 2, 5); req.Season != 2 {
+		t.Fatalf("season = %d; the OVA before it is named without the II, so the II is its season", req.Season)
 	}
 }
 

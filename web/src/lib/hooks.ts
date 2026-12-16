@@ -1,4 +1,25 @@
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
+
+export type CardSize = 'md' | 'lg' | 'xl' | '2xl'
+
+export function useCardSize(card: RefObject<HTMLElement | null>): CardSize {
+  const [size, setSize] = useState<CardSize>('md')
+  useLayoutEffect(() => {
+    const player = card.current?.offsetParent
+    if (!player) return
+    const measure = () => {
+      const { width, height } = player.getBoundingClientRect()
+      setSize(
+        width >= 1500 && height >= 850 ? '2xl' : width >= 1100 && height >= 600 ? 'xl' : width >= 700 && height >= 400 ? 'lg' : 'md',
+      )
+    }
+    measure()
+    const watch = new (player.ownerDocument.defaultView ?? window).ResizeObserver(measure)
+    watch.observe(player)
+    return () => watch.disconnect()
+  }, [card])
+  return size
+}
 
 export function useHeldData<T>(mutation: { data?: T; isPending: boolean }): T | undefined {
   const [last, setLast] = useState(mutation.data)
@@ -25,15 +46,16 @@ export function useModalFocus<T extends HTMLElement>(ref: React.RefObject<T | nu
       )
     let panel = ref.current
     let frame = 0
+    const focused = () => (ref.current?.ownerDocument ?? document).activeElement
     const focusIn = (tries: number) => {
-      if (ref.current?.contains(document.activeElement)) {
+      if (ref.current?.contains(focused())) {
         panel = ref.current
         return
       }
       const first = focusables()[0]
       if (first) {
         panel = ref.current
-        first.focus()
+        first.focus({ focusVisible: false })
       } else if (tries > 0) {
         frame = requestAnimationFrame(() => focusIn(tries - 1))
       }
@@ -46,18 +68,19 @@ export function useModalFocus<T extends HTMLElement>(ref: React.RefObject<T | nu
       if (items.length === 0) return
       const first = items[0]
       const last = items[items.length - 1]
-      if (e.shiftKey && document.activeElement === first) {
+      if (e.shiftKey && focused() === first) {
         e.preventDefault()
         last.focus()
-      } else if (!e.shiftKey && document.activeElement === last) {
+      } else if (!e.shiftKey && focused() === last) {
         e.preventDefault()
         first.focus()
       }
     }
-    document.addEventListener('keydown', onKey)
+    const docs = new Set([document, ref.current?.ownerDocument ?? document])
+    for (const doc of docs) doc.addEventListener('keydown', onKey)
     return () => {
       cancelAnimationFrame(frame)
-      document.removeEventListener('keydown', onKey)
+      for (const doc of docs) doc.removeEventListener('keydown', onKey)
       const now = document.activeElement
       if (!now || now === document.body || panel?.contains(now)) opener?.focus?.()
     }
@@ -72,13 +95,15 @@ export function useDismiss<T extends HTMLElement>(onClose: () => void, active = 
     if (!active) return
     const layer = Symbol()
     dismissLayers.push(layer)
-    function onPointer(e: MouseEvent | TouchEvent) {
-      const target = e.target as Node | null
-      if (!ref.current || ref.current.contains(target)) return
-      const portal = target instanceof Element ? target.closest('[data-portal-menu]') : null
-      if (portal && !portal.contains(ref.current)) return
-      close()
+    function outside(target: Node | null) {
+      if (!ref.current || ref.current.contains(target)) return false
+      const portal = target && 'closest' in target ? (target as Element).closest('[data-portal-menu]') : null
+      return !portal || portal.contains(ref.current)
     }
+    function onPointer(e: MouseEvent | TouchEvent) {
+      if (outside(e.target as Node | null)) close()
+    }
+    outsideLayers.add(outside)
     function onKey(e: KeyboardEvent) {
       if (e.key === 'Escape' && dismissLayers.at(-1) === layer) close()
     }
@@ -94,6 +119,7 @@ export function useDismiss<T extends HTMLElement>(onClose: () => void, active = 
     return () => {
       back?.destroy()
       dismissLayers.splice(dismissLayers.indexOf(layer), 1)
+      outsideLayers.delete(outside)
       for (const doc of docs) {
         doc.removeEventListener('mousedown', onPointer)
         doc.removeEventListener('touchstart', onPointer)
@@ -106,6 +132,32 @@ export function useDismiss<T extends HTMLElement>(onClose: () => void, active = 
 }
 
 const dismissLayers: symbol[] = []
+const outsideLayers = new Set<(target: Node | null) => boolean>()
+
+export function pressCloses(target: EventTarget | null) {
+  for (const outside of outsideLayers) if (outside(target as Node | null)) return true
+  return false
+}
+
+export function useEscapeLayer(on: boolean, onEscape: () => void, skip?: () => boolean) {
+  const escape = useEffectEvent(onEscape)
+  const skipping = useEffectEvent(() => skip?.() ?? false)
+  useEffect(() => {
+    if (!on) return
+    const layer = Symbol()
+    dismissLayers.push(layer)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || dismissLayers.at(-1) !== layer || skipping()) return
+      e.preventDefault()
+      escape()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('keydown', onKey, true)
+      dismissLayers.splice(dismissLayers.indexOf(layer), 1)
+    }
+  }, [on])
+}
 
 export function menuItems(menu: HTMLElement | null): HTMLElement[] {
   return [...(menu?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])].filter((el) => el.offsetParent !== null)

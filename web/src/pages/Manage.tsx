@@ -5,7 +5,7 @@ import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, v
 import { CSS } from '@dnd-kit/utilities'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { api, ApiError, fetchAuthed, type DownloadFile, type Page } from '../lib/api'
-import { downloadLabel, PACES, retryNote, rowKey, sortDownloads, type DownloadPart, type DownloadSections, type EpisodeRow } from '../lib/downloads'
+import { downloadLabel, PACES, readiedNote, retryNote, rowKey, sortDownloads, type DownloadPart, type DownloadSections, type EpisodeRow } from '../lib/downloads'
 import { bytes, cx, playLabel, relativeTime, speed } from '../lib/format'
 import {
   refreshDownloads,
@@ -181,10 +181,9 @@ function Handle({ sortable, position }: { sortable: Sortable; position?: number 
       {...sortable.handle}
       aria-label={`Drag to reorder${position ? `, ${ordinal(position)} in line` : ''}`}
       title="Drag to change its place in line"
-      className="tap relative flex h-7 min-w-9 shrink-0 cursor-grab touch-none items-center justify-center gap-0.5 self-center rounded-md bg-white/5 px-1 text-xs tabular-nums text-base-400 hover:text-base-200 active:cursor-grabbing"
+      className="tap relative -mx-2 flex size-11 shrink-0 cursor-grab touch-none items-center justify-center self-center rounded-md text-base-500 transition-colors hover:text-base-200 active:cursor-grabbing"
     >
       <GripGlyph />
-      {position}
     </button>
   )
 }
@@ -618,7 +617,7 @@ function PcList({ host }: { host: boolean }) {
   const facts = useDownloadEpisodes(
     [
       ...new Set([
-        ...[...sections.active, ...sections.held, ...sections.finished].flatMap((d) => d.episodes.map((e) => `${d.animeId}-${e}`)),
+        ...[...sections.active, ...sections.held, ...sections.ahead, ...sections.finished].flatMap((d) => d.episodes.map((e) => `${d.animeId}-${e}`)),
         ...(queue.data?.items ?? []).map((q) => `${q.animeId}-${q.epKey}`),
         ...(holds.data?.items ?? []).map((h) => `${h.animeId}-${h.episode}`),
       ]),
@@ -810,7 +809,7 @@ function PcList({ host }: { host: boolean }) {
   const holdItems = holds.data?.items ?? []
   const offers = better.data?.items ?? []
 
-  const { active, finished, searching, failed } = sections
+  const { active, ahead, finished, searching, failed } = sections
   const line = dropped ? inDroppedOrder(sections.line, dropped) : sections.line
   const waiting = line.length
   const lineIds = line.flatMap((x) => (x.q ? [lineId(x.q)] : []))
@@ -874,16 +873,21 @@ function PcList({ host }: { host: boolean }) {
     }).map((x) => ('items' in x ? { show: x, section } : { d: x }))
 
   const running = active.filter((d) => d.queued?.state === 'active').length + searching.length
+  const busy = active.length + searching.length > 0
   const rows: Row[] = [
-    ...(running > 0
+    ...(busy
       ? [{ group: 'Downloading', meta: running > atOnce ? `plus ${running - atOnce} alongside` : undefined, pace: true as const }]
       : []),
     ...searching.map((q) => ({ q })),
     ...active.map((d) => ({ d })),
-    ...(waiting > 0 ? [{ group: 'Waiting', meta: String(waiting) }] : []),
+    ...(waiting > 0 ? [{ group: 'Waiting', meta: String(waiting), ...(!busy && { pace: true as const }) }] : []),
     ...waitingRows,
     ...(holdItems.length > 0 ? [{ group: 'Held for a better release', meta: String(holdItems.length) }] : []),
     ...holdItems.map((hold) => ({ hold })),
+    ...(ahead.length > 0
+      ? [{ group: 'Loaded ahead', meta: String(ahead.length), note: 'Next episodes with their start loaded, so they play at once.' }]
+      : []),
+    ...ahead.map((d) => ({ d })),
     ...(failed.length > 0 ? [{ group: 'Failed' }] : []),
     ...failedRows,
     ...(offers.length > 0 ? [{ group: 'Better copies', meta: "SeaDex's best for what you kept" }] : []),
@@ -1664,10 +1668,16 @@ function DiskProblem({ d, host }: { d: Download; host: boolean }) {
   )
 }
 
-function progressWords(d: Download, held: boolean, mbps: number | undefined): string {
+function progressWords(d: EpisodeRow, held: boolean, mbps: number | undefined, position?: number): string {
   const pct = `${Math.round(d.percent)}%`
   if (d.checking) return `Checking the file · ${pct}`
-  if (d.paused) return held ? `Waiting its turn · ${pct}` : `Paused · ${pct}`
+  if (d.paused && d.readiedUntil) {
+    const note = readiedNote(d.readiedUntil)
+    return note.charAt(0).toUpperCase() + note.slice(1)
+  }
+  if (d.paused && held) return `${position === 1 ? 'Next up' : 'Waiting its turn'} · ${pct}`
+  if (d.paused) return `Paused · ${pct}`
+  if (d.after) return `Next in this pack, after episode ${d.after} · ${pct}`
   const left = mbps ? aboutLeft((d.totalBytes - d.bytesOnDisk) / ((mbps * 1_000_000) / 8)) : ''
   return ['Downloading', pct, left].filter(Boolean).join(' · ')
 }
@@ -1746,6 +1756,23 @@ function DownloadRow({
       <RowArt animeId={d.animeId} epKey={one} look={look} cover={d.cover} nested={nested} big={unfinished} play={to} name={name} />
     )
   const seen = look?.watched ? 'Watched' : look && look.percent > 0 ? `${Math.max(1, Math.round(look.percent))}% watched` : ''
+  const progress = unfinished && (
+    <>
+      <p className="mt-1 text-[13px] font-medium text-base-100 tabular-nums">
+        {progressWords(d, held, d.paused ? undefined : d.mbps, position)}
+      </p>
+      <p className="text-[13px] text-base-400 tabular-nums">
+        {[
+          `${bytes(d.bytesOnDisk)} of ${bytes(d.totalBytes)}`,
+          !d.paused && d.mbps ? speed(d.mbps, unit) : '',
+          !d.paused && d.peers ? `${d.peers} ${d.peers === 1 ? 'peer' : 'peers'}` : '',
+          ...facts,
+        ]
+          .filter(Boolean)
+          .join(' · ')}
+      </p>
+    </>
+  )
   const text = (
     <div className="min-w-0 flex-1">
       {!nested && <ShowName animeId={d.animeId}>{d.title ?? d.name}</ShowName>}
@@ -1767,21 +1794,7 @@ function DownloadRow({
       )}
       {d.warning && unfinished && <DiskProblem d={d} host={actions.host} />}
       {unfinished ? (
-        <>
-          <p className="mt-1 text-[13px] font-medium text-base-100 tabular-nums">
-            {progressWords(d, held, d.paused ? undefined : d.mbps)}
-          </p>
-          <p className="text-[13px] text-base-400 tabular-nums">
-            {[
-              `${bytes(d.bytesOnDisk)} of ${bytes(d.totalBytes)}`,
-              !d.paused && d.mbps ? speed(d.mbps, unit) : '',
-              !d.paused && d.peers ? `${d.peers} ${d.peers === 1 ? 'peer' : 'peers'}` : '',
-              ...facts,
-            ]
-              .filter(Boolean)
-              .join(' · ')}
-          </p>
-        </>
+        <div className="max-sm:hidden">{progress}</div>
       ) : (
         <p className="mt-0.5 text-[13px] text-base-400 tabular-nums">
           {seen && <span className={look?.watched ? 'text-emerald-300' : 'text-accent-300'}>{seen} · </span>}
@@ -1801,7 +1814,7 @@ function DownloadRow({
         sortable?.dragging && 'shadow-panel',
       )}
     >
-      <div className={cx('flex gap-3', unfinished && !nested ? 'items-start' : 'items-center', roomy && 'max-sm:flex-wrap')}>
+      <div className={cx('flex gap-3', unfinished && !nested ? 'items-start max-sm:items-center' : 'items-center', roomy && 'max-sm:flex-wrap')}>
         {choosing ? (
           <span className="self-center">
             <CheckBox
@@ -1811,10 +1824,8 @@ function DownloadRow({
               label={d.pinned ? `${name} is playing` : `Select ${name}`}
             />
           </span>
-        ) : sortable ? (
-          <Handle sortable={sortable} position={position} />
         ) : (
-          position != null && <Place>{position}</Place>
+          sortable && <Handle sortable={sortable} position={position} />
         )}
         {nested && !unfinished && !choosing && play && !look?.hidden ? (
           <Link
@@ -1831,6 +1842,7 @@ function DownloadRow({
             {text}
           </>
         )}
+        {unfinished && <div className="-mt-2 basis-full sm:hidden">{progress}</div>}
         {!choosing && (
           <div className={roomy ? rail : inlineRail}>
             {d.pinned && <Badge tone="accent">Playing</Badge>}
@@ -1875,14 +1887,6 @@ function DownloadRow({
       {unfinished && <ProgressBar value={d.percent} className="mt-2" label="Downloaded" />}
       {d.episodes.length > 1 && <PackEpisodes hash={d.infoHash} />}
     </li>
-  )
-}
-
-function Place({ children }: { children: ReactNode }) {
-  return (
-    <span className="grid h-7 min-w-9 shrink-0 place-items-center self-center rounded-md bg-white/5 px-1 text-xs text-base-400 tabular-nums">
-      {children}
-    </span>
   )
 }
 
@@ -1981,7 +1985,7 @@ function QueueRow({
       )}
     >
       <div className={cx('flex items-center gap-3', (failed || confirming) && 'max-sm:flex-wrap')}>
-        {sortable ? <Handle sortable={sortable} position={position} /> : position != null && <Place>{position}</Place>}
+        {sortable && <Handle sortable={sortable} position={position} />}
         <RowArt animeId={q.animeId} epKey={q.epKey} look={look} cover={q.cover} nested={nested} name={name} />
 
         <div className="min-w-0 flex-1">
@@ -2003,8 +2007,10 @@ function QueueRow({
             </p>
           ) : q.state === 'active' ? (
             <p className="text-[13px] text-base-400">Finding a release…</p>
+          ) : q.state === 'paused' ? (
+            <p className="text-[13px] text-base-400">Paused</p>
           ) : (
-            q.state === 'paused' && <p className="text-[13px] text-base-400">Paused</p>
+            inLine && position === 1 && <p className="text-[13px] font-medium text-base-200">Next up</p>
           )}
           {got && (
             <p className="mt-0.5 text-[13px] text-base-400 tabular-nums">

@@ -311,6 +311,7 @@ export interface Episode {
   airDate?: number
   runtime?: number
   planned?: boolean
+  found?: boolean
   filler?: string
   recap: boolean
   watched: boolean
@@ -531,6 +532,7 @@ export interface Tracker {
   register: string
   secretRequired: boolean
   tokenUrl?: string
+  scoreFormat?: string
 }
 
 export function statusLabel(value?: string | null) {

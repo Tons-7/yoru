@@ -27,21 +27,25 @@ func planSegments(keys []float64, duration float64) []float64 {
 	return starts
 }
 
-func (m *Manager) indexKeyframes(ctx context.Context, id, source string, info *MediaInfo, plan Plan) []float64 {
-	if !plan.VideoCopy || !isMatroska(info.Container) || remote(source) {
+func (m *Manager) indexKeyframes(ctx context.Context, id string, info *MediaInfo, plan Plan, sources ...string) []float64 {
+	if !plan.VideoCopy || !isMatroska(info.Container) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, keyframeIndexWait)
 	defer cancel()
-	keys, err := keyframesOf(ctx, source)
-	if err == nil {
-		err = coversEpisode(keys, info.Duration)
+	err := errNoIndex
+	for _, source := range slices.Compact(sources) {
+		var keys []float64
+		keys, err = keyframesOf(ctx, source)
+		if err == nil {
+			err = coversEpisode(keys, info.Duration)
+		}
+		if err == nil {
+			return planSegments(keys, info.Duration)
+		}
 	}
-	if err != nil {
-		m.log.Info("segments evenly spaced", "session", id, "reason", err)
-		return nil
-	}
-	return planSegments(keys, info.Duration)
+	m.log.Info("segments evenly spaced", "session", id, "reason", err)
+	return nil
 }
 
 const maxKeyframeGap = 30.0

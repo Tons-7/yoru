@@ -245,6 +245,10 @@
     scroll-padding-top: 5rem;
   }
 
+  html:has(:fullscreen) {
+    scrollbar-gutter: auto;
+  }
+
   html:has([data-stuck='always'] :focus) {
     scroll-padding-top: 0;
   }

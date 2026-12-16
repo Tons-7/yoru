@@ -457,3 +457,117 @@ func TestRoomsEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestReactingToAChatMessage(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	room, host := openRoom(t, h)
+	room.wait = false
+	if code, _ := h.call(t, "POST", "/api/together/abc123/join?k=key", `{"name":"Alex"}`); code != http.StatusOK {
+		t.Fatalf("join answered %d", code)
+	}
+	alex := room.members[1]
+	alex.Connected = true
+	drain := func() {
+		for len(host.events) > 0 {
+			<-host.events
+		}
+	}
+	next := func(kind string) map[string]any {
+		t.Helper()
+		for {
+			select {
+			case raw := <-host.events:
+				var ev map[string]any
+				_ = json.Unmarshal(raw, &ev)
+				if ev["type"] == kind {
+					return ev
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("no %s event reached the host", kind)
+			}
+		}
+	}
+	drain()
+	act(t, h, alex.ID, alex.token, `"type":"chat","text":"that fight"`)
+	said := next("chat")
+	id, ok := said["id"].(float64)
+	if !ok || id <= 0 {
+		t.Fatalf("a chat message carried no id: %v", said)
+	}
+	react := func(who *togetherMember, token, emoji string, message float64) int {
+		t.Helper()
+		code, _ := act(t, h, who.ID, token, fmt.Sprintf(`"type":"reaction","message":%d,"text":%q`, int(message), emoji))
+		return code
+	}
+	shown := func() string {
+		t.Helper()
+		raw, _ := json.Marshal(next("reacts")["reacts"])
+		return string(raw)
+	}
+
+	if code := react(host, "ht", "👍", id); code != http.StatusOK {
+		t.Fatalf("a reaction answered %d", code)
+	}
+	if got := shown(); got != `[{"by":[{"member":"host","name":"Tons"}],"emoji":"👍"}]` {
+		t.Errorf("after one reaction the message shows %s", got)
+	}
+	react(alex, alex.token, "👍", id)
+	if got := shown(); !strings.Contains(got, `"name":"Tons"},{"member":"`+alex.ID+`","name":"Alex"}`) {
+		t.Errorf("a second person on the same emoji shows %s", got)
+	}
+	react(alex, alex.token, "🍿", id)
+	if got := shown(); !strings.Contains(got, `"emoji":"🍿"`) {
+		t.Errorf("an emoji from the full grid shows %s", got)
+	}
+	react(host, "ht", "👍", id)
+	react(alex, alex.token, "👍", id)
+	next("reacts")
+	if got := shown(); got != `[{"by":[{"member":"`+alex.ID+`","name":"Alex"}],"emoji":"🍿"}]` {
+		t.Errorf("taking both thumbs back leaves %s", got)
+	}
+	react(alex, alex.token, "🍿", id)
+	if got := shown(); got != `[]` {
+		t.Errorf("with every reaction taken back the message shows %s", got)
+	}
+
+	for _, bad := range []string{"", "lol", "a👍", "👍 👍", strings.Repeat("👍", 9)} {
+		if code := react(alex, alex.token, bad, id); code != http.StatusBadRequest {
+			t.Errorf("reacting with %q answered %d", bad, code)
+		}
+	}
+	if code := react(alex, alex.token, "👍", id+1); code != http.StatusNotFound {
+		t.Errorf("reacting to a message that was never sent answered %d", code)
+	}
+	if code, _ := act(t, h, alex.ID, alex.token, `"type":"react","text":"👍"`); code != http.StatusOK {
+		t.Errorf("a floating reaction answered %d", code)
+	}
+	if code := react(alex, alex.token, "👍", id+1); code != http.StatusNotFound {
+		t.Errorf("a floating reaction became something to react to")
+	}
+
+	for range togetherChatsKept {
+		act(t, h, "host", "ht", `"type":"chat","text":"more"`)
+	}
+	if code := react(alex, alex.token, "👍", id); code != http.StatusNotFound {
+		t.Errorf("reacting to a message %d messages back answered %d", togetherChatsKept, code)
+	}
+	if len(room.chats) != togetherChatsKept {
+		t.Errorf("the room keeps %d messages, want %d", len(room.chats), togetherChatsKept)
+	}
+	if code := react(alex, alex.token, "👍", float64(room.said)); code != http.StatusOK {
+		t.Errorf("reacting to the newest message answered %d", code)
+	}
+}
+
+func TestReactionsAreEmojiNotInvisibleCharacters(t *testing.T) {
+	for _, ok := range []string{"👍", "❤️", "👍🏽", "👨‍👩‍👧", "🏴\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f", "🇯🇵", "#️⃣", "😂😂"} {
+		if !reactionEmoji(ok) {
+			t.Errorf("%q should be a reaction", ok)
+		}
+	}
+	for _, bad := range []string{"", "‮", "‍", "⁠", "​", "a", "—", "→", "👍‮", "hi 👍", "⁦👍"} {
+		if reactionEmoji(bad) {
+			t.Errorf("%q should not be a reaction", bad)
+		}
+	}
+}

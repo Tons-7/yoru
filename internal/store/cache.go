@@ -518,7 +518,68 @@ func (s *Store) PinPlaying(ctx context.Context, animeID int, epKey, infoHash str
 		time.Now().Unix(), infoHash, fileIndex); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE torrent SET readied_at = NULL WHERE lower(info_hash) = lower(?) AND readied_at IS NOT NULL`, infoHash); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+const ReadiedKeep = time.Hour
+
+type ReadiedTorrent struct {
+	InfoHash string
+	AnimeID  int
+	EpKey    string
+	At       int64
+	Wanted   bool
+}
+
+func (s *Store) MarkReadied(ctx context.Context, infoHash string, at int64) error {
+	_, err := s.w.ExecContext(ctx,
+		`UPDATE torrent SET readied_at = ? WHERE lower(info_hash) = lower(?)`, at, infoHash)
+	return err
+}
+
+func (s *Store) RenewReadied(ctx context.Context, infoHash string, at int64) error {
+	_, err := s.w.ExecContext(ctx,
+		`UPDATE torrent SET readied_at = ? WHERE lower(info_hash) = lower(?) AND readied_at IS NOT NULL`, at, infoHash)
+	return err
+}
+
+func (s *Store) ClearReadied(ctx context.Context, infoHash string) error {
+	_, err := s.w.ExecContext(ctx,
+		`UPDATE torrent SET readied_at = NULL WHERE lower(info_hash) = lower(?) AND readied_at IS NOT NULL`, infoHash)
+	return err
+}
+
+func (s *Store) ReadiedTorrents(ctx context.Context) ([]ReadiedTorrent, error) {
+	rows, err := s.r.QueryContext(ctx, `
+		SELECT t.info_hash, coalesce(max(f.anime_id), 0), coalesce(max(f.ep_key), ''), t.readied_at,
+		       EXISTS (SELECT 1 FROM cache_entry c WHERE lower(c.info_hash) = lower(t.info_hash)
+		               AND (c.pinned = 1 OR c.kept = 1 OR c.complete = 1))
+		       OR EXISTS (SELECT 1 FROM torrent_file q JOIN download_queue d ON d.anime_id = q.anime_id AND d.ep_key = q.ep_key
+		               WHERE q.info_hash = t.info_hash AND q.selected = 1)
+		       OR count(DISTINCT f.ep_key) > 1
+		FROM torrent t
+		LEFT JOIN torrent_file f ON f.info_hash = t.info_hash AND f.selected = 1 AND f.anime_id IS NOT NULL
+		WHERE t.readied_at IS NOT NULL
+		GROUP BY t.info_hash`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ReadiedTorrent
+	for rows.Next() {
+		var r ReadiedTorrent
+		var wanted int
+		if err := rows.Scan(&r.InfoHash, &r.AnimeID, &r.EpKey, &r.At, &wanted); err != nil {
+			return nil, err
+		}
+		r.Wanted = wanted == 1
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) CachedFile(ctx context.Context, animeID int, epKey string) (string, int, error) {

@@ -1,7 +1,11 @@
+import { copyFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { chromium } from 'playwright'
 import { prepareLocalEpisode } from './harness-lib.mjs'
 
 const BASE = process.env.YORU_URL ?? 'http://127.0.0.1:4399'
+const post = (path, body) =>
+  fetch(BASE + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json().catch(() => ({})))
 const ANIME = Number(process.env.YORU_ANIME ?? 127230)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const until = async (fn, ms = 15_000) => {
@@ -101,6 +105,34 @@ try {
   await page.getByRole('link', { name: 'Home', exact: true }).first().click()
   await sleep(800)
   check((await page.locator('video').count()) === 0 && !(await dock.isVisible()), 'left paused, it ends as before')
+
+  const lib = process.env.YORU_LIB
+  copyFileSync(join(lib, 'Yoru Test Show - 01.mkv'), join(lib, 'mini-next-2.mkv'))
+  await post('/api/local/scan', {})
+  let second
+  for (let i = 0; i < 40 && !second; i++, await sleep(1000)) {
+    second = ((await (await fetch(`${BASE}/api/local/files`)).json()).items ?? []).find((f) => String(f.path ?? '').includes('mini-next-2'))
+  }
+  await post('/api/local/assign', { id: second?.id, animeId: ANIME, episode: 2 })
+  await post('/api/prefs', { key: 'playback.autonext', value: 'true' })
+  await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+  await page.locator('video').first().waitFor({ timeout: 30_000 })
+  await page.evaluate(() => { const v = document.querySelector('video'); v.muted = true; v.play().catch(() => {}) })
+  await until(async () => (await playing()) && (await time()) > 1, 30_000)
+  await page.getByRole('link', { name: 'Home', exact: true }).first().click()
+  await until(() => dock.isVisible())
+  await page.evaluate(() => {
+    const v = document.querySelector('video')
+    v.currentTime = v.duration - 0.6
+    void v.play()
+  })
+  check(
+    await until(async () => (await time()) < 10 && (await playing()), 30_000),
+    'docked, auto next still plays the next episode when one ends',
+    `${await time()} s, ${(await playing()) ? 'playing' : 'stopped'}`,
+  )
+  check(new URL(page.url()).pathname === '/' && (await dock.isVisible()), 'without leaving the page it was docked on')
+  await dock.click()
 
   await page.evaluate(() => localStorage.removeItem('yoru.mini.corner'))
   await page.setViewportSize({ width: 390, height: 844 })

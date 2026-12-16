@@ -805,6 +805,9 @@ function PlaybackTab() {
             ]}
           />
         </Row>
+        <Row label="Ask for a score" hint="After the last episode of a season or film." keywords="rate rating score stars review prompt">
+          <Switch on={f.get('playback.ask_score')} onChange={(v) => f.set('playback.ask_score', String(v))} />
+        </Row>
         <Row
           label="Skip filler and recap episodes"
           hint="Next and download ahead step over them."
@@ -1720,17 +1723,24 @@ function DownloadsTab() {
       >
         <SitesEditor />
       </Section>
-      <Section title="Download ahead" keywords="while you watch">
+      <Section title="Next episode" keywords="download ahead while you watch prefetch">
         <Row
-          label="Find the next episode ahead of time"
-          hint="Looks up its release so Next starts at once. Downloads nothing."
-          keywords="prefetch prepare search"
+          label="Find the next episode early"
+          hint="Looks up its release, a next season or film too. Downloads nothing."
+          keywords="prefetch prepare search ahead of time sequel"
         >
           <Switch on={f.get('playback.prepare_next')} onChange={(v) => f.set('playback.prepare_next', String(v))} />
         </Row>
         <Row
+          label="Load its start near the end"
+          hint="In the last 3 minutes, loads a few MB so it starts at once, then waits."
+          keywords="prefetch preload ready warm buffer fast start"
+        >
+          <Switch on={f.get('playback.ready_next')} onChange={(v) => f.set('playback.ready_next', String(v))} />
+        </Row>
+        <Row
           label="Download ahead while watching"
-          hint="Downloads the next episodes while one plays. Leave off on a slow line."
+          hint="Downloads whole episodes while one plays. Leave off on a slow line."
           keywords="prefetch preload next"
         >
           <ValueMenu
@@ -1750,13 +1760,17 @@ function DownloadsTab() {
           label="Carry on into the next season"
           hint={
             f.get('cache.prefetch_next')
-              ? "At a finale, downloads the next season's first episode."
+              ? 'At a finale, downloads the next season or film too.'
               : 'Needs Download ahead while watching.'
           }
           keywords="prefetch sequel season finale"
           under
         >
-          <Switch on={f.get('cache.prefetch_sequel')} onChange={(v) => f.set('cache.prefetch_sequel', String(v))} />
+          <Switch
+            on={f.get('cache.prefetch_next') && f.get('cache.prefetch_sequel')}
+            disabled={!f.get('cache.prefetch_next')}
+            onChange={(v) => f.set('cache.prefetch_sequel', String(v))}
+          />
         </Row>
         <Row
           label="Keep whole episode"
@@ -4014,6 +4028,7 @@ function ConvertingRow({ encoder, toneMapper, formats }: { encoder: string; tone
 
 const JOB_NAMES: Record<string, string> = {
   'cache-sweep': 'Cache clean-up',
+  'readied-sweep': 'Unplayed next episodes clean-up',
   'anilist-sync': 'AniList sync',
   'mal-sync': 'MyAnimeList sync',
   'release-watch': 'New episode check',

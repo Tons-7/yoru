@@ -245,6 +245,7 @@ export interface Download {
   percent: number
   pinned: boolean
   kept: boolean
+  readiedUntil?: number
   state: string
   paused?: boolean
   checking?: boolean
@@ -422,12 +423,12 @@ export function useEpisodes(animeId: number | undefined) {
     enabled: !!animeId,
     queryKey: ['episodes', animeId],
     queryFn: () =>
-      api.get<{ items: Episode[]; count: number; titlesPending?: boolean; airingDue?: boolean }>(
+      api.get<{ items: Episode[]; count: number; titlesPending?: boolean; airingDue?: boolean; derivePending?: boolean }>(
         `/api/episodes${query({ id: animeId })}`,
       ),
     refetchInterval: (q) => {
       const data = q.state.data
-      if (data?.titlesPending) return 3000
+      if (data?.titlesPending || data?.derivePending) return 3000
       if (data?.airingDue) return AIRED_RECHECK
       return untilNextAiring((data?.items ?? []).map((e) => e.airDate), q.state.dataUpdatedAt)
     },
@@ -730,7 +731,10 @@ interface NotificationFeed {
   items: Notification[]
   unread: number
   checking?: boolean
+  releases?: string
 }
+
+const RELEASE_STATE_KEYS = ['episodes', 'schedule', 'aired', 'upnext', 'upnext-after']
 
 const FEED_TOP = 30
 
@@ -745,7 +749,11 @@ export function useNotifications(limit = FEED_TOP) {
   return useQuery({
     queryKey: ['notifications', limit],
     queryFn: async () => {
+      const before = qc.getQueryData<NotificationFeed>(['notifications', limit])
       const feed = await api.get<NotificationFeed>(`/api/notifications${query({ limit })}`)
+      if (before?.releases && feed.releases && before.releases !== feed.releases) {
+        for (const key of RELEASE_STATE_KEYS) void qc.invalidateQueries({ queryKey: [key] })
+      }
       for (const [key, other] of qc.getQueriesData<NotificationFeed>({ queryKey: ['notifications'] })) {
         if (key[1] !== limit && other && feedTop(other) !== feedTop(feed)) {
           void qc.invalidateQueries({ queryKey: key, exact: true })

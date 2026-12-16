@@ -26,7 +26,7 @@ const shot = async (page, name) => {
   const panel = page.locator('section[aria-label="Watch together"], section[aria-label="Open a room"], section[aria-label="Join the room"]').first()
   await panel.scrollIntoViewIfNeeded().catch(() => {})
   await sleep(300)
-  await panel.screenshot({ path: join(SHOTS, `${name}.png`) }).catch(() => {})
+  await panel.screenshot({ path: join(SHOTS, `${name}.png`) }).catch((e) => console.log(`shot ${name}: ${e.message.split('\n')[0]}`))
 }
 
 check(await prepareLocalEpisode({ base: BASE, lib: process.env.YORU_LIB, anime: ANIME }), 'test episode ready')
@@ -57,6 +57,60 @@ async function viewer(name, width = 1400) {
 const video = (page) => page.locator('video').first()
 const at = (page) => page.evaluate(() => document.querySelector('video')?.currentTime ?? -1)
 const paused = (page) => page.evaluate(() => document.querySelector('video')?.paused ?? true)
+const subtitleSpot = (page) =>
+  page.evaluate(async () => {
+    const v = document.querySelector('video')
+    const canvas = document.querySelector('canvas.JASSUB')
+    if (!v || !canvas || !v.videoWidth) return null
+    const shown = (el) => {
+      if (!el) return null
+      for (let n = el; n; n = n.parentElement) if (getComputedStyle(n).opacity === '0') return null
+      const r = el.getBoundingClientRect()
+      return r.height > 0 ? r : null
+    }
+    const box = v.getBoundingClientRect()
+    const picture = Math.min(box.height, (box.width * v.videoHeight) / v.videoWidth)
+    const bar = shown(document.querySelector('[data-control-bar]'))
+    const say = shown(document.querySelector('form[data-covers-subtitles]'))
+    const probe = document.createElement('canvas')
+    probe.width = 320
+    probe.height = 180
+    const ctx = probe.getContext('2d', { willReadFrequently: true })
+    let cue = null
+    for (let i = 0; i < 40 && cue === null; i++) {
+      ctx.clearRect(0, 0, probe.width, probe.height)
+      ctx.drawImage(canvas, 0, 0, probe.width, probe.height)
+      const d = ctx.getImageData(0, 0, probe.width, probe.height).data
+      for (let y = probe.height - 1; y >= 0 && cue === null; y--) {
+        for (let x = 0; x < probe.width; x++) {
+          if (d[(y * probe.width + x) * 4 + 3] > 40) {
+            const r = canvas.getBoundingClientRect()
+            cue = Math.round(r.top + ((y + 1) / probe.height) * r.height)
+            break
+          }
+        }
+      }
+      if (cue === null) await new Promise((r) => setTimeout(r, 100))
+    }
+    return {
+      cue,
+      controls: bar ? Math.round(bar.top) : null,
+      say: say ? { top: Math.round(say.top), bottom: Math.round(say.bottom) } : null,
+      bottom: Math.round(box.top + (box.height + picture) / 2),
+      picture: Math.round(picture),
+      height: innerHeight,
+    }
+  })
+const afterHiding = async (page) => {
+  await until(() =>
+    page.evaluate(() => {
+      let n = document.querySelector('[data-control-bar]')
+      while (n && getComputedStyle(n).opacity !== '0') n = n.parentElement
+      return !!n && !document.querySelector('form[data-covers-subtitles]')
+    }), 8000)
+  await sleep(400)
+  return subtitleSpot(page)
+}
 const openPeople = async (page) => {
   const pop = page.getByRole('dialog', { name: 'People in the room' })
   if (!(await pop.isVisible().catch(() => false))) await page.getByRole('button', { name: /^People in the room/ }).click()
@@ -197,31 +251,146 @@ try {
   check(await until(() => host.locator('[aria-label="Room messages"]').getByText('this opening').isVisible()), 'chat reaches the host')
   if (process.env.MESSAGE_SHOT) await host.screenshot({ path: process.env.MESSAGE_SHOT }).catch(() => {})
   await friend.getByRole('button', { name: 'React 😂' }).click()
-  check(await until(() => host.locator('[aria-label="Room messages"]').getByText('😂').isVisible()), 'and reactions')
+  check(await until(() => host.locator('[aria-label="Room messages"] span:text-is("😂")').first().isVisible()), 'and reactions')
   await friend.getByRole('button', { name: 'React 🔥' }).click()
   check(await until(() => host.locator('[aria-label="Room messages"]').getByText('🔥', { exact: true }).isVisible()), 'every reaction button reaches the room, 🔥 too')
+  await friend.getByRole('button', { name: 'React 👍' }).click()
+  check(await until(() => host.locator('[aria-label="Room messages"] span:text-is("👍")').first().isVisible()), 'and a thumbs up')
+  const reactRow = await friend.getByRole('group', { name: 'Reactions' }).evaluate((g) => {
+    const row = g.getBoundingClientRect()
+    return [...g.children].every((b) => b.getBoundingClientRect().right <= row.right + 0.5)
+  })
+  check(reactRow, 'all eight reactions fit the chat width')
   const friendBox = friend.getByRole('textbox', { name: 'Message' })
   await friendBox.fill('so good ')
   await friend.getByRole('button', { name: 'Emoji', exact: true }).click()
+  await shot(friend, 'friend-emoji')
   await friend.getByRole('dialog', { name: 'Emoji' }).getByRole('button', { name: '🔥', exact: true }).click()
   check((await friendBox.inputValue()) === 'so good 🔥', 'the emoji button puts an emoji into the message', await friendBox.inputValue())
   await friend.keyboard.press('Escape')
   check(await until(async () => !(await friend.getByRole('dialog', { name: 'Emoji' }).isVisible())), 'and Escape closes the emoji grid')
+  const arrow = await friend.getByRole('button', { name: 'Send' }).evaluate((b) => {
+    const r = b.querySelector('path').getBoundingClientRect()
+    return { w: Math.round(r.width), h: Math.round(r.height), box: Math.round(b.getBoundingClientRect().height) }
+  })
+  check(arrow.h >= 0.37 * arrow.box && arrow.w >= 13, 'the send arrow fills its button, not squeezed or shrunk', JSON.stringify(arrow))
+  await shot(friend, 'friend-send')
   await friend.getByRole('button', { name: 'Send' }).click()
   check(await until(() => host.locator('[aria-label="Room messages"]').getByText('so good 🔥').isVisible()), 'and it reaches the room')
   await shot(friend, 'friend-room')
 
+  const hostFeed = host.locator('[aria-label="Room messages"]')
+  const friendFeedTop = friend.locator('[aria-label="Room messages"]')
+  const good = (feed) => feed.locator('li', { hasText: 'so good 🔥' }).last()
+  const pill = (feed, emoji) => good(feed).getByRole('button', { name: new RegExp(`^${emoji} \\d`) })
+  const label = (loc) => loc.getAttribute('aria-label', { timeout: 2000 }).catch(() => '')
+  await good(hostFeed).hover()
+  check(await until(() => good(hostFeed).getByRole('button', { name: 'Add 👍' }).isVisible()), 'hovering a message shows quick reactions beside it')
+  await good(hostFeed).getByRole('button', { name: 'Add 👍' }).click()
+  check(await until(async () => /^👍 1,/.test(await label(pill(friendFeedTop, '👍')))), 'a reaction shows under the message for everyone', await label(pill(friendFeedTop, '👍')))
+  check((await pill(hostFeed, '👍').getAttribute('aria-pressed')) === 'true', "and is marked as the reactor's own")
+  await pill(friendFeedTop, '👍').click()
+  check(await until(async () => /^👍 2,/.test(await label(pill(hostFeed, '👍')))), 'tapping the pill adds yours to it', await label(pill(hostFeed, '👍')))
+  await pill(friendFeedTop, '👍').click()
+  check(await until(async () => /^👍 1,/.test(await label(pill(hostFeed, '👍')))), 'and tapping again takes it back', await label(pill(hostFeed, '👍')))
+  await good(hostFeed).click({ button: 'right' })
+  const hostSheet = host.getByRole('dialog', { name: /^React to / })
+  check(await until(() => hostSheet.isVisible()), 'right-clicking a message opens the reaction sheet')
+  if (SHOTS) await host.locator('section[aria-label="Watch together"]').screenshot({ path: join(SHOTS, 'host-react-sheet.png') }).catch(() => {})
+  await hostSheet.getByRole('group', { name: 'More emoji' }).getByRole('button', { name: '🍿', exact: true }).click()
+  check(await until(async () => !(await hostSheet.isVisible())), 'picking an emoji closes it')
+  check(await until(() => pill(friendFeedTop, '🍿').isVisible()), 'and the friend sees one from the full grid')
+  await good(friendFeedTop).evaluate((li) =>
+    li.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', isPrimary: true, clientX: 20, clientY: 20 })))
+  await sleep(700)
+  await good(friendFeedTop).evaluate((li) => li.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'touch', isPrimary: true })))
+  const friendSheet = friend.getByRole('dialog', { name: /^React to / })
+  check(await until(() => friendSheet.isVisible()), 'holding a message on a touch screen opens the same sheet')
+  const who = await friendSheet.getByRole('list', { name: 'Who reacted' }).innerText().catch(() => '')
+  check(/👍/.test(who) && /🍿/.test(who), 'which says who reacted with what, no hovering needed', who.replace(/\s+/g, ' '))
+  if (SHOTS) await friend.locator('section[aria-label="Watch together"]').screenshot({ path: join(SHOTS, 'friend-react-sheet.png') }).catch(() => {})
+  await friendSheet.getByRole('button', { name: 'Close' }).click()
+  check(await until(async () => !(await friendSheet.isVisible())), 'and Close shuts it')
+  await shot(host, 'host-reacts')
+
+  await host.setViewportSize({ width: 1280, height: 720 })
   await key(host, 'f')
   check(await until(() => host.evaluate(() => !!document.fullscreenElement)), 'the host goes full screen')
   await host.mouse.move(400, 400)
   const say = host.locator(':fullscreen').getByRole('button', { name: 'Say something' })
   check(await until(() => say.isVisible()), 'with a Say something button in the controls')
+  await sleep(700)
+  const over = await subtitleSpot(host)
+  check(!!over?.cue && !!over.controls, 'subtitles show with the controls up', JSON.stringify(over))
+  check(!!over?.cue && over.cue <= over.controls + 2 && over.cue >= over.controls - 0.06 * over.picture,
+    'and sit just above the controls instead of under them', JSON.stringify(over))
   await say.click()
-  await host.getByRole('textbox', { name: 'Say something to the room' }).fill('from full screen')
+  await sleep(700)
+  const saying = await subtitleSpot(host)
+  check(!!saying?.say && !saying.controls && saying.say.bottom >= saying.height - 40,
+    'the Say something bar takes the controls\' place at the bottom', JSON.stringify(saying))
+  check(!!saying?.cue && saying.cue <= saying.say.top + 2 && saying.cue >= saying.say.top - 0.06 * saying.picture,
+    'with the subtitles just above it, not behind it', JSON.stringify(saying))
+  const clickedAt = await at(host)
+  await host.keyboard.type('from full screen 1 4 6', { delay: 250 })
+  const typedAt = await at(host)
+  const typed = await host.getByRole('textbox', { name: 'Say something to the room' }).inputValue().catch(() => '(closed)')
+  check(typed === 'from full screen 1 4 6' && Math.abs(typedAt - clickedAt) < 10,
+    'typing slowly after clicking Say something, numbers and all, stays in the message and leaves the picture where it was',
+    `${JSON.stringify(typed)}, ${clickedAt.toFixed(1)} → ${typedAt.toFixed(1)} s`)
   if (SHOTS) await host.screenshot({ path: join(SHOTS, 'full-say.png') }).catch(() => {})
   await host.keyboard.press('Enter')
-  check(await until(() => friend.locator('[aria-label="Room messages"]').getByText('from full screen').isVisible()), 'a quick message from full screen reaches the room')
+  check(await until(() => friend.locator('[aria-label="Room messages"]').getByText('from full screen 1 4 6').isVisible()), 'a quick message from full screen reaches the room')
   check(await until(async () => !(await host.getByRole('textbox', { name: 'Say something to the room' }).isVisible())), 'and the bar closes after sending')
+  const free = await afterHiding(host)
+  check(!!free?.cue && free.cue > over.cue + 20 && free.cue >= free.bottom - 0.05 * free.picture,
+    'with the bar and the controls gone, the subtitles drop back to the bottom', `${JSON.stringify(free)}, ${over.cue} with the controls up`)
+  await key(host, 'y')
+  const sayBox = host.getByRole('textbox', { name: 'Say something to the room' })
+  check(await until(() => sayBox.evaluate((el) => el === document.activeElement).catch(() => false)), 'Y opens the Say something bar, ready to type')
+  const hostWas = await at(host)
+  await host.keyboard.type('by key 2 3 7')
+  await sleep(400)
+  const hostNow = await at(host)
+  check((await sayBox.inputValue()) === 'by key 2 3 7', 'without typing the y into it', await sayBox.inputValue())
+  check(Math.abs(hostNow - hostWas) < 3, 'numbers typed into it stay in the message and leave the picture where it was', `${hostWas.toFixed(1)} → ${hostNow.toFixed(1)} s`)
+  await host.keyboard.press('Enter')
+  check(await until(() => friend.locator('[aria-label="Room messages"]').getByText('by key 2 3 7', { exact: true }).isVisible()), 'and it reaches the room')
+  await until(async () => !(await sayBox.isVisible()))
+  const friendFeed = friend.locator('[aria-label="Room messages"]')
+  const wows = () => friendFeed.getByText('😮', { exact: true }).count()
+  const wowsBefore = await wows()
+  await key(host, 'y')
+  check(await until(() => sayBox.isVisible()), 'Y opens the bar again')
+  const sayBar = host.locator('form[data-covers-subtitles]')
+  await host.keyboard.down('Shift')
+  await sayBar.getByRole('button', { name: 'React 😮' }).click()
+  await sayBar.getByRole('button', { name: 'React 😮' }).click()
+  await host.keyboard.up('Shift')
+  check(await until(async () => (await wows()) === wowsBefore + 2), 'Shift-clicking a reaction twice sends both', `${wowsBefore} → ${await wows()}`)
+  check((await sayBox.isVisible()) && (await sayBox.evaluate((el) => el === document.activeElement)), 'and keeps the bar open, ready to type')
+  const claps = await friendFeed.getByText('👏', { exact: true }).count()
+  await sayBar.getByRole('button', { name: 'React 👏' }).click()
+  check(await until(async () => (await friendFeed.getByText('👏', { exact: true }).count()) === claps + 1), 'a plain click still sends one')
+  check(await until(async () => !(await sayBox.isVisible())), 'and closes the bar')
+  await key(host, 'y')
+  check(await until(() => sayBox.isVisible()), 'Y opens it once more')
+  const closeBox = await sayBar.getByRole('button', { name: 'Close' }).evaluate((el) => ({ width: el.offsetWidth, height: el.offsetHeight }))
+  check(closeBox.width >= 44 && closeBox.height >= 44, 'the bar has its own Close button, a full-size target', JSON.stringify(closeBox))
+  await sayBar.getByRole('button', { name: 'Close' }).click()
+  check(await until(async () => !(await sayBox.isVisible())), 'which closes it')
+  await key(host, 'y')
+  await until(() => sayBox.isVisible())
+  const wasPaused = await paused(host)
+  await host.mouse.click(700, 350)
+  check(await until(async () => !(await sayBox.isVisible())), 'clicking the picture with the bar open closes the bar')
+  await sleep(600)
+  check((await paused(host)) === wasPaused, 'without pausing or playing the episode', `paused ${wasPaused} → ${await paused(host)}`)
+  await host.mouse.click(700, 350)
+  check(await until(async () => (await paused(host)) !== wasPaused), 'and the next click on the picture still pauses or plays it')
+  await sleep(500)
+  await host.mouse.click(700, 350)
+  check(await until(async () => (await paused(host)) === wasPaused), 'and a click more puts it back', `paused ${await paused(host)}`)
   const width = () => host.evaluate(() => Math.round(document.querySelector('[role="region"][aria-label="Video player"]').getBoundingClientRect().width))
   const before = await width()
   await host.mouse.move(420, 420)
@@ -232,8 +401,29 @@ try {
   if (SHOTS) await host.screenshot({ path: join(SHOTS, 'full-chat.png') }).catch(() => {})
   await stage.getByRole('button', { name: 'Hide chat' }).first().click()
   check(await until(async () => (await width()) === before), 'hiding it gives the picture back its width')
+  await key(host, 'h')
+  check(await until(async () => (await width()) < before - 200), 'H shows the chat in full screen')
+  await key(host, 'y')
+  check(await until(() => stage.getByRole('textbox', { name: 'Message' }).evaluate((el) => el === document.activeElement).catch(() => false)),
+    'with the chat open, Y types into it')
+  check(!(await host.getByRole('textbox', { name: 'Say something to the room' }).isVisible()), 'instead of opening a second box over the picture')
+  await key(host, 'h')
+  check(await until(async () => (await width()) === before), 'and H hides it again')
   await host.evaluate(() => document.exitFullscreen())
   check(await until(() => host.evaluate(() => !document.fullscreenElement)), 'and full screen ends as before')
+  await host.setViewportSize({ width: 390, height: 844 })
+  await sleep(1200)
+  const small = await video(host).boundingBox()
+  await host.mouse.move(small.x + small.width / 2, small.y + small.height / 2)
+  await host.mouse.move(small.x + small.width / 2 + 12, small.y + small.height / 2, { steps: 3 })
+  await sleep(700)
+  const phoneOver = await subtitleSpot(host)
+  check(!!phoneOver?.cue && !!phoneOver.controls && phoneOver.cue <= phoneOver.controls + 2 && phoneOver.cue >= phoneOver.controls - 0.06 * phoneOver.picture,
+    'on a phone-sized screen the subtitles sit just above the controls too', JSON.stringify(phoneOver))
+  const phoneFree = await afterHiding(host)
+  check(!!phoneFree?.cue && !!phoneOver?.cue && phoneFree.cue > phoneOver.cue + 10 && phoneFree.cue >= phoneFree.bottom - 0.05 * phoneFree.picture,
+    'and drop back to the bottom once the controls hide', `${JSON.stringify(phoneFree)}, ${phoneOver?.cue} with the controls up`)
+  await host.setViewportSize({ width: 1400, height: 1000 })
 
   const hostPanel = host.locator('section[aria-label="Watch together"]')
   const friendPanel = friend.locator('section[aria-label="Watch together"]')
@@ -270,6 +460,19 @@ try {
   check(await until(() => friend.getByRole('button', { name: /^Show chat/ }).isVisible()), 'and folds it to a Chat button')
   await friend.getByRole('button', { name: /^Show chat/ }).click()
   check(await until(() => friend.getByRole('button', { name: 'Hide chat' }).isVisible()), 'which docks it again')
+  await key(friend, 'h')
+  check(await until(() => friend.getByRole('button', { name: /^Show chat/ }).isVisible()), 'H folds the docked chat')
+  await key(friend, 'y')
+  const typing = () => friend.evaluate(() => document.activeElement?.matches('input[data-composer]') && document.activeElement.checkVisibility())
+  check(await until(() => friend.getByRole('button', { name: 'Hide chat' }).isVisible()) && (await until(typing)), 'and Y brings it back, ready to type')
+  const stray = await friend.evaluate(() => document.activeElement?.value)
+  check(stray === '', 'with no stray y in it', stray)
+  const friendWas = await at(friend)
+  await friend.keyboard.type('5 8 9')
+  await sleep(400)
+  const friendNow = await at(friend)
+  check(Math.abs(friendNow - friendWas) < 3, 'numbers typed into the docked chat leave the picture where it was', `${friendWas.toFixed(1)} → ${friendNow.toFixed(1)} s`)
+  await friend.keyboard.press('Enter')
   await key(friend, 't')
 
   await key(friend, 't')
@@ -406,8 +609,26 @@ try {
     await page.getByRole('dialog', { name: /Settings$/i }).getByRole('button', { name: 'Done' }).click()
   }
 
+  const hostEnd = await video(host).evaluate((v) => v.duration)
+  await host.getByRole('slider', { name: 'Seek' }).focus()
+  await host.keyboard.press('End')
+  check(await until(async () => (await at(host)) > hostEnd - 3), 'End takes the room to the last second', `${(await at(host)).toFixed(1)} of ${hostEnd.toFixed(1)}`)
+  if (await paused(host)) await key(host, 'k')
+  check(await until(() => video(host).evaluate((v) => v.ended), 20_000), 'the episode plays to its end', `${(await at(host)).toFixed(1)} of ${hostEnd.toFixed(1)}`)
+  await host.evaluate(() => {
+    const v = document.querySelector('video')
+    window.__restarts = 0
+    v.addEventListener('play', () => window.__restarts++)
+  })
   await (await menuItem(friend, 'Leave room')).click()
   check(await until(() => host.getByText('2 watching').isVisible()), 'someone leaving leaves the rest watching')
+  await sleep(4000)
+  const afterEnd = await host.evaluate(() => {
+    const v = document.querySelector('video')
+    return { restarts: window.__restarts, ended: v.ended, at: v.currentTime }
+  })
+  check(afterEnd.restarts === 0 && afterEnd.ended && afterEnd.at > hostEnd - 1,
+    'with the room still running past the end, someone leaving does not start the episode over', JSON.stringify(afterEnd))
   const gone = Date.now()
   await third.close()
   check(await until(async () => (await statusOf(host, 'Friend')) === 'Away', 5000), 'a closed tab shows as Away for the host', `${Date.now() - gone} ms`)

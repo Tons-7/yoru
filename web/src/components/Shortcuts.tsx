@@ -32,7 +32,7 @@ function Keycap({ children }: { children: ReactNode }) {
 const does = (id: KeyAction) => KEY_ACTIONS.find((a) => a.id === id)!.does
 const named = (key: string) => keyLabel(key).join('+')
 
-type KeyGroup = { title: string; ids: KeyAction[]; tenths?: boolean }
+type KeyGroup = { title: string; ids: KeyAction[]; tenths?: boolean; reactions?: boolean }
 
 const LEFT: KeyGroup[] = [
   {
@@ -48,6 +48,7 @@ const RIGHT: KeyGroup[] = [
   { title: 'Subtitles', ids: ['subtitles', 'subEarlier', 'subLater', 'subBigger', 'subSmaller'] },
   { title: 'Sound', ids: ['volumeUp', 'volumeDown', 'mute', 'voice'] },
   { title: 'Picture', ids: ['fullscreen', 'focus', 'info', 'screenshot'] },
+  { title: 'Watch together', ids: ['say', 'chat'], reactions: true },
 ]
 
 const LISTED = new Set([...LEFT, ...RIGHT].flatMap((g) => g.ids))
@@ -172,6 +173,15 @@ export function Shortcuts() {
             <Keycap>0</Keycap>
             <span className="text-xs text-base-500">to</span>
             <Keycap>9</Keycap>
+          </dd>
+        </div>
+      )}
+      {g.reactions && (
+        <div className={row}>
+          <dt className="text-sm text-base-200">Send more than one reaction</dt>
+          <dd className="flex shrink-0 items-center gap-1">
+            <Keycap>Shift</Keycap>
+            <span className="text-xs text-base-500">+ click</span>
           </dd>
         </div>
       )}

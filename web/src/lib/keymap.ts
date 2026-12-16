@@ -29,6 +29,8 @@ export type KeyAction =
   | 'screenshot'
   | 'markStart'
   | 'markEnd'
+  | 'say'
+  | 'chat'
 
 export interface KeyActionInfo {
   id: KeyAction
@@ -65,6 +67,8 @@ export const KEY_ACTIONS: KeyActionInfo[] = [
   { id: 'screenshot', does: 'Screenshot', key: 'g' },
   { id: 'markStart', does: 'Mark where the opening or ending starts', key: '[' },
   { id: 'markEnd', does: 'Mark where it ends, and save it', key: ']' },
+  { id: 'say', does: 'Say something to the room', key: 'y' },
+  { id: 'chat', does: 'Show or hide the chat', key: 'h' },
 ]
 
 export function reservedFor(key: string): string | undefined {

@@ -56,7 +56,8 @@ check(at('Episode 9') > 0 && at('Episode 9') < at('Episode 6') && at('Episode 6'
 check((waitingText.match(/Princess Principal/g) ?? []).length === 1, 'one show waiting says its name once', String((waitingText.match(/Princess Principal/g) ?? []).length))
 
 const rowOf = (ep) => main.locator('li li', { hasText: new RegExp(`Episode ${ep}(?!\\d)`) }).first()
-check(/^\s*3\s+10\s+Episode 10\s+Paused\s*$/.test(await rowOf(10).innerText()), 'a paused episode that never started says so, with its place on the handle', (await rowOf(10).innerText()).replace(/\n/g, ' | '))
+check(/^\s*10\s+Episode 10\s+Paused\s*$/.test(await rowOf(10).innerText()), 'a paused episode that never started says so', (await rowOf(10).innerText()).replace(/\n/g, ' | '))
+check(/3rd in line/.test(await rowOf(10).getByRole('button', { name: /^Drag to reorder/ }).getAttribute('aria-label')), 'its grip tells screen readers its place')
 check(/Paused · 25%/.test(waitingText), 'a started episode paused in line keeps its progress')
 await rowOf(9).getByRole('button', { name: /More for Princess Principal episode 9/ }).click()
 check(await page.getByRole('menuitem', { name: 'Move up' }).isDisabled(), 'the first in line cannot move up')

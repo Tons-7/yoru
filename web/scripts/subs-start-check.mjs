@@ -12,6 +12,12 @@ const check = (ok, label, detail = '') => {
   if (!ok) failures++
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const until = async (fn, ms = 5000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) {
+    if (await fn().catch(() => false)) return true
+  }
+  return false
+}
 const api = async (path, init) => {
   const res = await fetch(BASE + path, { ...init, headers: { 'content-type': 'application/json' } })
   const text = await res.text()
@@ -190,6 +196,61 @@ check(slow.words > 0 && after.words > 0 && !near(after.words, slow.words), 'the 
   `${Math.round(slow.words)} px wide, then ${Math.round(after.words)} px`)
 check(near(quick.words, after.words), 'with its fonts in before the start, the first frame already uses them',
   `${Math.round(quick.words)} px, ${Math.round(after.words)} px in its own font`)
+
+const fit = () =>
+  page.evaluate(() => {
+    const v = document.querySelector('video')
+    const c = document.querySelector('canvas.JASSUB')
+    if (!v || !c || !v.videoWidth) return null
+    const box = v.getBoundingClientRect()
+    const ratio = v.videoWidth / v.videoHeight
+    const w = Math.min(box.width, box.height * ratio)
+    const h = w / ratio
+    const r = c.getBoundingClientRect()
+    return {
+      left: Math.round(r.x - (box.x + (box.width - w) / 2)),
+      top: Math.round(r.y - (box.y + (box.height - h) / 2)),
+      width: +(r.width / w).toFixed(3),
+      height: +(r.height / h).toFixed(3),
+    }
+  })
+const sameFit = (a, b) =>
+  !!a && !!b && Math.abs(a.left - b.left) <= 2 && Math.abs(a.top - b.top) <= 2 && Math.abs(a.width - b.width) <= 0.01 && Math.abs(a.height - b.height) <= 0.01
+const sameRenderer = () => page.evaluate(() => document.querySelector('canvas.JASSUB')?.dataset.seen === '1')
+const onCue = async () => {
+  let s
+  for (let i = 0; i < 60; i++, await sleep(40)) {
+    s = await readSubtitle()
+    const into = s.t - Math.floor(s.t / 2) * 2
+    if (!s.paused && into >= 0.15 && into <= 0.95) break
+  }
+  return { ok: !s.blank && s.cue === Math.floor(s.t / 2), s }
+}
+
+const windowed = await fit()
+await page.evaluate(() => {
+  const c = document.querySelector('canvas.JASSUB')
+  if (c) c.dataset.seen = '1'
+})
+await page.locator('body').click({ position: { x: 5, y: 400 } })
+await page.keyboard.press('f')
+check(await until(() => page.evaluate(() => !!document.fullscreenElement)), 'F goes full screen')
+await sleep(1200)
+check(await sameRenderer(), 'full screen keeps the subtitle renderer running instead of starting a new one')
+check(sameFit(await fit(), windowed), 'its subtitles still sit on the picture', `${JSON.stringify(windowed)} → ${JSON.stringify(await fit())}`)
+let cue = await onCue()
+check(cue.ok, 'and still show the line due', JSON.stringify(cue.s))
+await page.keyboard.press('f')
+check(await until(() => page.evaluate(() => !document.fullscreenElement)), 'F leaves full screen')
+await sleep(1200)
+check(await sameRenderer(), 'leaving keeps the same renderer too')
+cue = await onCue()
+check(cue.ok && sameFit(await fit(), windowed), 'with the line due, on the picture', JSON.stringify(cue.s))
+await page.setViewportSize({ width: 960, height: 700 })
+await sleep(1200)
+check(await sameRenderer(), 'a narrower picture, as when the chat opens beside it, keeps the renderer')
+cue = await onCue()
+check(cue.ok && sameFit(await fit(), windowed), 'and its subtitles follow the picture', `${JSON.stringify(await fit())}, ${JSON.stringify(cue.s)}`)
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

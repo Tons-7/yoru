@@ -3,35 +3,13 @@ import { createPortal } from 'react-dom'
 import { cx } from '../lib/format'
 import { useDismiss, useMediaQuery, useModalFocus } from '../lib/hooks'
 
-export function BottomSheet({
-  title,
-  detail,
-  onClose,
-  children,
-  panel = false,
-  side = false,
-  tall = false,
-  footer,
-}: {
-  title: ReactNode
-  detail?: ReactNode
-  onClose: () => void
-  children: ReactNode
-  panel?: boolean
-  side?: boolean
-  tall?: boolean
-  footer?: ReactNode
-}) {
-  const sheet = useDismiss<HTMLDivElement>(onClose)
-  useModalFocus(sheet)
-  const heading = useId()
-  const docked = useMediaQuery('(min-width: 40rem)') && side
+export function useSwipeDown(onClose: () => void) {
   const [drop, setDrop] = useState(0)
   const [dragging, setDragging] = useState(false)
   const stopDrag = useRef<(() => void) | null>(null)
   useEffect(() => () => stopDrag.current?.(), [])
 
-  const startDrag = (e: React.PointerEvent) => {
+  const start = (e: React.PointerEvent) => {
     if (e.button !== 0) return
     const from = e.clientY
     let moved = 0
@@ -57,6 +35,34 @@ export function BottomSheet({
     window.addEventListener('pointerup', onEnd)
     window.addEventListener('pointercancel', onEnd)
   }
+
+  return { drop, dragging, start }
+}
+
+export function BottomSheet({
+  title,
+  detail,
+  onClose,
+  children,
+  panel = false,
+  side = false,
+  tall = false,
+  footer,
+}: {
+  title: ReactNode
+  detail?: ReactNode
+  onClose: () => void
+  children: ReactNode
+  panel?: boolean
+  side?: boolean
+  tall?: boolean
+  footer?: ReactNode
+}) {
+  const sheet = useDismiss<HTMLDivElement>(onClose)
+  useModalFocus(sheet)
+  const heading = useId()
+  const docked = useMediaQuery('(min-width: 40rem)') && side
+  const { drop, dragging, start: startDrag } = useSwipeDown(onClose)
 
   const bottom = panel ? 'pb-[max(1rem,env(safe-area-inset-bottom))]' : 'pb-[max(0.75rem,env(safe-area-inset-bottom))]'
 

@@ -212,14 +212,35 @@ func TestVariantsArePerPlan(t *testing.T) {
 func TestHDRConvertsOnlyWithAToneMap(t *testing.T) {
 	hdr := &MediaInfo{Video: &Stream{Codec: "hevc", BitDepth: 10, Transfer: "smpte2084"}, Audio: []Stream{{Codec: "aac", Channels: 2}}}
 	caps := ParseCaps("hevc-10")
-	if p := planOf(plannable(hdr, "libplacebo"), "", 0, sound.Options{}, caps, Want{}, false); p.VideoCopy || !p.ToneMap {
+	if p := planOf(plannable(hdr, "libplacebo"), "", 0, sound.Options{}, caps, Want{}, false, false); p.VideoCopy || !p.ToneMap {
 		t.Errorf("with a tone map, to an SDR screen: %+v", p)
 	}
-	if p := planOf(plannable(hdr, ""), "", 0, sound.Options{}, caps, Want{}, false); !p.VideoCopy || p.ToneMap {
+	if p := planOf(plannable(hdr, ""), "", 0, sound.Options{}, caps, Want{}, false, false); !p.VideoCopy || p.ToneMap {
 		t.Errorf("without one: %+v", p)
 	}
 	if !hdr.Video.HDR() {
 		t.Error("planning without a tone map changed the file's own info")
+	}
+}
+
+func TestHDRForcedToEncodeIsToneMapped(t *testing.T) {
+	hdr := &MediaInfo{Video: &Stream{Codec: "hevc", BitDepth: 10, Transfer: "smpte2084"}, Audio: []Stream{{Codec: "aac", Channels: 2}}}
+	screen := ParseCaps("hevc-10,hdr")
+	if p := planOf(plannable(hdr, "libplacebo"), "", 0, sound.Options{}, screen, Want{}, false, false); !p.VideoCopy || p.ToneMap {
+		t.Fatalf("an HDR screen that plays HEVC should get the copy: %+v", p)
+	}
+	for _, c := range []struct {
+		name          string
+		burned, uncut bool
+		reason        string
+	}{
+		{"no keyframe index", false, true, "no keyframe index to cut a copied picture on"},
+		{"subtitles drawn in", true, false, "subtitles drawn in"},
+	} {
+		p := planOf(plannable(hdr, "libplacebo"), "", 0, sound.Options{}, screen, Want{}, c.burned, c.uncut)
+		if p.VideoCopy || !p.ToneMap || p.VideoCodec == "" || !strings.Contains(p.Reason, c.reason) || strings.Contains(p.Reason, "remux only") {
+			t.Errorf("%s: the encoded picture must be tone mapped: %+v", c.name, p)
+		}
 	}
 }
 

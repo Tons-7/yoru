@@ -190,6 +190,45 @@ func TestHeldReleaseOfAnotherShowIsNotReused(t *testing.T) {
 	}
 }
 
+func TestAHeldReleaseNamedByItsSiteTitleStands(t *testing.T) {
+	st := prefetchStore(t)
+	ctx := context.Background()
+	english := "I've Been Killing Slimes for 300 Years and Maxed Out My Level Season 2"
+	if _, err := st.ImportList(ctx, []store.Anime{{ID: 143337, Romaji: "Slime Taoshite 300-nen, Shiranai Uchi ni Level Max ni Nattemashita: Sono Ni",
+		English: &english, Synonyms: "[]", Genres: "[]"}}, nil, store.ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	hash := "2222222222222222222222222222222222222222"
+	inside := "[Erai-raws] slime300 S2 - 05 [1080p CR WEB-DL AVC AAC][MultiSub][26C3DF01].mkv"
+	if err := st.RecordTorrent(ctx, store.TorrentRecord{
+		InfoHash: hash, Name: inside, AnimeID: 143337, EpKey: "5", FilePath: inside, TotalSize: 100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPrefetcher(st, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if _, ok := p.held(ctx, 143337, 5); ok {
+		t.Fatal("a short file name alone was taken as naming the show")
+	}
+
+	site := "[Erai-raws] Slime Taoshite 300-nen Shiranai Uchi ni Level Max ni Nattemashita Sono Ni - 05 [1080p CR WEB-DL AVC AAC][MultiSub][26C3DF01]"
+	if err := st.RecordTorrent(ctx, store.TorrentRecord{
+		InfoHash: hash, Name: inside, Title: site, AnimeID: 143337, EpKey: "5", FilePath: inside, TotalSize: 100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.held(ctx, 143337, 5); !ok {
+		t.Fatal("a download whose site title names the show was not taken as held, so playing it searched again")
+	}
+	if err := st.RecordTorrent(ctx, store.TorrentRecord{
+		InfoHash: hash, Name: inside, AnimeID: 143337, EpKey: "5", FilePath: inside, TotalSize: 100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec, ok, _ := st.PlayableForEpisode(ctx, 143337, "5"); !ok || rec.Title != site {
+		t.Fatalf("title = %q after a record without one, want it kept", rec.Title)
+	}
+}
+
 func TestDownloadFetchesAfreshWhenTheHeldReleaseIsAnotherShow(t *testing.T) {
 	engine := newFakeEngine()
 	srv := httptest.NewServer(engine.handler())

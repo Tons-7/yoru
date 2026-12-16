@@ -11,7 +11,7 @@ import {
   type FollowState,
   type ListStatus,
 } from '../lib/api'
-import { bytes, clockTime, cx, relativeTime, youtubeID } from '../lib/format'
+import { bytes, clockTime, cx, relativeTime, scoreText, youtubeID } from '../lib/format'
 import { ControlLabel } from '../lib/ui'
 import { cannotSave, saveEpisodes } from '../lib/offline'
 import {
@@ -58,11 +58,12 @@ import {
   inputClass,
   LinkButton,
   SaveHint,
-  ScorePicker,
   Skeleton,
+  StarRating,
   Switch,
   TextInput,
 } from '../components/ui'
+import { ScoreSync } from '../components/Rating'
 import { useDocumentTitle, useMediaQuery } from '../lib/hooks'
 
 interface AnimeDetail {
@@ -883,9 +884,12 @@ function ListAction({ animeId, current }: { animeId: number; current?: string })
 
 function RateAction({ animeId, score }: { animeId: number; score: number }) {
   const qc = useQueryClient()
+  const [saved, setSaved] = useState(false)
   const set = useMutation({
     mutationFn: (value: number) => api.post('/api/score', { animeId, score: value }),
+    onMutate: () => setSaved(false),
     onSuccess: () => {
+      setSaved(true)
       void qc.invalidateQueries({ queryKey: ['anime', animeId] })
       void qc.invalidateQueries({ queryKey: ['library'] })
     },
@@ -895,28 +899,32 @@ function RateAction({ animeId, score }: { animeId: number; score: number }) {
   useEffect(() => {
     if (landed) resetScore()
   }, [landed, resetScore])
-  const tens = Math.round((set.isError || set.variables === undefined ? score : set.variables) / 10)
+  const shown = set.isError || set.variables === undefined ? score : set.variables
   const [open, setOpen] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
-  const pick = (n: number) => {
-    set.mutate(n * 10)
-    setOpen(false)
-  }
 
   return (
     <>
       <Tile
         ref={trigger}
-        icon={<StarIcon filled={tens > 0} />}
-        label={tens > 0 ? `${tens}/10` : 'Rate'}
-        aria-label={tens > 0 ? `Your score: ${tens} out of 10` : 'Your score: not rated'}
+        icon={<StarIcon filled={shown > 0} />}
+        label={shown > 0 ? `${scoreText(shown)}/10` : 'Rate'}
+        aria-label={shown > 0 ? `Your score: ${scoreText(shown)} out of 10` : 'Your score: not rated'}
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen(true)}
       />
-      <PopSheet open={open} onClose={() => setOpen(false)} title="Your score" anchor={trigger} width={272}>
+      <PopSheet open={open} onClose={() => setOpen(false)} title="Your score" anchor={trigger} width={340}>
         <div className="sm:p-1">
-          <ScorePicker value={tens} onChange={pick} pending={set.isPending} />
+          <StarRating
+            value={shown}
+            onChange={(n) => set.mutate(n)}
+            size="lg"
+            note={<ScoreSync score={shown} saving={set.isPending} saved={saved} failed={set.isError ? set.error.message : undefined} />}
+          />
+          <Button variant="primary" className="mt-3 w-full" onClick={() => setOpen(false)}>
+            Done
+          </Button>
         </div>
       </PopSheet>
     </>

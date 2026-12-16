@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -32,14 +34,60 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	fmt.Fprintf(os.Stderr, "2026-11-10T10:00:01Z INF |  https://quiet-river-%d.trycloudflare.com  |\n", os.Getpid())
+	if mode == "quic" && !slices.Contains(os.Args, "http2") {
+		fmt.Fprintln(os.Stderr, `2026-11-10T10:00:07Z ERR Failed to dial a quic connection error="failed to dial to edge with quic: timeout: handshake did not complete in time" connIndex=0 event=0 ip=198.41.192.7`)
+		fmt.Fprintln(os.Stderr, "2026-11-10T10:00:07Z INF Retrying connection in up to 2s connIndex=0 event=0 ip=198.41.192.7")
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	}
 	fmt.Fprintln(os.Stderr, "2026-11-10T10:00:02Z INF Registered tunnel connection connIndex=0 protocol=quic")
-	if mode == "drop" {
+	switch mode {
+	case "drop":
 		time.Sleep(300 * time.Millisecond)
 		fmt.Fprintln(os.Stderr, "2026-11-10T10:00:03Z ERR connection lost")
 		os.Exit(1)
+	case "lost", "blip":
+		fmt.Fprintln(os.Stderr, "2026-11-10T10:00:02Z INF Registered tunnel connection connIndex=1 protocol=quic")
+		time.Sleep(300 * time.Millisecond)
+		fmt.Fprintln(os.Stderr, "2026-11-10T10:00:03Z INF Unregistered tunnel connection connIndex=0 event=0 ip=198.41.192.7")
+		fmt.Fprintln(os.Stderr, `2026-11-10T10:00:03Z ERR Connection terminated error="timeout: no recent network activity" connIndex=1`)
+		if mode == "blip" {
+			time.Sleep(100 * time.Millisecond)
+			fmt.Fprintln(os.Stderr, "2026-11-10T10:00:04Z INF Registered tunnel connection connIndex=1 protocol=quic")
+		}
 	}
 	time.Sleep(time.Minute)
 	os.Exit(0)
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func shorten(t *testing.T, v *time.Duration, to time.Duration) {
+	t.Helper()
+	was := *v
+	*v = to
+	t.Cleanup(func() { *v = was })
+}
+
+func ranAs(t *testing.T, log string) []string {
+	t.Helper()
+	args, _ := os.ReadFile(log)
+	return strings.Split(strings.TrimSpace(string(args)), "\n")
 }
 
 func fake(t *testing.T, mode string) *Tunnel {
@@ -172,5 +220,117 @@ func TestClosingWhileItConnects(t *testing.T) {
 	tun.Stop()
 	if _, err := open(t, tun, "http://127.0.0.1:1"); err == nil {
 		t.Fatal("opened while stopping")
+	}
+}
+
+func TestQUICTroubleSwitchesToTCP(t *testing.T) {
+	log := t.TempDir() + "/args"
+	t.Setenv("FAKE_CLOUDFLARED_LOG", log)
+	tun := fake(t, "quic")
+	began := time.Now()
+	mustOpen(t, tun, "http://127.0.0.1:1")
+	if waited := time.Since(began); waited > 10*time.Second {
+		t.Fatalf("took %v; it should switch as soon as QUIC fails", waited)
+	}
+	if runs := ranAs(t, log); len(runs) != 2 || strings.Contains(runs[0], "--protocol") || !strings.Contains(runs[1], "--protocol http2") {
+		t.Fatalf("cloudflared ran as %q; want QUIC first, then TCP", runs)
+	}
+	tun.Close()
+	mustOpen(t, tun, "http://127.0.0.1:1")
+	if runs := ranAs(t, log); len(runs) != 3 || !strings.Contains(runs[2], "--protocol http2") {
+		t.Fatalf("cloudflared ran as %q; the next tunnel should start on TCP", runs)
+	}
+}
+
+func TestRoomsOpeningTogetherAllGetTheTCPTunnel(t *testing.T) {
+	tun := fake(t, "quic")
+	type answer struct {
+		url string
+		err error
+	}
+	answers := make(chan answer, 6)
+	for range 6 {
+		go func() {
+			url, err := open(t, tun, "http://127.0.0.1:1")
+			answers <- answer{url, err}
+		}()
+	}
+	var first string
+	for range 6 {
+		a := <-answers
+		if a.err != nil {
+			t.Fatalf("a room waiting on the same tunnel failed: %v", a.err)
+		}
+		if first == "" {
+			first = a.url
+		}
+		if a.url != first {
+			t.Fatalf("rooms got %q and %q; want one tunnel", first, a.url)
+		}
+	}
+}
+
+func TestClosingRightAfterACutDoesNotReopen(t *testing.T) {
+	tun := fake(t, "ok")
+	dropped := make(chan struct{}, 4)
+	tun.OnDrop(func() { dropped <- struct{}{} })
+	mustOpen(t, tun, "http://127.0.0.1:1")
+	r := current(tun)
+	r.lose()
+	tun.Close()
+	ended(t, r)
+	select {
+	case <-dropped:
+		t.Fatal("a tunnel closed on purpose was opened again")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestATunnelCutOffFromCloudflareIsOpenedAgain(t *testing.T) {
+	shorten(t, &lostWait, 200*time.Millisecond)
+	tun := fake(t, "lost")
+	dropped := make(chan struct{}, 4)
+	tun.OnDrop(func() { dropped <- struct{}{} })
+	mustOpen(t, tun, "http://127.0.0.1:1")
+	r := current(tun)
+	select {
+	case <-dropped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a tunnel with no connection left was kept")
+	}
+	ended(t, r)
+}
+
+func TestABriefCutKeepsTheTunnel(t *testing.T) {
+	shorten(t, &lostWait, time.Second)
+	tun := fake(t, "blip")
+	dropped := make(chan struct{}, 4)
+	tun.OnDrop(func() { dropped <- struct{}{} })
+	mustOpen(t, tun, "http://127.0.0.1:1")
+	r := current(tun)
+	select {
+	case <-dropped:
+		t.Fatal("a tunnel that reconnected was replaced")
+	case <-time.After(2 * time.Second):
+	}
+	if r.over() {
+		t.Fatal("cloudflared was stopped after it reconnected")
+	}
+}
+
+func TestNoAnswerLogsWhatCloudflaredSaid(t *testing.T) {
+	shorten(t, &openWait, 300*time.Millisecond)
+	tun := fake(t, "slow")
+	var said lockedBuffer
+	tun.log = slog.New(slog.NewTextHandler(&said, nil))
+	_, err := tun.Open(context.Background(), "http://127.0.0.1:1")
+	if !errors.Is(err, errNoAnswer) {
+		t.Fatalf("err = %v, want %v", err, errNoAnswer)
+	}
+	if !strings.Contains(said.String(), "Requesting new quick Tunnel") {
+		t.Fatalf("the log doesn't say what cloudflared said: %s", said.String())
+	}
+	if current(tun) != nil {
+		t.Fatal("a tunnel that never opened was kept")
 	}
 }

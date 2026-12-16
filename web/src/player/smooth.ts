@@ -518,6 +518,8 @@ async function start({
   release: () => void
 }) {
   knownSource.tell(0)
+  const view = canvas.ownerDocument.defaultView ?? window
+  const shift = view.performance.timeOrigin - performance.timeOrigin
   const native = { width: video.videoWidth, height: video.videoHeight }
   let upscaleInput: GPUTexture | undefined
   let pipelines: Anime4KPipeline[] = []
@@ -550,7 +552,7 @@ async function start({
     )
   let stream = open()
   undo.push(() => stream.free())
-  const base: { mode: PaceMode; lookahead: boolean; fps_limit: number } = {
+  const base: { mode: PaceMode; lookahead: boolean; fps_limit: number; pair_cost_seed_ms?: number; mid_cost_seed_ms?: number } = {
     mode: ratePace(rate, lastScreenHz(), 0).mode,
     lookahead: true,
     fps_limit: HIGHEST_FPS,
@@ -677,13 +679,13 @@ async function start({
       poking = false
       return
     }
-    setTimeout(poke, 1)
+    view.setTimeout(poke, 1)
   }
   const nudge = <T>(promise: Promise<T>): Promise<T> => {
     pending++
     if (!poking) {
       poking = true
-      setTimeout(poke, 8)
+      view.setTimeout(poke, 8)
     }
     return promise.finally(() => pending--)
   }
@@ -981,9 +983,10 @@ async function start({
     delete canvas.dataset.target
     delete canvas.dataset.precise
   })
-  const onTick = (now: number) => {
+  const onTick = (stamp: number) => {
     if (run.stopped) return
-    raf = requestAnimationFrame(onTick)
+    raf = view.requestAnimationFrame(onTick)
+    const now = stamp + shift
     if (last && now - last > 50) pacer.hostStall(now, now - last)
     last = now
     settleScreen(now)
@@ -1067,7 +1070,15 @@ async function start({
     lag = 0
   }
   const speed = () => pacer.setOptions(performance.now(), { ...base, playback_rate: video.playbackRate })
-  const resettle = () => pacer.modeChange(performance.now())
+  const resettle = () => {
+    const now = performance.now()
+    const known = pacer.report() as { pair_cost_ms?: number; mid_cost_ms?: number }
+    const usable = (ms: number | undefined): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms > 0
+    if (usable(known.pair_cost_ms)) base.pair_cost_seed_ms = known.pair_cost_ms
+    if (usable(known.mid_cost_ms)) base.mid_cost_seed_ms = known.mid_cost_ms
+    pacer.setOptions(now, { ...base, playback_rate: video.playbackRate })
+    pacer.modeChange(now)
+  }
   video.addEventListener('seeking', restart)
   video.addEventListener('ratechange', speed)
   document.addEventListener('fullscreenchange', resettle)
@@ -1085,10 +1096,10 @@ async function start({
   if (run.stopped) throw new Error('stopped while starting')
 
   handle = video.requestVideoFrameCallback(onFrame)
-  raf = requestAnimationFrame(onTick)
+  raf = view.requestAnimationFrame(onTick)
   undo.push(() => {
     video.cancelVideoFrameCallback(handle)
-    cancelAnimationFrame(raf)
+    if (!view.closed) view.cancelAnimationFrame(raf)
   })
 
   return {

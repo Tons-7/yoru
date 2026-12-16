@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { createWriteStream, mkdirSync, rmSync } from 'node:fs'
+import { createWriteStream, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -39,6 +39,7 @@ const CHECKS = [
   ['downloads-look-check.mjs'],
   ['downloads-pace-check.mjs'],
   ['episode-download-check.mjs'],
+  ['episodes-found-check.mjs'],
   ['fs-autonext-check.mjs'],
   ['fullscreen-check.mjs'],
   ['home-rails-check.mjs', {}, ALONE],
@@ -90,6 +91,8 @@ const CHECKS = [
   ['unconvertible-check.mjs'],
   ['vlc-check.mjs'],
   ['watching-check.mjs'],
+  ['pip-end-check.mjs'],
+  ['stream-holds-check.mjs'],
   ['wifi-drop-check.mjs'],
   ['exit-log-check.mjs'],
   ['sound-check.mjs'],
@@ -157,7 +160,14 @@ let built = process.env.SKIP_BUILD === '1'
 if (!built) {
   const exe = join(tmpdir(), 'yoru-e2e-bin', process.platform === 'win32' ? 'yoru.exe' : 'yoru')
   const gui = process.platform === 'win32' ? '-ldflags "-H windowsgui" ' : ''
-  built = (await step('web build', 'pnpm run build', webDir)) && (await step('server build', `go build ${gui}-o "${exe}" ./cmd/yoru`, repo))
+  const cover = process.env.YORU_COVER ? '-cover -covermode=atomic -coverpkg=yoru/... -tags yorucover ' : ''
+  const exeMark = join(tmpdir(), 'yoru-e2e-bin', 'cover.mark')
+  rmSync(exeMark, { force: true })
+  built = (await step('web build', 'pnpm run build', webDir)) && (await step('server build', `go build ${gui}${cover}-o "${exe}" ./cmd/yoru`, repo))
+  if (built && cover) {
+    writeFileSync(join(webDir, 'dist', '.cover'), '')
+    writeFileSync(exeMark, '')
+  }
 }
 
 if (built && !only.length && process.platform === 'win32') await step('self-update', 'node scripts/update-check.mjs', webDir)

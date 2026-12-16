@@ -29,6 +29,8 @@ const NEW_SETTINGS: NewSetting[] = [
   { label: 'Pure black background', since: '2026.12.02' },
   { label: 'Graphics card upscaling', since: '2026.12.14' },
   { label: 'Convert to HDR', since: '2026.12.14' },
+  { label: 'Ask for a score', since: '2026.12.16' },
+  { label: 'Load its start near the end', since: '2026.12.16' },
 ]
 
 interface Change {
@@ -61,6 +63,13 @@ const CHANGES: Change[] = [
   },
   { what: 'Your name', before: 'your AniList name unless you typed one', now: 'your AniList name, your MyAnimeList name or one you type', since: '2026.11.12' },
   { what: 'Colours', before: 'always violet', now: 'blurple, or the theme you pick', since: '2026.12.02' },
+  { what: 'Your score', before: 'a number from 1 to 10', now: 'stars, with half points', since: '2026.12.16' },
+  {
+    what: "Loading the next episode's start",
+    before: 'only with Auto next on',
+    now: 'its own switch, Load its start near the end',
+    since: '2026.12.16',
+  },
 ]
 
 export function newer(a: string, b: string): boolean {

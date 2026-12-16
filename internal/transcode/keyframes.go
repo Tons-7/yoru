@@ -117,7 +117,7 @@ func matroskaKeyframes(r io.ReaderAt, size int64) ([]float64, error) {
 			times = append(times, float64(when)*float64(top.scale)/1e9)
 		}
 	}
-	if len(times) < 2 {
+	if len(times) == 0 {
 		return nil, errNoIndex
 	}
 	slices.Sort(times)

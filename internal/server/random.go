@@ -157,7 +157,7 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 			if detail.English != "" {
 				english = &detail.English
 			}
-			return map[string]any{
+			return withShowFacts(map[string]any{
 				"id":       id,
 				"malId":    malID,
 				"source":   "myanimelist",
@@ -166,7 +166,7 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 				"onList":   listed,
 				"progress": progress,
 				"sync":     syncable(false, true),
-			}, true, false
+			}, detail.Episodes, detail.Status, detail.Cover), true, false
 		}
 
 		s.log.Warn("myanimelist lookup failed, using corpus record", "mal", malID, "err", err)
@@ -175,7 +175,7 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 		if recErr != nil || rec.AnimeID == 0 {
 			return nil, false, true
 		}
-		return map[string]any{
+		return withShowFacts(map[string]any{
 			"id":       id,
 			"malId":    malID,
 			"source":   "corpus",
@@ -185,7 +185,7 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 			"onList":   listed,
 			"progress": progress,
 			"sync":     syncable(false, true),
-		}, true, false
+		}, rec.Episodes, "", ""), true, false
 	}
 
 	m, kept := anilist.Media{}, false
@@ -224,7 +224,7 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 	if m.Title.Romaji != nil {
 		romaji = *m.Title.Romaji
 	}
-	body = map[string]any{
+	body = withShowFacts(map[string]any{
 		"id":       id,
 		"source":   "anilist",
 		"anime":    m,
@@ -232,7 +232,7 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 		"onList":   listed,
 		"progress": progress,
 		"sync":     syncable(true, m.IDMal != nil),
-	}
+	}, episodesOf(m.Episodes), deref(m.Status), coverOf(m.CoverImage))
 	if m.IDMal != nil {
 		body["malId"] = *m.IDMal
 	}
@@ -243,6 +243,35 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 		body["airingDue"] = true
 	}
 	return body, true, false
+}
+
+func withShowFacts(body map[string]any, episodes int, status, cover string) map[string]any {
+	if episodes > 0 {
+		body["episodes"] = episodes
+	}
+	if status != "" {
+		body["status"] = status
+	}
+	if cover != "" {
+		body["cover"] = cover
+	}
+	return body
+}
+
+func episodesOf(n *int) int {
+	if n == nil {
+		return 0
+	}
+	return *n
+}
+
+func coverOf(c anilist.Cover) string {
+	for _, url := range []*string{c.ExtraLarge, c.Large, c.Medium} {
+		if url != nil && *url != "" {
+			return *url
+		}
+	}
+	return ""
 }
 
 const (

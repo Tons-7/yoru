@@ -1,6 +1,6 @@
 import { spawn, spawnSync, execFileSync } from 'node:child_process'
 import { appendFileSync, copyFileSync, mkdirSync, rmSync,readFileSync, statSync, writeFileSync, existsSync, openSync, readdirSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { linkBin } from './harness-lib.mjs'
@@ -14,6 +14,7 @@ const CHECK = process.argv[2] ?? process.env.CHECK ?? 'player-check.mjs'
 const ANIME = process.env.YORU_ANIME ?? '127230'
 const SKIP_BUILD = process.env.SKIP_BUILD === '1'
 const FORCE_BUILD = process.env.FORCE_BUILD === '1'
+const COVER = process.env.YORU_COVER ? resolve(process.env.YORU_COVER) : ''
 const KEEP = process.env.KEEP === '1'
 const URL = `http://127.0.0.1:${PORT}`
 
@@ -112,6 +113,22 @@ function binOnlyPath() {
   const key = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH'
   const dirs = (process.env[key] ?? '').split(delimiter)
   return { [key]: dirs.filter((d) => !hidden.some((n) => existsSync(join(d, exe(n))))).join(delimiter) }
+}
+
+function serverBuildFlags() {
+  const gui = process.platform === 'win32' ? ['-ldflags', '-H windowsgui'] : []
+  return COVER ? [...gui, '-cover', '-covermode=atomic', '-coverpkg=yoru/...', '-tags', 'yorucover'] : gui
+}
+
+async function flushCoverage(child) {
+  if (!COVER || !child || child.exitCode !== null) return
+  const asked = join(COVER, 'go', `flush-${child.pid}`)
+  writeFileSync(asked, '')
+  for (let i = 0; i < 100 && existsSync(asked); i++) await new Promise((r) => setTimeout(r, 100))
+  if (existsSync(asked)) {
+    console.error('  the server did not write its coverage in 10 s')
+    rmSync(asked, { force: true })
+  }
 }
 
 function killTree(child) {
@@ -338,16 +355,23 @@ try {
 
   if (!SKIP_BUILD) {
     const webInputs = ['src', 'public', 'index.html', 'package.json', 'pnpm-lock.yaml', 'vite.config.ts', 'tsconfig.json', 'tsconfig.app.json', 'tsconfig.node.json'].map((p) => join(webDir, p))
-    if (FORCE_BUILD || newest(webInputs) > mtime(join(webDir, 'dist', 'index.html'))) {
-      stage('building web (vite)')
+    const webMark = join(webDir, 'dist', '.cover')
+    if (FORCE_BUILD || existsSync(webMark) !== !!COVER || newest(webInputs) > mtime(join(webDir, 'dist', 'index.html'))) {
+      stage(COVER ? 'building web (vite, with source maps for coverage)' : 'building web (vite)')
       run('pnpm run build', [], { cwd: webDir, shell: true })
+      if (COVER) writeFileSync(webMark, '')
     } else stage('web build is current')
     const goInputs = [join(repo, 'cmd'), join(repo, 'internal'), join(repo, 'go.mod'), join(repo, 'go.sum'), join(webDir, 'embed.go'), join(webDir, 'dist')]
-    if (FORCE_BUILD || newest(goInputs) > mtime(yoruExe)) {
-      stage('building server (go)')
+    const exeMark = join(binCache, 'cover.mark')
+    const flags = serverBuildFlags()
+    const markWanted = COVER ? flags.join(' ') : ''
+    const markHas = existsSync(exeMark) ? readFileSync(exeMark, 'utf8') : ''
+    if (FORCE_BUILD || markHas !== markWanted || newest(goInputs) > mtime(yoruExe)) {
+      stage(COVER ? 'building server (go, with coverage)' : 'building server (go)')
       mkdirSync(binCache, { recursive: true })
-      const gui = process.platform === 'win32' ? ['-ldflags', '-H windowsgui'] : []
-      run('go', ['build', ...gui, '-o', yoruExe, './cmd/yoru'], { cwd: repo })
+      rmSync(exeMark, { force: true })
+      run('go', ['build', ...flags, '-o', yoruExe, './cmd/yoru'], { cwd: repo })
+      if (COVER) writeFileSync(exeMark, markWanted)
     } else stage('server build is current')
   }
   if (!existsSync(yoruExe)) throw new Error(`no Yoru binary at ${yoruExe}; run once without SKIP_BUILD`)
@@ -366,9 +390,10 @@ try {
 
   stage(`starting server on ${URL}`)
   const logFd = openSync(serverLog, 'w')
+  if (COVER) mkdirSync(join(COVER, 'go'), { recursive: true })
   server = spawn(yoruExe, [], {
     cwd: root,
-    env: { ...process.env, ...isolated, ...upstream, ...binOnlyPath() },
+    env: { ...process.env, ...isolated, ...upstream, ...binOnlyPath(), ...(COVER ? { GOCOVERDIR: join(COVER, 'go') } : {}) },
     stdio: ['ignore', logFd, logFd],
     detached: process.platform !== 'win32',
   })
@@ -377,7 +402,8 @@ try {
   console.log('  server is up')
 
   stage(`running ${CHECK}`)
-  const check = spawnSync(process.execPath, [join(scriptDir, CHECK)], {
+  const hook = COVER ? ['--import', pathToFileURL(join(scriptDir, 'cover-hook.mjs')).href] : []
+  const check = spawnSync(process.execPath, [...hook, join(scriptDir, CHECK)], {
     cwd: webDir,
     stdio: 'inherit',
     env: {
@@ -391,6 +417,7 @@ try {
   console.error(`\n✗ ${err.message}`)
   process.exitCode = 1
 } finally {
+  await flushCoverage(server)
   killTree(server)
   killTree(anilist)
   if (process.exitCode && existsSync(serverLog)) {

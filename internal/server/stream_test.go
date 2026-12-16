@@ -333,3 +333,41 @@ func TestStreamOpenPinsThePlayingTorrent(t *testing.T) {
 	}
 	t.Fatal("the held download vanished")
 }
+
+func TestAnOpenFinishingAfterTheCloseLetsTheEpisodeGo(t *testing.T) {
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"torrents":[]}`)
+	}))
+	t.Cleanup(engine.Close)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := newHarness(t, config.Config{Addr: "127.0.0.1:4321"}, nil, func(d *Deps) {
+		d.Playback = library.NewPlayback(d.Store, nil, torrent.NewClient(engine.URL), nil, t.TempDir(), log)
+	})
+	h.server.streams = transcode.NewManager("ffmpeg", "ffprobe", t.TempDir(), "libx264", log)
+	h.server.downloader = library.NewDownloader(h.store, library.NewPrefetcher(h.store, nil, nil, log), nil, log)
+	ctx := t.Context()
+	if err := h.store.RecordTorrent(ctx, store.TorrentRecord{InfoHash: "late", EngineID: 1, Name: "late", AnimeID: 1,
+		EpKey: "1", FilePath: "Show - 01.mkv", TotalSize: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetCacheBytes(ctx, "late", 0, 30, false); err != nil {
+		t.Fatal(err)
+	}
+
+	gone := &transcode.Session{ID: sessionID(1, 1), Source: engine.URL + "/torrents/1/stream/0"}
+	if h.server.keepOpened(ctx, gone, 1, 1) {
+		t.Fatal("an open kept a session that had already closed")
+	}
+	entries, err := h.store.CacheEntries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.InfoHash == "late" && e.Pinned {
+			t.Error("the episode stays marked playing after its player left")
+		}
+	}
+	if h.server.downloader.Watching() {
+		t.Error("the queue still waits on an episode nobody is watching")
+	}
+}

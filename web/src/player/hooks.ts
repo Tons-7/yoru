@@ -274,7 +274,7 @@ export function useSeekRecovery(video: HTMLVideoElement | null, hls: RefObject<H
           return
         }
         if (video.paused || video.seeking || video.readyState < 3) return
-        if (document.visibilityState !== 'visible') return
+        if (video.ownerDocument.visibilityState !== 'visible') return
         if (painted - paintedAtSeek < 10) return
         if (video.currentTime - timeAtSeek < 3) return
 
@@ -405,7 +405,7 @@ export function useStallWatchdog(
     const since = Date.now()
     const id = window.setInterval(() => {
       const t = video.currentTime
-      if (document.visibilityState !== 'visible' || video.paused || video.ended || t !== at) {
+      if (video.ownerDocument.visibilityState !== 'visible' || video.paused || video.ended || t !== at) {
         if (at >= 0 && t > at && !video.seeking) played = true
         at = t
         still = 0
@@ -443,7 +443,7 @@ export function useStallWatchdog(
     const id = window.setInterval(() => {
       const t = video.currentTime
       if (
-        document.visibilityState !== 'visible' ||
+        video.ownerDocument.visibilityState !== 'visible' ||
         video.paused || video.ended || video.seeking || t !== last
       ) {
         if (t !== last) attempts = 0
@@ -474,11 +474,19 @@ export interface SubtitleLook {
   delay: number
   preset?: SubLook
   raised?: boolean
+  lift?: number
 }
 
 type ASSStyle = Awaited<ReturnType<JASSUB['renderer']['getStyles']>>[number]
 
 const TYPESET_STYLE = /sign|song|kara|title|logo|note|insert|\b(op|ed)\b/i
+
+function scriptHeight(text: string): number {
+  const y = Number(/^\s*PlayResY\s*:\s*(\d+)/im.exec(text)?.[1])
+  if (y > 0) return y
+  const x = Number(/^\s*PlayResX\s*:\s*(\d+)/im.exec(text)?.[1])
+  return x > 0 ? (x === 1280 ? 1024 : Math.round((x * 3) / 4)) : 288
+}
 
 export function useSubtitles(
   video: HTMLVideoElement | null,
@@ -524,12 +532,6 @@ export function useSubtitles(
   }, [fontKey])
 
   const [surface, setSurface] = useState(0)
-  useEffect(() => {
-    const rebuild = () => setSurface((n) => n + 1)
-    document.addEventListener('fullscreenchange', rebuild)
-    return () => document.removeEventListener('fullscreenchange', rebuild)
-  }, [])
-
   useEffect(() => {
     if (!video) return
     const rebuild = () => setSurface((n) => n + 1)
@@ -590,14 +592,21 @@ export function useSubtitles(
       }
 
       const { default: Renderer } = await import('jassub')
-      const whole = track.whole ? await load('these subtitles').then((r) => r?.text() ?? null) : undefined
-      if (cancelled || whole === null) return settle()
+      const first = track.whole
+        ? await load('these subtitles').then((r) => r?.text() ?? null)
+        : await fetch(track.url).then((r) => (r.ok ? r.text() : null), () => null)
+      if (cancelled) return settle()
+      if (first === null) {
+        noteSubtitles(stream.id, { what: 'first load failed', track: track.index, live: !track.whole })
+        if (track.whole) return settle()
+      }
+      const whole = first ?? NO_LINES_YET
 
       fontsIn.current = new Set()
       fontsLoading.current = Promise.resolve()
       const renderer = new Renderer({
         video,
-        ...(whole === undefined ? { subUrl: track.url } : { subContent: whole }),
+        subContent: whole,
         workerUrl: jassubWorkerUrl,
         wasmUrl: jassubWasmUrl,
         modernWasmUrl: jassubModernWasmUrl,
@@ -617,7 +626,7 @@ export function useSubtitles(
       if (cancelled) return
 
       const resync = () => {
-        if (document.visibilityState !== 'visible') return
+        if (video.ownerDocument.visibilityState !== 'visible') return
         if (!video.videoWidth || !video.videoHeight) return
         void renderer
           .manualRender(
@@ -631,7 +640,8 @@ export function useSubtitles(
           )
           ?.catch(() => {})
       }
-      document.addEventListener('visibilitychange', resync)
+      const shownIn = video.ownerDocument
+      shownIn.addEventListener('visibilitychange', resync)
       video.addEventListener('seeked', resync)
       const elsewhere = video.ownerDocument.defaultView
       let refit = 0
@@ -653,7 +663,7 @@ export function useSubtitles(
       const sized = elsewhere && elsewhere !== window ? new elsewhere.ResizeObserver(follow) : null
       sized?.observe(video)
       detach = () => {
-        document.removeEventListener('visibilitychange', resync)
+        shownIn.removeEventListener('visibilitychange', resync)
         video.removeEventListener('seeked', resync)
         sized?.disconnect()
         elsewhere?.clearTimeout(refit)
@@ -661,23 +671,35 @@ export function useSubtitles(
       repaint.current = resync
 
       let originals: ASSStyle[] | null = null
-      const lookKey = (scale: number, preset: string, raised: boolean) => `${scale}|${preset}|${raised}`
+      let height = scriptHeight(whole)
+      const lookKey = (scale: number, preset: string, raised: boolean, lift: number) =>
+        `${scale}|${preset}|${raised}|${lift}|${height}`
       let applied = ''
       restyle.current = async () => {
-        const { scale, preset = '', raised = false } = lookRef.current
-        const key = lookKey(scale, preset, raised)
+        const { scale, preset = '', raised = false, lift = 0 } = lookRef.current
+        const key = lookKey(scale, preset, raised, lift)
         if (key === applied || cancelled) return
-        const worker = renderer.renderer
-        originals ??= await worker.getStyles()
-        if (!originals.length) originals = null
-        await Promise.all(
-          (originals ?? []).map((s, i) =>
-            TYPESET_STYLE.test(s.Name)
-              ? undefined
-              : worker.setStyle(restyleASS({ ...s, FontSize: s.FontSize * scale }, preset, raised), i),
-          ),
-        )
         applied = key
+        const rise = Math.round(lift * height)
+        try {
+          const worker = renderer.renderer
+          originals ??= await worker.getStyles()
+          if (!originals.length) originals = null
+          await Promise.all(
+            (originals ?? []).map((s, i) => {
+              if (TYPESET_STYLE.test(s.Name)) return undefined
+              const styled = restyleASS({ ...s, FontSize: s.FontSize * scale }, preset, raised)
+              return worker.setStyle(rise > 0 && styled.Alignment <= 3 ? { ...styled, MarginV: styled.MarginV + rise } : styled, i)
+            }),
+          )
+          await worker._wasm
+            .setMargin(0, 1, 0, 0)
+            .then(() => worker._wasm.setMargin(0, 0, 0, 0))
+            .catch(() => {})
+        } catch (err) {
+          if (applied === key) applied = ''
+          throw err
+        }
         resync()
         for (const ms of [300, 1500]) setTimeout(() => !cancelled && video.paused && resync(), ms)
       }
@@ -687,9 +709,10 @@ export function useSubtitles(
       void catchUp().catch(() => {})
 
       if (!track.whole) {
-        void keepFilling(renderer, track.url, video, () => cancelled, () => {
+        void keepFilling(renderer, track.url, video, () => cancelled, (text) => {
+          height = scriptHeight(text)
           originals = null
-          applied = lookKey(1, '', false)
+          applied = lookKey(1, '', false, 0)
           void restyle.current?.().catch(() => {})
         }, (detail) => noteSubtitles(stream.id, detail)).catch(() => {})
       }
@@ -701,7 +724,7 @@ export function useSubtitles(
       restyle.current = null
       repaint.current = null
       drawing.current = ''
-      destroying.current = instance.current ? Promise.resolve(instance.current.destroy()) : undefined
+      destroying.current = instance.current ? Promise.resolve(instance.current.destroy()).catch(() => {}) : undefined
       instance.current = null
       pictures.current?.dispose()
       pictures.current = null
@@ -718,7 +741,7 @@ export function useSubtitles(
 
   useEffect(() => {
     void restyle.current?.().catch(() => {})
-  }, [look.scale, look.preset, look.raised])
+  }, [look.scale, look.preset, look.raised, look.lift])
 
   const track = trackIndex === null ? undefined : stream?.subtitles?.find((t) => t.index === trackIndex)
   return !stream || !track || readyFor === `${stream.id}|${track.index}`
@@ -749,6 +772,18 @@ function coverageFrom(ass: string, from: number): number {
   return reach
 }
 
+const NO_LINES_YET = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,72,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,60,60,50,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+`
 const FILL_SOON = 5_000
 const FILL_FRESH = 1_000
 const FILL_EVERY = 15_000
@@ -764,7 +799,7 @@ function bufferedEnd(video: HTMLVideoElement): number {
 }
 
 export async function untilWatching(video: HTMLVideoElement | null, cancelled: () => boolean) {
-  while (!cancelled() && (document.visibilityState !== 'visible' || (video && video.paused))) {
+  while (!cancelled() && ((video?.ownerDocument ?? document).visibilityState !== 'visible' || (video && video.paused))) {
     await new Promise((r) => setTimeout(r, 1000))
   }
 }
@@ -774,7 +809,7 @@ async function keepFilling(
   url: string,
   video: HTMLVideoElement,
   cancelled: () => boolean,
-  onTrack: () => void,
+  onTrack: (text: string) => void,
   note: (detail: Record<string, unknown>) => void,
 ) {
   const worker = renderer.renderer
@@ -848,7 +883,7 @@ async function keepFilling(
         loaded = next
         quiet = 0
         failing = ''
-        onTrack()
+        onTrack(next)
       } else {
         quiet++
       }

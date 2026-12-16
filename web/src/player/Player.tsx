@@ -34,7 +34,7 @@ import { toast } from '../lib/toast'
 import { SHOW_SHORTCUTS } from '../components/keys'
 import { PlayIcon } from '../components/PosterCard'
 import { CloseButton, Spinner, SwitchTrack } from '../components/ui'
-import { menuItems, useDismiss, useMediaQuery, useMenuButton, useModalFocus, useRoomAbove, walkMenu } from '../lib/hooks'
+import { menuItems, pressCloses, useDismiss, useMediaQuery, useMenuButton, useModalFocus, useRoomAbove, walkMenu } from '../lib/hooks'
 import { readKey, writeKey } from '../lib/storage'
 import { buttonClass } from '../lib/ui'
 import { copyText } from '../lib/downloads'
@@ -302,9 +302,13 @@ export interface PlayerProps {
   onSlowLink?: () => void
   onPickRelease?: () => void
   overlay?: ReactNode
+  endScreen?: ReactNode
   aside?: ReactNode
   asideOpen?: boolean
   fullExtra?: ReactNode
+  barTaken?: boolean
+  onSay?: () => void
+  onChat?: () => void
   castBurn?: boolean
   mini?: { onExpand: () => void }
 }
@@ -354,9 +358,13 @@ export function Player({
   onSlowLink,
   onPickRelease,
   overlay,
+  endScreen,
   aside,
   asideOpen = false,
   fullExtra,
+  barTaken = false,
+  onSay,
+  onChat,
   castBurn = false,
   mini: docked,
 }: PlayerProps) {
@@ -653,9 +661,54 @@ export function Player({
       releaseAudio(video)
     }
   }, [video])
+  const bar = useRef<HTMLDivElement>(null)
+  const barShown = controlsVisible && !barTaken
+  const [lift, setLift] = useState(0)
+  useEffect(() => {
+    const root = shell.current
+    if (!root || !video) return
+    const view = root.ownerDocument.defaultView ?? window
+    const measure = () => {
+      const box = video.getBoundingClientRect()
+      const height = video.videoWidth && video.videoHeight ? Math.min(box.height, (box.width * video.videoHeight) / video.videoWidth) : 0
+      if (height <= 0) return setLift(0)
+      const bottom = box.top + (box.height + height) / 2
+      const covers = [...root.querySelectorAll<HTMLElement>('[data-covers-subtitles]'), ...(barShown && bar.current ? [bar.current] : [])]
+      let top = Infinity
+      for (const el of covers) {
+        const r = el.getBoundingClientRect()
+        if (r.width > 0 && r.height > 0) top = Math.min(top, r.top)
+      }
+      const covered = bottom - top
+      setLift(covered > 0 ? Math.min(0.5, Math.ceil((covered / height) * 200) / 200) : 0)
+    }
+    let frame = 0
+    let later = 0
+    const settle = () => {
+      measure()
+      view.cancelAnimationFrame(frame)
+      view.clearTimeout(later)
+      frame = view.requestAnimationFrame(measure)
+      later = view.setTimeout(measure, 300)
+    }
+    settle()
+    const sized = new view.ResizeObserver(measure)
+    sized.observe(root)
+    sized.observe(video)
+    if (bar.current) sized.observe(bar.current)
+    video.addEventListener('loadedmetadata', measure)
+    view.visualViewport?.addEventListener('resize', settle)
+    return () => {
+      view.cancelAnimationFrame(frame)
+      view.clearTimeout(later)
+      sized.disconnect()
+      video.removeEventListener('loadedmetadata', measure)
+      view.visualViewport?.removeEventListener('resize', settle)
+    }
+  }, [video, barShown, barTaken, pip.active])
   const subLook = useMemo(
-    () => ({ scale: subScale, delay: subDelay + soundLag / 1000, preset: lookPreset, raised: subRaised }),
-    [subScale, subDelay, soundLag, lookPreset, subRaised],
+    () => ({ scale: subScale, delay: subDelay + soundLag / 1000, preset: lookPreset, raised: subRaised, lift }),
+    [subScale, subDelay, soundLag, lookPreset, subRaised, lift],
   )
   const subtitlesReady = useSubtitles(video, subtitleStream, track, fonts, pip.active, subLook, (problem) =>
     showNotice(problem, 6000),
@@ -728,14 +781,15 @@ export function Player({
   const picture = useAnime4K({
     video,
     canvas,
-    enabled: !!upscale?.enabled && !pip.active,
+    place: pip.window,
+    enabled: !!upscale?.enabled,
     mode: upscale?.mode ?? 'A',
     tier: upscale?.tier ?? 'full',
     onSlow: upscale?.onSlow,
     source: playlist,
     smooth: smooth && {
       ...smooth,
-      enabled: smooth.enabled && !pip.active && !videoPip.active && !systemFullscreen && !airplay.active,
+      enabled: smooth.enabled && !videoPip.active && !systemFullscreen && !airplay.active,
     },
   })
   const knownScreenHz = useKnownScreenHz()
@@ -1167,6 +1221,7 @@ export function Player({
 
   const lastTap = useRef<{ at: number; x: number }>({ at: 0, x: 0 })
   const touchedAt = useRef(0)
+  const pressClosed = useRef(false)
   const controlsShown = useRef(controlsVisible)
   controlsShown.current = controlsVisible
   const hiddenAtTouch = useRef(false)
@@ -1214,7 +1269,7 @@ export function Player({
     [togglePlay, seekBy],
   )
   const onSurfaceClick = useCallback(() => {
-    if (performance.now() - touchedAt.current < 700) return
+    if (performance.now() - touchedAt.current < 700 || pressClosed.current) return
     togglePlay()
   }, [togglePlay])
 
@@ -1226,7 +1281,12 @@ export function Player({
     hideTimer.current = window.setTimeout(() => {
       if (video?.paused || held.current.size > 0) return
       const focused = document.activeElement
-      if (focused instanceof HTMLElement && focused !== shell.current && shell.current?.contains(focused)) {
+      if (
+        focused instanceof HTMLElement &&
+        focused !== shell.current &&
+        shell.current?.contains(focused) &&
+        !focused.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])')
+      ) {
         shell.current.focus({ preventScroll: true })
       }
       setControlsVisible(false)
@@ -1378,14 +1438,17 @@ export function Player({
   )
   const onSurfacePointerUp = (e: React.PointerEvent<HTMLElement>) => {
     gestures.handlers.onPointerUp(e)
-    if (e.pointerType === 'touch' && gestures.used()) {
+    if (e.pointerType === 'touch' && (gestures.used() || pressClosed.current)) {
       touchedAt.current = performance.now()
       return
     }
     onSurfaceTouch(e)
   }
   const surface = {
-    onPointerDown: gestures.handlers.onPointerDown,
+    onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+      pressClosed.current = pressCloses(e.target)
+      gestures.handlers.onPointerDown(e)
+    },
     onPointerMove: gestures.handlers.onPointerMove,
     onPointerCancel: gestures.handlers.onPointerCancel,
     onPointerUp: onSurfacePointerUp,
@@ -1492,6 +1555,8 @@ export function Player({
     sizeSubs: track === null ? undefined : stepSubSize,
     theatre: onTheatre,
     screenshot: casting ? undefined : takeScreenshot,
+    say: onSay,
+    chat: onChat,
   })
 
   const [stalledFor, setStalledFor] = useState(0)
@@ -1878,15 +1943,17 @@ export function Player({
         </button>
       )}
 
+      {endScreen && <div className={mini ? 'hidden' : 'contents'}>{endScreen}</div>}
+
       <div
         className={cx(
           'pointer-events-none absolute inset-x-0 bottom-0 bg-linear-to-t from-black/90 via-black/50 to-transparent px-3 pt-10 pb-2 transition-opacity duration-200 sm:px-4 sm:pb-3',
           pip.active || theatre || staged ? '' : 'sm:rounded-b-xl',
-          controlsVisible ? 'opacity-100' : 'opacity-0',
+          barShown ? 'opacity-100' : 'opacity-0',
           (mini || (startingNow && !wide)) && 'hidden',
         )}
       >
-        <div className={cx(controlsVisible && 'pointer-events-auto')}>
+        <div ref={bar} data-control-bar className={cx(barShown && 'pointer-events-auto')}>
         <Scrubber
           time={time}
           duration={duration}
@@ -2083,7 +2150,7 @@ export function Player({
         </div>
       </div>
 
-      {touch && !mini && !pip.active && !casting && !startingNow && (
+      {touch && !mini && !pip.active && !casting && !startingNow && !endScreen && (
         <div
           className={cx(
             'pointer-events-none absolute inset-0 flex items-center justify-center gap-6 pb-12 transition-opacity duration-200 sm:gap-12 sm:pb-0',
@@ -3576,6 +3643,8 @@ function useKeyboard({
   sizeSubs,
   theatre,
   screenshot,
+  say,
+  chat,
   off,
   away,
   onNoLock,
@@ -3583,6 +3652,8 @@ function useKeyboard({
   sizeSubs?: (by: number) => void
   theatre?: () => void
   screenshot?: () => void
+  say?: () => void
+  chat?: () => void
   off?: boolean
   away?: boolean
   onNoLock?: () => void
@@ -3610,7 +3681,7 @@ function useKeyboard({
       if (off) return
       const target = e.target as HTMLElement | null
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
-      if (target?.closest('[role=dialog], [role=menu], [role=listbox], [data-portal-menu]')) return
+      if (target?.closest('[role=dialog], [role=menu], [role=listbox], [data-portal-menu], [data-own-keys]')) return
       if (e.key === ' ' && target?.closest('button, a, [role=switch], [role=tab]') && !shell?.contains(target)) return
       if ((e.ctrlKey || e.metaKey || e.altKey) && !e.getModifierState('AltGraph')) return
       if (keyScope() === 'player' && !(target && shell?.contains(target))) return
@@ -3711,6 +3782,15 @@ function useKeyboard({
           if (!screenshot) return
           screenshot()
           break
+        case 'say':
+          if (!say) return
+          e.preventDefault()
+          say()
+          return
+        case 'chat':
+          if (!chat) return
+          chat()
+          break
       }
       nudge()
     }
@@ -3734,7 +3814,7 @@ function useKeyboard({
       extra?.removeEventListener('blur', release)
     }
   }, [video, togglePlay, seekBy, nudge, shell, extra, showVolume, shiftSubDelay, skip, cycleVoice, next, previous,
-    stepRate, stepFrame, cycleSubtitles, toggleInfo, holdFast, mark, sizeSubs, theatre, screenshot, off, away, onNoLock])
+    stepRate, stepFrame, cycleSubtitles, toggleInfo, holdFast, mark, sizeSubs, theatre, screenshot, say, chat, off, away, onNoLock])
 }
 
 function IconButton({
@@ -3827,9 +3907,14 @@ function PauseIcon() {
 
 function SeekIcon({ back }: { back?: boolean }) {
   return (
-    <svg viewBox="0 0 24 24" className={cx('size-5', back && 'scale-x-[-1]')} aria-hidden>
-      <path d="M4 12a8 8 0 1 1 2.5 5.8" {...stroke} />
-      <path d="M4 7v5h5" {...stroke} />
+    <svg viewBox="0 0 24 24" className="size-6" aria-hidden>
+      <g transform={back ? undefined : 'matrix(-1 0 0 1 24 0)'}>
+        <path d="M4 12a8 8 0 1 1 2.5 5.8" {...stroke} strokeWidth={1.5} />
+        <path d="M4 7v5h5" {...stroke} strokeWidth={1.5} />
+      </g>
+      <text x="12" y="12.5" textAnchor="middle" dominantBaseline="central" fontSize="7.5" fontWeight="700" fill="currentColor">
+        10
+      </text>
     </svg>
   )
 }

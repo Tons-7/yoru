@@ -14,7 +14,7 @@ const check = (ok, label, detail = '') => {
 
 check(await prepareLocalEpisode({ base: BASE, lib: process.env.YORU_LIB, anime: ANIME }), 'test episode ready')
 
-const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] })
+const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'], ignoreDefaultArgs: ['--hide-scrollbars'] })
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
 const errors = []
 page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
@@ -43,6 +43,12 @@ stage = { step: 'data', release: '[Group] Show - 01 [1080p].mkv', peers: 0, byte
 check(await says('Looking for people sharing this release. No one has answered yet.'), 'and says when nobody is connected')
 stage = { step: 'start' }
 check(await says(/^Reading the start of the episode/), 'then that it is reading the start of the episode')
+const spill = await page.getByRole('list', { name: 'Starting the episode' }).evaluate((list) => {
+  let el = list.parentElement
+  while (el && getComputedStyle(el).overflowY !== 'auto') el = el.parentElement
+  return el && { art: !!el.querySelector('img'), tall: el.scrollHeight - el.clientHeight, wide: el.scrollWidth - el.clientWidth }
+})
+check(!!spill?.art && spill.tall <= 0 && spill.wide <= 0, 'its blurred art stays inside, so no scroll bar shows while it loads', JSON.stringify(spill))
 await page.screenshot({ path: `${SHOTS}/starting-note.png` })
 
 stage = {}

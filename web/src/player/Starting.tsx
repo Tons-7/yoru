@@ -42,12 +42,9 @@ export function StartingSteps({
       )}
     >
       {backdrop && (
-        <img
-          src={backdrop}
-          alt=""
-          aria-hidden
-          className="pointer-events-none absolute inset-0 size-full scale-110 object-cover opacity-20 blur-xl"
-        />
+        <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden">
+          <img src={backdrop} alt="" className="size-full scale-110 object-cover opacity-20 blur-xl" />
+        </div>
       )}
       <div className="relative grid max-w-md justify-items-center gap-2 sm:gap-3">
         {stuck ? (

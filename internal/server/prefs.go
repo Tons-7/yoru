@@ -264,7 +264,8 @@ func (s *Server) notifications(w http.ResponseWriter, r *http.Request) {
 	}
 	count, _ := s.store.UnreadCount(r.Context())
 	checking := s.jobs != nil && s.jobs.Busy("release-watch", "airing-refresh")
-	send(w, http.StatusOK, map[string]any{"items": s.withShows(r, items), "unread": count, "checking": checking})
+	send(w, http.StatusOK, map[string]any{"items": s.withShows(r, items), "unread": count, "checking": checking,
+		"releases": s.store.ReleasesStamp(r.Context())})
 }
 
 func (s *Server) markRead(w http.ResponseWriter, r *http.Request) {

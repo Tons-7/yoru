@@ -21,6 +21,7 @@ type trackerStatus struct {
 	Register       string `json:"register"`
 	SecretRequired bool   `json:"secretRequired"`
 	TokenURL       string `json:"tokenUrl,omitempty"`
+	ScoreFormat    string `json:"scoreFormat,omitempty"`
 }
 
 func (s *Server) trackers(w http.ResponseWriter, r *http.Request) {
@@ -29,6 +30,7 @@ func (s *Server) trackers(w http.ResponseWriter, r *http.Request) {
 	anilistID, anilistSecret := s.anilistCreds(ctx)
 	anilistUser, _ := s.store.Setting(ctx, "anilist.user_name")
 	anilistToken, _ := s.store.Setting(ctx, "anilist.token")
+	anilistFormat, _ := s.store.Setting(ctx, "anilist.score_fmt")
 	authError, _ := s.store.Setting(ctx, library.AuthErrorSetting)
 
 	list := []trackerStatus{{
@@ -43,6 +45,7 @@ func (s *Server) trackers(w http.ResponseWriter, r *http.Request) {
 		Redirect:       s.cfg.RedirectURI(),
 		Register:       "https://anilist.co/settings/developer",
 		SecretRequired: true,
+		ScoreFormat:    anilistFormat,
 	}}
 	if anilist.YoruClientID != "" {
 		list[0].TokenURL = s.anilist.AuthorizeTokenURL(anilist.YoruClientID)
@@ -60,6 +63,9 @@ func (s *Server) trackers(w http.ResponseWriter, r *http.Request) {
 		mal.HasSecret = secret != ""
 		mal.Configured = s.mal.Configured()
 		mal.Connected = s.mal.Authenticated()
+		if mal.Connected {
+			mal.ScoreFormat = "POINT_10"
+		}
 		malError, _ := s.store.Setting(ctx, library.MALAuthErrorSetting)
 		mal.Reconnect = mal.Connected && malError != ""
 		mal.User, _ = s.store.Setting(ctx, "mal.user_name")

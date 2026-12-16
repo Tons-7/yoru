@@ -397,6 +397,7 @@ func (s *Server) setFilePaused(w http.ResponseWriter, r *http.Request, paused bo
 			s.log.Warn("resume the pack", "err", err)
 		}
 	}
+	s.keepReadied(ctx, hash)
 	s.downloader.Wake()
 	send(w, http.StatusOK, map[string]any{"infoHash": hash, "fileIndex": index, "paused": false, "inLine": inLine})
 }
@@ -574,8 +575,15 @@ func (s *Server) setDownloadRunning(w http.ResponseWriter, r *http.Request, run 
 			return
 		}
 	}
+	s.keepReadied(ctx, hash)
 	s.downloader.Wake()
 	send(w, http.StatusOK, map[string]any{"paused": false, "inLine": inLine})
+}
+
+func (s *Server) keepReadied(ctx context.Context, hash string) {
+	if err := s.store.ClearReadied(ctx, hash); err != nil {
+		s.log.Warn("keep a download that was readied ahead", "hash", hash, "err", err)
+	}
 }
 
 func (s *Server) arrangeQueued(w http.ResponseWriter, r *http.Request) {

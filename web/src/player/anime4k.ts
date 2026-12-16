@@ -395,9 +395,11 @@ export function useAnime4K({
   source,
   onSlow,
   smooth,
+  place,
 }: {
   video: HTMLVideoElement | null
   canvas: HTMLCanvasElement | null
+  place?: Window | null
   enabled: boolean
   mode: string
   tier: UpscaleTier
@@ -458,7 +460,7 @@ export function useAnime4K({
     return true
   }
 
-  const run = [video, canvas, enabled, mode, tier, generation, source, smoothing, held, retry]
+  const run = [video, canvas, place, enabled, mode, tier, generation, source, smoothing, held, retry]
   type Ended = 'on' | 'failed'
   type SmoothEnded = Ended | 'missing'
   const [outcome, setOutcome] = useState<{ run: unknown[]; upscale: Ended; smooth: SmoothEnded }>()
@@ -469,7 +471,7 @@ export function useAnime4K({
     let cancelled = false
     const gone = new AbortController()
     let stop: (() => void) | undefined
-    const run = [video, canvas, enabled, mode, tier, generation, source, smoothing, held, retry]
+    const run = [video, canvas, place, enabled, mode, tier, generation, source, smoothing, held, retry]
     const settle = (upscale: Ended, smooth: SmoothEnded) => setOutcome({ run, upscale, smooth })
     let smoothEnded: SmoothEnded = 'on'
 
@@ -585,7 +587,7 @@ export function useAnime4K({
       live.current = null
       setOutcome(undefined)
     }
-  }, [video, canvas, enabled, mode, tier, generation, source, smoothing, held, retry])
+  }, [video, canvas, place, enabled, mode, tier, generation, source, smoothing, held, retry])
 
   const missing = smoothing && outcome?.smooth === 'missing'
   useEffect(() => {

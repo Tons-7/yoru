@@ -7,6 +7,7 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    sourcemap: !!process.env.YORU_COVER,
     chunkSizeWarningLimit: 3600,
   },
   server: {
