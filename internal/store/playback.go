@@ -23,6 +23,7 @@ type TorrentRecord struct {
 	FileIndex int
 	FilePath  string
 	Manual    bool
+	Picked    bool
 }
 
 type PlaybackState struct {
@@ -115,12 +116,14 @@ func (s *Store) recordTorrent(ctx context.Context, t TorrentRecord, allowed []st
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO torrent_file (info_hash, file_index, path, size_bytes, anime_id, ep_key, selected)
-		VALUES (?,?,?,?,?,?,1)
+		INSERT INTO torrent_file (info_hash, file_index, path, size_bytes, anime_id, ep_key, selected, picked)
+		VALUES (?,?,?,?,?,?,1,?)
 		ON CONFLICT(info_hash, file_index) DO UPDATE SET
+		    picked=CASE WHEN torrent_file.anime_id IS excluded.anime_id AND torrent_file.ep_key IS excluded.ep_key
+		                THEN max(torrent_file.picked, excluded.picked) ELSE excluded.picked END,
 		    anime_id=excluded.anime_id, ep_key=excluded.ep_key, selected=1`,
 		t.InfoHash, t.FileIndex, t.FilePath, t.TotalSize,
-		nullableInt(t.AnimeID), nullable(t.EpKey)); err != nil {
+		nullableInt(t.AnimeID), nullable(t.EpKey), boolInt(t.Picked)); err != nil {
 		return err
 	}
 
@@ -567,26 +570,35 @@ func nullableInt(v int) any {
 }
 
 func (s *Store) PlayableForEpisode(ctx context.Context, animeID int, epKey string) (TorrentRecord, bool, error) {
+	return s.playable(ctx, animeID, epKey, false)
+}
+
+func (s *Store) FinishedForEpisode(ctx context.Context, animeID int, epKey string) (TorrentRecord, bool, error) {
+	return s.playable(ctx, animeID, epKey, true)
+}
+
+func (s *Store) playable(ctx context.Context, animeID int, epKey string, finished bool) (TorrentRecord, bool, error) {
 	var t TorrentRecord
-	var manual int
+	var manual, picked int
 	err := s.r.QueryRowContext(ctx, `
 		SELECT f.info_hash, coalesce(t.engine_id, 0), coalesce(t.name, ''), t.title,
 		       coalesce(f.size_bytes, 0), f.file_index, coalesce(f.path, ''),
-		       coalesce(t.manual, 0)
+		       coalesce(t.manual, 0), f.picked
 		FROM torrent_file f
 		JOIN torrent t ON t.info_hash = f.info_hash
 		LEFT JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index = f.file_index
 		WHERE f.anime_id = ? AND f.ep_key = ?
-		  AND (f.selected = 1 OR (coalesce(c.complete, 0) = 1 AND t.engine_id IS NOT NULL))
-		ORDER BY coalesce(c.complete, 0) = 0, f.selected = 0, t.engine_id IS NULL, t.added_at DESC
-		LIMIT 1`, animeID, epKey).
-		Scan(&t.InfoHash, &t.EngineID, &t.Name, &t.Title, &t.TotalSize, &t.FileIndex, &t.FilePath, &manual)
+		  AND (f.selected = 1 AND ? = 0 OR (coalesce(c.complete, 0) = 1 AND t.engine_id IS NOT NULL))
+		ORDER BY NOT (f.selected = 1 AND f.picked = 1), coalesce(c.complete, 0) = 0, f.selected = 0,
+		         t.engine_id IS NULL, t.added_at DESC
+		LIMIT 1`, animeID, epKey, boolInt(finished)).
+		Scan(&t.InfoHash, &t.EngineID, &t.Name, &t.Title, &t.TotalSize, &t.FileIndex, &t.FilePath, &manual, &picked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TorrentRecord{}, false, nil
 	}
 	if err != nil {
 		return TorrentRecord{}, false, err
 	}
-	t.AnimeID, t.EpKey, t.Manual = animeID, epKey, manual == 1
+	t.AnimeID, t.EpKey, t.Manual, t.Picked = animeID, epKey, manual == 1, picked == 1
 	return t, true, nil
 }

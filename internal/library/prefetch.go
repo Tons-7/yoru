@@ -1246,6 +1246,7 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 			FileIndex: index,
 			FilePath:  file.Name,
 			Manual:    pick != "",
+			Picked:    pick != "",
 		}
 	}
 

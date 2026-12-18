@@ -216,6 +216,7 @@ func (p *Playback) Start(ctx context.Context, req PlayRequest) (*Session, error)
 		FileIndex: fileIndex,
 		FilePath:  file.Name,
 		Manual:    req.InfoHash != "",
+		Picked:    req.InfoHash != "",
 	}); err != nil {
 		p.log.Warn("record torrent", "err", err)
 	}
@@ -306,12 +307,27 @@ func (p *Playback) startLocal(ctx context.Context, req PlayRequest, anyAudio boo
 }
 
 func (p *Playback) reattach(ctx context.Context, req PlayRequest) (*Session, bool, error) {
-	rec, ok, err := p.store.PlayableForEpisode(ctx, req.AnimeID, epKey(req.Episode))
+	rec, found, err := p.store.PlayableForEpisode(ctx, req.AnimeID, epKey(req.Episode))
 	if err != nil {
 		return nil, false, nil
 	}
+	session, ok, err := p.resumeHeld(ctx, req, rec, found)
+	if ok || err != nil || !found || !rec.Picked || ctx.Err() != nil {
+		return session, ok, err
+	}
+	finished, ok, err := p.store.FinishedForEpisode(ctx, req.AnimeID, epKey(req.Episode))
+	if err != nil || !ok || strings.EqualFold(finished.InfoHash, rec.InfoHash) && finished.FileIndex == rec.FileIndex {
+		return nil, false, nil
+	}
+	p.log.Info("the release picked by hand can't play now; playing the finished copy",
+		"anime", req.AnimeID, "episode", req.Episode, "picked", rec.Name, "finished", finished.Name)
+	return p.resumeHeld(ctx, req, finished, true)
+}
+
+func (p *Playback) resumeHeld(ctx context.Context, req PlayRequest, rec store.TorrentRecord, found bool) (*Session, bool, error) {
 	playing := false
-	if !ok {
+	if !found {
+		var ok bool
 		if rec, ok = p.prefetch.Fetching(req.AnimeID, req.Episode); !ok {
 			return nil, false, nil
 		}
@@ -391,7 +407,7 @@ func (p *Playback) reattach(ctx context.Context, req PlayRequest) (*Session, boo
 		p.SetStage(req.AnimeID, req.Episode, Stage{Step: "data", Release: rec.Name, Peers: peers, Bytes: bytes})
 	}
 	waiting(0, 0)
-	if err := p.warmed(ctx, id, rec.FileIndex, waiting, false); err != nil {
+	if err := p.warmed(ctx, id, rec.FileIndex, waiting, rec.Picked); err != nil {
 		if stats, serr := p.torrent.Stats(ctx, id); serr == nil && stats.Checking() {
 			return nil, false, fmt.Errorf("episode %d is still being verified after a restart; try again in a minute", req.Episode)
 		}
@@ -403,7 +419,7 @@ func (p *Playback) reattach(ctx context.Context, req PlayRequest) (*Session, boo
 	if err := p.store.RecordTorrent(ctx, store.TorrentRecord{
 		InfoHash: rec.InfoHash, EngineID: id, Name: rec.Name, Title: rec.Title, TotalSize: rec.TotalSize,
 		AnimeID: req.AnimeID, EpKey: epKey(req.Episode),
-		FileIndex: rec.FileIndex, FilePath: rec.FilePath, Manual: rec.Manual,
+		FileIndex: rec.FileIndex, FilePath: rec.FilePath, Manual: rec.Manual, Picked: rec.Picked,
 	}); err != nil {
 		p.log.Warn("record torrent", "err", err)
 	}

@@ -36,6 +36,7 @@ var airing = []struct {
 	{210031, 9, "Seihantai na Kimi to Boku 2nd Season"},
 	{187538, 9, "BLACK TORCH"},
 	{196187, 9, "Super no Ura de Yani Suu Futari"},
+	{213657, 10, "Yozakura-san Chi no Daisakusen 2nd Season Part 2"},
 }
 
 func TestLiveAiringShowsResolveARelease(t *testing.T) {

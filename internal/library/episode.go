@@ -148,6 +148,7 @@ type Request struct {
 type Cour struct {
 	Own      []string
 	Siblings []string
+	Parts    []int
 
 	Later bool
 
@@ -830,6 +831,13 @@ func (f *Finder) cour(ctx context.Context, req Request, titles []string, english
 				}
 			}
 		}
+		if series(s.Format) {
+			for _, name := range names {
+				if p := parse.PartOf(name); p > 1 && p != req.Part && !slices.Contains(c.Parts, p) && partOf(name, all) {
+					c.Parts = append(c.Parts, p)
+				}
+			}
+		}
 		for w := range theirs {
 			delete(own, w)
 		}
@@ -844,7 +852,21 @@ func (f *Finder) cour(ctx context.Context, req Request, titles []string, english
 	}
 	slices.Sort(c.Siblings)
 	slices.Sort(c.Own)
+	slices.Sort(c.Parts)
 	return c
+}
+
+func partOf(name string, titles []string) bool {
+	base := cleanQuery(baseTitle(name))
+	if base == "" {
+		return false
+	}
+	for _, t := range titles {
+		if t != "" && strings.EqualFold(base, cleanQuery(t)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *Finder) showNames(ctx context.Context, animeID int, own []string) []string {
@@ -1012,8 +1034,11 @@ func marked(rel parse.Release, req Request) (own, sibling bool) {
 	for _, w := range req.Cour.Own {
 		own = own || words[w]
 	}
+	sibling = sibling || slices.Contains(req.Cour.Parts, rel.Part)
+	samePart := rel.Part == req.Part || max(rel.Part, req.Part) <= 1 ||
+		req.Part == 0 && !slices.Contains(req.Cour.Parts, rel.Part)
 	own = own || (req.Part > 0 && rel.Part == req.Part) ||
-		(req.Season > 1 && (rel.Season == req.Season || numeralSeason(rel, req) == req.Season))
+		(req.Season > 1 && samePart && (rel.Season == req.Season || numeralSeason(rel, req) == req.Season))
 	return own, sibling
 }
 

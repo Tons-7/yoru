@@ -70,6 +70,7 @@ const CHANGES: Change[] = [
     now: 'its own switch, Load its start near the end',
     since: '2026.12.16',
   },
+  { what: 'A release you pick', before: 'played only once it finished downloading', now: 'plays right away, even while downloading', since: '2026.12.18' },
 ]
 
 export function newer(a: string, b: string): boolean {
