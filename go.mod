@@ -8,14 +8,14 @@ toolchain go1.27.4
 require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/Microsoft/go-winio v0.6.4
-	github.com/RoaringBitmap/roaring/v2 v2.30.0
+	github.com/RoaringBitmap/roaring/v2 v2.33.0
 	github.com/anacrolix/btree v0.1.1
 	github.com/anacrolix/chansync v0.8.0
-	github.com/anacrolix/generics v0.2.0
-	github.com/anacrolix/log v0.17.1-0.20251118025802-918f1157b7bb
+	github.com/anacrolix/generics v0.3.0
+	github.com/anacrolix/log v0.18.0
 	github.com/anacrolix/missinggo v1.3.0
-	github.com/anacrolix/missinggo/v2 v2.12.0
-	github.com/anacrolix/multiless v0.4.0
+	github.com/anacrolix/missinggo/v2 v2.13.0
+	github.com/anacrolix/multiless v0.5.0
 	github.com/anacrolix/sync v0.6.0
 	github.com/anacrolix/upnp v0.1.4
 	github.com/bahlo/generic-list-go v0.2.0
@@ -34,17 +34,17 @@ require (
 	github.com/multiformats/go-multihash v0.3.0
 	github.com/pressly/goose/v3 v3.30.2
 	github.com/stretchr/testify v1.12.1
-	github.com/ulikunitz/xz v0.5.17
+	github.com/ulikunitz/xz v0.5.18
 	github.com/yeqown/go-qrcode/v2 v2.3.0
 	go.etcd.io/bbolt v1.5.0
 	go.uber.org/zap v1.28.0
 	golang.org/x/exp v0.0.0-20261109185158-a52e3aef5920
 	golang.org/x/net v0.63.0
 	golang.org/x/sync v0.25.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.44.0
 	golang.org/x/time v0.16.0
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
