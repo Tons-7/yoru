@@ -286,3 +286,39 @@ export function useDebounced<T>(value: T, delay = 300): T {
   }, [value, delay])
   return debounced
 }
+
+export function useSwipeDown(onClose: () => void) {
+  const [drop, setDrop] = useState(0)
+  const [dragging, setDragging] = useState(false)
+  const stopDrag = useRef<(() => void) | null>(null)
+  useEffect(() => () => stopDrag.current?.(), [])
+
+  const start = (e: React.PointerEvent) => {
+    if (e.button !== 0) return
+    const from = e.clientY
+    let moved = 0
+    const onMove = (ev: PointerEvent) => {
+      moved = Math.max(0, ev.clientY - from)
+      setDrop(moved)
+    }
+    const stop = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onEnd)
+      window.removeEventListener('pointercancel', onEnd)
+      stopDrag.current = null
+      setDragging(false)
+    }
+    const onEnd = () => {
+      stop()
+      if (moved > 80) onClose()
+      else setDrop(0)
+    }
+    stopDrag.current = stop
+    setDragging(true)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onEnd)
+    window.addEventListener('pointercancel', onEnd)
+  }
+
+  return { drop, dragging, start }
+}

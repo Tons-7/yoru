@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"strconv"
@@ -117,11 +118,13 @@ func listenAll(
 	for _, n := range networks {
 		nahs = append(nahs, networkAndHost{n, getHost(n.String())})
 	}
+	try := port
 	for attempt := 1; ; attempt++ {
-		ss, retry, err := listenAllRetry(nahs, port, logger)
+		ss, retry, err := listenAllRetry(nahs, port, try, logger)
 		if !retry || attempt >= 100 {
 			return ss, err
 		}
+		try = 49152 + rand.IntN(65536-49152)
 	}
 }
 
@@ -144,7 +147,7 @@ func isUnsupportedNetworkError(err error) bool {
 
 func listenAllRetry(
 	nahs []networkAndHost,
-	port int,
+	port, try int,
 	logger log.Logger,
 ) (ss []socket, retry bool, err error) {
 	defer func() {
@@ -156,7 +159,7 @@ func listenAllRetry(
 		}
 	}()
 	g.MakeSliceWithCap(&ss, len(nahs))
-	portStr := strconv.FormatInt(int64(port), 10)
+	portStr := strconv.FormatInt(int64(try), 10)
 	for _, nah := range nahs {
 		var s socket
 		s, err = listen(nah.Network, net.JoinHostPort(nah.Host, portStr), logger)

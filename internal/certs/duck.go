@@ -227,11 +227,7 @@ func (s *Source) runDuck(ctx context.Context, d *duck) {
 			break
 		}
 		if !d.ready() {
-			state := StateError
-			if managed == nil && wait == duckFirstRetry && d.working() {
-				state = StateWorking
-			}
-			d.set(state, plainProblem(err, d.token))
+			d.notPointed(plainProblem(err, d.token), managed == nil && wait == duckFirstRetry)
 		}
 		s.log.Warn("duckdns address update", "name", d.domain, "err", plainProblem(err, d.token), "again_in", wait)
 		select {
@@ -266,10 +262,13 @@ func (s *Source) runDuck(ctx context.Context, d *duck) {
 
 const homeSettle = 2 * time.Minute
 
-func (d *duck) working() bool {
+func (d *duck) notPointed(problem string, first bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.state == StateWorking
+	if !first || d.state != StateWorking {
+		d.state = StateError
+	}
+	d.problem = problem
 }
 
 func (d *duck) pointedAt() time.Time {
