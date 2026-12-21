@@ -42,8 +42,22 @@ func pipeline(t *testing.T, engine *fakeEngine, results ...indexer.Torrent) (*Pl
 	finder := NewFinder(st, idx, discard())
 	client := torrent.NewClient(srv.URL)
 	pref := NewPrefetcher(st, finder, client, discard())
+	t.Cleanup(func() { prefetchIdle(t, pref) })
 	play := NewPlayback(st, finder, client, nil, t.TempDir(), discard()).WithPrefetcher(pref)
 	return play, pref, idx
+}
+
+func prefetchIdle(t *testing.T, p *Prefetcher) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		p.mu.Lock()
+		busy := len(p.running)
+		p.mu.Unlock()
+		if busy == 0 {
+			return
+		}
+	}
+	t.Error("the prefetcher was still working after the test")
 }
 
 func eventually(t *testing.T, what string, ok func() bool) {

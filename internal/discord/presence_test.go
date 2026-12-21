@@ -198,6 +198,7 @@ func TestPresenceNeverHoldsUpCallers(t *testing.T) {
 		t.Fatal("a report waited on Discord")
 	}
 	close(app.stuck)
+	clock.advance(sendGap)
 	settle(p)
 	if last := app.sent[len(app.sent)-1]; last != nil {
 		t.Errorf("the card left up was %v, want the clear asked for last", last)
