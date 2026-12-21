@@ -969,7 +969,7 @@ function PcList({ host }: { host: boolean }) {
       }
     },
     selecting: selecting ? { picked, toggle } : undefined,
-    queueHeld: (d) => d.episodes.some((e) => waitingKeys.has(`${d.animeId}-${e}`)),
+    queueHeld: (d) => d.episodes.length > 0 && d.episodes.every((e) => waitingKeys.has(`${d.animeId}-${e}`)),
     changeRelease: (animeId, episode, current) => setPicking({ animeId, episode, current }),
     chosenFor: (d) =>
       queued.find(
@@ -986,7 +986,7 @@ function PcList({ host }: { host: boolean }) {
     keep: keepNow,
     remove: (rows) => remove.mutate(rows),
     removeLater,
-    pauseResume: (d) => pauseResume.mutate({ d, paused: !d.paused }),
+    pauseResume: (d, paused = !d.paused) => pauseResume.mutate({ d, paused }),
     toDevice: elsewhere
       ? {
           state: (d) => {
@@ -1485,7 +1485,7 @@ interface RowActions {
   keep: (ds: EpisodeRow[]) => void
   remove: (rows: EpisodeRow[]) => void
   removeLater: (ds: EpisodeRow[]) => void
-  pauseResume: (d: EpisodeRow) => void
+  pauseResume: (d: EpisodeRow, paused?: boolean) => void
   arrange: (animeId: number, epKey: string, action: 'now' | 'up' | 'down' | 'bottom' | 'pause' | 'resume') => void
   lineLength: number
   look: (animeId: number | undefined, epKey: string | undefined) => EpisodeLook | undefined
@@ -1716,6 +1716,16 @@ function DownloadRow({
   const unit = useSpeedUnit()
   const numbers = d.episodes.length > 0 && `${d.episodes.length > 1 ? 's' : ''} ${d.episode}`
   const held = actions.queueHeld(d)
+  const waiting = !!d.paused && held
+  const wide = useMediaQuery('(min-width: 40rem)')
+  const inLine = d.queued && d.animeId && position != null ? { animeId: d.animeId, epKey: d.queued.epKey } : undefined
+  const pauseTitle = waiting
+    ? 'Pause this one. It keeps its place in line.'
+    : !d.paused
+      ? 'Pause this one. The next in line starts; "Pause all" stops everything.'
+      : d.queued?.state === 'paused'
+        ? 'Resume this one. It goes back in line, in its place.'
+        : 'Resume this one'
   const select = !unfinished && !d.pinned ? actions.selecting : undefined
   const first = Number(d.episodes[0])
   const name = `${d.title ?? d.name}${numbers ? ` episode${numbers}` : ''}`
@@ -1739,7 +1749,7 @@ function DownloadRow({
     },
     deviceItem([d], actions),
     spoilerItem(d.animeId, look),
-    ...(d.queued && d.animeId ? lineItems(d.animeId, d.queued.epKey, position, actions, true) : []),
+    ...(inLine ? lineItems(inLine.animeId, inLine.epKey, position, actions, !wide) : []),
     { label: d.kept ? 'Stop keeping' : 'Keep', run: () => actions.keep([d]), divider: !!d.queued && position != null },
     !d.pinned && {
       label: unfinished ? 'Stop and remove' : 'Remove',
@@ -1848,15 +1858,26 @@ function DownloadRow({
             {d.pinned && <Badge tone="accent">Playing</Badge>}
             {onPhone && <Badge tone="success">On this {actions.word}</Badge>}
 
-            {unfinished && !d.checking && (
+            {wide && inLine && unfinished && (
               <button
-                onClick={() => actions.pauseResume(d)}
-                disabled={actions.toggling(d)}
-                aria-label={d.paused ? 'Resume download' : 'Pause download'}
-                title={d.paused ? 'Resume this one' : 'Pause this one. The next in line starts; "Pause all" stops everything.'}
+                onClick={() => actions.arrange(inLine.animeId, inLine.epKey, 'now')}
+                aria-label="Download now"
+                title="Download now, alongside whatever is already downloading"
                 className={iconButton}
               >
-                {d.paused ? <PlayGlyph /> : <PauseGlyph />}
+                <FrontGlyph />
+              </button>
+            )}
+
+            {unfinished && !d.checking && (
+              <button
+                onClick={() => actions.pauseResume(d, !d.paused || waiting)}
+                disabled={actions.toggling(d)}
+                aria-label={d.paused && !waiting ? 'Resume download' : 'Pause download'}
+                title={pauseTitle}
+                className={iconButton}
+              >
+                {d.paused && !waiting ? <PlayGlyph /> : <PauseGlyph />}
               </button>
             )}
 
@@ -1956,6 +1977,7 @@ function QueueRow({
   const title = q.title ?? `Anime ${q.animeId}`
   const name = `${title} episode ${q.episode}`
   const failed = q.state === 'failed'
+  const retry = retryNote(q)
   const confirming = !!got && actions.confirming === key
   const inLine = position != null && (q.state === 'pending' || q.state === 'paused')
   const askRemove = got ? () => actions.confirm(key) : onRemove
@@ -1992,9 +2014,9 @@ function QueueRow({
           {!nested && <ShowName animeId={q.animeId}>{title}</ShowName>}
           <EpisodeName label={`Episode ${q.episode}`} animeId={q.animeId} look={look} />
           {q.error && failed && <p className="text-[13px] [overflow-wrap:anywhere] text-red-300">{q.error}</p>}
-          {q.retryAt && (
+          {retry && (
             <p className="text-[13px] [overflow-wrap:anywhere] text-amber-300">
-              {retryNote(q)} · {q.error}
+              {retry} · {q.error}
             </p>
           )}
           {got ? (

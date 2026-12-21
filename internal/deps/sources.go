@@ -174,8 +174,8 @@ func mpvBuild(ctx context.Context, m *Manager) (Release, error) {
 }
 
 const (
-	FlyHighVersion = "0.22.0"
-	flyhighDigest  = "58b32fbb87faeac2be1276f8f156ef3dbf5a73b8acb4532bd5ab3389af0bae1e"
+	FlyHighVersion = "0.26.0"
+	flyhighDigest  = "047014abce48ca29bc51a6b5ed63af476340615382e52511a0f468062ba805ae"
 	FlyHighDir     = "flyhigh"
 )
 

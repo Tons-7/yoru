@@ -147,8 +147,9 @@ export function totalSpeed(rows: Download[]): number {
   return [...seen.values()].reduce((n, v) => n + v, 0)
 }
 
-export function retryNote(q: Queued | undefined): string {
-  if (!q?.retryAt) return ''
+export function retryNote(q: Queued | undefined, now = Date.now()): string {
+  if (!q?.retryAt || q.state !== 'pending') return ''
+  if (q.retryAt <= now) return 'tries again when a download slot frees up'
   return `tries again at ${new Date(q.retryAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
 }
 
@@ -178,7 +179,10 @@ export function downloadProgress(d: EpisodeRow | Download, unit?: SpeedUnit): st
 }
 
 export function downloadsReport(s: DownloadSections, unit?: SpeedUnit): string {
-  const waiting = (q: Queued | undefined) => (q?.retryAt ? ` · ${retryNote(q)}: ${q.error}` : '')
+  const waiting = (q: Queued | undefined) => {
+    const note = retryNote(q)
+    return note ? ` · ${note}: ${q?.error}` : ''
+  }
   const queuedLine = (q: Queued) =>
     `- ${q.title ?? `Anime ${q.animeId}`} episode ${q.episode}` +
     `${q.torrent ? ` · ${Math.round(q.torrent.percent)}% on disk` : ''}${q.error ? ` · ${q.error}` : ''}${waiting(q)}`

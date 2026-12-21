@@ -121,7 +121,7 @@ export function Settings() {
   const wanted = params.get('tab')
   const renamed = wanted ? RENAMED[wanted] : undefined
   const fresh = useNewSettings()
-  const news = fresh.rows.length + fresh.changes.length
+  const news = fresh.rows.length
   const hasNew = news > 0
   const asked: Tab | undefined = isTab(wanted) ? wanted : (renamed ?? (connected ? 'Accounts' : undefined))
   const tab: Tab = asked && (asked !== 'New' || hasNew) ? asked : 'Playback'
@@ -409,15 +409,7 @@ function NewSettings() {
   const rows = useMemo(() => new Set(fresh.rows.map((r) => r.label)), [fresh.rows])
   return (
     <div className="space-y-6">
-      <Section title={`Since ${fresh.from}`} hint="New and changed in the updates since the version you had. Tweak them here or in their own tabs.">
-        {fresh.changes.map((c) => (
-          <div key={c.what} data-row className="py-3">
-            <p className="text-[15px] font-medium text-base-100 sm:text-sm">{c.what}</p>
-            <p className="mt-0.5 text-[13px] leading-snug text-base-400 sm:text-xs">
-              Before: {c.before} · Now: {c.now}
-            </p>
-          </div>
-        ))}
+      <Section title={`Since ${fresh.from}`} hint="New options in the updates since the version you had. Set them here or in their own tabs.">
         <div data-row className="flex min-h-14 items-center py-3">
           <Button size="sm" disabled={!fresh.unseen} onClick={() => setPref.mutate({ key: SEEN_KEY, value: fresh.current })}>
             {fresh.unseen ? 'Seen them' : 'Seen'}

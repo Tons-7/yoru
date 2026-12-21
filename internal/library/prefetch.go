@@ -40,6 +40,11 @@ type Prefetcher struct {
 
 	claimed map[string]int
 
+	leading map[string]map[*leadClaim]bool
+	leadSeq uint64
+	posted  map[string]postedLead
+	rankOf  func(store.EpisodeRef) int
+
 	fetching map[string]*inFlightFetch
 
 	room func(ctx context.Context, need int64, animeID int) bool
@@ -394,6 +399,122 @@ func (p *Prefetcher) claims(hash string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.claimed[strings.ToLower(hash)]
+}
+
+type leadClaim struct {
+	ref  store.EpisodeRef
+	file int
+	seq  uint64
+}
+
+type postedLead struct {
+	file int
+	at   time.Time
+}
+
+var leadRetry = 15 * time.Second
+
+func (p *Prefetcher) RankLeads(f func(store.EpisodeRef) int) {
+	p.mu.Lock()
+	p.rankOf = f
+	p.mu.Unlock()
+}
+
+func (p *Prefetcher) claimLead(hash string, ref store.EpisodeRef, file int) *leadClaim {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.leadSeq++
+	c := &leadClaim{ref: ref, file: file, seq: p.leadSeq}
+	if p.leading == nil {
+		p.leading = map[string]map[*leadClaim]bool{}
+	}
+	if p.leading[hash] == nil {
+		p.leading[hash] = map[*leadClaim]bool{}
+	}
+	p.leading[hash][c] = true
+	return c
+}
+
+func (p *Prefetcher) dropLead(ctx context.Context, id int, hash string, c *leadClaim) {
+	p.mu.Lock()
+	delete(p.leading[hash], c)
+	left := len(p.leading[hash])
+	if left == 0 {
+		delete(p.leading, hash)
+		delete(p.posted, hash)
+	}
+	p.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if left > 0 {
+		p.keepLead(ctx, id, hash, nil)
+		return
+	}
+	if err := p.torrent.NoFileFirst(ctx, id); err != nil {
+		p.log.Debug("let a pack go back to its own order", "torrent", id, "err", err)
+	}
+}
+
+func (p *Prefetcher) keepLead(ctx context.Context, id int, hash string, stats *torrent.Stats) {
+	p.mu.Lock()
+	claims := make([]leadClaim, 0, len(p.leading[hash]))
+	for c := range p.leading[hash] {
+		claims = append(claims, *c)
+	}
+	rank := p.rankOf
+	p.mu.Unlock()
+	if len(claims) == 0 {
+		return
+	}
+	order := func(c leadClaim) int {
+		if rank == nil {
+			return 0
+		}
+		return rank(c.ref)
+	}
+	best := claims[0]
+	for _, c := range claims[1:] {
+		if r, b := order(c), order(best); r < b || (r == b && c.seq < best.seq) {
+			best = c
+		}
+	}
+	if stats != nil && stats.First != nil && *stats.First == best.file {
+		return
+	}
+	now := time.Now()
+	p.mu.Lock()
+	last, sent := p.posted[hash]
+	if sent && last.file == best.file && now.Sub(last.at) < leadRetry {
+		p.mu.Unlock()
+		return
+	}
+	if p.posted == nil {
+		p.posted = map[string]postedLead{}
+	}
+	p.posted[hash] = postedLead{file: best.file, at: now}
+	p.mu.Unlock()
+	if err := p.torrent.FileFirst(ctx, id, best.file); err != nil && ctx.Err() == nil {
+		p.log.Debug("download a pack episode first", "torrent", id, "file", best.file, "err", err)
+	}
+}
+
+func (p *Prefetcher) includedFiles(ctx context.Context, engineID int) []bool {
+	if p == nil || p.torrent == nil || engineID <= 0 {
+		return nil
+	}
+	stats, err := p.torrent.Stats(ctx, engineID)
+	if err != nil {
+		return nil
+	}
+	return stats.FileIncluded
+}
+
+func (p *Prefetcher) packed(ctx context.Context, rec store.TorrentRecord) bool {
+	if p == nil || p.torrent == nil || rec.EngineID <= 0 {
+		return false
+	}
+	d, err := p.torrent.Details(ctx, rec.EngineID)
+	return err == nil && torrent.EpisodeFiles(d.Files) > 1
 }
 
 var preparedFresh = 30 * time.Minute
@@ -947,6 +1068,13 @@ func (p *Prefetcher) awaitPaced(ctx context.Context, id int, stall time.Duration
 			}
 		}
 		pace.Window, pace.FewPeers = slowWindow, fewPeers
+	}
+	if rec.FileIndex >= 0 && rec.EpKey != "" && rec.InfoHash != "" {
+		hash := strings.ToLower(rec.InfoHash)
+		claim := p.claimLead(hash, store.EpisodeRef{AnimeID: animeID, EpKey: rec.EpKey}, rec.FileIndex)
+		defer p.dropLead(ctx, id, hash, claim)
+		p.keepLead(ctx, id, hash, nil)
+		pace.Each = func(s torrent.Stats) { p.keepLead(ctx, id, hash, &s) }
 	}
 	err := p.torrent.AwaitPaced(ctx, id, stall, pace)
 	var slow *torrent.SlowError

@@ -52,6 +52,12 @@ const browser = await chromium.launch({
 })
 
 const tap = () => {
+  window.__rafs = 0
+  const redraw = window.requestAnimationFrame.bind(window)
+  window.requestAnimationFrame = (cb) => {
+    window.__rafs++
+    return redraw(cb)
+  }
   window.__delays = []
   const makeDelay = AudioContext.prototype.createDelay
   AudioContext.prototype.createDelay = function (...a) {
@@ -382,8 +388,15 @@ if (gpu && status.ready) {
   await sleep(2500)
   const paused = await frames(s.page, 1500)
   check(paused.canvas <= 2, 'paused: the picture holds still', `${paused.canvas.toFixed(1)}/s`)
+  const askedBefore = await s.page.evaluate(() => window.__rafs)
+  await sleep(2000)
+  const asking = ((await s.page.evaluate(() => window.__rafs)) - askedBefore) / 2
+  check(asking <= 2, 'paused: it stops redrawing until played again', `${asking.toFixed(1)} redraws asked for a second`)
   await s.page.locator('video').evaluate((v) => v.play())
-  await sleep(1500)
+  await sleep(700)
+  const again = await frames(s.page, 1500)
+  check(again.canvas > again.video * 1.2, 'played again: it picks up at once', rate(again))
+  await sleep(800)
 
   if (await s.page.evaluate(() => 'documentPictureInPicture' in window)) {
     const opened = s.context.waitForEvent('page', { timeout: 15000 }).catch(() => null)

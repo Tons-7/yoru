@@ -238,7 +238,7 @@ export function SmoothDialog({
             />
           </div>
           <p className="px-1 text-xs text-base-500">
-            {[episodeFps ? `Episode: ${formatFps(episodeFps)} fps` : '', screenHz ? `Screen: ${screenHz} Hz` : '']
+            {[episodeFps ? `Episode: ${formatFps(episodeFps)} fps` : '', screenHz ? `Screen: ${Math.round(screenHz)} Hz` : '']
               .filter(Boolean)
               .join(' · ')}
           </p>

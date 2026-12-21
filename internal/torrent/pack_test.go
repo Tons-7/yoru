@@ -187,3 +187,28 @@ func TestATitleEndingInANumberDoesNotMatchALongerNumber(t *testing.T) {
 		}
 	}
 }
+
+func TestEpisodeFilesCountsEpisodesNotCopies(t *testing.T) {
+	files := func(names ...string) []File {
+		out := make([]File, len(names))
+		for i, n := range names {
+			out[i] = File{Name: n, Length: 300 << 20}
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name  string
+		files []File
+		want  int
+	}{
+		{"one episode, two audio copies", files("Show - 01.mkv", "Show - 01 (Dub).mkv"), 1},
+		{"one episode, v1 and v2", files("[Grp] Show - 01 [1080p].mkv", "[Grp] Show - 01v2 [1080p].mkv"), 1},
+		{"one episode with its opening", files("Show - 01.mkv", "Extras/NCOP.mkv"), 1},
+		{"a pack", files("Show - 01.mkv", "Show - 02.mkv", "Show - 03.mkv"), 3},
+		{"films without numbers", files("Show Movie.mkv", "Show Movie Two.mkv"), 2},
+	} {
+		if got := EpisodeFiles(c.files); got != c.want {
+			t.Errorf("%s: %d, want %d", c.name, got, c.want)
+		}
+	}
+}

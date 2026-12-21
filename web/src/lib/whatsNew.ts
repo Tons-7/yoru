@@ -33,46 +33,6 @@ const NEW_SETTINGS: NewSetting[] = [
   { label: 'Load its start near the end', since: '2026.12.16' },
 ]
 
-interface Change {
-  what: string
-  before: string
-  now: string
-  since: string
-}
-const CHANGES: Change[] = [
-  { what: 'Download all', before: 'every episode not on disk', now: 'the unwatched ones', since: '2026.10.25' },
-  {
-    what: 'HEVC and 10-bit releases',
-    before: 'converted for every device',
-    now: 'played as they are wherever the device decodes them',
-    since: '2026.10.25',
-  },
-  { what: 'Only my list, on Schedule and Recent', before: 'kept by each browser', now: 'the same on every device', since: '2026.10.30.1' },
-  { what: 'Adult titles', before: 'left out of For you only', now: 'left out of For you, Schedule and Recent', since: '2026.10.30.1' },
-  {
-    what: 'Download ahead at a season finale',
-    before: "went on to the next season's first episode",
-    now: 'stops at the finale unless Carry on into the next season is on',
-    since: '2026.11.09',
-  },
-  {
-    what: 'Updates',
-    before: 'downloaded and installed when you pressed Update',
-    now: 'downloaded by themselves, installed when you press Restart to update',
-    since: '2026.11.12',
-  },
-  { what: 'Your name', before: 'your AniList name unless you typed one', now: 'your AniList name, your MyAnimeList name or one you type', since: '2026.11.12' },
-  { what: 'Colours', before: 'always violet', now: 'blurple, or the theme you pick', since: '2026.12.02' },
-  { what: 'Your score', before: 'a number from 1 to 10', now: 'stars, with half points', since: '2026.12.16' },
-  {
-    what: "Loading the next episode's start",
-    before: 'only with Auto next on',
-    now: 'its own switch, Load its start near the end',
-    since: '2026.12.16',
-  },
-  { what: 'A release you pick', before: 'played only once it finished downloading', now: 'plays right away, even while downloading', since: '2026.12.18' },
-]
-
 export function newer(a: string, b: string): boolean {
   const x = a.split('.').map(Number)
   const y = b.split('.').map(Number)
@@ -94,7 +54,6 @@ export function useNewSettings() {
   const from = update.data?.updatedFrom
   const current = update.data?.current ?? ''
   const rows = from ? NEW_SETTINGS.filter((s) => newer(s.since, from)) : []
-  const changes = from ? CHANGES.filter((c) => newer(c.since, from)) : []
   const seen = prefs.data?.effective[SEEN_KEY] === current
-  return { from, current, rows, changes, unseen: rows.length + changes.length > 0 && !seen && !!prefs.data }
+  return { from, current, rows, unseen: rows.length > 0 && !seen && !!prefs.data }
 }

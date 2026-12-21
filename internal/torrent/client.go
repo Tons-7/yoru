@@ -168,6 +168,8 @@ type Stats struct {
 
 	FileProgress []int64 `json:"file_progress"`
 	FileIncluded []bool  `json:"file_included"`
+	Lead         *int    `json:"lead,omitempty"`
+	First        *int    `json:"first,omitempty"`
 	Live         *Live   `json:"live"`
 }
 
@@ -177,6 +179,7 @@ type Live struct {
 	} `json:"download_speed"`
 	Snapshot struct {
 		FetchedBytes int64 `json:"fetched_bytes"`
+		UsefulBytes  int64 `json:"useful_bytes"`
 		PeerStats    struct {
 			Live int `json:"live"`
 		} `json:"peer_stats"`
@@ -320,6 +323,22 @@ func (c *Client) StreamURL(id, fileIndex int) string {
 	return c.url(fmt.Sprintf("/torrents/%d/stream/%d", id, fileIndex))
 }
 
+func (c *Client) warmURL(id, fileIndex int) string {
+	return c.StreamURL(id, fileIndex) + "?warm=1"
+}
+
+func (c *Client) FileFirst(ctx context.Context, id, index int) error {
+	return c.post(ctx, fmt.Sprintf("/torrents/%d/files/%d/first", id, index))
+}
+
+func (c *Client) NoFileFirst(ctx context.Context, id int) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.url(fmt.Sprintf("/torrents/%d/first", id)), nil)
+	if err != nil {
+		return err
+	}
+	return c.do(req, nil)
+}
+
 func (c *Client) WaitLive(ctx context.Context, id int, timeout time.Duration) error {
 	until := time.Now().Add(timeout)
 	var resumed bool
@@ -361,7 +380,7 @@ func (c *Client) Prewarm(ctx context.Context, id, fileIndex int, window int64) e
 	if err := c.WaitLive(ctx, id, 60*time.Second); err != nil {
 		return err
 	}
-	stream := c.StreamURL(id, fileIndex)
+	stream := c.warmURL(id, fileIndex)
 
 	for _, spec := range []string{
 		fmt.Sprintf("bytes=-%d", window),
@@ -381,7 +400,7 @@ func (c *Client) PrewarmHead(ctx context.Context, id, fileIndex int, window int6
 	if err := c.WaitLive(ctx, id, 60*time.Second); err != nil {
 		return err
 	}
-	return c.readRange(ctx, c.StreamURL(id, fileIndex),
+	return c.readRange(ctx, c.warmURL(id, fileIndex),
 		fmt.Sprintf("bytes=0-%d", window-1), window)
 }
 
@@ -437,7 +456,7 @@ func (c *Client) PrioritiseAt(ctx context.Context, id, fileIndex int, fraction f
 	const window = 2 << 20
 	offset := int64(float64(d.Files[fileIndex].Length) * fraction)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.StreamURL(id, fileIndex), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.warmURL(id, fileIndex), nil)
 	if err != nil {
 		return err
 	}
@@ -487,6 +506,11 @@ type Pace struct {
 	FewPeers int
 	File     int
 	FileSize int64
+	Each     func(Stats)
+}
+
+func (p Pace) waitsBehind(s Stats) bool {
+	return p.FileSize > 0 && p.File >= 0 && s.Lead != nil && *s.Lead != p.File
 }
 
 func (p Pace) Progress(s Stats) (bytes int64, percent float64, done bool) {
@@ -502,7 +526,8 @@ func (c *Client) Await(ctx context.Context, id int, stall time.Duration) error {
 }
 
 func (c *Client) AwaitPaced(ctx context.Context, id int, stall time.Duration, pace Pace) error {
-	var best int64
+	var best, arrived int64
+	lastFile, lastFetched := int64(-1), int64(-1)
 	var quiet time.Duration
 	var samples []sample
 	var percent float64
@@ -534,9 +559,25 @@ func (c *Client) AwaitPaced(ctx context.Context, id int, stall time.Duration, pa
 		case stats.State == "paused":
 			return ErrPaused
 		}
+		if pace.Each != nil {
+			pace.Each(stats)
+		}
 
-		if progress > best {
-			best, quiet = progress, 0
+		fetched := int64(-1)
+		if stats.Live != nil && pace.waitsBehind(stats) {
+			fetched = stats.Live.Snapshot.UsefulBytes
+		}
+		var step int64
+		if lastFile >= 0 {
+			step = max(progress-lastFile, 0)
+		}
+		if fetched >= 0 && lastFetched >= 0 {
+			step = max(step, fetched-lastFetched)
+		}
+		lastFile, lastFetched = progress, fetched
+		arrived += step
+		if progress > best || step > 0 {
+			best, quiet = max(best, progress), 0
 		} else {
 			quiet += AwaitPoll
 			if quiet >= stall {
@@ -545,12 +586,12 @@ func (c *Client) AwaitPaced(ctx context.Context, id int, stall time.Duration, pa
 		}
 		if pace.MinRate > 0 && pace.Window > 0 {
 			now := time.Now()
-			samples = append(samples, sample{now, progress})
+			samples = append(samples, sample{now, arrived})
 			for len(samples) > 1 && now.Sub(samples[1].at) >= pace.Window {
 				samples = samples[1:]
 			}
 			if span := now.Sub(samples[0].at); span >= pace.Window {
-				rate := float64(progress-samples[0].bytes) / span.Seconds()
+				rate := float64(arrived-samples[0].bytes) / span.Seconds()
 				if rate < pace.MinRate && (pace.FewPeers <= 0 || stats.Peers() < pace.FewPeers) {
 					return &SlowError{ID: id, Rate: rate, Percent: percent, Bytes: progress, Quiet: quiet}
 				}
@@ -1156,6 +1197,22 @@ func packNumber(episode int, numbers []int, lowest, highest int) int {
 		}
 	}
 	return best
+}
+
+func EpisodeFiles(files []File) int {
+	numbered := map[int]bool{}
+	unnumbered := 0
+	for _, f := range files {
+		if !parse.IsVideo(f.Name) || extra(f.Name) {
+			continue
+		}
+		if n := episodeInName(parse.BaseName(f.Name)); n > 0 {
+			numbered[n] = true
+		} else {
+			unnumbered++
+		}
+	}
+	return len(numbered) + unnumbered
 }
 
 func extra(path string) bool {

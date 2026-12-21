@@ -96,6 +96,11 @@ type entry struct {
 
 	selected map[int]bool
 	paused   bool
+	prio     sync.Mutex
+	lead     int
+	first    int
+	streamed map[int]time.Time
+	readers  map[int]int
 
 	verifying bool
 	err       string
@@ -437,6 +442,7 @@ func (e *Engine) janitor() {
 		}
 		for _, en := range entries {
 			e.retryWrites(en, now)
+			e.prioritize(en)
 			e.shed(en, now)
 			e.rescue(en, now)
 			e.regroup(en, now)

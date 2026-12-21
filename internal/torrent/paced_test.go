@@ -92,6 +92,58 @@ func TestNoPaceMeansNoSlowError(t *testing.T) {
 	}
 }
 
+func busyPack(t *testing.T, lead int) *Client {
+	t.Helper()
+	start := time.Now()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mine := int64(0)
+		if time.Since(start) > 400*time.Millisecond {
+			mine = 100
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"state": "live", "progress_bytes": 50 + mine, "total_bytes": 200, "finished": false,
+			"file_progress": []int64{50, mine}, "file_included": []bool{true, true}, "lead": lead,
+			"live": map[string]any{"snapshot": map[string]any{"useful_bytes": time.Since(start).Milliseconds() << 20}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	old := AwaitPoll
+	AwaitPoll = 10 * time.Millisecond
+	t.Cleanup(func() { AwaitPoll = old })
+	return NewClient(srv.URL)
+}
+
+func TestAFileWaitingOnItsBusyPackIsNotStalled(t *testing.T) {
+	if err := busyPack(t, 0).AwaitPaced(t.Context(), 1, 100*time.Millisecond, Pace{File: 1, FileSize: 100}); err != nil {
+		t.Fatalf("a file waiting while its pack downloads the one ahead was called stalled: %v", err)
+	}
+}
+
+func TestTheLeadingFileStallsOnItsOwnBytes(t *testing.T) {
+	var stall *StallError
+	if err := busyPack(t, 1).AwaitPaced(t.Context(), 1, 100*time.Millisecond, Pace{File: 1, FileSize: 100}); !errors.As(err, &stall) {
+		t.Fatalf("got %v; a file first in line that gets nothing must stall, whatever the rest of the pack gets", err)
+	}
+}
+
+func TestAPackThatGetsNothingStalls(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"state": "live", "progress_bytes": 50, "total_bytes": 200, "finished": false,
+			"file_progress": []int64{50, 0}, "file_included": []bool{true, true},
+			"live": map[string]any{"snapshot": map[string]any{"fetched_bytes": 1 << 20}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	old := AwaitPoll
+	AwaitPoll = 10 * time.Millisecond
+	t.Cleanup(func() { AwaitPoll = old })
+	var stall *StallError
+	if err := NewClient(srv.URL).AwaitPaced(t.Context(), 1, 80*time.Millisecond, Pace{File: 1, FileSize: 100}); !errors.As(err, &stall) {
+		t.Fatalf("got %v, want a stall", err)
+	}
+}
+
 func TestAnEpisodeIsDoneWhenItsOwnFileIs(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{

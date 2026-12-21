@@ -96,19 +96,36 @@ func (s *Store) Enqueue(ctx context.Context, animeID, season int, episodes []int
 	return added, tx.Commit()
 }
 
-func (s *Store) NextQueued(ctx context.Context) (QueuedDownload, bool, error) {
+func (s *Store) NextQueued(ctx context.Context, apartFrom ...string) (QueuedDownload, bool, error) {
 	var q QueuedDownload
 	var hash, name *string
 	now := time.Now()
+	args := []any{now.Unix(), now.UnixMilli()}
+	apart := ""
+	if len(apartFrom) > 0 {
+		hashes := strings.TrimSuffix(strings.Repeat("?,", len(apartFrom)), ",")
+		apart = `AND lower(coalesce(q.info_hash, '')) NOT IN (` + hashes + `)
+		         AND NOT (coalesce(q.info_hash, '') = ''
+		              AND q.anime_id IN (SELECT anime_id FROM torrent_file
+		                                 WHERE anime_id IS NOT NULL AND selected = 1 AND lower(info_hash) IN (` + hashes + `))
+		              AND NOT EXISTS (SELECT 1 FROM torrent_file f
+		                              WHERE f.anime_id = q.anime_id AND f.ep_key = q.ep_key AND f.selected = 1
+		                                AND lower(f.info_hash) NOT IN (` + hashes + `)))`
+		for range 3 {
+			for _, h := range apartFrom {
+				args = append(args, strings.ToLower(h))
+			}
+		}
+	}
 	err := s.w.QueryRowContext(ctx, `
-		UPDATE download_queue SET state = 'active', started_at = ?
+		UPDATE download_queue SET state = 'active', started_at = ?, retry_at = NULL
 		WHERE state = 'pending' AND (anime_id, ep_key) = (
-		    SELECT anime_id, ep_key FROM download_queue
-		    WHERE state = 'pending' AND (retry_at IS NULL OR retry_at <= ?)
-		    ORDER BY queued_at, anime_id, episode
+		    SELECT q.anime_id, q.ep_key FROM download_queue q
+		    WHERE q.state = 'pending' AND (q.retry_at IS NULL OR q.retry_at <= ?) `+apart+`
+		    ORDER BY q.queued_at, q.anime_id, q.episode
 		    LIMIT 1)
 		RETURNING anime_id, ep_key, episode, season, info_hash, release_name, attempts`,
-		now.Unix(), now.UnixMilli()).Scan(&q.AnimeID, &q.EpKey, &q.Episode, &q.Season, &hash, &name, &q.Attempts)
+		args...).Scan(&q.AnimeID, &q.EpKey, &q.Episode, &q.Season, &hash, &name, &q.Attempts)
 	q.InfoHash, q.Release = deref(hash), deref(name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return QueuedDownload{}, false, nil

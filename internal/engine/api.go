@@ -76,6 +76,24 @@ func (e *Engine) routes() http.Handler {
 			}
 		})))
 	}
+	mux.HandleFunc("POST /torrents/{id}/files/{file}/first", e.started(e.withEntry(func(w http.ResponseWriter, r *http.Request, en *entry) {
+		i, err := strconv.Atoi(r.PathValue("file"))
+		if err == nil {
+			err = e.putFirst(en, i)
+		}
+		if err != nil {
+			fail(w, http.StatusNotFound, err)
+			return
+		}
+		e.log.Info("a pack downloads this file first", "id", en.id, "file", i, "name", en.t.Name())
+		reply(w, struct{}{})
+	})))
+	mux.HandleFunc("DELETE /torrents/{id}/first", e.started(e.withEntry(func(w http.ResponseWriter, r *http.Request, en *entry) {
+		if e.putFirst(en, -1) == nil {
+			e.log.Info("a pack no longer downloads one file first", "id", en.id, "name", en.t.Name())
+		}
+		reply(w, struct{}{})
+	})))
 	mux.HandleFunc("POST /torrents/{id}/pause", e.started(e.withEntry(func(w http.ResponseWriter, r *http.Request, en *entry) {
 		e.log.Info("torrent paused", "id", en.id, "name", en.t.Name())
 		e.setPaused(en, true)
@@ -185,6 +203,11 @@ func (e *Engine) handleStream(w http.ResponseWriter, r *http.Request, en *entry)
 		return
 	}
 	f := files[idx]
+	if r.URL.Query().Get("warm") != "1" {
+		e.streaming(en, idx, true)
+		defer e.streaming(en, idx, false)
+		e.prioritize(en)
+	}
 	inner := f.NewReader()
 	defer inner.Close()
 	inner.SetContext(r.Context())

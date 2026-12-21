@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -300,8 +301,24 @@ func NewDownloader(s *store.Store, p *Prefetcher, prefs func(context.Context, in
 	}
 	if p != nil {
 		p.WhenSlow(d.markSlow)
+		p.RankLeads(d.leadRank)
 	}
 	return d
+}
+
+func (d *Downloader) leadRank(ref store.EpisodeRef) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	f := d.running[lineKey(ref.AnimeID, ref.EpKey)]
+	switch {
+	case f == nil:
+		return 3
+	case f.forced:
+		return 0
+	case f.along:
+		return 2
+	}
+	return 1
 }
 
 func (d *Downloader) Hold(sessionID string) {
@@ -530,9 +547,12 @@ func (d *Downloader) claim(ctx context.Context, limit int) (store.QueuedDownload
 		}
 	}
 	counted, total, now := 0, len(d.running), time.Now()
+	var slow []store.EpisodeRef
 	for _, f := range d.running {
 		if f.counted(now) {
 			counted++
+		} else if f.slow(now) {
+			slow = append(slow, store.EpisodeRef{AnimeID: f.animeID, EpKey: f.epKey})
 		}
 	}
 	d.mu.Unlock()
@@ -549,8 +569,12 @@ func (d *Downloader) claim(ctx context.Context, limit int) (store.QueuedDownload
 		d.unforce(ref)
 	}
 
-	if counted < limit && total < limit+slowExtra {
-		next, ok, err := d.store.NextQueued(ctx)
+	if total >= limit+slowExtra {
+		return store.QueuedDownload{}, inTurn, false
+	}
+	packs := d.slowPacks(ctx, slow)
+	if counted < limit {
+		next, ok, err := d.store.NextQueued(ctx, packs...)
 		if err != nil {
 			d.log.Warn("read download queue", "err", err)
 		}
@@ -559,12 +583,24 @@ func (d *Downloader) claim(ctx context.Context, limit int) (store.QueuedDownload
 		}
 		return store.QueuedDownload{}, inTurn, false
 	}
-	if total < limit+slowExtra {
-		if q, ok := d.rideAlong(ctx); ok {
-			return q, alongside, true
-		}
+	if q, ok := d.rideAlong(ctx, packs); ok {
+		return q, alongside, true
 	}
 	return store.QueuedDownload{}, inTurn, false
+}
+
+func (d *Downloader) slowPacks(ctx context.Context, slow []store.EpisodeRef) []string {
+	var packs []string
+	for _, ref := range slow {
+		rec, ok, err := d.store.TorrentForEpisode(ctx, ref.AnimeID, ref.EpKey)
+		if err != nil || !ok || slices.Contains(packs, rec.InfoHash) {
+			continue
+		}
+		if d.prefetch.packed(ctx, rec) {
+			packs = append(packs, rec.InfoHash)
+		}
+	}
+	return packs
 }
 
 func (d *Downloader) unforce(ref store.EpisodeRef) {
@@ -584,17 +620,30 @@ func (d *Downloader) roomForAnother() bool {
 	return err != nil || free >= MinFree*int64(n+1)
 }
 
-func (d *Downloader) rideAlong(ctx context.Context) (store.QueuedDownload, bool) {
+func (d *Downloader) rideAlong(ctx context.Context, slowPacks []string) (store.QueuedDownload, bool) {
 	d.mu.Lock()
 	running := d.runningLocked()
 	d.mu.Unlock()
 	var busy []string
+	engineIDs := map[string]int{}
 	for _, f := range running {
-		if rec, ok, err := d.store.TorrentForEpisode(ctx, f.animeID, f.epKey); err == nil && ok {
+		rec, ok, err := d.store.TorrentForEpisode(ctx, f.animeID, f.epKey)
+		if err == nil && ok && !slices.ContainsFunc(slowPacks, func(h string) bool { return strings.EqualFold(h, rec.InfoHash) }) {
 			busy = append(busy, rec.InfoHash)
+			engineIDs[strings.ToLower(rec.InfoHash)] = rec.EngineID
 		}
 	}
-	q, ok, err := d.store.NextFromTorrents(ctx, busy)
+	included := map[string][]bool{}
+	downloading := func(hash string, file int) bool {
+		hash = strings.ToLower(hash)
+		files, seen := included[hash]
+		if !seen {
+			files = d.prefetch.includedFiles(ctx, engineIDs[hash])
+			included[hash] = files
+		}
+		return file >= 0 && file < len(files) && files[file]
+	}
+	q, ok, err := d.store.NextFromTorrents(ctx, busy, downloading)
 	if err != nil {
 		d.log.Warn("look for episodes of a torrent already downloading", "err", err)
 	}

@@ -172,7 +172,7 @@ func (e *Engine) track(t *bt.Torrent, trackers []string) *entry {
 		id = e.nextID
 		e.nextID++
 	}
-	en := &entry{id: id, t: t, trackers: trackers, selected: map[int]bool{}}
+	en := &entry{id: id, t: t, trackers: trackers, selected: map[int]bool{}, lead: -1, first: -1}
 	e.byID[en.id] = en
 	e.byHash[t.InfoHash()] = en
 	if len(trackers) > 0 {
@@ -241,25 +241,128 @@ func (e *Engine) apply(en *entry) {
 		return
 	}
 	e.mu.Lock()
-	selected := maps.Clone(en.selected)
 	paused := en.paused
 	if !paused {
 		en.writeErr = ""
 	}
 	e.mu.Unlock()
-	for i, f := range en.t.Files() {
-		if selected[i] && !paused {
-			f.SetPriority(bt.PiecePriorityNormal)
-		} else {
-			f.SetPriority(bt.PiecePriorityNone)
-		}
-	}
+	e.prioritize(en)
 	if paused {
 		en.t.DisallowDataDownload()
 	} else {
 		en.t.AllowDataDownload()
 	}
 	e.quieten(en)
+}
+
+var streamLeads = 2 * time.Minute
+
+func leadFile(files []*bt.File, selected map[int]bool, watched map[int]time.Time, first int, now time.Time) int {
+	lowest, chosen, unfinished := -1, -1, 0
+	var latest time.Time
+	for i, f := range files {
+		if !selected[i] || f.BytesCompleted() >= f.Length() {
+			continue
+		}
+		unfinished++
+		if lowest < 0 {
+			lowest = i
+		}
+		if at, ok := watched[i]; ok && now.Sub(at) < streamLeads && at.After(latest) {
+			chosen, latest = i, at
+		}
+	}
+	switch {
+	case unfinished < 2:
+		return -1
+	case chosen >= 0:
+		return chosen
+	case first >= 0 && first < len(files) && selected[first] && files[first].BytesCompleted() < files[first].Length():
+		return first
+	}
+	return lowest
+}
+
+func (e *Engine) prioritize(en *entry) {
+	if en.t.Info() == nil {
+		return
+	}
+	en.prio.Lock()
+	defer en.prio.Unlock()
+	now := time.Now()
+	e.mu.Lock()
+	selected := maps.Clone(en.selected)
+	paused, first := en.paused, en.first
+	watched := maps.Clone(en.streamed)
+	for i, n := range en.readers {
+		if n > 0 {
+			if watched == nil {
+				watched = map[int]time.Time{}
+			}
+			watched[i] = now
+		}
+	}
+	e.mu.Unlock()
+	files := en.t.Files()
+	lead := -1
+	if !paused {
+		lead = leadFile(files, selected, watched, first, now)
+	}
+	for i, f := range files {
+		switch {
+		case !selected[i] || paused:
+			f.SetPriority(bt.PiecePriorityNone)
+		case i == lead:
+			f.SetPriority(bt.PiecePriorityHigh)
+		default:
+			f.SetPriority(bt.PiecePriorityNormal)
+		}
+	}
+	e.mu.Lock()
+	en.lead = lead
+	e.mu.Unlock()
+}
+
+func (e *Engine) streaming(en *entry, file int, open bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if en.streamed == nil {
+		en.streamed = map[int]time.Time{}
+	}
+	if en.readers == nil {
+		en.readers = map[int]int{}
+	}
+	now := time.Now()
+	for i, at := range en.streamed {
+		if now.Sub(at) >= streamLeads && en.readers[i] == 0 {
+			delete(en.streamed, i)
+		}
+	}
+	en.streamed[file] = now
+	if open {
+		en.readers[file]++
+	} else if en.readers[file]--; en.readers[file] <= 0 {
+		delete(en.readers, file)
+	}
+}
+
+var errNotFirst = errors.New("no file goes first")
+
+func (e *Engine) putFirst(en *entry, i int) error {
+	if i >= 0 {
+		if _, err := e.fileOf(en, i); err != nil {
+			return err
+		}
+	}
+	e.mu.Lock()
+	was := en.first
+	en.first = i
+	e.mu.Unlock()
+	if i < 0 && was < 0 {
+		return errNotFirst
+	}
+	e.prioritize(en)
+	return nil
 }
 
 func (e *Engine) setPaused(en *entry, paused bool) {
@@ -458,6 +561,14 @@ func (e *Engine) stats(en *entry) torrent.Stats {
 	selected := maps.Clone(en.selected)
 	paused, verifying := en.paused, en.verifying
 	s.Error, s.Warning = en.err, en.writeErr
+	if en.lead >= 0 {
+		lead := en.lead
+		s.Lead = &lead
+	}
+	if en.first >= 0 {
+		first := en.first
+		s.First = &first
+	}
 	e.mu.Unlock()
 
 	switch {
@@ -500,6 +611,7 @@ func (e *Engine) stats(en *entry) torrent.Stats {
 		live := &torrent.Live{}
 		live.DownloadSpeed.Mbps = speed
 		live.Snapshot.FetchedBytes = ts.BytesReadData.Int64()
+		live.Snapshot.UsefulBytes = fetched
 		live.Snapshot.PeerStats.Live = ts.ActivePeers
 		s.Live = live
 	}

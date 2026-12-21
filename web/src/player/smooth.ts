@@ -4,7 +4,7 @@ import type { FhEngine, FhModel, FhPacer, FhStream } from './flyhigh_web'
 import { api, fetchAuthed } from '../lib/api'
 import { readKey, writeKey } from '../lib/storage'
 import { audioDelayed, delayAudio } from './audioDelay'
-import { nearestRate, nearestVideoRate } from './rates'
+import { nearestVideoRate } from './rates'
 
 type Lib = typeof import('./flyhigh_web')
 
@@ -409,6 +409,7 @@ const PRECISE_RETRY_MS = 5 * 60_000
 const PRECISE_RETRY_MOST_MS = 2 * 60 * 60_000
 const VIDEO_FRAMES = 3
 const SOURCE_FRAMES = 16
+const REST_AFTER_MS = 500
 
 const preciseSlow = new Map<string, { at: number; wait: number }>()
 
@@ -840,6 +841,7 @@ async function start({
   const onFrame = (_now: number, meta: VideoFrameCallbackMetadata) => {
     if (run.stopped) return
     handle = video.requestVideoFrameCallback(onFrame)
+    wake()
     if (lastMedia >= 0 && video.playbackRate <= 1) {
       const skipped = Math.round((meta.mediaTime - lastMedia) * (sourceHz || ANIME_FPS)) - 1
       if (skipped > 0 && skipped <= MAX_SKIPPED) lostFrames += skipped
@@ -920,6 +922,8 @@ async function start({
 
   let raf = 0
   let last = 0
+  let resting = false
+  let quietSince = 0
   let windowStart = 0
   let lastCounts: Record<string, number> | null = null
   let slowWindows = 0
@@ -952,7 +956,8 @@ async function start({
       source_ready?: boolean
       source_hz?: number
     }
-    const hz = r.display_ready && r.display?.display_hz ? nearestRate(r.display.display_hz) : screenHz
+    const told = r.display_ready ? (r.display?.display_hz ?? 0) : 0
+    const hz = told > 0 && Math.abs(told - screenHz) > told * 0.005 ? Math.round(told * 100) / 100 : screenHz
     const raw =
       r.source_ready && pushedSince >= SOURCE_FRAMES && (r.source_hz ?? 0) >= MIN_SOURCE_FPS ? (r.source_hz ?? 0) : 0
     const steady = raw > 0 && rawSource > 0 && Math.abs(raw - rawSource) / raw < 0.03
@@ -983,6 +988,32 @@ async function start({
     delete canvas.dataset.target
     delete canvas.dataset.precise
   })
+  const quiet = (now: number, busy: boolean) => {
+    if (busy || !video.paused || video.seeking || queued.length > 0 || statsPending || waiting.length > 0) {
+      quietSince = 0
+      return false
+    }
+    if (!quietSince) quietSince = now
+    return now - quietSince >= REST_AFTER_MS
+  }
+  const rest = () => {
+    view.cancelAnimationFrame(raf)
+    resting = true
+    shownCount = 0
+    shownSince = 0
+    if (!ownsCanvas(canvas, token)) return
+    live.set(video, { shown: 0, screenHz })
+    canvas.dataset.shown = '0'
+  }
+  const wake = () => {
+    if (run.stopped || !resting) return
+    resting = false
+    quietSince = 0
+    last = 0
+    windowStart = 0
+    lastCounts = null
+    raf = view.requestAnimationFrame(onTick)
+  }
   const onTick = (stamp: number) => {
     if (run.stopped) return
     raf = view.requestAnimationFrame(onTick)
@@ -999,6 +1030,7 @@ async function start({
     }
     countShown(now)
     generate(now, tick.generate)
+    if (quiet(now, !!tick.present || tick.generate.length > 0)) return rest()
 
     if (!windowStart) windowStart = now
     if (now - windowStart < SLOW_WINDOW_MS || slowFired) return
@@ -1080,10 +1112,14 @@ async function start({
     pacer.modeChange(now)
   }
   video.addEventListener('seeking', restart)
+  video.addEventListener('seeking', wake)
+  video.addEventListener('play', wake)
   video.addEventListener('ratechange', speed)
   document.addEventListener('fullscreenchange', resettle)
   undo.push(() => {
     video.removeEventListener('seeking', restart)
+    video.removeEventListener('seeking', wake)
+    video.removeEventListener('play', wake)
     video.removeEventListener('ratechange', speed)
     document.removeEventListener('fullscreenchange', resettle)
   })

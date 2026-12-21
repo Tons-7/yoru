@@ -108,7 +108,7 @@ func (s *Store) ClaimQueued(ctx context.Context, animeID int, epKey string) (Que
 	var q QueuedDownload
 	var hash, name *string
 	err := s.w.QueryRowContext(ctx, `
-		UPDATE download_queue SET state = 'active', started_at = ?
+		UPDATE download_queue SET state = 'active', started_at = ?, retry_at = NULL
 		WHERE anime_id = ? AND ep_key = ? AND state = 'pending'
 		RETURNING anime_id, ep_key, episode, season, info_hash, release_name, attempts`,
 		time.Now().Unix(), animeID, epKey).Scan(&q.AnimeID, &q.EpKey, &q.Episode, &q.Season, &hash, &name, &q.Attempts)
@@ -122,7 +122,7 @@ func (s *Store) ClaimQueued(ctx context.Context, animeID int, epKey string) (Que
 	return q, true, nil
 }
 
-func (s *Store) NextFromTorrents(ctx context.Context, hashes []string) (QueuedDownload, bool, error) {
+func (s *Store) NextFromTorrents(ctx context.Context, hashes []string, downloading func(hash string, file int) bool) (QueuedDownload, bool, error) {
 	if len(hashes) == 0 {
 		return QueuedDownload{}, false, nil
 	}
@@ -130,23 +130,44 @@ func (s *Store) NextFromTorrents(ctx context.Context, hashes []string) (QueuedDo
 	for _, h := range hashes {
 		args = append(args, strings.ToLower(h))
 	}
-	var animeID int
-	var epKey string
-	err := s.r.QueryRowContext(ctx, `
-		SELECT q.anime_id, q.ep_key FROM download_queue q
+	rows, err := s.r.QueryContext(ctx, `
+		SELECT q.anime_id, q.ep_key, f.info_hash, f.file_index FROM download_queue q
 		JOIN torrent_file f ON f.anime_id = q.anime_id AND f.ep_key = q.ep_key AND f.selected = 1
 		WHERE q.state = 'pending' AND (q.retry_at IS NULL OR q.retry_at <= ?)
 		  AND lower(f.info_hash) IN (`+strings.TrimSuffix(strings.Repeat("?,", len(hashes)), ",")+`)
 		  AND (q.info_hash IS NULL OR lower(q.info_hash) = lower(f.info_hash))
-		ORDER BY q.queued_at, q.anime_id, q.episode
-		LIMIT 1`, args...).Scan(&animeID, &epKey)
-	if errors.Is(err, sql.ErrNoRows) {
-		return QueuedDownload{}, false, nil
-	}
+		ORDER BY q.queued_at, q.anime_id, q.episode`, args...)
 	if err != nil {
 		return QueuedDownload{}, false, err
 	}
-	return s.ClaimQueued(ctx, animeID, epKey)
+	type rider struct {
+		animeID int
+		epKey   string
+		hash    string
+		file    int
+	}
+	var riders []rider
+	for rows.Next() {
+		var r rider
+		if err := rows.Scan(&r.animeID, &r.epKey, &r.hash, &r.file); err != nil {
+			rows.Close()
+			return QueuedDownload{}, false, err
+		}
+		riders = append(riders, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return QueuedDownload{}, false, err
+	}
+	for _, r := range riders {
+		if downloading != nil && !downloading(r.hash, r.file) {
+			continue
+		}
+		if q, ok, err := s.ClaimQueued(ctx, r.animeID, r.epKey); err != nil || ok {
+			return q, ok, err
+		}
+	}
+	return QueuedDownload{}, false, nil
 }
 
 func (s *Store) PrioritiseWaiting(ctx context.Context, animeID int, epKey string) (bool, error) {

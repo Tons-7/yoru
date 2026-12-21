@@ -27,6 +27,17 @@ export class FhEngine {
      */
     device(): any;
     /**
+     * `estimate` for `streamLadder(ladder, session, stream)`: the costs of the model it starts on, the one whose stage
+     * a warm-up with these options kept on this engine, else the first.
+     */
+    estimateLadder(ladder: FhLadder, session: any, stream: any): any;
+    /**
+     * What `stream(model, session, stream)` would cost on this device: `{ pair_ms, mid_ms, bytes }`, the GPU times
+     * as a stream of the same options measured them here (`measureCosts`, `pushTimed` / `generateTimed` do not
+     * count), null when none has; the bytes by building the stream's plans and freeing them.
+     */
+    estimate(model: FhModel, session: any, stream: any): any;
+    /**
      * `{ name, class: 'tc-f16' | 'portable-f16' | 'portable-f32', tensor_cores, timestamps, bgra_storage }`
      */
     info(): any;
@@ -42,6 +53,10 @@ export class FhEngine {
      */
     loadModel(graph: string, manifest: string, weights: Uint8Array): FhModel;
     /**
+     * Why the device is lost (then drop everything made on it and create a new engine), or null while it works.
+     */
+    lost(): string | undefined;
+    /**
      * Compiles the named kernels not compiled yet and returns how many; unknown names are skipped. Chrome compiles in
      * the process that composites the page and caches per site, so a stream's worth at once freezes the video on a
      * new site: pass a few names per animation frame (awaiting `device.queue.onSubmittedWorkDone()` between) before
@@ -54,10 +69,27 @@ export class FhEngine {
      */
     session(model: FhModel, options: any): FhSession;
     /**
+     * `stream` with the models of `ladder` in order of preference: under the auto settings the warm-up goes on to a
+     * later model where it keeps a larger network within the budget, and builds a model's network only when it gets
+     * there. `report().model` names the model that runs.
+     */
+    streamLadder(ladder: FhLadder, session: any, stream: any): FhStream;
+    /**
      * A Stream of `model`: `session` are the session options, `stream` the stream options
      * (`{ mode: 'realtime' | 'video', cadence, sceneCut, heldFrames, inputs, outputs }`, camelCase or snake_case).
      */
     stream(model: FhModel, session: any, stream: any): FhStream;
+}
+
+/**
+ * Models in order of preference for `FhEngine.streamLadder`: `new FhLadder()`, then `push(model)` for each. The models
+ * stay the host's.
+ */
+export class FhLadder {
+    free(): void;
+    [Symbol.dispose](): void;
+    constructor();
+    push(model: FhModel): void;
 }
 
 export class FhModel {
@@ -117,6 +149,12 @@ export class FhPacer {
      * instead of with the next `tick`.
      */
     pairReady(now: number): any;
+    /**
+     * After `sourceFrame`: the slices to cut the new pair into (`stream.setPairSlices`), 1 = whole (always without
+     * the `slicePair` option). Above 1 submit one slice per tick after the present (`stream.slice()`) and call
+     * `pairReady` when the last is out; the pair's in-betweens wait for it.
+     */
+    pairSlices(): number;
     penalty(): number;
     /**
      * Between ticks, for a host that presents at any moment: what is due now, shaped like `tick`. Poll after
@@ -177,7 +215,7 @@ export class FhSession {
     addOutput(): number;
     generate(a: number, b: number, t: number, out: number): void;
     /**
-     * The slot's `GPUTexture` (rgba8unorm).
+     * The slot's `GPUTexture` (rgba8unorm, or the format of `frames`).
      */
     inputTexture(slot: number): any;
     /**
@@ -207,7 +245,7 @@ export class FhSession {
      */
     pushVideo(slot: number, v: HTMLVideoElement): void;
     /**
-     * Resolves with the output slot's RGBA8 bytes (a `Uint8Array`).
+     * Resolves with the output slot's RGBA8 bytes (a `Uint8Array`; HDR frames: their texels).
      */
     readRgba(out: number): Promise<any>;
     report(): any;
@@ -222,7 +260,7 @@ export class FhSession {
      */
     writeMask(mask: Uint8Array): void;
     /**
-     * RGBA8 bytes into an input slot.
+     * RGBA8 bytes into an input slot (HDR frames: their texels).
      */
     writeRgba(slot: number, rgba: Uint8Array): void;
 }
@@ -256,9 +294,16 @@ export class FhStream {
     generate(t: number, out: number): boolean;
     inputTexture(slot: number): any;
     /**
-     * Mouse counts at time `t` for the camera warp (`movementX` / `movementY` of a pointer-locked page): `t` on the
-     * clock of `push`'s `pts`, which must then be the frames' arrival times (`performance.now()`), not media time.
-     * The first call starts the warp.
+     * Resolves with `{ pair_ms, mid_ms, bytes }`: the GPU time of the stream's pair stage (with the work once a pair
+     * before its first in-between) and of one in-between (about half a second of GPU work; null on a device without
+     * timestamp queries) and its memory, remembered for `engine.estimate`. Await it after `warmUp` (and
+     * `settlePrecise`), before the first real frame: it ends with `reset`.
+     */
+    measureCosts(): Promise<any>;
+    /**
+     * Mouse counts at time `t` for the camera warp, experimental (`movementX` / `movementY` of a pointer-locked
+     * page): `t` on the clock of `push`'s `pts`, which must then be the frames' arrival times
+     * (`performance.now()`), not media time. The first call starts the warp.
      */
     mouse(t: number, dx: number, dy: number): void;
     /**
@@ -305,20 +350,45 @@ export class FhStream {
      */
     reset(): void;
     /**
+     * What makes a frame new rather than a repeat of the last one the host accepted (pass that one's slot as
+     * `previous` to `classify`; drop a repeat): `region` `[x, y, w, h]` in frame pixels or `null` for the whole frame,
+     * `exact` a noise level 0 to 255 to compare every pixel of the region (0 for a capture) or `null` for the sampled,
+     * noise-tolerant test of `held_frames`. With `exact` a repeat is a `'hold'` whether or not `held_frames` is on.
+     */
+    setHeldTest(region?: Uint32Array | null, exact?: number | null): void;
+    /**
      * Whether the pointer is locked (a game camera) or free (a cursor): free holds the camera warp off at once.
      */
     setMouseCaptured(captured: boolean): void;
     /**
-     * The camera warp's options (`{ hfovDeg, lockMargin, lockRel, lockStill, lockStillRel, lockConfirm }`, camelCase or
-     * snake_case; the ones not given are the defaults), at any time: before the first `mouse` they wait for it.
+     * The pair stage of the pushes from now on in `n` slices (`pacer.pairSlices()`; 1 = whole): `push` submits the
+     * first, `slice()` one more per `requestAnimationFrame` after the present. Anything else run on the stream first
+     * submits the slices left, so frames are those of a whole pair. Realtime mode; video mode pushes whole.
+     */
+    setPairSlices(n: number): void;
+    /**
+     * The camera warp's options (`{ hfovDeg, lockMargin, lockRel, lockStill, lockStillRel, lockConfirm, middles }`,
+     * camelCase or snake_case; the ones not given are the defaults), at any time: before the first `mouse` they wait
+     * for it.
      */
     setWarpOptions(options: any): void;
     /**
      * With `preciseMotion: 'auto'`: await after `warmUp`, before anything else on this stream. Measures the precise
      * pair and keeps precise motion when it fits `preciseBudgetMs`, else rebuilds the stream's network with the plain
      * pair stage (slots kept); `report().precise_motion` tells which. Await the queue after it, as after `warmUp`.
+     * It goes in steps (`Stream::warm_up_step`) and gives the page its turn after each: a batch of timed runs, a stage
+     * built, each in a task of its own. Other streams of the engine can be used meanwhile.
      */
     settlePrecise(): Promise<any>;
+    /**
+     * Submits the next slice of the last pushed pair; the slices left, 0 once the pair is all submitted
+     * (`pacer.pairReady(now)` then).
+     */
+    slice(): number;
+    /**
+     * Slices of the last pushed pair not submitted yet.
+     */
+    slicesLeft(): number;
     /**
      * Video + cadence: resolves when the pending pair statistics are in (await it after a push with `statsPending`,
      * before the interval's first `generate`). Completions after reset or history eviction are discarded.
@@ -349,11 +419,17 @@ export class FhStream {
  */
 export function fh_pacer_replay(trace: any, options: any): any;
 
+/**
+ * The engine's release version.
+ */
+export function version(): string;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_fhengine_free: (a: number, b: number) => void;
+    readonly __wbg_fhladder_free: (a: number, b: number) => void;
     readonly __wbg_fhmodel_free: (a: number, b: number) => void;
     readonly __wbg_fhpacer_free: (a: number, b: number) => void;
     readonly __wbg_fhsession_free: (a: number, b: number) => void;
@@ -363,13 +439,19 @@ export interface InitOutput {
     readonly fhengine_compiledKernels: (a: number) => [number, number];
     readonly fhengine_create: (a: any) => any;
     readonly fhengine_device: (a: number) => [number, number, number];
+    readonly fhengine_estimate: (a: number, b: number, c: any, d: any) => [number, number, number];
+    readonly fhengine_estimateLadder: (a: number, b: number, c: any, d: any) => [number, number, number];
     readonly fhengine_info: (a: number) => [number, number, number];
     readonly fhengine_kernelSource: (a: number, b: number, c: number) => [number, number, number];
     readonly fhengine_loadModel: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly fhengine_lost: (a: number) => [number, number];
     readonly fhengine_precompile: (a: number, b: number, c: number) => number;
     readonly fhengine_report: (a: number) => [number, number, number];
     readonly fhengine_session: (a: number, b: number, c: any) => [number, number, number];
     readonly fhengine_stream: (a: number, b: number, c: any, d: any) => [number, number, number];
+    readonly fhengine_streamLadder: (a: number, b: number, c: any, d: any) => [number, number, number];
+    readonly fhladder_new: () => number;
+    readonly fhladder_push: (a: number, b: number) => void;
     readonly fhmodel_info: (a: number) => [number, number, number];
     readonly fhpacer_costSample: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly fhpacer_deadline: (a: number, b: number) => [number, number];
@@ -382,6 +464,7 @@ export interface InitOutput {
     readonly fhpacer_nextDue: (a: number) => [number, number];
     readonly fhpacer_options: (a: number) => [number, number, number];
     readonly fhpacer_pairReady: (a: number, b: number) => [number, number, number];
+    readonly fhpacer_pairSlices: (a: number) => number;
     readonly fhpacer_penalty: (a: number) => number;
     readonly fhpacer_poll: (a: number, b: number) => [number, number, number];
     readonly fhpacer_record: (a: number, b: number, c: number) => void;
@@ -417,6 +500,7 @@ export interface InitOutput {
     readonly fhstream_generate: (a: number, b: number, c: number) => [number, number, number];
     readonly fhstream_generateTimed: (a: number, b: number, c: number) => [number, number, number];
     readonly fhstream_inputTexture: (a: number, b: number) => [number, number, number];
+    readonly fhstream_measureCosts: (a: number) => any;
     readonly fhstream_mouse: (a: number, b: number, c: number, d: number) => void;
     readonly fhstream_nextInput: (a: number, b: any) => number;
     readonly fhstream_options: (a: number) => [number, number, number];
@@ -431,19 +515,25 @@ export interface InitOutput {
     readonly fhstream_realReplaced: (a: number) => number;
     readonly fhstream_report: (a: number) => [number, number, number];
     readonly fhstream_reset: (a: number) => void;
+    readonly fhstream_setHeldTest: (a: number, b: number, c: number, d: number) => [number, number];
     readonly fhstream_setMouseCaptured: (a: number, b: number) => void;
+    readonly fhstream_setPairSlices: (a: number, b: number) => void;
     readonly fhstream_setWarpOptions: (a: number, b: any) => [number, number];
     readonly fhstream_settlePrecise: (a: number) => any;
+    readonly fhstream_slice: (a: number) => number;
+    readonly fhstream_slicesLeft: (a: number) => number;
     readonly fhstream_stats: (a: number) => any;
     readonly fhstream_warmUp: (a: number) => [number, number];
     readonly fhstream_warp: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly fhstream_warpOptions: (a: number) => [number, number, number];
     readonly fhstream_writeMask: (a: number, b: number, c: number) => [number, number];
+    readonly version: () => [number, number];
     readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___js_sys_7a93c8954f80e4aa___Function_fn_wasm_bindgen_41c69659b19eddfc___JsValue_____wasm_bindgen_41c69659b19eddfc___sys__Undefined___js_sys_7a93c8954f80e4aa___Function_fn_wasm_bindgen_41c69659b19eddfc___JsValue_____wasm_bindgen_41c69659b19eddfc___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__83: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__84: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__85: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__96: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__98: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wasm_bindgen_41c69659b19eddfc___sys__JsNullable_wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_41c69659b19eddfc___JsError___true__99: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_41c69659b19eddfc___convert__closures_____invoke___wgpu_8096e852c855716a___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true_: (a: number, b: number, c: any) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

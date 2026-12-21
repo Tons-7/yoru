@@ -51,6 +51,10 @@ const queued = [
     error: 'gave up after 3 tries: no peers sent anything for 10 minutes; 87% is on disk' },
   { animeId: 5, epKey: '8', episode: 8, state: 'pending', title: 'Dead Swarm', attempts: 1,
     error: 'the seeders never answered', retryAt: Date.now() + 5 * 60_000 },
+  { animeId: 6, epKey: '4', episode: 4, state: 'active', title: 'Started Again', attempts: 1,
+    error: 'no peers sent anything for 7 minutes', retryAt: Date.now() - 10 * 60_000 },
+  { animeId: 7, epKey: '5', episode: 5, state: 'pending', title: 'Retry Due', attempts: 1,
+    error: 'no peers sent anything for 7 minutes', retryAt: Date.now() - 60_000 },
 ]
 const queueCalls = []
 await page.route('**/api/download', (route) => {
@@ -196,6 +200,12 @@ const dead8 = page.locator('li', { hasText: /Dead Swarm\s*Episode 8/ })
 const dead8Text = (await dead8.first().innerText()).replace(/\n/g, ' | ')
 check((await dead8.count()) === 1 && /tries again at \d/.test(dead8Text) && /the seeders never answered/.test(dead8Text) && !/Paused/.test(dead8Text),
   'a download waiting for a later try says when and why', dead8Text)
+const againText = (await page.locator('li', { hasText: /Started Again\s*Episode 4/ }).first().innerText()).replace(/\n/g, ' | ')
+check(!/tries again/.test(againText) && !/no peers sent anything/.test(againText),
+  'a download that started again keeps no old retry time', againText)
+const dueText = (await page.locator('li', { hasText: /Retry Due\s*Episode 5/ }).first().innerText()).replace(/\n/g, ' | ')
+check(/tries again when a download slot frees up/.test(dueText) && !/tries again at/.test(dueText),
+  'a retry whose time has passed never shows a time in the past', dueText)
 
 const cards = await page.locator('ul.space-y-2 > li').evaluateAll((rows) =>
   rows

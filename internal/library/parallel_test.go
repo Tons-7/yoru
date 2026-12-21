@@ -2,8 +2,13 @@ package library
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"yoru/internal/torrent"
 )
 
 func (d *Downloader) track(f *inFlight) {
@@ -110,8 +115,18 @@ func TestASlowDownloadThatRecoversCountsAgain(t *testing.T) {
 	}
 }
 
+func includedEngine(t *testing.T, d *Downloader, included ...bool) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"state": "live", "file_included": included})
+	}))
+	t.Cleanup(srv.Close)
+	d.prefetch.torrent = torrent.NewClient(srv.URL)
+}
+
 func TestAnEpisodeOfATorrentAlreadyRunningRidesAlong(t *testing.T) {
 	d, st := pausableQueue(t)
+	includedEngine(t, d, false, false, true, true)
 	ctx := context.Background()
 	recordPack(t, st, otherHash, "2", "3")
 	if _, err := st.Enqueue(ctx, 1, 1, []int{2, 3, 4}); err != nil {
@@ -124,6 +139,20 @@ func TestAnEpisodeOfATorrentAlreadyRunningRidesAlong(t *testing.T) {
 	}
 	if ep, _ := runningFrom(t, d, 1); ep != 0 {
 		t.Errorf("episode %d from another release started past the limit", ep)
+	}
+}
+
+func TestAnEpisodeWhoseFileThePackStoppedWaitsItsTurn(t *testing.T) {
+	d, st := pausableQueue(t)
+	includedEngine(t, d, false, false, true, false)
+	ctx := context.Background()
+	recordPack(t, st, otherHash, "2", "3")
+	if _, err := st.Enqueue(ctx, 1, 1, []int{2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	runningFrom(t, d, 1)
+	if ep, how := runningFrom(t, d, 1); ep != 0 {
+		t.Errorf("started %d as %v; its file was stopped in the pack, so riding along would start it again beside episode 2", ep, how)
 	}
 }
 

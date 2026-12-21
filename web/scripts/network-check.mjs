@@ -170,7 +170,7 @@ const plays = (page) =>
   await page.getByText('Subtitle look').first().waitFor({ timeout: 10_000 }).catch(() => {})
   const body = await page.locator('body').innerText().catch(() => '')
   check(['Subtitle look', 'Soften flashing', 'Streaming quality', 'Smooth motion', 'Update automatically'].every((l) => body.includes(l)), 'it lists the new settings')
-  check(/Download all/.test(body) && /Before: every episode not on disk · Now: the unwatched ones/.test(body), 'and what changed, before and now')
+  check(!/Before: /.test(body), 'and no before-and-now list: what changed is in the release notes')
   check(!body.includes('Voice boost'), 'and nothing older')
   await page.getByRole('switch', { name: 'Soften flashing' }).click()
   check(await until(async () => (await api('/api/prefs')).effective?.['playback.soften_flashing'] === 'true'), 'its switches work right there')
@@ -178,6 +178,15 @@ const plays = (page) =>
   await page.screenshot({ path: `${SHOTS}/network-new-tab.png`, fullPage: true })
   await page.getByRole('button', { name: 'Seen them' }).click()
   check(await until(async () => !(await tab.locator('[aria-label="not seen yet"]').isVisible().catch(() => false))), 'Seen them clears the mark')
+
+  await page.unroute('**/api/update/since')
+  await page.route('**/api/update/since', (r) => r.fulfill({ json: { current: '2026.12.18', updatedFrom: '2026.12.17' } }))
+  await api('/api/prefs', { key: 'settings.new_seen', value: '' })
+  await page.goto(`${BASE}/settings`, { waitUntil: 'domcontentloaded' })
+  const sections = page.getByRole('navigation', { name: 'Settings sections' })
+  await sections.getByRole('button', { name: /Playback/ }).waitFor({ timeout: 10_000 }).catch(() => {})
+  await page.waitForTimeout(1500)
+  check((await sections.getByRole('button', { name: /New/ }).count()) === 0, 'an update with no new options adds no New tab and no mark')
   await context.close()
 }
 
