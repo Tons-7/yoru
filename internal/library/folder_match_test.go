@@ -36,7 +36,7 @@ func TestAFolderIsMatchedAtOnce(t *testing.T) {
 	if _, err := st.SaveCorpus(ctx, []store.CorpusEntry{corpusShow(7, "TV", "Hidden Name")}); err != nil {
 		t.Fatal(err)
 	}
-	ids := folderOf(t, st, t.TempDir(),
+	ids := folderOf(t, st, realTempDir(t),
 		"Show/[Grp] Odd Name - 25.mkv",
 		"Show/[Grp] Odd Name - 26.mkv",
 		"Show/[Grp] Odd Name - 36.mkv",
@@ -72,7 +72,7 @@ func TestAFolderIsMatchedAtOnce(t *testing.T) {
 
 func TestAFolderOfNumberedEpisodeNamesIsMatchedAtOnce(t *testing.T) {
 	_, st := newScanner(t)
-	ids := folderOf(t, st, t.TempDir(),
+	ids := folderOf(t, st, realTempDir(t),
 		"Show/01 - Pilot.mkv", "Show/02 - The Journey.mkv", "Show/03 - Home.mkv", "Show/Some Film.mkv")
 	got, err := MatchFolder(context.Background(), st, ids["Show/01 - Pilot.mkv"], 7, 1)
 	if err != nil || got.Files != 3 || got.First != 1 || got.Last != 3 || got.Left != 1 {

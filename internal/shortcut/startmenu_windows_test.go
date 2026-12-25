@@ -11,7 +11,11 @@ func TestTheStartMenuEntryIsWrittenAndRemoved(t *testing.T) {
 	programsDir = func() (string, error) { return menu, nil }
 	t.Cleanup(func() { programsDir = was })
 	copyIn := func(name string) string {
-		dir := filepath.Join(t.TempDir(), name)
+		real, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(real, name)
 		if err := os.Mkdir(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}

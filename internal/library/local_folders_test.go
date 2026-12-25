@@ -26,7 +26,7 @@ func TestAFilmInALibraryFolderPlaysFromDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
+	root := realTempDir(t)
 	setRoots(t, st, root)
 	film := filepath.Join(root, "[Group] Suzume no Tojimari [1080p].mkv")
 	write(t, film, minEpisodeBytes+1)
@@ -85,7 +85,7 @@ func TestAnUnpluggedDriveKeepsItsFilesWhenAnEpisodeIsOpened(t *testing.T) {
 func TestOneUnreadableFolderDoesNotFreezeTheRest(t *testing.T) {
 	_, st := newScanner(t)
 	ctx := context.Background()
-	root := t.TempDir()
+	root := realTempDir(t)
 	locked, gone, twin := filepath.Join(root, "Lo%ked_1", "a.mkv"), filepath.Join(root, "Show", "b.mkv"), filepath.Join(root, "LoXkedX1", "c.mkv")
 	if _, err := st.SaveLocalFiles(ctx, 1, []store.LocalFile{{Path: locked, Size: 1}, {Path: gone, Size: 1}, {Path: twin, Size: 1}}); err != nil {
 		t.Fatal(err)

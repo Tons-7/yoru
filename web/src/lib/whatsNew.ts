@@ -33,7 +33,7 @@ const NEW_SETTINGS: NewSetting[] = [
   { label: 'Convert to HDR', since: '2026.12.14', needs: 'gpuVideo' },
   { label: 'Ask for a score', since: '2026.12.16' },
   { label: 'Load its start near the end', since: '2026.12.16' },
-  { label: 'Yoru in the Start menu', since: '2026.12.25', needs: 'startMenu' },
+  { label: 'Yoru in the Start menu', since: '2026.12.26', needs: 'startMenu' },
 ]
 
 export function newer(a: string, b: string): boolean {

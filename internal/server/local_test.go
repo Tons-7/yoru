@@ -22,7 +22,7 @@ import (
 
 func localHarness(t *testing.T) (h *harness, matched, unmatched int, dir string) {
 	t.Helper()
-	dir = t.TempDir()
+	dir = realTempDir(t)
 	h = newHarness(t, config.Config{}, nil)
 	h.server.scanner = library.NewScanner(h.store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
@@ -187,4 +187,13 @@ func TestForgetMissingDropsOnlyFilesFlaggedGone(t *testing.T) {
 	if _, body := h.call(t, "GET", "/api/local/files", ""); len(body["items"].([]any)) != 2 {
 		t.Errorf("files were dropped: %v", body["items"])
 	}
+}
+
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

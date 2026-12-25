@@ -24,6 +24,9 @@ type stayingPlayer struct {
 func (s *stayingPlayer) Play(context.Context, player.Options) error { s.plays++; return nil }
 func (s *stayingPlayer) Events() <-chan player.Event                { return s.events }
 func (s *stayingPlayer) Stop() {
+	if s.plays == 0 {
+		return
+	}
 	select {
 	case s.events <- player.Event{Kind: player.EventExit}:
 	default:
@@ -48,7 +51,7 @@ func TestOnlyThePageOnThisComputerClosesThePlayer(t *testing.T) {
 	if _, err := h.store.SaveLocalFiles(ctx, 9, files); err != nil {
 		t.Fatal(err)
 	}
-	mpv := &stayingPlayer{events: make(chan player.Event)}
+	mpv := &stayingPlayer{events: make(chan player.Event, 1)}
 	h.server.playback = library.NewPlayback(h.store, nil, nil, mpv, dir, quiet)
 
 	if _, out := h.call(t, "GET", "/api/player/external", ""); out["shown"] != false {

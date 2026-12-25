@@ -304,7 +304,7 @@ const place = (page) => page.evaluate(() => document.querySelector('video')?.cur
   check(await until(async () => !(await tab.locator('[aria-label="not seen yet"]').isVisible().catch(() => false))), 'Seen them clears the mark')
 
   await page.unroute('**/api/update/since')
-  await page.route('**/api/update/since', (r) => r.fulfill({ json: { current: '2026.12.25', updatedFrom: '2026.12.21' } }))
+  await page.route('**/api/update/since', (r) => r.fulfill({ json: { current: '2026.12.26', updatedFrom: '2026.12.21' } }))
   await api('/api/prefs', { key: 'settings.new_seen', value: '' })
   for (const offered of [true, false]) {
     await page.route('**/api/app/startup', (r) =>

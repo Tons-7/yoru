@@ -35,7 +35,7 @@ func scanNamed(t *testing.T, corpus []store.CorpusEntry, rows map[int][]metadata
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
+	root := realTempDir(t)
 	setRoots(t, st, root)
 	for _, name := range names {
 		write(t, filepath.Join(root, filepath.FromSlash(name)), minEpisodeBytes+1)
@@ -164,4 +164,13 @@ func TestWatchingTheFirstSeasonDoesNotClaimTheSecondsFiles(t *testing.T) {
 	wantFile(t, files, "[Group] Sousou no Frieren S2 - 05.mkv", 2, 5)
 	wantFile(t, files, "[Group] Sousou no Frieren - 05.mkv", 1, 5)
 	wantFile(t, files, "[Group] Sousou no Frieren S1 - 06.mkv", 1, 6)
+}
+
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
