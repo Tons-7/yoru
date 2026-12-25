@@ -32,7 +32,7 @@ const saved = await until(async () => {
 }, 15000)
 check(saved, 'a browsed show is saved and found by the local search')
 
-const dayAgo = Math.floor(Date.now() / 1000) - 26 * 3600
+const dayAgo = Math.floor(Date.now() / 1000) - 24 * 3600 - 60
 await page.route('**/api/discover**', async (route) => {
   const res = await route.fetch()
   const headers = { ...res.headers(), 'x-yoru-saved': String(dayAgo) }
