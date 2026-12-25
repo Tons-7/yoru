@@ -7,8 +7,8 @@ toolchain go1.27.5
 require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/Microsoft/go-winio v0.6.4
-	github.com/RoaringBitmap/roaring/v2 v2.33.2
-	github.com/anacrolix/btree v0.1.1
+	github.com/RoaringBitmap/roaring/v2 v2.33.3
+	github.com/anacrolix/btree v0.2.0
 	github.com/anacrolix/chansync v0.8.0
 	github.com/anacrolix/generics v0.3.0
 	github.com/anacrolix/log v0.18.0
@@ -38,10 +38,10 @@ require (
 	go.etcd.io/bbolt v1.5.1
 	go.uber.org/zap v1.28.0
 	golang.org/x/exp v0.0.0-20261109185158-a52e3aef5920
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
-	golang.org/x/text v0.44.0
+	golang.org/x/text v0.45.0
 	golang.org/x/time v0.16.0
 	modernc.org/sqlite v1.64.0
 )
@@ -84,7 +84,7 @@ require (
 	go.uber.org/zap/exp v0.3.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	go4.org v0.0.0-20260112195520-a5071408f32f // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
 	lukechampine.com/blake3 v1.4.1 // indirect
 	modernc.org/libc v1.80.2 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
