@@ -2,13 +2,12 @@ Rough notes on how requests are determined.
 
 piece ordering cache:
 
-- pieces are grouped by shared storage capacity and ordered by priority, availability, index and then infohash.
-- if a torrent does not have a storage cap, pieces are also filtered by whether requests should currently be made for them. this is because for torrents without a storage cap, there's no need to consider pieces that won't be requested.
+- every torrent has its own order: priority, partly downloaded pieces first, availability and then index.
+- pieces that should not be requested right now are left out of it.
 
 building a list of candidate requests for a peer:
 
-- pieces are scanned in order of the pre-sorted order for the storage group.
-- scanning stops when the cumulative piece length so far exceeds the storage capacity.
+- pieces are scanned in the torrent's pre-sorted order.
 - pieces are filtered by whether requests should currently be made for them (hashing, marking, already complete, etc.)
 - if requests were added to the consideration list, or the piece was in a partial state, the piece length is added to a cumulative total of unverified bytes.
 - if the cumulative total of unverified bytes reaches the configured limit (default 64MiB), piece scanning is halted.

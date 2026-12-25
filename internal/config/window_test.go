@@ -19,7 +19,7 @@ func stubWindow(t *testing.T, window func(context.Context, string) *launched) *a
 
 	oldWindow, oldTab := showWindow, showTab
 	showWindow = func(ctx context.Context, url, _ string, _, _ bool) (*launched, string) { return window(ctx, url), "" }
-	showTab = func(string) { tabs.Add(1) }
+	showTab = func(string) error { tabs.Add(1); return nil }
 	t.Cleanup(func() { showWindow, showTab = oldWindow, oldTab })
 
 	return &tabs
@@ -170,6 +170,9 @@ func TestWindowModeFlag(t *testing.T) {
 		t.Errorf("default = %v, want fullscreen", full)
 	}
 	max := windowArgs("http://x", "p", true)
+	if !has(full, "--app=http://x/?window=1") {
+		t.Errorf("%v doesn't mark the window as Yoru's own, so its links stay in it", full)
+	}
 	if !has(max, "--start-maximized") || has(max, "--start-fullscreen") {
 		t.Errorf("maximized = %v", max)
 	}
@@ -180,6 +183,9 @@ func TestWindowModeFlag(t *testing.T) {
 	}
 	if !has(full, "--force-high-performance-gpu") || !has(max, "--force-high-performance-gpu") {
 		t.Error("the window may land on a laptop's integrated graphics, where WebGPU is far slower")
+	}
+	if !has(full, "--disk-cache-size=157286400") || !has(max, "--disk-cache-size=157286400") {
+		t.Error("the window's browser folder has no limit")
 	}
 
 	var got bool
@@ -192,6 +198,21 @@ func TestWindowModeFlag(t *testing.T) {
 	(&Window{Maximized: func() bool { return true }}).Open(context.Background(), "http://x")
 	if !got {
 		t.Error("the setting did not reach the launch")
+	}
+}
+
+func TestASnapBrowserGetsAProfileItMayWrite(t *testing.T) {
+	const own = "/home/a/.yoru/window"
+	for name, c := range map[string]struct{ browser, profile, want string }{
+		"chromium from the snap store": {"/snap/bin/chromium", own, "/home/a/snap/chromium/common/yoru-window"},
+		"brave, snaps kept elsewhere":  {"/var/lib/snapd/snap/bin/brave", own, "/home/a/snap/brave/common/yoru-window"},
+		"a browser of the system":      {"/usr/bin/google-chrome", own, own},
+		"a folder snaps can use":       {"/snap/bin/chromium", "/home/a/yoru/data/window", "/home/a/yoru/data/window"},
+		"no browser":                   {"", own, own},
+	} {
+		if got := snapProfile(c.browser, c.profile, "/home/a"); got != c.want {
+			t.Errorf("%s: %s, want %s", name, got, c.want)
+		}
 	}
 }
 

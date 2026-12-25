@@ -27,7 +27,8 @@ func TestSubtitleLanguageMarkers(t *testing.T) {
 			t.Errorf("%q = %v, want %s", name, got, want)
 		}
 	}
-	for _, name := range []string{"[G] Rusty Show - 01", "[G] Indomitable - 01", "[G] Thailand Story - 01", "[G] Show - 01 [Russian Dub]"} {
+	for _, name := range []string{"[G] Rusty Show - 01", "[G] Indomitable - 01", "[G] Thailand Story - 01", "[G] Show - 01 [Russian Dub]",
+		"[G] Alya Sometimes Hides Her Feelings in Russian S01E05 [1080p]", "Alya.Sometimes.Hides.Her.Feelings.in.Russian.S01E05.1080p"} {
 		if got, _ := detectSubtitles(name); len(got) != 0 {
 			t.Errorf("%q read as %v", name, got)
 		}

@@ -197,7 +197,11 @@ func (c *Client) do(ctx context.Context, method, endpoint string, form url.Value
 
 		if res.StatusCode == http.StatusUnauthorized && sent != "" && !renewed {
 			renewed = true
-			if c.renewRejected(ctx, sent) {
+			again, err := c.renewRejected(ctx, sent)
+			if err != nil {
+				return err
+			}
+			if again {
 				continue
 			}
 		}

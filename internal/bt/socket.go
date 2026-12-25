@@ -138,6 +138,9 @@ func isUnsupportedNetworkError(err error) bool {
 	if !ok {
 		return false
 	}
+	if errors.Is(sysErr.Err, errFamilyUnsupported) {
+		return true
+	}
 	if sysErr.Syscall != "bind" {
 		return false
 	}
@@ -190,6 +193,10 @@ func listenUtp(network, addr string, logger log.Logger) (socket, error) {
 type utpSocketSocket struct {
 	utpSocket
 	network string
+}
+
+func (me utpSocketSocket) Close() error {
+	return me.utpSocket.CloseNow()
 }
 
 func (me utpSocketSocket) DialerNetwork() string {

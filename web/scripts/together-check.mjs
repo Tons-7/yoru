@@ -42,15 +42,15 @@ const loaded = (page, selector) =>
 const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] })
 const errors = []
 
-async function viewer(name, width = 1400) {
-  const context = await browser.newContext({ viewport: { width, height: 1000 } })
+async function viewer(name, width = 1400, touch = false) {
+  const context = await browser.newContext({ viewport: { width, height: 1000 }, hasTouch: touch, isMobile: touch })
   const page = await context.newPage()
   page.on('pageerror', (e) => errors.push(`${name}: ${e.message.slice(0, 160)}`))
   await page.route('**/api/play', async (route) => {
     const body = route.request().postDataJSON()
     delete body.infoHash
     const res = await route.fetch({ postData: JSON.stringify(body) })
-    route.fulfill({ response: res, json: { ...(await res.json()), infoHash: HASH, source: 'torrent' } })
+    await route.fulfill({ response: res, json: { ...(await res.json()), infoHash: HASH, source: 'torrent' } })
   })
   return page
 }
@@ -123,7 +123,9 @@ const closePop = async (page) => {
 }
 const menuItem = async (page, name) => {
   await closePop(page)
-  await page.getByRole('button', { name: 'Room options', exact: true }).click()
+  const options = page.getByRole('button', { name: 'Room options', exact: true })
+  await until(async () => (await options.count()) === 1)
+  await options.click()
   return page.getByRole('menuitem', { name })
 }
 const inSettings = async (page, fn) => {
@@ -159,6 +161,7 @@ try {
   check(await until(() => host.getByRole('button', { name: 'Invite' }).isVisible()), 'the room shows, with the invite')
   await host.getByRole('button', { name: 'Invite' }).click()
   check(await until(() => host.getByRole('button', { name: 'Copy link' }).isVisible()), 'which opens the link to copy')
+  check((await host.getByRole('button', { name: 'Share link' }).count()) === 0, 'with no Share button on a PC')
   await shot(host, 'host-alone')
   await closePop(host)
 
@@ -203,9 +206,10 @@ try {
   await setAutoplay(autoplayWas)
   await host.evaluate(() => document.querySelector('video').play().catch(() => {}))
 
-  await until(async () => !(await paused(friend)), 20_000)
+  check(await until(async () => !(await paused(friend)), 20_000), "the host's play starts the friend's video")
+  const friendPlayed = !(await paused(friend))
   await host.evaluate(() => document.querySelector('video').pause())
-  check(await until(() => paused(friend)), "the host's pause pauses the friend")
+  check(friendPlayed && (await until(() => paused(friend))), "the host's pause pauses the friend")
   check(await until(() => friend.locator('[aria-label="Room messages"]').getByText(/paused/).isVisible()), 'with who paused, in the feed')
   const key = async (page, k) => {
     await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur())
@@ -224,6 +228,25 @@ try {
   const drift = Math.abs((await at(host)) - (await at(friend)))
   check(drift < 1, 'and they stay together', `${drift.toFixed(2)} s apart`)
 
+  await friend.evaluate(() => {
+    const real = window.setTimeout
+    window.setTimeout = (run, ms, ...rest) => real(run, ms > 600_000 ? 500 : ms, ...rest)
+  })
+  await video(friend).hover()
+  await friend.getByRole('button', { name: /^Player settings/ }).click()
+  await friend.getByRole('menuitem', { name: /^Sleep timer/ }).click()
+  await friend.getByRole('menuitemradio', { name: '15 minutes' }).click()
+  check(await until(() => paused(friend)), "a friend's sleep timer pauses them")
+  await sleep(2000)
+  check(!(await paused(host)), 'and nobody else')
+  await key(host, '2')
+  await sleep(2000)
+  check((await paused(friend)) && !(await paused(host)), 'a jump by the host does not wake them')
+  await friend.keyboard.press('Escape')
+  await key(friend, 'k')
+  check(await until(async () => !(await paused(friend)) && Math.abs((await at(host)) - (await at(friend))) < 1.5), 'and Play brings them back to the room',
+    `host ${(await at(host)).toFixed(1)}, friend ${(await at(friend)).toFixed(1)}`)
+
   const statusOf = async (page, who) =>
     (await openPeople(page)).locator('li', { hasText: who }).first().locator('[data-status]').textContent()
   const turns = async (page, who, word, ms = 4000) => {
@@ -239,6 +262,13 @@ try {
   took = await turns(host, 'Alex', 'Ready')
   check(took >= 0 && took < 1500, 'and back to Ready once they can play', `${took} ms`)
   check(await until(async () => !(await paused(host)) && !(await paused(friend)), 8000), 'and the room plays on')
+  await closePop(host)
+  await friend.evaluate(() => document.querySelector('video').dispatchEvent(new Event('waiting')))
+  check(await until(() => host.getByText('Waiting for Alex to load…').isVisible()), 'the host is told who the room waits for')
+  await host.getByRole('button', { name: 'Start anyway' }).click()
+  check(await until(async () => !(await paused(host)), 8000), 'and Start anyway plays without them')
+  await friend.evaluate(() => document.querySelector('video').dispatchEvent(new Event('canplay')))
+  check(await until(async () => !(await paused(friend)), 8000), 'and they join in once loaded')
   await key(host, '4')
   check(await until(async () => (await at(friend)) >= 72 && (await at(host)) >= 72), 'a jump while playing moves everyone, and is not snapped back', `host ${(await at(host)).toFixed(1)}, friend ${(await at(friend)).toFixed(1)}`)
   took = await turns(friend, 'Tons', 'Ready', 8000)
@@ -409,6 +439,12 @@ try {
   check(!(await host.getByRole('textbox', { name: 'Say something to the room' }).isVisible()), 'instead of opening a second box over the picture')
   await key(host, 'h')
   check(await until(async () => (await width()) === before), 'and H hides it again')
+  const overlay = stage.locator('div[aria-hidden].pointer-events-none.absolute.right-3')
+  await friend.getByRole('textbox', { name: 'Message' }).fill('over the picture')
+  await friend.getByRole('button', { name: 'Send' }).click()
+  check(await until(() => overlay.getByText('over the picture', { exact: true }).isVisible()), 'with the chat hidden, a message pops up over the picture')
+  await friend.getByRole('button', { name: 'React 👏' }).click()
+  check(await until(() => overlay.getByText('👏', { exact: true }).isVisible()), 'and so does a reaction')
   await host.evaluate(() => document.exitFullscreen())
   check(await until(() => host.evaluate(() => !document.fullscreenElement)), 'and full screen ends as before')
   await host.setViewportSize({ width: 390, height: 844 })
@@ -424,6 +460,18 @@ try {
   check(!!phoneFree?.cue && !!phoneOver?.cue && phoneFree.cue > phoneOver.cue + 10 && phoneFree.cue >= phoneFree.bottom - 0.05 * phoneFree.picture,
     'and drop back to the bottom once the controls hide', `${JSON.stringify(phoneFree)}, ${phoneOver?.cue} with the controls up`)
   await host.setViewportSize({ width: 1400, height: 1000 })
+  await inSettings(host, () => host.getByRole('switch', { name: 'Messages on the video' }).click())
+  await key(host, 'f')
+  await until(() => host.evaluate(() => !!document.fullscreenElement))
+  await friend.getByRole('textbox', { name: 'Message' }).fill('keep this off the picture')
+  await friend.getByRole('button', { name: 'Send' }).click()
+  const quiet = host.locator('[aria-label="Room messages"]').getByText('keep this off the picture')
+  check(await until(async () => (await quiet.count()) > 0), 'with Messages on the video off, a message still reaches the chat')
+  await sleep(700)
+  check((await overlay.count()) > 0 && !(await overlay.getByText('keep this off the picture').isVisible()), 'but not the picture')
+  await host.evaluate(() => document.exitFullscreen())
+  await until(() => host.evaluate(() => !document.fullscreenElement))
+  await inSettings(host, () => host.getByRole('switch', { name: 'Messages on the video' }).click())
 
   const hostPanel = host.locator('section[aria-label="Watch together"]')
   const friendPanel = friend.locator('section[aria-label="Watch together"]')
@@ -512,7 +560,7 @@ try {
   await bubble.click()
   check(await until(async () => /watching$/.test((await bubble.getAttribute('aria-label')) ?? '')), 'opening the card clears the count')
   const card = friend.getByRole('region', { name: 'Watch together room' })
-  check(await until(() => card.getByRole('button', { name: 'Open room' }).isVisible()), 'the bubble opens a small room card')
+  check(await until(() => card.getByRole('button', { name: 'Back to the room' }).isVisible()), 'the bubble opens a small room card')
   await card.getByRole('textbox', { name: 'Message' }).fill('browsing, back soon')
   await card.getByRole('button', { name: 'Send' }).click()
   check(await until(() => host.locator('[aria-label="Room messages"]').getByText('browsing, back soon').isVisible()), 'chat from the card reaches the room')
@@ -530,8 +578,8 @@ try {
   check(await until(async () => (await place()) === 'bl'), 'where it was put', await place())
 
   await bubble.click()
-  await card.getByRole('button', { name: 'Open room' }).click()
-  check(await until(async () => new URL(friend.url()).pathname === `/watch/${ANIME}/1`), 'Open room goes back to the episode', friend.url())
+  await card.getByRole('button', { name: 'Back to the room' }).click()
+  check(await until(async () => new URL(friend.url()).pathname === `/watch/${ANIME}/1`), 'its button goes back to the episode', friend.url())
   check(await until(() => friendPanel.getByText('3 watching').or(friendPanel.getByText('2 watching')).first().isVisible()), 'with the full room panel')
   check(await until(async () => !(await bubble.isVisible())), 'where the bubble steps aside')
   check(await inPeople(host, async (pop) => (await pop.getByText('Alex', { exact: true }).isVisible()) && !(await pop.getByText('Browsing', { exact: true }).isVisible())), 'and the friend is no longer browsing')
@@ -560,6 +608,20 @@ try {
   check(await until(async () => new URL(friend.url()).pathname === `/watch/${ANIME}/1`), 'Back to the room returns them', friend.url())
   await video(friend).waitFor({ timeout: 30_000 })
 
+  await friend.goto(`${FRIEND}/watch/${ANIME}/3`, { waitUntil: 'domcontentloaded' })
+  await friend.getByRole('button', { name: /^Suggest this/ }).click({ timeout: 20_000 })
+  await until(async () => new URL(friend.url()).pathname === `/watch/${ANIME}/1`)
+  await hostPanel.getByRole('button', { name: 'Play for everyone' }).click({ timeout: 15_000 })
+  check(await until(async () => new URL(host.url()).pathname === `/watch/${ANIME}/3`, 20_000), 'Play for everyone opens the suggestion for the host', host.url())
+  check(await until(async () => new URL(friend.url()).pathname === `/watch/${ANIME}/3`, 20_000), 'and for the friend who suggested it', friend.url())
+  check(await until(async () => !(await hostPanel.getByText(/Suggested by/).isVisible())), 'and the suggestion is gone')
+  await video(host).waitFor({ timeout: 30_000 })
+  await host.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+  check(await until(async () => new URL(friend.url()).pathname === `/watch/${ANIME}/1`, 40_000), 'the host takes the room back to episode 1', friend.url())
+  await video(friend).waitFor({ timeout: 30_000 })
+  const switched = friend.locator('[aria-label="Room messages"]').getByText(/Tons switched to episode 3/)
+  const switchedBefore = await switched.count()
+
   await host.goto(`${BASE}/watch/${ANIME}/3`, { waitUntil: 'domcontentloaded' })
   check(
     await inPeople(host, (pop) => pop.getByText(/Episode 3 ·/).isVisible(), 40_000),
@@ -568,11 +630,30 @@ try {
   await closePop(host)
   check(new URL(host.url()).pathname === `/watch/${ANIME}/3`, 'and the host stays on it', host.url())
   check(await until(async () => new URL(friend.url()).pathname === `/watch/${ANIME}/3`, 20_000), 'and the friend follows', friend.url())
-  check(await until(() => friend.locator('[aria-label="Room messages"]').getByText(/Tons switched to episode 3/).isVisible()), 'with who switched, in the feed')
+  check(await until(async () => (await switched.count()) > switchedBefore), 'with who switched, in the feed')
   await video(friend).waitFor({ timeout: 30_000 })
 
+  const ownFile = async (route) => {
+    const res = await route.fetch()
+    await route.fulfill({ response: res, json: { ...(await res.json()), infoHash: '', source: 'local' } })
+  }
+  await host.route('**/api/play', ownFile)
+  await host.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+  check(await until(() => hostPanel.getByText("This episode is a file of yours, so the room can't follow.").isVisible(), 40_000),
+    'the host opening a file of their own is told the room cannot follow')
+  await hostPanel.getByRole('button', { name: 'Choose a release' }).click()
+  const releases = host.getByRole('dialog', { name: 'Choose a release' })
+  check(await until(() => releases.isVisible()), 'with a button that opens the releases')
+  await host.keyboard.press('Escape')
+  await until(async () => !(await releases.isVisible()))
+  await sleep(2000)
+  check(new URL(friend.url()).pathname === `/watch/${ANIME}/3`, 'and the friend stays where the room is', friend.url())
+  await host.unroute('**/api/play', ownFile)
+  await host.goto(`${BASE}/watch/${ANIME}/3`, { waitUntil: 'domcontentloaded' })
+  await video(host).waitFor({ timeout: 30_000 })
+
   await inSettings(host, () => host.getByRole('switch', { name: 'Ask before someone joins' }).click())
-  const third = await viewer('third', 390)
+  const third = await viewer('third', 390, true)
   await third.goto(`${FRIEND}/open?url=${encodeURIComponent(room.link)}`, { waitUntil: 'domcontentloaded' })
   const thirdName = third.getByRole('textbox', { name: 'Your name' })
   await thirdName.waitFor()
@@ -580,15 +661,88 @@ try {
   await thirdName.fill('')
   await third.getByRole('button', { name: 'Join', exact: true }).click()
   check(await until(() => third.getByText(/Waiting for the host to let you in/).isVisible()), 'with asking on, a third waits')
-  check(await until(() => host.getByText('Friend wants to join').isVisible()), 'and the host is asked, a blank name as Friend')
+  check(await until(() => host.getByText('Friend wants to join').first().isVisible()), 'and the host is asked, a blank name as Friend')
+  check(await until(() => host.locator('[aria-label="Room messages"]').getByText('Friend wants to join').isVisible()), 'with the request in the feed too')
+  await third.getByRole('button', { name: 'Cancel', exact: true }).tap()
+  check(await until(async () => !(await host.getByRole('button', { name: 'Let in' }).isVisible())), 'a friend who stops waiting leaves nothing to answer')
+  await third.goto(`${FRIEND}/open?url=${encodeURIComponent(room.link)}`, { waitUntil: 'domcontentloaded' })
+  await thirdName.waitFor()
+  await thirdName.fill('')
+  await third.getByRole('button', { name: 'Join', exact: true }).tap()
+  await host.getByRole('button', { name: 'Not now', exact: true }).click({ timeout: 15_000 })
+  check(await until(() => third.getByText("The host didn't let you in this time.").isVisible()), 'turned away, they are told so')
+  check(await until(async () => !(await host.getByRole('button', { name: 'Let in' }).isVisible())), 'and the host is left alone')
+  await third.getByRole('button', { name: 'Ask again' }).tap()
+  check(await until(() => third.getByText(/Waiting for the host to let you in/).isVisible()), 'Ask again puts them back in line')
+  check(await until(() => host.getByRole('button', { name: 'Let in' }).isVisible()), 'and the host is asked once more')
+  await host.getByRole('button', { name: 'Not now', exact: true }).click()
+  check(await until(() => third.getByRole('button', { name: 'Ask again' }).isVisible()), 'turned away again, they can still ask')
+  await third.goto(`${FRIEND}/open?url=${encodeURIComponent(room.link)}`, { waitUntil: 'domcontentloaded' })
+  await thirdName.waitFor()
+  await thirdName.fill('')
+  await third.getByRole('button', { name: 'Join', exact: true }).tap()
+  check(await until(() => host.getByRole('button', { name: 'Let in' }).isVisible()), 'and asks again when they come back')
   await shot(host, 'host-knock')
+  check((await third.getByText(/no longer in the room/).count()) === 0, 'without being told they left a room they were never in')
   await host.getByRole('button', { name: 'Let in' }).click()
   check(await until(() => third.getByText('3 watching').isVisible()), 'let in, they join')
   await shot(host, 'host-room')
   await shot(third, 'phone-room')
-  await third.getByRole('button', { name: /^Open chat/ }).click()
-  check(await until(() => third.getByRole('textbox', { name: 'Message' }).isVisible()), 'on a phone the room row opens the chat below the picture')
+  check(await third.evaluate(() => matchMedia('(pointer: coarse)').matches), 'the third friend is on a touch screen')
+  const openChat = third.getByRole('button', { name: /^Open chat/ })
+  await openChat.waitFor()
+  const covered = await openChat.evaluate((row) =>
+    [...document.querySelectorAll('a[href], button')]
+      .filter((el) => {
+        const r = el.getBoundingClientRect()
+        return el !== row && r.width > 0 && row.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))
+      })
+      .map((el) => el.getAttribute('aria-label') ?? el.textContent.trim().slice(0, 40)),
+  )
+  check(covered.length === 0, 'the room row covers no other button on the page', covered.join(', '))
+  await openChat.tap()
+  const phoneBox = third.getByRole('textbox', { name: 'Message' })
+  check(await until(() => phoneBox.isVisible()), 'on a phone the room row opens the chat below the picture')
   if (SHOTS) await third.screenshot({ path: join(SHOTS, 'phone-sheet.png') }).catch(() => {})
+  await sleep(400)
+  const missed = (within) =>
+    within.evaluate((box) =>
+      [...box.querySelectorAll('button, input')]
+        .filter((el) => {
+          const r = el.getBoundingClientRect()
+          const b = box.getBoundingClientRect()
+          const x = r.left + r.width / 2
+          const y = r.top + r.height / 2
+          return r.width > 0 && y > b.top && y < b.bottom && !el.contains(document.elementFromPoint(x, y))
+        })
+        .map((el) => el.getAttribute('aria-label') ?? el.textContent.trim()))
+  const phoneChat = third.locator('section[aria-label="Watch together"]', { has: phoneBox })
+  const wrong = await missed(phoneChat)
+  check(wrong.length === 0, 'every button and the message box in the chat gets its own taps', wrong.join(', '))
+  await phoneBox.tap()
+  await phoneBox.fill('from a phone')
+  await third.getByRole('button', { name: 'Send' }).tap()
+  check(await until(() => host.locator('[aria-label="Room messages"]').getByText('from a phone').isVisible()), 'a message typed and sent by touch reaches the room')
+  await third.getByRole('button', { name: 'Emoji', exact: true }).tap()
+  const phoneEmoji = third.getByRole('dialog', { name: 'Emoji' })
+  await phoneEmoji.waitFor()
+  await sleep(400)
+  const wrongEmoji = await missed(phoneEmoji)
+  check(wrongEmoji.length === 0, 'every emoji in the list gets its own taps', wrongEmoji.join(' '))
+  await phoneEmoji.getByRole('button', { name: '👌', exact: true }).tap()
+  check((await phoneBox.inputValue()) === '👌', 'the emoji tapped is the one that goes in', await phoneBox.inputValue())
+  await third.getByRole('button', { name: 'Emoji', exact: true }).tap()
+  await phoneBox.fill('')
+  await third.getByRole('button', { name: 'Room options', exact: true }).tap()
+  const phoneMenu = third.getByRole('menu', { name: 'Room options' })
+  await phoneMenu.waitFor()
+  await sleep(400)
+  const wrongRow = await missed(phoneMenu)
+  check(wrongRow.length === 0, 'every row of the room menu gets its own taps', wrongRow.join(', '))
+  await phoneMenu.getByRole('menuitem', { name: /settings…$/i }).tap()
+  const phoneSettings = third.getByRole('dialog', { name: /Settings$/i })
+  check(await until(() => phoneSettings.isVisible()), 'tapping Settings opens the settings and does not leave the room')
+  await phoneSettings.getByRole('button', { name: 'Done' }).tap()
 
   for (const page of [host, third]) {
     await (await menuItem(page, /settings…$/i)).click()
@@ -608,6 +762,70 @@ try {
     check(rows.length > 0 && alone && own, `each switch sits on its own row beside its own label (${page === host ? 'host' : 'phone'})`, JSON.stringify(rows.map((r) => r.name)))
     await page.getByRole('dialog', { name: /Settings$/i }).getByRole('button', { name: 'Done' }).click()
   }
+
+  const appInFront = (page, front) =>
+    page.evaluate((shown) => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (shown ? 'visible' : 'hidden') })
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, front)
+  const bothPlay = async () => !(await paused(host)) && !(await paused(third))
+  if (await paused(host)) await host.evaluate(() => document.querySelector('video').play().catch(() => {}))
+  check(await until(bothPlay, 20_000), 'the host and the phone play together')
+  await sleep(500)
+  await appInFront(third, false)
+  await third.evaluate(() => document.querySelector('video').pause())
+  await sleep(2000)
+  check(!(await paused(host)), 'a phone that is locked and stops its video leaves the room playing')
+  await appInFront(third, true)
+  check(await until(async () => (await bothPlay()) && Math.abs((await at(host)) - (await at(third))) < 1.5, 10_000), 'and catches up when it is opened again',
+    `host ${(await at(host)).toFixed(1)}, phone ${(await at(third)).toFixed(1)}`)
+  await sleep(1500)
+  await appInFront(third, false)
+  await third.evaluate(() => document.querySelector('video').pause())
+  await sleep(500)
+  await key(host, 'k')
+  check(await until(() => paused(host)), 'the host pauses while the phone is locked')
+  await sleep(1000)
+  await appInFront(third, true)
+  await third.evaluate(() => document.querySelector('video').play().catch(() => {}))
+  await sleep(1500)
+  check((await paused(host)) && (await paused(third)), 'a phone starting its video again by itself does not start the room')
+  await key(host, 'k')
+  check(await until(bothPlay, 20_000), 'and the host starts it for both')
+
+  let cut = false
+  const lines = []
+  await friend.routeWebSocket(/\/api\/together\/[^/]+\/socket/, (socket) => {
+    if (cut) return void socket.close()
+    const server = socket.connectToServer()
+    lines.push(() => Promise.all([socket.close(), server.close()]))
+  })
+  await friend.reload({ waitUntil: 'domcontentloaded' })
+  await video(friend).waitFor({ timeout: 30_000 })
+  check(await until(() => friend.getByText('3 watching').isVisible()), 'a friend is in the room before their connection drops')
+  const info = /\/api\/together\/[^/?]+\?/
+  const refuse = (route) => route.abort('internetdisconnected')
+  await friend.route(info, refuse)
+  cut = true
+  for (const drop of lines.splice(0)) await drop()
+  const reconnecting = friend.getByText('Reconnecting to the room…').first()
+  check(await until(() => reconnecting.isVisible()), 'cut off, the friend is told Yoru is reconnecting')
+  await sleep(3000)
+  cut = false
+  await friend.unroute(info, refuse)
+  check(await until(async () => !(await reconnecting.isVisible()) && (await friend.getByText('3 watching').isVisible()), 30_000), 'and is back by itself')
+  await closePop(host)
+  await host.getByRole('textbox', { name: 'Message' }).fill('welcome back')
+  await host.getByRole('button', { name: 'Send' }).click()
+  check(await until(() => friend.locator('[aria-label="Room messages"]').getByText('welcome back').isVisible()), 'new messages reach them again')
+  check(await until(async () => Math.abs((await at(host)) - (await at(friend))) < 1.5, 20_000), 'and the video lines up with the room',
+    `host ${(await at(host)).toFixed(1)}, friend ${(await at(friend)).toFixed(1)}`)
+
+  await (await menuItem(host, 'Leave room…')).click()
+  check(await until(() => hostPanel.getByRole('heading', { name: 'Leave the room?' }).isVisible()), 'the host is asked before leaving')
+  check(await hostPanel.getByText(/^(Alex|Friend) hosts after you leave\.$/).isVisible(), 'and told who hosts next')
+  await hostPanel.getByRole('button', { name: 'Stay', exact: true }).click()
+  check(await until(async () => (await hostPanel.getByRole('heading', { name: 'Leave the room?' }).count()) === 0) && (await host.getByText('3 watching').isVisible()), 'Stay keeps them in the room')
 
   const hostEnd = await video(host).evaluate((v) => v.duration)
   await host.getByRole('slider', { name: 'Seek' }).focus()
@@ -632,6 +850,14 @@ try {
   const gone = Date.now()
   await third.close()
   check(await until(async () => (await statusOf(host, 'Friend')) === 'Away', 5000), 'a closed tab shows as Away for the host', `${Date.now() - gone} ms`)
+  const again = await third.context().newPage()
+  await again.goto(`${FRIEND}/open?url=${encodeURIComponent(room.link)}`, { waitUntil: 'domcontentloaded' })
+  check(await until(async () => (await statusOf(host, 'Friend')) !== 'Away', 15_000), 'opening the link again puts them back in their own place')
+  const seats = await (await openPeople(host)).locator('li', { hasText: 'Friend' }).count()
+  check(seats === 1, 'not in as a second friend', `${seats} listed`)
+  await (await menuItem(host, 'Leave room…')).click()
+  await hostPanel.getByRole('button', { name: 'Leave', exact: true }).click()
+  check(await until(async () => (await hostPanel.count()) === 0 && (await host.getByRole('button', { name: 'Watch together' }).isVisible())), 'Leave takes the host out of the room')
   check(errors.length === 0, 'no page errors', errors.join(' | '))
 } finally {
   await browser.close()

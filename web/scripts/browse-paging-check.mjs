@@ -12,6 +12,8 @@ const check = (ok, label, detail = '') => {
 
 const browser = await chromium.launch()
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+const errors = []
+page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
 const pager = page.getByText(/^Page \d/)
 
 for (const [label, filters] of [
@@ -56,6 +58,44 @@ for (const [label, filters] of [
   }
 }
 
+let listed = 100
+let told = 84
+const askedAt = []
+await page.route(/\/api\/browse(\/count)?\?/, (route) => {
+  const url = new URL(route.request().url())
+  const at = Number(url.searchParams.get('page') ?? 0)
+  if (url.pathname.endsWith('/count')) {
+    askedAt.push(at)
+    if (at * PER_PAGE >= told || !at) told = listed
+    return route.fulfill({ json: { count: told, capped: false } })
+  }
+  const from = (Math.max(at, 1) - 1) * PER_PAGE
+  const items = Array.from({ length: Math.max(0, Math.min(PER_PAGE, listed - from)) }, (_, i) => ({
+    id: 900000 + from + i,
+    title: `Show ${from + i + 1}`,
+    romaji: `Show ${from + i + 1}`,
+    genres: [],
+    onList: false,
+    progress: 0,
+  }))
+  return route.fulfill({ json: { items, page: Math.max(at, 1), hasMore: from + PER_PAGE < listed } })
+})
+const says = (text) => page.getByText(text, { exact: true }).first().waitFor({ timeout: 15000 }).then(() => true, () => false)
+await page.goto(`${BASE}/browse?genres=Drama&year=2001`, { waitUntil: 'domcontentloaded' })
+check(await says('Page 1 of 2'), 'a remembered count gives the pages', JSON.stringify(askedAt))
+await page.getByRole('button', { name: 'Next' }).click()
+check((await says('Page 2 of 3')) && (await says('100 results')), 'a page with more after it corrects an old count', JSON.stringify(askedAt))
+listed = 95
+await page.getByRole('button', { name: 'Next' }).click()
+check((await says('Page 3 of 3')) && (await says('95 results')), 'the last page counts for itself')
+await page.getByRole('button', { name: 'Previous' }).click()
+check((await says('Page 2 of 3')) && (await says('95 results')), 'and the pages before it follow')
+await page.goto(`${BASE}/browse?genres=Drama&year=2001&page=9`, { waitUntil: 'domcontentloaded' })
+check(await says('Nothing more on this page'), 'a page past the end says so')
+check(await page.getByRole('button', { name: 'Previous' }).isEnabled(), 'and leads back')
+await page.unroute(/\/api\/browse(\/count)?\?/)
+
+check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()
 console.log(failures ? `\n${failures} FAILED` : '\nall passed')
 process.exit(failures ? 1 : 0)

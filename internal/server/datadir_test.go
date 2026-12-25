@@ -67,7 +67,15 @@ func TestSetDataDirCopiesTheDatabaseAndWritesConfig(t *testing.T) {
 
 	other := filepath.Join(root, "other")
 	os.Mkdir(other, 0o755)
-	os.WriteFile(filepath.Join(other, "yoru.db"), []byte("theirs"), 0o600)
+	theirs, err := db.Open(filepath.Join(other, "yoru.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := theirs.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	store.New(theirs).SetSetting(t.Context(), "marker", "theirs")
+	theirs.Close()
 	if rec := post("other"); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"existing":true`) {
 		t.Fatalf("unconfirmed switch: status %d: %s", rec.Code, rec.Body.String())
 	}
@@ -78,8 +86,49 @@ func TestSetDataDirCopiesTheDatabaseAndWritesConfig(t *testing.T) {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
 	h.server.FinishMove(t.Context())
-	if got, _ := os.ReadFile(filepath.Join(other, "yoru.db")); string(got) != "theirs" {
-		t.Errorf("an existing database was overwritten: %q", got)
+	if theirs, err = db.Open(filepath.Join(other, "yoru.db")); err != nil {
+		t.Fatal(err)
+	}
+	defer theirs.Close()
+	if got, _ := store.New(theirs).Setting(t.Context(), "marker"); got != "theirs" {
+		t.Errorf("an existing database was overwritten: marker = %q", got)
+	}
+}
+
+func TestAMoveTakesTheSubtitlesAndCertificatesAlong(t *testing.T) {
+	root := t.TempDir()
+	h := newHarness(t, config.Config{}.WithDataDir(filepath.Join(root, "old")), nil)
+	for path, body := range map[string]string{
+		"old/subtitles/1-1.json":     "mine",
+		"old/subtitles/1-2.json":     "old copy",
+		"old/certs/acme/name/a.key":  "key",
+		"old/certs/locks/issue.lock": "held",
+		"new/subtitles/1-2.json":     "already there",
+	} {
+		path = filepath.Join(root, filepath.FromSlash(path))
+		os.MkdirAll(filepath.Dir(path), 0o755)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(root, "new", "yoru.db")
+	h.server.movedTo.Store(&target)
+	h.server.FinishMove(t.Context())
+	for path, want := range map[string]string{
+		"new/subtitles/1-1.json":    "mine",
+		"new/subtitles/1-2.json":    "already there",
+		"new/certs/acme/name/a.key": "key",
+		"old/subtitles/1-1.json":    "mine",
+	} {
+		if got, _ := os.ReadFile(filepath.Join(root, filepath.FromSlash(path))); string(got) != want {
+			t.Errorf("%s = %q, want %q", path, got, want)
+		}
+	}
+	if fileExists(filepath.Join(root, "new", "certs", "locks", "issue.lock")) {
+		t.Error("a held lock was copied")
+	}
+	if !fileExists(target) {
+		t.Error("the database was not copied")
 	}
 }
 

@@ -20,6 +20,8 @@ const until = async (fn, ms = 10000) => {
 
 const browser = await chromium.launch()
 const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+const errors = []
+page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
 const shown = []
 await page.route('**/api/setup/show', (route) => {
   shown.push(JSON.parse(route.request().postData() ?? '{}').which)
@@ -85,7 +87,7 @@ const newFolder = page.getByRole('textbox', { name: 'New folder for history and 
 await newFolder.fill('  D:\\Yoru\\data ')
 await page.getByRole('button', { name: 'Move here' }).click()
 check(await seen(page.getByText('That folder cannot be written to.'), 3000), 'a folder Yoru refuses says why')
-answer = { status: 409, json: { error: 'taken', modified: Date.UTC(2026, 9, 5, 12) / 1000 } }
+answer = { status: 409, json: { error: 'taken', existing: true, modified: Date.UTC(2026, 9, 5, 12) / 1000 } }
 await page.getByRole('button', { name: 'Move here' }).click()
 check(await seen(page.getByText(/That folder already has a Yoru history, last changed /), 3000), 'one that already holds a history asks first')
 answer = { json: { dataDir: 'D:\\Yoru\\data', copied: false, restart: false } }
@@ -98,7 +100,7 @@ await page.unroute('**/api/setup/data-dir')
 await page.goto(`${BASE}/settings?tab=Library`, { waitUntil: 'domcontentloaded' })
 const own = page.locator('section', { has: page.getByRole('heading', { name: 'Your own files' }) })
 check(await seen(own), 'the Library tab has Your own files')
-check(await own.getByText(/Add a folder of anime you already have/).isVisible(), 'with no folder yet it says what folders are for')
+check(await seen(own.getByText(/Add a folder of anime you already have/)),'with no folder yet it says what folders are for')
 const shelf = join(tmpdir(), 'yoru-e2e-own-files')
 mkdirSync(shelf, { recursive: true })
 process.on('exit', () => rmSync(shelf, { recursive: true, force: true }))
@@ -139,6 +141,7 @@ check(await page.evaluate(() => document.documentElement.scrollWidth <= window.i
 await heading.scrollIntoViewIfNeeded()
 await page.screenshot({ path: `${SHOTS}/about-folders-phone.png` })
 
+check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()
 console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)
 process.exit(failures === 0 ? 0 : 1)

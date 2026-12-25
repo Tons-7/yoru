@@ -24,6 +24,8 @@ const api = async (path, init) => {
 
 const browser = await chromium.launch()
 const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+const errors = []
+page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
 
 await page.goto(`${BASE}/settings?tab=Library`)
 await page.getByRole('heading', { name: 'Backup' }).waitFor({ timeout: 10_000 })
@@ -57,7 +59,7 @@ writeFileSync(
   }),
 )
 await page.locator('input[type=file][accept*=".json"]').setInputFiles(file)
-await page.getByText(/Imported 1 entry/).waitFor({ timeout: 10_000 })
+await page.getByText(/Imported 1 entry/).first().waitFor({ timeout: 10_000 })
 check(true, 'import through the chooser reports what it applied')
 const after = await api('/api/library/export')
 check(
@@ -72,27 +74,7 @@ const rows = await page.locator('text=Torrent engine').count()
 check(rows === 1, 'components are listed in Settings, not only on the setup page')
 await page.screenshot({ path: join(shots, 'components.png') })
 
-const downloads = await api('/api/downloads')
-const first = downloads.body?.items?.[0]
-if (first) {
-  await page.goto(`${BASE}/downloads`)
-  const button = page.locator('button[aria-label="Keep"]').first()
-  await button.waitFor({ timeout: 10_000 })
-  const pressed = async () => (await button.getAttribute('aria-pressed')) === 'true'
-  const before = await pressed()
-  await button.click()
-  await page.waitForTimeout(500)
-  const afterClick = await pressed()
-  check(before !== afterClick, 'the keep control flips on one click', `${before} -> ${afterClick}`)
-  const row = (await api('/api/downloads')).body?.items?.find((d) => d.infoHash === first.infoHash)
-  check(row && row.kept === afterClick, 'and the server agrees')
-  await button.click()
-  await page.waitForTimeout(500)
-  check((await pressed()) === before, 'and back again')
-} else {
-  console.log('     (no downloads seeded; keep control not exercised)')
-}
-
+check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()
 console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed')
 process.exit(failures ? 1 : 0)

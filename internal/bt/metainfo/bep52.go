@@ -45,7 +45,8 @@ func ValidatePieceLayers(
 }
 
 func HashForPiecePad(pieceLength int64) (hash [32]byte) {
-	blocksPerPiece := pieceLength / (1 << 14)
-	blockHashes := make([][32]byte, blocksPerPiece)
-	return merkle.Root(blockHashes)
+	for blocks := pieceLength / merkle.BlockSize; blocks > 1; blocks /= 2 {
+		hash = merkle.Root([][32]byte{hash, hash})
+	}
+	return
 }

@@ -89,7 +89,10 @@ export function StartingSteps({
             )}
           </div>
         )}
-        <p role="status" className="line-clamp-3 text-[13px] break-words text-base-200 tabular-nums sm:text-[15px]">
+        <p role="status" className="sr-only">
+          {stuck ?? STEPS[step]}
+        </p>
+        <p className="line-clamp-3 text-[13px] break-words text-base-200 tabular-nums sm:text-[15px]">
           {status}
           {clock && ` · ${clock}`}
         </p>
@@ -97,12 +100,12 @@ export function StartingSteps({
           <div className="flex flex-wrap justify-center gap-2 pt-0.5">
             {stuck && onRetry && (
               <button type="button" onClick={onRetry} className={cx(BUTTON, 'bg-white text-base-950 hover:bg-base-100')}>
-                Retry
+                Try again
               </button>
             )}
             {onPick && (
               <button type="button" onClick={onPick} className={cx(BUTTON, 'bg-white/15 text-white ring-1 ring-white/20 hover:bg-white/25')}>
-                Pick a release
+                Choose release
               </button>
             )}
             {onCancel && (

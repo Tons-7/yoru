@@ -33,7 +33,7 @@ export const updateMoving = (stage?: UpdateStatus['stage']) =>
 
 export const updatePercent = (s: UpdateStatus) => (s.total > 0 ? Math.round((s.bytes / s.total) * 100) : 0)
 
-export function useUpdateStatus(enabled = true) {
+export function useUpdateStatus(enabled = true, once = false) {
   return useQuery({
     queryKey: KEY,
     queryFn: () => api.get<UpdateStatus>('/api/update'),
@@ -42,6 +42,7 @@ export function useUpdateStatus(enabled = true) {
     refetchInterval: (q) => {
       const d = q.state.data
       if (d?.fixed || (q.state.error instanceof ApiError && q.state.error.status < 500)) return false
+      if (once && d && (!d.updatedFrom || d.checkedAt || d.whatsNew?.length)) return false
       if (updateMoving(d?.stage)) return MOVING_MS
       return d?.updatedFrom && !d.checkedAt && !d.whatsNew?.length ? NOTES_MS : IDLE_MS
     },

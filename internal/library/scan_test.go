@@ -175,6 +175,7 @@ func TestRescanMarksDeletedFilesMissing(t *testing.T) {
 	s, st := newScanner(t)
 	root := t.TempDir()
 	setRoots(t, st, root)
+	write(t, filepath.Join(root, "cover.jpg"), 1)
 
 	path := filepath.Join(root, "[SubsPlease] Sousou no Frieren - 10 (1080p).mkv")
 	write(t, path, minEpisodeBytes+1)

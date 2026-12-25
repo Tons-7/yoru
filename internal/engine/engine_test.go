@@ -336,17 +336,20 @@ func TestDeleteRemovesAnOpenFileOnceReleased(t *testing.T) {
 	}
 	reader.Close()
 
-	gone := func() bool {
-		_, err := os.Stat(path)
-		return os.IsNotExist(err)
+	goneWithin := func(p string, wait time.Duration) bool {
+		for end := time.Now().Add(wait); ; time.Sleep(50 * time.Millisecond) {
+			if _, err := os.Stat(p); os.IsNotExist(err) {
+				return true
+			}
+			if time.Now().After(end) {
+				return false
+			}
+		}
 	}
-	for end := time.Now().Add(6 * janitorEvery); !gone() && time.Now().Before(end); {
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !gone() {
+	if !goneWithin(path, 6*janitorEvery) {
 		t.Fatal("the file stayed after it was let go")
 	}
-	if _, err := os.Stat(filepath.Join(f.cache, "Show Pack")); !os.IsNotExist(err) {
+	if !goneWithin(filepath.Join(f.cache, "Show Pack"), 2*time.Second) {
 		t.Error("the empty pack folder stayed")
 	}
 }

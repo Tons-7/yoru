@@ -3,15 +3,16 @@ import { request } from 'node:http'
 const BASE = process.env.YORU_URL ?? 'http://127.0.0.1:4399'
 
 const ranged = (url, from, to) =>
-  new Promise((resolve, reject) => {
+  new Promise((resolve) => {
+    const failed = (err) => resolve({ status: err.message, bytes: 0 })
     const req = request(url, { headers: { Range: `bytes=${from}-${to}` }, timeout: 120000 }, (res) => {
       let bytes = 0
       res.on('data', (c) => (bytes += c.length))
       res.on('end', () => resolve({ status: res.statusCode, range: res.headers['content-range'], bytes }))
-      res.on('error', reject)
+      res.on('error', failed)
     })
     req.on('timeout', () => req.destroy(new Error('timed out')))
-    req.on('error', reject)
+    req.on('error', failed)
     req.end()
   })
 const PLAY = process.env.PLAY === '1'
@@ -22,13 +23,19 @@ const cases = (process.env.SURVEY ?? '19:1;185875:1').split(';').map((c) => {
 
 const gb = (n) => (n / 2 ** 30).toFixed(2) + ' GB'
 const call = async (method, path, body, ms = 240000) => {
-  const res = await fetch(BASE + path, {
-    method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(ms),
-  })
-  const text = await res.text()
+  let res
+  let text
+  try {
+    res = await fetch(BASE + path, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(ms),
+    })
+    text = await res.text()
+  } catch (err) {
+    return { status: 0, json: String(err) }
+  }
   let json
   try {
     json = JSON.parse(text)
@@ -63,7 +70,7 @@ for (const { id, episodes } of cases) {
           `${rel.Batch || rel.batch ? 'BATCH ' : ''}${r.Confirmed ?? r.confirmed ? 'conf ' : ''}` +
           `${gb(r.Torrent?.size ?? r.torrent?.size ?? 0)} s${r.Torrent?.seeders ?? r.torrent?.seeders} ` +
           `${(r.Torrent?.title ?? r.torrent?.title ?? '').slice(0, 110)}` +
-          `${r.blocked ? `\n         blocked: ${r.blocked}` : ''}`,
+          (r.blocked ? `\n         blocked: ${r.blocked}` : ''),
       )
     }
     note(!!best, 'auto-play has a pick', best ? (best.Torrent?.title ?? best.torrent?.title) : 'none')
@@ -118,19 +125,24 @@ for (const { id, episodes } of cases) {
     note(o.duration > 60, 'duration known', String(o.duration))
     note((o.audio ?? []).length > 0, 'has audio')
 
-    const pl = await fetch(BASE + o.playlist).then((r) => r.text())
+    const pl = await fetch(BASE + o.playlist).then((r) => r.text()).catch(() => '')
     const segs = pl.split('\n').filter((l) => l && !l.startsWith('#'))
     note(segs.length > 3, 'playlist lists segments', `${segs.length}`)
     const t2 = Date.now()
     const init = await fetch(`${BASE}/api/stream/${o.id}/init.mp4`, { signal: AbortSignal.timeout(120000) }).catch((e) => ({ status: e.message }))
     const seg = await fetch(`${BASE}/api/stream/${o.id}/${segs[0]}`, { signal: AbortSignal.timeout(180000) }).catch((e) => ({ status: e.message }))
-    const segBytes = seg.arrayBuffer ? (await seg.arrayBuffer()).byteLength : 0
+    const segBytes = seg.arrayBuffer ? await seg.arrayBuffer().then((b) => b.byteLength, () => 0) : 0
     note(init.status === 200 && seg.status === 200 && segBytes > 10000, 'first segment served',
       `init ${init.status}, seg ${seg.status} ${segBytes} B in ${((Date.now() - t2) / 1000).toFixed(1)}s`)
 
     for (const t of (o.subtitles ?? []).slice(0, 2)) {
       const sub = await fetch(BASE + t.url, { signal: AbortSignal.timeout(90000) }).catch((e) => ({ status: e.message }))
-      const text = sub.text ? await sub.text() : ''
+      const text = sub.text ? await sub.text().catch(() => '') : ''
+      if (t.pictures) {
+        note(sub.status === 409 || (sub.status === 200 && text.length > 0), `picture subtitle ${t.language ?? t.title}`,
+          sub.status === 409 ? 'shown once downloaded' : `${sub.status}, ${text.length} characters`)
+        continue
+      }
       const lines = (text.match(/^Dialogue:/gm) ?? []).length || (text.match(/-->/g) ?? []).length
       note(sub.status === 200 && lines > 0, `subtitle ${t.language ?? t.title}`, `${sub.status}, ${lines} cues`)
     }

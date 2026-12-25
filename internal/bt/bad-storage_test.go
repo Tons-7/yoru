@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand"
 	"strings"
+	"sync/atomic"
 
 	"yoru/internal/bt/internal/testutil"
 	"yoru/internal/bt/metainfo"
@@ -20,21 +21,15 @@ func (bs badStorage) OpenTorrent(
 	*metainfo.Info,
 	metainfo.Hash,
 ) (storage.TorrentImpl, error) {
-	capFunc := func() (cap int64, capped bool) {
-		return -1, true
-	}
-	return storage.TorrentImpl{
-		Piece:    bs.Piece,
-		Capacity: &capFunc,
-	}, nil
-}
-
-func (bs badStorage) Piece(p metainfo.Piece) storage.PieceImpl {
-	return badStoragePiece{p}
+	reads := new(atomic.Int64)
+	return storage.TorrentImpl{Piece: func(p metainfo.Piece) storage.PieceImpl {
+		return badStoragePiece{p, reads}
+	}}, nil
 }
 
 type badStoragePiece struct {
-	p metainfo.Piece
+	p     metainfo.Piece
+	reads *atomic.Int64
 }
 
 var _ storage.PieceImpl = badStoragePiece{}
@@ -60,6 +55,10 @@ func (p badStoragePiece) randomlyTruncatedDataString() string {
 }
 
 func (p badStoragePiece) ReadAt(b []byte, off int64) (n int, err error) {
-	r := strings.NewReader(p.randomlyTruncatedDataString())
+	data := testutil.GreetingFileContents
+	if p.reads.Add(1)%3 != 0 {
+		data = p.randomlyTruncatedDataString()
+	}
+	r := strings.NewReader(data)
 	return r.ReadAt(b, off+p.p.Offset())
 }

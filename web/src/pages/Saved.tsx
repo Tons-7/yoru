@@ -18,10 +18,17 @@ import { MoreMenu } from '../components/MoreMenu'
 import { SavingJob } from '../components/SavingJob'
 import { Button, ConfirmInline, Empty, LinkButton, ProgressBar, Switch } from '../components/ui'
 import { buttonClass } from '../lib/ui'
+import { savingPlaces } from '../lib/downloads'
 import { bytes, cx } from '../lib/format'
+import { useFreeSheet } from '../lib/freeSheet'
+import { walkRadios } from '../lib/hooks'
+import { appleTouchDevice, install, INSTALL_HELP, secureLink, useInstall } from '../lib/install'
 import {
   cannotSave,
+  episodeWords,
+  hidesTitle,
   knowsNetwork,
+  markRemoving,
   removeSavedMany,
   saveEpisodes,
   savedKey,
@@ -30,15 +37,16 @@ import {
   tidySaved,
   useSaved,
   useWatched,
+  watchedHere,
   watchedThrough,
   type SavedEpisode,
   type SaveQuality,
 } from '../lib/offline'
 import { useAccess, useHome } from '../lib/queries'
-import { episodeCount, LOW_SHARE, sortShelf, useDeviceWord, useSort } from '../lib/shelf'
-import { removeWithUndo, useHiddenKeys } from '../lib/undo'
-
-const hideKey = (key: string) => `saved:${key}`
+import { episodeCount, sortShelf, useDeviceWord, useSort } from '../lib/shelf'
+import { conceal, reveal, useRevealed } from '../lib/spoilers'
+import { removeWithUndo } from '../lib/undo'
+import { hideKey, useVisibleSaves } from '../lib/visibleSaves'
 
 type Watched = ReturnType<typeof useWatched>
 
@@ -64,69 +72,51 @@ function shelves(saved: SavedEpisode[], watched: Watched): ShowShelf[] {
       recent: 0,
       watched: 0,
     }
+    show.cover ??= e.cover
     show.episodes.push(e)
     show.bytes += e.bytes
     show.recent = Math.max(show.recent, e.savedAt)
-    if (watchedThrough(e, watched) >= 0.9) show.watched++
+    if (watchedHere(e, watched)) show.watched++
     shows.set(e.animeId, show)
   }
   for (const show of shows.values()) show.episodes.sort((a, b) => a.episode - b.episode)
   return [...shows.values()]
 }
 
-function useVisibleSaves() {
-  const all = useSaved()
-  const hidden = useHiddenKeys()
-  return {
-    ...all,
-    saved: all.saved.filter((e) => !hidden.has(hideKey(e.key))),
-    jobs: all.jobs.filter((j) => !hidden.has(hideKey(savedKey(j.animeId, j.episode)))),
-  }
-}
-
-function useRoomHere(deps: unknown, writing: boolean) {
-  const [room, setRoom] = useState<{ usage: number; quota: number } | null>(null)
-  useEffect(() => {
-    const look = () =>
-      void navigator.storage
-        ?.estimate?.()
-        .then((e) => setRoom(e.quota ? { usage: e.usage ?? 0, quota: e.quota } : null))
-        .catch(() => {})
-    look()
-    const timer = writing ? window.setInterval(look, 15_000) : 0
-    return () => window.clearInterval(timer)
-  }, [deps, writing])
-  return room
-}
-
 function typicalSize(saved: SavedEpisode[], quality: SaveQuality): number | null {
   const sizes = saved
     .filter((e) => e.quality === quality)
     .map((e) => e.bytes)
-    .sort((a, b) => a - b)
+    .toSorted((a, b) => a - b)
   return sizes.length > 0 ? sizes[Math.floor(sizes.length / 2)] : null
 }
 
 function removeEpisodes(episodes: SavedEpisode[], word: string) {
   if (episodes.length === 0) return
   const one = episodes.length === 1 ? episodes[0] : null
+  const saves = episodes.map((e) => e.key)
+  markRemoving(saves, true)
   removeWithUndo({
     keys: episodes.map((e) => hideKey(e.key)),
     message: one
       ? `Removed ${one.title} episode ${one.episode} from this ${word}`
       : `Removed ${episodeCount(episodes.length)} from this ${word}`,
     failed: "Couldn't remove it",
-    run: () => removeSavedMany(episodes.map((e) => e.key)),
+    run: () => removeSavedMany(saves),
+    undone: () => markRemoving(saves, false),
   })
 }
 
-export function DeviceList({ offline = false }: { offline?: boolean }) {
-  const { saved, jobs, status, loaded } = useVisibleSaves()
+let openShows: ReadonlySet<number> = new Set()
+
+export function DeviceList({ offline = false, back = false }: { offline?: boolean; back?: boolean }) {
+  const { saved, jobs, loaded } = useVisibleSaves()
+  const { status } = useSaved()
   const watched = useWatched()
   const word = useDeviceWord()
   const why = cannotSave()
   const [sort, setSort] = useSort()
-  const [open, setOpen] = useState<ReadonlySet<number>>(new Set())
+  const [open, setOpen] = useState(openShows)
   const [selecting, setSelecting] = useState(false)
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set())
   const [confirming, setConfirming] = useState(false)
@@ -158,14 +148,7 @@ export function DeviceList({ offline = false }: { offline?: boolean }) {
     removeEpisodes(chosen, word)
     stopSelecting()
   }
-  let place = 0
-  const places = new Map(
-    jobs.map((j) => {
-      const s = status.get(savedKey(j.animeId, j.episode))
-      const counted = !j.paused && (!s || s.phase === 'queued')
-      return [savedKey(j.animeId, j.episode), counted ? ++place : 0]
-    }),
-  )
+  const places = savingPlaces(jobs, status)
 
   return (
     <div className="space-y-4">
@@ -175,9 +158,11 @@ export function DeviceList({ offline = false }: { offline?: boolean }) {
         <section aria-label="Saving" className="surface px-4 pt-3 pb-1">
           <h2 className="text-sm font-semibold text-base-100">Saving</h2>
           <p className="text-[13px] text-base-400">
-            {offline
-              ? "Waiting: this device can't reach the PC. Saving carries on once it can."
-              : 'Keep Yoru open while it saves. It carries on where it stopped.'}
+            {back
+              ? 'The PC is back. Saving carries on once you open Yoru.'
+              : offline
+                ? "Waiting: this device can't reach the PC. Saving carries on once it can."
+                : 'Keep Yoru open while it saves. It carries on where it stopped.'}
           </p>
           <ul className="divide-y divide-line">
             {jobs.map((j) => {
@@ -204,7 +189,7 @@ export function DeviceList({ offline = false }: { offline?: boolean }) {
               const keys = show.episodes.map((e) => e.key)
               const showOpen = single || open.has(show.animeId)
               const failed = jobs.some(
-                (j) => j.animeId === show.animeId && status.get(savedKey(j.animeId, j.episode))?.phase === 'failed',
+                (j) => j.animeId === show.animeId && (!!j.failed || status.get(savedKey(j.animeId, j.episode))?.phase === 'failed'),
               )
               const saving = jobs.filter((j) => j.animeId === show.animeId).length
               return (
@@ -213,8 +198,10 @@ export function DeviceList({ offline = false }: { offline?: boolean }) {
                     <SavedRow
                       episode={show.episodes[0]}
                       through={watchedThrough(show.episodes[0], watched)}
+                      done={watchedHere(show.episodes[0], watched)}
                       to={`/saved/${show.episodes[0].key}${suffix}`}
                       word={word}
+                      showLink={!offline}
                       select={selecting ? { checked: picked.has(show.episodes[0].key), toggle: (on) => toggle(keys, on) } : undefined}
                     />
                   ) : (
@@ -222,19 +209,23 @@ export function DeviceList({ offline = false }: { offline?: boolean }) {
                       <ShowRow
                         show={show}
                         open={showOpen}
-                        onToggle={() =>
-                          setOpen((was) => {
-                            const next = new Set(was)
-                            if (!next.delete(show.animeId)) next.add(show.animeId)
-                            return next
-                          })
-                        }
+                        onToggle={() => {
+                          const next = new Set(open)
+                          if (!next.delete(show.animeId)) next.add(show.animeId)
+                          openShows = next
+                          setOpen(next)
+                        }}
                         state={failed ? 'trouble' : saving > 0 ? `${saving} more saving` : 'saved'}
                         word={word}
+                        showLink={!offline}
                         onRemoveAll={() => removeEpisodes(show.episodes, word)}
                         select={
                           selecting
-                            ? { checked: keys.every((k) => picked.has(k)), toggle: (on) => toggle(keys, on) }
+                            ? {
+                                checked: keys.every((k) => picked.has(k)),
+                                mixed: keys.some((k) => picked.has(k)),
+                                toggle: (on) => toggle(keys, on),
+                              }
                             : undefined
                         }
                       />
@@ -245,6 +236,7 @@ export function DeviceList({ offline = false }: { offline?: boolean }) {
                               <SavedRow
                                 episode={e}
                                 through={watchedThrough(e, watched)}
+                                done={watchedHere(e, watched)}
                                 to={`/saved/${e.key}${suffix}`}
                                 word={word}
                                 nested
@@ -264,6 +256,7 @@ export function DeviceList({ offline = false }: { offline?: boolean }) {
             <SelectBar
               count={chosen.length}
               size={chosen.reduce((n, e) => n + e.bytes, 0)}
+              from={`this ${word}`}
               confirming={confirming}
               onRemove={removeChosen}
               onConfirm={() => {
@@ -276,12 +269,15 @@ export function DeviceList({ offline = false }: { offline?: boolean }) {
           )}
         </>
       )}
+
+      {loaded && !offline && !why && !selecting && saved.length + jobs.length > 0 && <ReadyToSave why={why} word={word} />}
     </div>
   )
 }
 
 interface Selectable {
   checked: boolean
+  mixed?: boolean
   toggle: (on: boolean) => void
 }
 
@@ -291,6 +287,7 @@ function ShowRow({
   onToggle,
   state,
   word,
+  showLink,
   onRemoveAll,
   select,
 }: {
@@ -299,6 +296,7 @@ function ShowRow({
   onToggle: () => void
   state: string
   word: string
+  showLink: boolean
   onRemoveAll: () => void
   select?: Selectable
 }) {
@@ -306,11 +304,25 @@ function ShowRow({
   const facts = [episodeCount(show.episodes.length), bytes(show.bytes), show.watched > 0 && `${show.watched} watched`]
     .filter(Boolean)
     .join(' · ')
+  const mark =
+    state === 'saved' ? (
+      <span className="flex shrink-0 items-center gap-1 text-[13px] font-medium text-emerald-300">
+        <CheckGlyph className="size-3.5" />
+        Saved
+      </span>
+    ) : state === 'trouble' ? (
+      <span className="flex shrink-0 items-center gap-1.5 text-[13px] font-medium text-amber-300">
+        <span aria-hidden className="size-2 rounded-full bg-amber-400" />
+        Save failed
+      </span>
+    ) : (
+      <span className="shrink-0 text-[13px] text-base-400">{state}</span>
+    )
   return (
     <>
       <div className="flex items-center gap-2 p-3">
         {select && (
-          <CheckBox checked={select.checked} onChange={select.toggle} label={`Select every episode of ${show.title}`} />
+          <CheckBox checked={select.checked} mixed={select.mixed} onChange={select.toggle} label={`Select every episode of ${show.title}`} />
         )}
         <button
           type="button"
@@ -320,22 +332,11 @@ function ShowRow({
         >
           <Poster src={show.cover} />
           <span className="min-w-0 flex-1">
-            <span className="block truncate font-semibold text-base-100">{show.title}</span>
+            <span className="line-clamp-3 font-semibold text-base-100">{show.title}</span>
             <span className="block text-sm text-base-400 tabular-nums">{facts}</span>
+            <span className="mt-0.5 flex sm:hidden">{mark}</span>
           </span>
-          {state === 'saved' ? (
-            <span className="flex shrink-0 items-center gap-1 text-[13px] font-medium text-emerald-300">
-              <CheckGlyph className="size-3.5" />
-              Saved
-            </span>
-          ) : state === 'trouble' ? (
-            <span className="flex shrink-0 items-center gap-1.5 text-[13px] font-medium text-amber-300">
-              <span aria-hidden className="size-2 rounded-full bg-amber-400" />
-              Needs attention
-            </span>
-          ) : (
-            <span className="shrink-0 text-[13px] text-base-400">{state}</span>
-          )}
+          <span className="max-sm:hidden">{mark}</span>
           <span className="text-base-500">
             <ChevronGlyph open={open} />
           </span>
@@ -346,7 +347,10 @@ function ShowRow({
             title={show.title}
             detail={`${episodeCount(show.episodes.length)} · ${bytes(show.bytes)}`}
             className={iconButton}
-            items={[{ label: `Remove all from this ${word}`, danger: true, run: () => setConfirm(true) }]}
+            items={[
+              ...(showLink ? [{ label: 'Go to show', to: `/anime/${show.animeId}` }] : []),
+              { label: `Remove all from this ${word}`, danger: true, run: () => setConfirm(true) },
+            ]}
           />
         )}
       </div>
@@ -371,31 +375,42 @@ function ShowRow({
 function SavedRow({
   episode: e,
   through,
+  done,
   to,
   word,
   nested = false,
+  showLink = false,
   select,
 }: {
   episode: SavedEpisode
   through: number
+  done: boolean
   to: string
   word: string
   nested?: boolean
+  showLink?: boolean
   select?: Selectable
 }) {
-  const done = through >= 0.9
-  const facts = [done ? 'Watched' : through > 0 && `${Math.round(through * 100)}% watched`, bytes(e.bytes), e.quality === '720' && '720p']
-    .filter(Boolean)
-    .join(' · ')
+  const seen = done ? 'Watched' : through > 0 && `${Math.round(through * 100)}% watched`
+  const facts = [bytes(e.bytes), e.quality === '720' && '720p'].filter(Boolean).join(' · ')
+  const isRevealed = useRevealed()
+  const spoils = hidesTitle(e, through)
+  const hidden = spoils && !isRevealed(e.animeId, e.episode)
   return (
     <div className={cx('flex items-center gap-2', nested ? 'border-t border-line py-2 pr-3 pl-4' : 'p-3')}>
-      {select && <CheckBox checked={select.checked} onChange={select.toggle} label={`Select ${e.title} ${e.label}`} />}
+      {select && <CheckBox checked={select.checked} onChange={select.toggle} label={`Select ${e.title} ${episodeWords(e, hidden)}`} />}
       <Link to={to} className="flex min-w-0 flex-1 items-center gap-3 py-1">
         {!nested && <Poster src={e.cover} />}
         <span className="min-w-0 flex-1">
-          {!nested && <span className="block truncate font-semibold text-base-100">{e.title}</span>}
-          <span className="block truncate text-sm text-base-100">{e.label}</span>
-          <span className="block text-[13px] text-base-400 tabular-nums">{facts}</span>
+          {!nested && <span className="line-clamp-3 font-semibold text-base-100">{e.title}</span>}
+          <span className="block truncate text-sm text-base-100">
+            {episodeWords(e, hidden)}
+            {hidden && <span className="text-base-400"> · Title hidden</span>}
+          </span>
+          <span className="block text-[13px] text-base-400 tabular-nums">
+            {seen && <span className={done ? 'text-emerald-300' : 'text-accent-300'}>{seen} · </span>}
+            {facts}
+          </span>
           {through > 0 && !done && <ProgressBar value={through * 100} className="mt-1.5 max-w-48" label="Watched" />}
         </span>
       </Link>
@@ -407,10 +422,14 @@ function SavedRow({
           <MoreMenu
             label={`More for ${e.title} episode ${e.episode}`}
             title={e.title}
-            detail={e.label}
+            detail={episodeWords(e, hidden)}
             className={iconButton}
             items={[
               { label: 'Play', to },
+              ...(spoils
+                ? [{ label: hidden ? 'Show title' : 'Hide title', run: () => (hidden ? reveal : conceal)(e.animeId, e.episode) }]
+                : []),
+              ...(showLink ? [{ label: 'Go to show', to: `/anime/${e.animeId}` }] : []),
               { label: `Remove from this ${word}`, danger: true, run: () => removeEpisodes([e], word) },
             ]}
           />
@@ -462,11 +481,18 @@ function ReadyToSave({ why, word }: { why: string | null; word: string }) {
           <li key={item.id} className="flex min-h-16 items-center gap-3 py-2">
             <Poster src={item.cover} small />
             <div className="min-w-0 flex-1">
-              <p className="truncate text-sm text-base-100">
-                {item.title} · Episode {episode}
+              <p className="flex text-sm text-base-100">
+                <span className="truncate">{item.title}</span>
+                <span className="shrink-0 whitespace-pre">{` · Episode ${episode}`}</span>
               </p>
               <p className="text-[13px] text-base-400 tabular-nums">
-                {why ? `Needs Yoru's secure address on this ${word}` : size ? `about ${bytes(size)}` : 'From Up next'}
+                {why
+                  ? window.isSecureContext
+                    ? "This browser can't keep episodes"
+                    : `Needs Yoru's secure address on this ${word}`
+                  : size
+                    ? `about ${bytes(size)}`
+                    : 'From Up next'}
               </p>
             </div>
             <Button
@@ -485,11 +511,11 @@ function ReadyToSave({ why, word }: { why: string | null; word: string }) {
 }
 
 export function DeviceStorage() {
-  const { saved, jobs, status } = useVisibleSaves()
-  const watched = useWatched()
+  const { saved } = useVisibleSaves()
   const word = useDeviceWord()
-  const [freeing, setFreeing] = useState(false)
+  const [freeing, setFreeing] = useFreeSheet()
   const [kept, setKept] = useState(true)
+  const appInstall = useInstall()
   useEffect(() => {
     let live = true
     void navigator.storage
@@ -500,37 +526,28 @@ export function DeviceStorage() {
       live = false
     }
   }, [saved.length])
-  const room = useRoomHere(
-    `${saved.length}-${jobs.length}-${status.size}`,
-    [...status.values()].some((s) => s.phase === 'saving'),
-  )
   if (cannotSave()) return null
   const used = saved.reduce((n, e) => n + e.bytes, 0)
-  const free = room ? Math.max(0, room.quota - room.usage) : null
-  const low = !!room && free! / room.quota < LOW_SHARE
-  const watchedBytes = saved.filter((e) => watchedThrough(e, watched) >= 0.9).reduce((n, e) => n + e.bytes, 0)
-  const line = low
-    ? watchedBytes > 0
-      ? `Space is running low. Remove watched episodes to free ${bytes(watchedBytes)}.`
-      : `Space is running low on this ${word}.`
-    : [used > 0 ? `Saved ${bytes(used)}` : 'Nothing saved', free != null && `about ${bytes(free)} free on this ${word}`]
-        .filter(Boolean)
-        .join(' · ')
   return (
     <>
       <StorageCard
         used={used}
-        other={room ? Math.max(0, room.usage - used) : 0}
-        free={free}
-        total={room?.quota}
-        line={line}
-        low={low}
+        free={null}
+        line={used > 0 ? `Saved ${bytes(used)} on this ${word}` : `Nothing saved on this ${word}`}
+        low={false}
         onFree={saved.length > 0 ? () => setFreeing(true) : undefined}
       />
       {!kept && saved.length > 0 && (
-        <p className="mt-2 text-sm text-base-400">
-          This {word} may clear saved episodes when space runs low. Install Yoru to keep them.
-        </p>
+        <div className="mt-2 space-y-2 text-sm text-base-400">
+          <p>
+            This {word} may clear saved episodes when space runs low.
+            {appInstall !== 'installed' &&
+              (appleTouchDevice()
+                ? ` Yoru on your Home Screen keeps its own list, so save there instead. ${INSTALL_HELP['share-sheet']}`
+                : ` Install Yoru to keep them.${appInstall === 'ready' ? '' : ` ${INSTALL_HELP.menu}`}`)}
+          </p>
+          {appInstall === 'ready' && <Button onClick={() => void install()}>Install Yoru</Button>}
+        </div>
       )}
       {freeing && (
         <BottomSheet title="Free up space" detail={`On this ${word}`} onClose={() => setFreeing(false)}>
@@ -556,8 +573,8 @@ function FreeUpList({ word, onDone }: { word: string; onDone?: () => void }) {
   const { saved } = useVisibleSaves()
   const watched = useWatched()
   const [confirm, setConfirm] = useState<number | null>(null)
-  const seen = saved.filter((e) => watchedThrough(e, watched) >= 0.9)
-  const shows = shelves(saved, watched).sort((a, b) => b.bytes - a.bytes)
+  const seen = saved.filter((e) => watchedHere(e, watched))
+  const shows = shelves(saved, watched).toSorted((a, b) => b.bytes - a.bytes)
   return (
     <ul className="divide-y divide-line px-3">
       <FreeRow
@@ -634,7 +651,7 @@ export function DeviceSettings() {
   ]
   return (
     <PanelCard title="Save settings">
-      <div role="radiogroup" aria-label="Quality for new saves" className="space-y-2">
+      <div role="radiogroup" aria-label="Quality for new saves" onKeyDown={walkRadios} className="space-y-2">
         <p className="text-[13px] text-base-400">Quality for new saves</p>
         {choices.map((c) => {
           const on = quality === c.value
@@ -644,6 +661,7 @@ export function DeviceSettings() {
               type="button"
               role="radio"
               aria-checked={on}
+              tabIndex={on ? 0 : -1}
               onClick={() => setSaveQuality(c.value)}
               className={cx(
                 'press flex min-h-16 w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors',
@@ -706,15 +724,25 @@ function RuleRow({
 
 function CantSave({ why }: { why: string }) {
   const access = useAccess()
-  const secure = access.data?.urls.find((u) => u.startsWith('https://'))
+  const { urls = [], away } = access.data ?? {}
+  const secure = window.isSecureContext
+    ? undefined
+    : away
+      ? urls.find((u) => u.startsWith('https:') && !new URL(u).hostname.endsWith('.duckdns.org'))
+      : secureLink(urls)
+  const hint = window.isSecureContext
+    ? 'Open Yoru in your normal browser, not in a private window or inside another app.'
+    : secure
+      ? "Open Yoru by its secure address on this device, and save from there. Alerts and player choices made here don't move along."
+      : !urls.some((u) => u.startsWith('https:'))
+        ? 'Set up HTTPS on the PC under Settings › Devices, then open Yoru by that address here.'
+        : away
+          ? "The secure address doesn't open from here. Save while you are at home."
+          : "The secure address doesn't open on this network. Settings › Devices on the PC says what to do."
   return (
     <div className="surface space-y-2 p-4 text-sm">
       <p className="text-base-100">{why}</p>
-      <p className="text-base-400">
-        {secure
-          ? 'Open Yoru by its secure address on this device, and save from there.'
-          : 'Set up HTTPS on the PC under Settings, Devices, then open Yoru by that address here.'}
-      </p>
+      <p className="text-base-400">{hint}</p>
       {secure && (
         <a href={secure} className={buttonClass('primary', 'sm')}>
           Open the secure address

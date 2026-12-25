@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,10 +30,7 @@ func (s *Session) subtitleArgs(offset float64, from int) []string {
 		"-readrate_initial_burst", fmt.Sprintf("%.0f", initialBurstSeconds),
 	)
 	a = append(a, reconnectArgs(s.Source)...)
-	a = append(a,
-		"-i", s.Source,
-		"-copyts",
-	)
+	a = append(append(a, Input(s.Source)...), "-copyts")
 	return append(a, outputs...)
 }
 
@@ -129,9 +127,11 @@ func (r *run) stopSubtitles() {
 	}
 }
 
+func wholeLines(text string) string { return text[:strings.LastIndexByte(text, '\n')+1] }
+
 func (s *Subtitles) MergeLive(dir string, track int, codec string) (string, error) {
 	path := filepath.Join(dir, fmt.Sprintf("sub-%d.%s", track, subtitleExt(codec)))
-	lives, _ := filepath.Glob(filepath.Join(dir, fmt.Sprintf("live-%d-*.ass", track)))
+	lives, _ := fs.Glob(os.DirFS(dir), fmt.Sprintf("live-%d-*.ass", track))
 	if len(lives) == 0 {
 		return path, nil
 	}
@@ -142,17 +142,13 @@ func (s *Subtitles) MergeLive(dir string, track int, codec string) (string, erro
 	have, _ := os.ReadFile(path)
 	merged := string(have)
 	for _, live := range lives {
-		raw, err := os.ReadFile(live)
+		raw, err := os.ReadFile(filepath.Join(dir, live))
 		if err != nil {
 			continue
 		}
-		text := string(raw)
-		if i := strings.LastIndexByte(text, '\n'); i >= 0 {
-			text = text[:i+1]
-		} else {
-			continue
+		if text := wholeLines(string(raw)); text != "" {
+			merged = mergeASS(merged, text)
 		}
-		merged = mergeASS(merged, text)
 	}
 	if merged == string(have) {
 		return path, nil
@@ -161,14 +157,18 @@ func (s *Subtitles) MergeLive(dir string, track int, codec string) (string, erro
 	if err := os.WriteFile(staging, []byte(merged), 0o644); err != nil {
 		return path, err
 	}
-	err := os.Rename(staging, path)
-	for try := 1; err != nil && try <= 5; try++ {
-		time.Sleep(time.Duration(try) * 20 * time.Millisecond)
-		err = os.Rename(staging, path)
-	}
-	if err != nil {
+	if err := renameOver(staging, path); err != nil {
 		os.Remove(staging)
 		return path, err
 	}
 	return path, nil
+}
+
+func renameOver(from, to string) error {
+	err := os.Rename(from, to)
+	for try := 1; err != nil && try <= 5; try++ {
+		time.Sleep(time.Duration(try) * 20 * time.Millisecond)
+		err = os.Rename(from, to)
+	}
+	return err
 }

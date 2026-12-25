@@ -77,6 +77,57 @@ func TestATVPairsWithACode(t *testing.T) {
 	}
 }
 
+func TestACodeSentAgainSaysItWorkedAndLetsNobodyIn(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	h.server.token = "s3cret"
+	tv := newDevice(t, h)
+	tv.ua, tv.addr = tvAgent, "192.168.1.60:5555"
+	code := pairingCode(t, tv)
+	enter := func() (int, string) {
+		rec := h.host(t, "POST", "/api/pair", `{"code":"`+code+`"}`)
+		return rec.Code, rec.Body.String()
+	}
+	first, name := enter()
+	if again, body := enter(); first != http.StatusOK || again != first || body != name {
+		t.Errorf("before the TV asked: %d %q, then %d %q", first, name, again, body)
+	}
+	pairOnly := newDevice(t, h)
+	pairOnly.ua, pairOnly.addr = tv.ua, tv.addr
+	pairOnly.cookies[pairCookie] = tv.cookies[pairCookie]
+	if s := waitStatus(t, tv); s != "approved" {
+		t.Fatalf("after the code: %q", s)
+	}
+	if again, body := enter(); again != http.StatusOK || body != name {
+		t.Errorf("after the TV got in: %d %q, want %q", again, body, name)
+	}
+	if s := waitStatus(t, pairOnly); s != "expired" || pairOnly.cookies[accessCookie] != "" {
+		t.Errorf("sending the code again let a second device in: %q", s)
+	}
+	h.host(t, "POST", "/api/access/rotate", "")
+	if again, _ := enter(); again != http.StatusNotFound {
+		t.Errorf("after a pairing reset: %d, want 404", again)
+	}
+}
+
+func TestThePairingPageSaysWhereTheCodeWorks(t *testing.T) {
+	for mode, want := range map[string]string{
+		approvalOff:  "On a phone or computer already using Yoru, open Settings",
+		approvalOnce: "On the computer running Yoru, open Settings",
+	} {
+		h := approvalHarness(t, mode)
+		tv := newDevice(t, h)
+		page, _ := io.ReadAll(tv.get("/", true).Body)
+		if !strings.Contains(string(page), want) {
+			t.Errorf("approval %s: the page lacks %q", mode, want)
+		}
+		var out map[string]any
+		json.Unmarshal(h.host(t, "GET", "/api/access", "").Body.Bytes(), &out)
+		if out["approval"] != (mode != approvalOff) {
+			t.Errorf("approval %s: access says %v", mode, out["approval"])
+		}
+	}
+}
+
 func TestPairingWithApprovalOnIsTheHosts(t *testing.T) {
 	h := approvalHarness(t, approvalOnce)
 	tv := newDevice(t, h)

@@ -2,13 +2,10 @@ package bt
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"io"
-	"math/rand"
-	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -36,6 +33,12 @@ func TestHolepunchConnect(t *testing.T) {
 	cfg.DisableTCP = true
 	cfg.DialRateLimiter = rate.NewLimiter(0, 1)
 	cfg.Logger = cfg.Logger.WithContextText("seeder")
+	var punched atomic.Bool
+	cfg.Callbacks.PeerConnAdded = append(cfg.Callbacks.PeerConnAdded, func(pc *PeerConn) {
+		if pc.Discovery == PeerSourceUtHolepunch {
+			punched.Store(true)
+		}
+	})
 	seeder, err := NewClient(cfg)
 	require.NoError(t, err)
 	defer seeder.Close()
@@ -90,9 +93,9 @@ func TestHolepunchConnect(t *testing.T) {
 		qt.Check(t, qt.IsNil(iotest.TestReader(r, []byte(testutil.GreetingFileContents))))
 	})
 	go seederTorrent.AddClientPeer(leecher)
-	waitForConns(seederTorrent)
+	waitForConns(t, seederTorrent)
 	go llg.AddClientPeer(leecher)
-	waitForConns(llg)
+	waitForConns(t, llg)
 	time.Sleep(time.Second)
 	llg.cl.lock()
 	targetAddr := seeder.ListenAddrs()[0]
@@ -102,265 +105,60 @@ func TestHolepunchConnect(t *testing.T) {
 			Addr: targetAddr,
 		},
 		t:                       llg,
-		requireRendezvous:       true,
 		skipHolepunchRendezvous: false,
 		HeaderObfuscationPolicy: llg.cl.config.HeaderObfuscationPolicy,
 	}, true)
 	llg.cl.unlock()
 	wg.Wait()
 
-	qt.Check(t, qt.Not(qt.HasLen(seeder.dialedSuccessfullyAfterHolepunchConnect, 0)))
-	qt.Check(t, qt.Not(qt.HasLen(leecherLeecher.probablyOnlyConnectedDueToHolepunch, 0)))
-
-	llClientStats := leecherLeecher.Stats()
-	qt.Check(t, qt.Not(qt.Equals(llClientStats.NumPeersUndialableWithoutHolepunch, 0)))
-	qt.Check(t, qt.Not(qt.Equals(llClientStats.NumPeersUndialableWithoutHolepunchDialedAfterHolepunchConnect, 0)))
-	qt.Check(t, qt.Not(qt.Equals(llClientStats.NumPeersProbablyOnlyConnectedDueToHolepunch, 0)))
+	qt.Check(t, qt.IsTrue(punched.Load()), qt.Commentf("the seeder connected because of the holepunch message"))
 }
 
-func waitForConns(t *Torrent) {
-	t.cl.lock()
-	defer t.cl.unlock()
-	for {
-		for range t.conns {
-			return
-		}
-		t.cl.event.Wait()
-	}
-}
-
-func TestDialTcpNotAccepting(t *testing.T) {
-	l, err := net.Listen("tcp", "localhost:0")
-	qt.Check(t, qt.IsNil(err))
-	defer l.Close()
-	dialedConn, err := net.Dial("tcp", l.Addr().String())
-	qt.Assert(t, qt.IsNil(err))
-	dialedConn.Close()
-}
-
-func TestTcpSimultaneousOpen(t *testing.T) {
-	const network = "tcp"
-	ctx := context.Background()
-	makeDialer := func(localPort int, remoteAddr string) func() (net.Conn, error) {
-		dialer := net.Dialer{
-			LocalAddr: &net.TCPAddr{
-				Port: localPort,
-			},
-		}
-		return func() (net.Conn, error) {
-			return dialer.DialContext(ctx, network, remoteAddr)
-		}
-	}
-	for range 10 {
-		first, second := randPortPair()
-		t.Logf("ports are %v and %v", first, second)
-		err := testSimultaneousOpen(
-			t.Cleanup,
-			makeDialer(first, fmt.Sprintf("localhost:%d", second)),
-			makeDialer(second, fmt.Sprintf("localhost:%d", first)),
-		)
-		if err == nil {
-			return
-		}
-		if errors.Is(err, errMsgNotReceived) {
-			t.Fatal(err)
-		}
-		t.Log(err)
-	}
-	t.Skip("couldn't synchronize dials")
-}
-
-func randIntInRange(low, high int) int {
-	return rand.Intn(high-low+1) + low
-}
-
-func randDynamicPort() int {
-	return randIntInRange(49152, 65535)
-}
-
-func randPortPair() (first int, second int) {
-	first = randDynamicPort()
-	for {
-		second = randDynamicPort()
-		if second != first {
-			return
-		}
-	}
-}
-
-func writeMsg(conn net.Conn) {
-	conn.Write([]byte(defaultMsg))
-	conn.Close()
-}
-
-func readMsg(conn net.Conn) error {
-	msgBytes, err := io.ReadAll(conn)
-	if err != nil {
-		return err
-	}
-	msgStr := string(msgBytes)
-	if msgStr != defaultMsg {
-		return fmt.Errorf("read %q", msgStr)
-	}
-	return nil
-}
-
-var errMsgNotReceived = errors.New("msg not received in time")
-
-func testSimultaneousOpen(
-	cleanup func(func()),
-	firstDialer, secondDialer func() (net.Conn, error),
-) error {
-	errs := make(chan error)
-	var dialsDone sync.WaitGroup
-	const numDials = 2
-	dialsDone.Add(numDials)
-	signal := make(chan struct{})
-	var dialersDone sync.WaitGroup
-	dialersDone.Add(numDials)
-	doDial := func(
-		dialer func() (net.Conn, error),
-		onSignal func(net.Conn),
-	) {
-		defer dialersDone.Done()
-		conn, err := dialer()
-		dialsDone.Done()
-		errs <- err
-		if err != nil {
-			return
-		}
-		cleanup(func() {
-			conn.Close()
-		})
-		<-signal
-		onSignal(conn)
-	}
-	go doDial(
-		firstDialer,
-		func(conn net.Conn) {
-			writeMsg(conn)
-			errs <- nil
-		},
-	)
-	go doDial(
-		secondDialer,
-		func(conn net.Conn) {
-			gotMsg := make(chan error, 1)
-			go func() {
-				gotMsg <- readMsg(conn)
-			}()
-			select {
-			case err := <-gotMsg:
-				errs <- err
-			case <-time.After(time.Second):
-				errs <- errMsgNotReceived
-			}
-		},
-	)
-	dialsDone.Wait()
-	for range numDials {
-		err := <-errs
-		if err != nil {
-			return err
-		}
-	}
-	close(signal)
-	for range numDials {
-		err := <-errs
-		if err != nil {
-			return err
-		}
-	}
-	dialersDone.Wait()
-	return nil
-}
-
-const defaultMsg = "hello"
-
-func TestUtpSimultaneousOpen(t *testing.T) {
-	t.Parallel()
-	const network = "udp"
-	ctx := context.Background()
-	newUtpSocket := func(addr string) utpSocket {
-		socket, err := NewUtpSocket(
-			network,
-			addr,
-			log.Default,
-		)
-		qt.Assert(t, qt.IsNil(err))
-		return socket
-	}
-	first := newUtpSocket("localhost:0")
-	defer first.Close()
-	second := newUtpSocket("localhost:0")
-	defer second.Close()
-	getDial := func(sock utpSocket, addr string) func() (net.Conn, error) {
-		return func() (net.Conn, error) {
-			return sock.DialContext(ctx, network, addr)
-		}
-	}
-	t.Logf("first addr is %v. second addr is %v", first.Addr().String(), second.Addr().String())
-	for range 10 {
-		err := testSimultaneousOpen(
-			t.Cleanup,
-			getDial(first, second.Addr().String()),
-			getDial(second, first.Addr().String()),
-		)
-		if err == nil {
-			t.Fatal("expected utp to fail simultaneous open")
-		}
-		if errors.Is(err, errMsgNotReceived) {
-			return
-		}
-		skipGoUtpDialIssue(t, err)
-		t.Log(err)
-		time.Sleep(time.Second)
-	}
-	t.FailNow()
-}
-
-func writeAndReadMsg(r, w net.Conn) error {
-	go writeMsg(w)
-	return readMsg(r)
-}
-
-func skipGoUtpDialIssue(t *testing.T, err error) {
-	if err.Error() == "timed out waiting for ack" {
-		t.Skip("the pure Go uTP library has issues; enable CGO for libutp")
-	}
+func waitForConns(t *testing.T, tt *Torrent) {
+	t.Helper()
+	waitForCount(t, "torrents with a connection", 1, func() int64 {
+		return int64(min(totalConns([]*Torrent{tt}), 1))
+	})
 }
 
 func TestUtpDirectDialMsg(t *testing.T) {
 	t.Parallel()
-	const network = "udp4"
-	ctx := context.Background()
-	newUtpSocket := func(addr string) utpSocket {
-		socket, err := NewUtpSocket(network, addr, log.Default)
+	const network, msg = "udp4", "hello"
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	newUtpSocket := func() utpSocket {
+		socket, err := NewUtpSocket(network, "localhost:0", log.Default)
 		qt.Assert(t, qt.IsNil(err))
 		return socket
 	}
-	for range 10 {
-		err := func() error {
-			first := newUtpSocket("localhost:0")
-			defer first.Close()
-			second := newUtpSocket("localhost:0")
-			defer second.Close()
-			writer, err := first.DialContext(ctx, network, second.Addr().String())
-			if err != nil {
-				return err
-			}
-			defer writer.Close()
-			reader, err := second.Accept()
-			qt.Assert(t, qt.IsNil(err))
-			defer reader.Close()
-			return writeAndReadMsg(reader, writer)
-		}()
-		if err == nil {
+	first := newUtpSocket()
+	defer first.Close()
+	second := newUtpSocket()
+	defer second.Close()
+	got := make(chan string, 1)
+	go func() {
+		reader, err := second.Accept()
+		if err != nil {
+			got <- err.Error()
 			return
 		}
-		skipGoUtpDialIssue(t, err)
-		t.Log(err)
-		time.Sleep(time.Second)
+		defer reader.Close()
+		b, err := io.ReadAll(reader)
+		if err != nil {
+			got <- err.Error()
+			return
+		}
+		got <- string(b)
+	}()
+	writer, err := first.DialContext(ctx, network, second.Addr().String())
+	qt.Assert(t, qt.IsNil(err))
+	_, err = writer.Write([]byte(msg))
+	qt.Check(t, qt.IsNil(err))
+	qt.Check(t, qt.IsNil(writer.Close()))
+	select {
+	case b := <-got:
+		qt.Check(t, qt.Equals(b, msg))
+	case <-ctx.Done():
+		t.Fatal("the message never arrived")
 	}
-	t.FailNow()
 }

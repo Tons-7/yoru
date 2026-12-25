@@ -9,7 +9,7 @@ const shots = process.env.SHOTS ?? '.'
 const api = async (path, init) => {
   const res = await fetch(BASE + path, {
     ...init,
-    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+    headers: { 'content-type': 'application/json', ...init?.headers },
   })
   const text = await res.text()
   let body
@@ -116,19 +116,37 @@ check(playlistFetches > before, 'playlist pinged while playing', `${before} → 
 let alive = await api(`/api/stream/${sid}/playlist.m3u8`)
 check(alive.ok, 'session still alive after the keepalive window', String(alive.status))
 
+await page.evaluate(() => document.querySelector('video').pause())
+let hits = -1
+for (let i = 0; i < 20 && hits !== streamHits.length; i++) {
+  hits = streamHits.length
+  await sleep(3000)
+}
+check(hits === streamHits.length, 'paused with its buffer full, the player asks for nothing', String(hits))
 const preKill = await state()
 const opensBefore = opens
 await api(`/api/stream/${sid}`, { method: 'DELETE' })
 alive = await api(`/api/stream/${sid}/playlist.m3u8`)
 check(alive.status === 404, 'session killed for the check', String(alive.status))
+await sleep(3000)
+check(opens === opensBefore, 'nothing else reopens it', `opens ${opensBefore} → ${opens}`)
 
-await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+await page.evaluate(() => {
+  Object.defineProperty(document.querySelector('video'), 'paused', { configurable: true, get: () => false })
+  document.dispatchEvent(new Event('visibilitychange'))
+})
 let reopened = false
-for (let i = 0; i < 20 && !reopened; i++) {
-  await sleep(1000)
+for (let i = 0; i < 30 && !reopened; i++) {
+  await sleep(100)
   reopened = opens > opensBefore
 }
 check(reopened, 'tab return reopens the lost session', `opens ${opensBefore} → ${opens}`)
+await page.evaluate(() => {
+  const v = document.querySelector('video')
+  delete v.paused
+  void v.play().catch(() => {})
+})
+await sleep(1000)
 alive = await api(`/api/stream/${sid}/playlist.m3u8`)
 check(alive.ok, 'session exists again', String(alive.status))
 for (let i = 0; i < 15; i++) {
@@ -175,7 +193,7 @@ for (let i = 0; i < 15; i++) {
   if (s.t > pausedAt.t && !s.paused) break
 }
 check(
-  s.t > pausedAt.t - 10 && s.t < pausedAt.t + 30 && s.error === null,
+  s.t > pausedAt.t && s.t < pausedAt.t + 30 && !s.paused && s.error === null,
   'playback resumed near the paused position',
   `${JSON.stringify(s)} pausedAt=${pausedAt.t} hits: ${streamHits.slice(-15).join(' ')}`,
 )
@@ -213,14 +231,15 @@ check(
   JSON.stringify(poked),
 )
 let seen = (await state()).t
-for (let i = 0; i < 15; i++) {
+let moved = false
+for (let i = 0; i < 15 && !moved; i++) {
   await sleep(1000)
   s = await state()
-  if (s.t > seen && s.t > 1) break
-  seen = Math.max(seen, s.t)
+  moved = s.t > seen && s.t > 1
+  seen = s.t
 }
 check(
-  s.t > 1 && !s.paused && s.error === null,
+  moved && !s.paused && s.error === null,
   'playback healthy after the watchdog test',
   JSON.stringify(s),
 )

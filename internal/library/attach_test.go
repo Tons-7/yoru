@@ -42,7 +42,12 @@ type fakeEngine struct {
 	addedAt  map[string]time.Time
 	paused   map[int]bool
 	included map[int][]bool
+	progress map[int][]int64
 	onAdd    func(hash string)
+	warning  string
+	sent     []string
+	refuses  bool
+	packs    map[string][]torrent.File
 }
 
 func newFakeEngine(dead ...string) *fakeEngine {
@@ -98,15 +103,14 @@ func (f *fakeEngine) handler() http.Handler {
 			onAdd(hash)
 		}
 
+		files := []map[string]any{{"name": file, "components": []string{file}, "length": 1 << 30, "included": true}}
+		if pack := f.packs[hash]; len(pack) > 0 {
+			files = packed(pack)
+		}
+
 		json.NewEncoder(w).Encode(map[string]any{
-			"id": id,
-			"details": map[string]any{
-				"info_hash": hash,
-				"name":      name,
-				"files": []map[string]any{
-					{"name": file, "components": []string{file}, "length": 1 << 30, "included": true},
-				},
-			},
+			"id":      id,
+			"details": map[string]any{"info_hash": hash, "name": name, "files": files},
 		})
 	})
 
@@ -118,17 +122,20 @@ func (f *fakeEngine) handler() http.Handler {
 		done := f.finished[hash]
 		trickling, stuck := f.trickle[hash] > 0, f.stuck[hash]
 		since := time.Since(f.addedAt[hash])
-		included := f.included[id]
+		included, progress, warning := f.included[id], f.progress[id], f.warning
 		f.mu.Unlock()
 		state := "live"
 		if f.isPaused(id) {
 			state = "paused"
 		}
 		out := map[string]any{
-			"state": state, "progress_bytes": 0, "total_bytes": 1 << 30, "finished": done,
+			"state": state, "progress_bytes": 0, "total_bytes": 1 << 30, "finished": done, "warning": warning,
 		}
 		if included != nil {
 			out["file_included"] = included
+		}
+		if progress != nil {
+			out["file_progress"] = progress
 		}
 		if trickling || stuck {
 			fetched := int64(0)
@@ -148,10 +155,11 @@ func (f *fakeEngine) handler() http.Handler {
 		f.mu.Lock()
 		hash, folder := f.ids[id], f.folder
 		f.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]any{
-			"info_hash": hash, "name": hash, "output_folder": folder,
-			"files": []map[string]any{{"name": hash, "components": []string{hash}, "length": 1 << 30, "included": true}},
-		})
+		files := []map[string]any{{"name": hash, "components": []string{hash}, "length": 1 << 30, "included": true}}
+		if pack := f.packs[hash]; len(pack) > 0 {
+			files = packed(pack)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"info_hash": hash, "name": hash, "output_folder": folder, "files": files})
 	})
 
 	mux.HandleFunc("GET /torrents/{id}/stream/{file}", func(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +198,9 @@ func (f *fakeEngine) handler() http.Handler {
 			}
 		}
 		w.Write(make([]byte, 4<<20))
+		f.mu.Lock()
+		f.sent = append(f.sent, hash)
+		f.mu.Unlock()
 	})
 
 	for _, action := range []string{"pause", "start"} {
@@ -217,12 +228,24 @@ func (f *fakeEngine) handler() http.Handler {
 		fmt.Sscanf(r.PathValue("id"), "%d", &id)
 
 		f.mu.Lock()
+		if f.refuses {
+			f.mu.Unlock()
+			http.Error(w, "in use", http.StatusInternalServerError)
+			return
+		}
 		f.deleted = append(f.deleted, f.ids[id])
 		f.mu.Unlock()
 		w.Write([]byte(`{}`))
 	})
 
 	return mux
+}
+
+func packed(pack []torrent.File) (files []map[string]any) {
+	for _, inside := range pack {
+		files = append(files, map[string]any{"name": inside.Name, "components": strings.Split(inside.Name, "/"), "length": inside.Length, "included": true})
+	}
+	return files
 }
 
 func (f *fakeEngine) isPaused(id int) bool {
@@ -593,7 +616,7 @@ func TestPlayReaddsAKeptDownloadTheEngineLost(t *testing.T) {
 	}
 }
 
-func TestADubChoiceFallsBackToTheLocalCopyWhenNoReleaseHasIt(t *testing.T) {
+func TestADubChoiceNeverPlaysTheJapaneseFile(t *testing.T) {
 	engine := newFakeEngine()
 	p := newPlayback(t, engine, nil)
 	ctx := context.Background()
@@ -607,7 +630,7 @@ func TestADubChoiceFallsBackToTheLocalCopyWhenNoReleaseHasIt(t *testing.T) {
 	prefs := score.DefaultPreferences()
 	prefs.Audio = "dub"
 	session, err := p.Start(ctx, PlayRequest{AnimeID: 1, Episode: 1, Season: 1, AudioChosen: true, Prefs: prefs})
-	if err != nil || session == nil || session.Source != "local" {
-		t.Fatalf("Start = %+v, %v; want the local copy when no dubbed release turns up", session, err)
+	if err == nil || session != nil || !strings.Contains(err.Error(), "Your own file has the other audio") {
+		t.Fatalf("Start = %+v, %v; want nothing played and the own file mentioned", session, err)
 	}
 }

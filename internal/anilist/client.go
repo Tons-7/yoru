@@ -43,6 +43,7 @@ type Client struct {
 	mu          sync.Mutex
 	pausedUntil time.Time
 	downUntil   time.Time
+	unanswered  bool
 	archive     Archive
 
 	left   int
@@ -170,7 +171,7 @@ func (c *Client) Query(ctx context.Context, query string, vars map[string]any, o
 		if err == nil {
 			return nil
 		}
-		if _, refused := errors.AsType[Errors](err); !refused {
+		if errs, refused := errors.AsType[Errors](err); !refused || !errs.Unauthorized() && !unreachable(ctx, err) {
 			return err
 		}
 		triedAnonymous = true
@@ -178,8 +179,14 @@ func (c *Client) Query(ctx context.Context, query string, vars map[string]any, o
 	err := c.query(ctx, query, vars, out)
 	if errs, ok := errors.AsType[Errors](err); ok && errs.Unauthorized() && public {
 		c.noteRefused(token)
-		if !triedAnonymous && c.queryAnonymous(ctx, query, vars, out) == nil {
-			return nil
+		if !triedAnonymous {
+			anon := c.queryAnonymous(ctx, query, vars, out)
+			if anon == nil {
+				return nil
+			}
+			if errs, ok := errors.AsType[Errors](anon); ok && !errs.Unauthorized() && !unreachable(ctx, anon) {
+				return anon
+			}
 		}
 	}
 	return err
@@ -192,23 +199,23 @@ func (c *Client) query(ctx context.Context, query string, vars map[string]any, o
 	}
 
 	if c.cache == nil || isMutation(query) {
-		return c.execute(ctx, query, body, out)
+		return c.execute(ctx, body, out)
 	}
 
 	key := cacheKey(body, c.bearerFor(ctx))
 	if ctx.Value(freshKey{}) == nil {
 		if data, ok := c.cache.get(key); ok {
-			servedFrom(ctx).noteLive()
+			c.noteKept(ctx)
 			return decodeInto(data, out)
 		}
 	}
 
-	saved := savedKeyFor(body, c.bearerFor(ctx))
+	saved := archiveKey(body, c.bearerFor(ctx))
 
 	if c.isDown() && c.fromArchive(ctx, saved, out) {
 		return nil
 	}
-	if c.savedFirst(ctx, query, body, key, saved, out) {
+	if c.savedFirst(ctx, body, key, saved, out) {
 		return nil
 	}
 
@@ -229,14 +236,20 @@ func (c *Client) query(ctx context.Context, query string, vars map[string]any, o
 		if err := c.cache.failure(f); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
-		return c.fetch(ctx, query, body, key, saved, out)
+		return c.fetch(ctx, body, key, saved, out)
 	}
-	err = c.fetch(ctx, query, body, key, saved, out)
+	err = c.fetch(ctx, body, key, saved, out)
 	c.cache.done(key, f, err)
 	return err
 }
 
-const refreshWait = 2 * time.Minute
+const (
+	refreshWait = 2 * time.Minute
+	behindTry   = 15 * time.Second
+	behindHangs = 2
+)
+
+type behindKey struct{}
 
 type freshKey struct{}
 
@@ -250,18 +263,18 @@ func LiveFirst(ctx context.Context) context.Context {
 	return context.WithValue(ctx, liveFirstKey{}, true)
 }
 
-func (c *Client) savedFirst(ctx context.Context, query string, body []byte, key string, saved savedKey, out any) bool {
+func (c *Client) savedFirst(ctx context.Context, body []byte, key, saved string, out any) bool {
 	served, archive := servedFrom(ctx), c.archiver()
 	if served == nil || archive == nil || !keepsAnswers(ctx) || ctx.Value(liveFirstKey{}) != nil || c.cache.refused(key) {
 		return false
 	}
-	data, at, ok := loadSaved(ctx, archive, saved)
+	data, at, ok := archive.LoadAnswer(ctx, saved)
 	if !ok || decodeInto(data, out) != nil {
 		return false
 	}
-	if expires := at.Add(cacheTTL); time.Now().Before(expires) {
+	if expires, age := at.Add(cacheTTL), time.Since(at); age > -time.Minute && age < cacheTTL {
 		c.cache.putUntil(key, data, expires)
-		served.noteLive()
+		c.noteKept(ctx)
 		return true
 	}
 	served.noteRefreshing()
@@ -269,12 +282,12 @@ func (c *Client) savedFirst(ctx context.Context, query string, body []byte, key 
 	if !mine {
 		return true
 	}
-	behind, cancel := context.WithTimeout(Background(context.WithoutCancel(ctx)), refreshWait)
+	behind, cancel := context.WithTimeout(context.WithValue(Background(context.WithoutCancel(ctx)), behindKey{}, true), refreshWait)
 	go func() {
 		defer cancel()
 		defer c.cache.done(key, f, nil)
 		var fresh json.RawMessage
-		if err := c.execute(behind, query, body, &fresh); err != nil {
+		if err := c.execute(behind, body, &fresh); err != nil {
 			switch _, refused := errors.AsType[Errors](err); {
 			case behind.Err() != nil || errors.Is(err, ErrBusy):
 			case unreachable(behind, err):
@@ -285,17 +298,18 @@ func (c *Client) savedFirst(ctx context.Context, query string, body []byte, key 
 			c.log.Debug("refresh a saved anilist answer", "err", err)
 			return
 		}
+		c.markUp()
 		c.cache.put(key, fresh)
-		if err := archive.SaveAnswer(behind, saved.own, fresh); err != nil {
+		if err := archive.SaveAnswer(behind, saved, fresh); err != nil {
 			c.log.Debug("save anilist answer", "err", err)
 		}
 	}()
 	return true
 }
 
-func (c *Client) fetch(ctx context.Context, query string, body []byte, key string, saved savedKey, out any) error {
+func (c *Client) fetch(ctx context.Context, body []byte, key, saved string, out any) error {
 	var data json.RawMessage
-	if err := c.execute(ctx, query, body, &data); err != nil {
+	if err := c.execute(forPage(ctx), body, &data); err != nil {
 		if !unreachable(ctx, err) {
 			return err
 		}
@@ -304,15 +318,16 @@ func (c *Client) fetch(ctx context.Context, query string, body []byte, key strin
 			c.log.Warn("anilist unreachable, answering from the saved copy", "err", err)
 			return nil
 		}
-		return err
+		return fmt.Errorf("%w: %w", ErrDown, err)
 	}
+	c.markUp()
 	c.cache.put(key, data)
 
 	if served := servedFrom(ctx); served != nil {
 		served.noteLive()
 		if archive := c.archiver(); archive != nil && keepsAnswers(ctx) {
 			go func() {
-				if err := archive.SaveAnswer(context.WithoutCancel(ctx), saved.own, data); err != nil {
+				if err := archive.SaveAnswer(context.WithoutCancel(ctx), saved, data); err != nil {
 					c.log.Debug("save anilist answer", "err", err)
 				}
 			}()
@@ -326,7 +341,7 @@ func (c *Client) QueryFresh(ctx context.Context, query string, vars map[string]a
 	if err != nil {
 		return err
 	}
-	return c.execute(ctx, query, body, out)
+	return c.execute(ctx, body, out)
 }
 
 func decodeInto(data []byte, out any) error {
@@ -336,7 +351,7 @@ func decodeInto(data []byte, out any) error {
 	return json.Unmarshal(data, out)
 }
 
-func (c *Client) execute(ctx context.Context, query string, body []byte, out any) error {
+func (c *Client) execute(ctx context.Context, body []byte, out any) error {
 	return c.run(ctx, body, out, true)
 }
 
@@ -353,6 +368,8 @@ type backgroundKey struct{}
 func Background(ctx context.Context) context.Context {
 	return context.WithValue(ctx, backgroundKey{}, true)
 }
+
+func (c *Client) Yield(ctx context.Context) error { return c.yield(Background(ctx)) }
 
 const yieldMax = 30 * time.Second
 
@@ -416,6 +433,15 @@ func (c *Client) untilReset(res *http.Response) time.Duration {
 }
 
 func (c *Client) run(ctx context.Context, body []byte, out any, repeatable bool) error {
+	page, spent := ctx.Value(pageKey{}) != nil, time.Duration(0)
+	behind, hangs := ctx.Value(behindKey{}) != nil, 0
+	again := func(attempt int) bool {
+		return attempt < maxRetries && hangs < behindHangs && (!page || !c.isDown() && spent+backoff(attempt) < pageLimit)
+	}
+	pause := func(attempt int) {
+		spent += backoff(attempt)
+		c.sleep(ctx, backoff(attempt))
+	}
 	for attempt := 0; ; attempt++ {
 		if err := c.yield(ctx); err != nil {
 			return err
@@ -430,13 +456,29 @@ func (c *Client) run(ctx context.Context, body []byte, out any, repeatable bool)
 			return err
 		}
 
-		res, raw, err := c.post(ctx, body)
+		try, cancel := ctx, context.CancelFunc(func() {})
+		switch {
+		case page:
+			try, cancel = context.WithTimeout(ctx, min(pageTry, pageLimit-spent))
+		case behind:
+			try, cancel = context.WithTimeout(ctx, behindTry)
+		}
+		asked := time.Now()
+		res, raw, err := c.post(try, body)
+		cancel()
+		spent += time.Since(asked)
 		if err != nil {
-			if repeatable && attempt < maxRetries {
-				c.sleep(ctx, backoff(attempt))
+			if behind && errors.Is(err, context.DeadlineExceeded) {
+				hangs++
+			}
+			if repeatable && again(attempt) {
+				pause(attempt)
 				continue
 			}
-			return err
+			if ctx.Err() != nil {
+				return err
+			}
+			return fmt.Errorf("%w: %w", ErrUnreachable, err)
 		}
 
 		c.noteQuota(remaining(res))
@@ -445,14 +487,14 @@ func (c *Client) run(ctx context.Context, body []byte, out any, repeatable bool)
 			wait := retryAfter(res)
 			c.pauseFor(wait)
 			if attempt >= maxRetries {
-				return fmt.Errorf("anilist: rate limited after %d attempts", attempt)
+				return fmt.Errorf("%w: rate limited after %d attempts", ErrUnreachable, attempt)
 			}
 			c.log.Warn("anilist rate limited", "wait", wait)
 			continue
 
 		case res.StatusCode == http.StatusForbidden || res.StatusCode >= 500:
-			if (repeatable || res.StatusCode == http.StatusForbidden) && attempt < maxRetries {
-				c.sleep(ctx, backoff(attempt))
+			if (repeatable || res.StatusCode == http.StatusForbidden) && again(attempt) {
+				pause(attempt)
 				continue
 			}
 		}
@@ -464,7 +506,7 @@ func (c *Client) run(ctx context.Context, body []byte, out any, repeatable bool)
 
 		var parsed response
 		if err := json.Unmarshal(raw, &parsed); err != nil {
-			return fmt.Errorf("anilist: decode response (HTTP %d): %w", res.StatusCode, err)
+			return fmt.Errorf("%w: decode response (HTTP %d): %w", ErrUnreachable, res.StatusCode, err)
 		}
 
 		if len(parsed.Errors) > 0 {

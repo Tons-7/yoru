@@ -3,12 +3,10 @@ package indexer
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -21,26 +19,7 @@ type Nyaa struct {
 	base     string
 	name     string
 	category string
-	limiter  *rate.Limiter
-	blocked  atomic.Int64
-}
-
-func (n *Nyaa) backedOff() error {
-	if until := n.blocked.Load(); until > time.Now().UnixNano() {
-		return fmt.Errorf("HTTP 429 (asked to wait %s)", time.Until(time.Unix(0, until)).Round(time.Second))
-	}
-	return nil
-}
-
-func (n *Nyaa) backOff(res *http.Response) {
-	if res.StatusCode != http.StatusTooManyRequests && res.StatusCode != http.StatusServiceUnavailable {
-		return
-	}
-	wait := time.Minute
-	if s, err := strconv.Atoi(strings.TrimSpace(res.Header.Get("Retry-After"))); err == nil && s > 0 {
-		wait = min(time.Duration(s)*time.Second, 10*time.Minute)
-	}
-	n.blocked.Store(time.Now().Add(wait).UnixNano())
+	pace
 }
 
 type NyaaOption func(*Nyaa)
@@ -51,10 +30,10 @@ func WithNyaaDelay(d time.Duration) NyaaOption {
 
 func NewNyaa(base string, opts ...NyaaOption) *Nyaa {
 	n := &Nyaa{
-		http:    &http.Client{Timeout: 30 * time.Second},
-		base:    strings.TrimRight(base, "/"),
-		limiter: rate.NewLimiter(rate.Every(nyaaDelay), 1),
+		http: newHTTPClient(connectTimeout),
+		base: strings.TrimRight(base, "/"),
 	}
+	n.limiter = rate.NewLimiter(rate.Every(nyaaDelay), 1)
 	for _, opt := range opts {
 		opt(n)
 	}
@@ -124,11 +103,4 @@ func parseTime(s string) time.Time {
 func atoi(s string) int {
 	n, _ := strconv.Atoi(strings.TrimSpace(s))
 	return n
-}
-
-func orDefault(v, fallback string) string {
-	if v == "" {
-		return fallback
-	}
-	return v
 }

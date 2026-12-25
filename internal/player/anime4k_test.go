@@ -124,7 +124,7 @@ func TestEveryChainNameIsAKnownShader(t *testing.T) {
 
 func newMPV(t *testing.T, shaders string) *MPV {
 	t.Helper()
-	m := New(filepath.Join(t.TempDir(), "mpv.exe"), `\\.\pipe\yoru-test`,
+	m := New(at(filepath.Join(t.TempDir(), "mpv.exe")), `\\.\pipe\yoru-test`,
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	m.shaders = shaders
 	return m
@@ -170,7 +170,7 @@ func TestMissingShadersDisableUpscalingRatherThanFailing(t *testing.T) {
 }
 
 func TestShadersDirectoryDefaultsBesideTheBinary(t *testing.T) {
-	m := New(filepath.Join("C:", "yoru", "bin", "mpv.exe"), "",
+	m := New(at(filepath.Join("C:", "yoru", "bin", "mpv.exe")), "",
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	want := filepath.Join("C:", "yoru", "bin", "shaders")

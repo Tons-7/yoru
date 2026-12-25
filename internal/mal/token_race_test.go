@@ -10,9 +10,11 @@ import (
 	"time"
 )
 
-func raceClient(t *testing.T) (c *Client, started, release chan struct{}, stored func() Token) {
+func raceClient(t *testing.T) (c *Client, started chan struct{}, release func(), stored func() Token) {
 	t.Helper()
-	started, release = make(chan struct{}), make(chan struct{})
+	started = make(chan struct{})
+	held := make(chan struct{})
+	release = sync.OnceFunc(func() { close(held) })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/token" {
 			io.WriteString(w, `{"id":1,"name":"tony"}`)
@@ -21,13 +23,14 @@ func raceClient(t *testing.T) (c *Client, started, release chan struct{}, stored
 		r.ParseForm()
 		if r.PostForm.Get("grant_type") == "refresh_token" {
 			close(started)
-			<-release
+			<-held
 			io.WriteString(w, `{"token_type":"Bearer","expires_in":3600,"access_token":"old-fresh","refresh_token":"old-ref-2"}`)
 			return
 		}
 		io.WriteString(w, `{"token_type":"Bearer","expires_in":3600,"access_token":"new-acc","refresh_token":"new-ref"}`)
 	}))
 	t.Cleanup(srv.Close)
+	t.Cleanup(release)
 
 	var mu sync.Mutex
 	var saved Token
@@ -57,7 +60,7 @@ func TestLogoutDuringRefreshStaysLoggedOut(t *testing.T) {
 		t.Fatal("logout cleared the settings while a refresh could still write them back")
 	}
 
-	close(release)
+	release()
 	if err := <-forgot; err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +86,7 @@ func TestLoginDuringRefreshKeepsTheNewAccount(t *testing.T) {
 		t.Fatalf("the login did not wait for the refresh: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(release)
+	release()
 	if err := <-signedIn; err != nil {
 		t.Fatal(err)
 	}

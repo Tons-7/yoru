@@ -8,9 +8,9 @@ import (
 )
 
 type remoteRequest struct {
-	device     string
-	grant, lan bool
-	w          http.ResponseWriter
+	device, link string
+	lan          bool
+	w            http.ResponseWriter
 }
 
 type remoteRequests struct {
@@ -19,9 +19,9 @@ type remoteRequests struct {
 }
 
 func (rr *remoteRequests) track(w http.ResponseWriter, r *http.Request) func() {
-	req := &remoteRequest{
-		device: requestDevice(r), w: w, lan: !isLoopback(r.RemoteAddr),
-		grant: strings.HasPrefix(r.URL.Path, "/x/") || strings.HasPrefix(r.URL.Path, "/c/"),
+	req := &remoteRequest{device: requestDevice(r), w: w, lan: !isLoopback(r.RemoteAddr)}
+	if strings.HasPrefix(r.URL.Path, "/x/") || strings.HasPrefix(r.URL.Path, "/c/") {
+		req.link, _, _ = strings.Cut(r.URL.Path[len("/x/"):], "/")
 	}
 	rr.mu.Lock()
 	if rr.open == nil {
@@ -46,8 +46,16 @@ func (rr *remoteRequests) cut(which func(*remoteRequest) bool) {
 	}
 }
 
-func (rr *remoteRequests) cutDevice(id string) {
-	rr.cut(func(req *remoteRequest) bool { return req.grant || req.device == id })
+func (s *Server) cutDevice(id string) {
+	s.grantCuts.Store(id, s.grantEpoch.Add(1))
+	now := time.Now()
+	s.remote.cut(func(req *remoteRequest) bool {
+		if req.link == "" || req.device == id {
+			return req.device == id
+		}
+		_, opens := s.openGrant(req.link, now)
+		return !opens
+	})
 }
 
 func (rr *remoteRequests) cutNetwork() {

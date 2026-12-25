@@ -30,7 +30,6 @@ type Piece struct {
 	numVerifies     pieceVerifyCount
 	numVerifiesCond chansync.BroadcastCond
 
-	publicPieceState     PieceState
 	priority             PiecePriority
 	relativeAvailability int
 
@@ -45,6 +44,7 @@ type Piece struct {
 	marking                    bool
 	storageCompletionOk        bool
 	storageCompletionHasBeenOk bool
+	freed                      bool
 }
 
 func (p *Piece) String() string {
@@ -56,15 +56,7 @@ func (p *Piece) Info() metainfo.Piece {
 }
 
 func (p *Piece) Storage() storage.Piece {
-	var pieceHash g.Option[[]byte]
-	if p.hash != nil {
-		pieceHash.Set(p.hash.Bytes())
-	} else if !p.hasPieceLayer() {
-		pieceHash.Set(p.mustGetOnlyFile().piecesRoot.UnwrapPtr()[:])
-	} else if p.hashV2.Ok {
-		pieceHash.Set(p.hashV2.Value[:])
-	}
-	return p.t.storage.PieceWithHash(p.Info(), pieceHash)
+	return p.t.storage.Piece(p.Info())
 }
 
 func (p *Piece) pendingChunkIndex(chunkIndex chunkIndexType) bool {
@@ -280,6 +272,29 @@ func (p *Piece) UpdateCompletion() {
 	p.t.updatePieceCompletion(p.index)
 }
 
+func (p *Piece) Reset() {
+	if p.reset() {
+		p.waitNoPendingWrites()
+	}
+}
+
+func (p *Piece) reset() (freed bool) {
+	t := p.t
+	t.cl.lock()
+	defer t.cl.unlock()
+	if t.closed.IsSet() {
+		return
+	}
+	p.freed = p.purePriority() == PiecePriorityNone
+	freed = p.freed
+	t.pendAllChunkSpecs(p.index)
+	t.clearPieceTouchers(p.index)
+	if !t.updatePieceCompletion(p.index) && !t.pieceComplete(p.index) {
+		t.onIncompletePiece(p.index)
+	}
+	return
+}
+
 func (p *Piece) completion() (ret storage.Completion) {
 	ret.Ok = p.storageCompletionOk
 	if ret.Ok {
@@ -323,6 +338,7 @@ func (p *Piece) setV2Hash(v2h [32]byte) {
 	oldV2Hash := p.hashV2.Set(v2h)
 	p.t.storageLock.Unlock()
 	if !oldV2Hash.Ok && p.hash == nil {
+		p.t.updatePiecePriority(p.index, "Piece.setV2Hash")
 		p.t.updatePieceCompletion(p.index)
 		p.t.queueInitialPieceCheck(p.index)
 	}
@@ -362,16 +378,4 @@ func (p *Piece) nextNovelHashCount() (ret pieceVerifyCount) {
 		ret++
 	}
 	return
-}
-
-func (p *Piece) publishStateChange() {
-	t := p.t
-	cur := t.pieceState(p.index)
-	if cur != p.publicPieceState {
-		p.publicPieceState = cur
-		t.pieceStateChanges.Publish(PieceStateChange{
-			p.index,
-			cur,
-		})
-	}
 }

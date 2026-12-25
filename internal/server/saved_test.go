@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"testing"
-	"time"
 
 	"yoru/internal/config"
 	"yoru/internal/store"
@@ -53,14 +52,11 @@ func TestBrowseKeepsWhatItShows(t *testing.T) {
 		t.Errorf("live answer headers: %v", res.Header)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, _, ok, _ := h.store.AnimeRecord(context.Background(), 171018); ok {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("browsed show never saved")
-		}
-		time.Sleep(20 * time.Millisecond)
+	h.server.importer.Wait()
+	if _, _, ok, _ := h.store.AnimeRecord(t.Context(), 171018); !ok {
+		t.Error("browsed show never saved")
+	}
+	if missing, err := h.store.NotInCorpus(t.Context(), []int{171018}); err != nil || len(missing) != 0 {
+		t.Errorf("the title list still lacks %v (%v)", missing, err)
 	}
 }

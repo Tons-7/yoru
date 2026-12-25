@@ -1,6 +1,7 @@
 import { useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
 import { fromHsv, parseHex, toHex, toHsv, toRgb, type HSV } from '../lib/colour'
 import { cx } from '../lib/format'
+import { saveOnEnter } from '../lib/ui'
 import { inputClass } from './ui'
 
 const SWATCHES = [
@@ -17,6 +18,8 @@ const SWATCHES = [
   ['Mint', '#86ead4'],
   ['Orange', '#f76b15'],
 ] as const
+
+const HUES = ['Red', 'Orange', 'Yellow', 'Lime', 'Green', 'Mint', 'Cyan', 'Sky', 'Blue', 'Purple', 'Magenta', 'Pink']
 
 const clamp = (v: number) => Math.min(1, Math.max(0, v))
 
@@ -135,6 +138,7 @@ export function ColourPicker({
         aria-valuemin={0}
         aria-valuemax={360}
         aria-valuenow={Math.round(h)}
+        aria-valuetext={`${HUES[Math.round(h / 30) % 12]}, ${Math.round(h)} degrees`}
         {...drag((x, _y, final) => set([Math.min(x * 360, 359.9), s, v], final), done)}
         onKeyDown={(e) => arrows(e, (dx, dy) => set([(h + (dx + dy) * 360 + 360) % 360, s, v], false))}
         className="group relative flex h-11 cursor-pointer touch-none items-center rounded-full outline-hidden"
@@ -180,9 +184,7 @@ function HexField({ value, onValue }: { value: string; onValue: (hex: string, fi
           if (text !== null) apply(text, true)
           setText(null)
         }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') e.currentTarget.blur()
-        }}
+        onKeyDown={saveOnEnter}
         className={`${inputClass} w-28 tabular-nums`}
       />
     </label>

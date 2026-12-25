@@ -30,7 +30,7 @@ const panel = page.locator('div.fixed.z-50.rounded-sheet')
 const shown = await panel.waitFor({ timeout: 5000 }).then(() => true, () => false)
 const text = shown ? await panel.innerText() : await page.locator('body').innerText()
 check(shown, 'hover panel opens on a released card')
-check(/\beps?\b/i.test(text) && /Play Ep \d+/.test(text), 'it has the episode count and plays this episode', text.slice(0, 160).replace(/\n/g, ' | '))
+check(/\b\d+(\/\d+)? eps?\b/i.test(text) && /Play Ep \d+/.test(text), 'it has the episode count and plays this episode', text.slice(0, 160).replace(/\n/g, ' | '))
 const box = await panel.boundingBox().catch(() => null)
 if (box) await page.screenshot({ path: `${SHOTS}/released-hover.png`, clip: box })
 

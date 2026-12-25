@@ -11,9 +11,6 @@ import (
 )
 
 func TestReincludedFileIsNoLongerFreed(t *testing.T) {
-	was := freeRetry
-	freeRetry = 20 * time.Millisecond
-	t.Cleanup(func() { freeRetry = was })
 	f := newFixture(t)
 	c := ctx(t)
 	in, err := f.client.Inspect(c, f.magnet)
@@ -33,12 +30,12 @@ func TestReincludedFileIsNoLongerFreed(t *testing.T) {
 	}
 	f.engine.mu.Lock()
 	en := f.engine.byID[id]
-	selected := en.selected[1]
+	en.freeing[1] = false
 	f.engine.mu.Unlock()
-	if !selected {
-		t.Fatal("the episode is not selected")
+	if err := f.engine.setFileIncluded(en, 1, true); err != nil {
+		t.Fatal(err)
 	}
-	f.engine.retryFree(en, 1)
+	f.engine.freeWaiting(en)
 	if got, _ := os.ReadFile(filepath.Join(f.cache, "Show Pack", "Show - 02.mkv")); len(got) != len(f.content["Show - 02.mkv"]) {
 		t.Fatal("an episode taken back was freed")
 	}
@@ -55,8 +52,9 @@ func TestExpiredInspectionsAreLetGo(t *testing.T) {
 	for h := range e.inspected {
 		hash = h
 	}
-	if len(e.inspected) != 1 || len(e.expireInspectedLocked(time.Now())) != 1 {
-		t.Fatalf("holds %d inspections before they expire, want 1", len(e.inspected))
+	if n := len(e.inspected); n != 1 || len(e.expireInspectedLocked(time.Now())) != 1 {
+		e.mu.Unlock()
+		t.Fatalf("holds %d inspections before they expire, want 1", n)
 	}
 	tt := e.inspected[hash].t
 	e.expireInspectedLocked(time.Now().Add(2 * inspectionTTL))

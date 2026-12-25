@@ -303,11 +303,10 @@ func (me webseedRequestOrderValue) String() string {
 
 func (cl *Client) iterPossibleWebseedRequests() iter.Seq2[webseedUniqueRequestKey, aprioriMapValue] {
 	return func(yield func(webseedUniqueRequestKey, aprioriMapValue) bool) {
-		for key, value := range cl.pieceRequestOrder {
-			input := key.getRequestStrategyInput(cl)
+		for t, order := range cl.pieceRequestOrder {
 			if !requestStrategy.GetRequestablePieces(
-				input,
-				value.pieces,
+				requestStrategyInput{t},
+				order,
 				func(ih metainfo.Hash, pieceIndex int, orderState requestStrategy.PieceRequestOrderState) bool {
 					t := cl.torrentsByShortHash[ih]
 					if len(t.webSeeds) == 0 {

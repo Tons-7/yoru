@@ -7,14 +7,20 @@ import { App } from './App'
 import { Toaster } from './components/Toaster'
 import { toast } from './lib/toast'
 import { watchRefreshes } from './lib/freshness'
-import { watchVersion } from './lib/version'
+import { forgetReload, reloadOnce, watchVersion } from './lib/version'
 import { desktopNotifyWanted } from './lib/notifications'
-import { beacon } from './lib/api'
+import { beacon, offlineApp } from './lib/api'
 import { registerWorker, resyncPush } from './lib/push'
 import { listenForInstall, runningInstalled } from './lib/install'
+import { openLinksOutside } from './lib/outsideLinks'
+import { playingNow } from './lib/miniplayer'
+import { refreshDownloads, refreshListState } from './lib/queries'
+import { reach, watchReach } from './lib/reach'
 import { restoreTheme } from './lib/theme'
 
 restoreTheme()
+
+const networkMode = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) ? 'always' : 'online'
 
 const client = new QueryClient({
   mutationCache: new MutationCache({
@@ -24,12 +30,15 @@ const client = new QueryClient({
     },
   }),
   defaultOptions: {
+    mutations: { networkMode },
     queries: {
+      networkMode,
       staleTime: 60_000,
       refetchOnWindowFocus: true,
+      refetchOnReconnect: true,
       retry: (failures, error) => {
-        const status = (error as { status?: number })?.status ?? 0
-        if (status >= 400 && status < 500) return false
+        const { status = 0, body } = (error ?? {}) as { status?: number; body?: { anilistDown?: boolean } | null }
+        if ((status >= 400 && status < 500) || body?.anilistDown) return false
         return failures < 2
       },
     },
@@ -38,23 +47,21 @@ const client = new QueryClient({
 
 watchRefreshes(client)
 watchVersion()
-
-window.addEventListener('vite:preloadError', (e) => {
-  try {
-    if (sessionStorage.getItem('yoru.reloaded-for-update') === location.pathname) return
-    sessionStorage.setItem('yoru.reloaded-for-update', location.pathname)
-  } catch {
-    return
-  }
-  e.preventDefault()
-  location.reload()
+watchReach(() => {
+  const busy = playingNow() ? ['play', 'stream', 'play-stage'] : []
+  void client.refetchQueries({
+    type: 'active',
+    predicate: (q) => q.state.status === 'error' && !busy.includes(String(q.queryKey[0])),
+  })
+  void client.invalidateQueries({ queryKey: ['notifications'] })
 })
-window.setTimeout(() => {
-  try {
-    sessionStorage.removeItem('yoru.reloaded-for-update')
-  } catch {
-  }
-}, 30_000)
+
+window.addEventListener('vite:preloadError', () => {
+  void reach.check().then((answered) => {
+    if (answered && !playingNow()) reloadOnce()
+  })
+})
+window.setTimeout(forgetReload, 30_000)
 
 if (desktopNotifyWanted() || runningInstalled()) {
   void registerWorker()
@@ -62,11 +69,19 @@ if (desktopNotifyWanted() || runningInstalled()) {
     .catch(() => {})
 }
 listenForInstall()
+openLinksOutside()
 navigator.serviceWorker?.addEventListener('message', (e: MessageEvent<{ type?: string; url?: string }>) => {
   if (e.data?.type === 'notified') void client.invalidateQueries({ queryKey: ['notifications'] })
+  if (e.data?.type === 'acted') {
+    refreshListState(client)
+    refreshDownloads(client)
+  }
   if (e.data?.type !== 'open' || typeof e.data.url !== 'string') return
   const to = new URL(e.data.url, location.origin)
-  if (to.origin === location.origin && to.href !== location.href) location.assign(to.href)
+  if (to.origin !== location.origin) return
+  e.ports[0]?.postMessage('opened')
+  if (offlineApp) return location.assign(to.href)
+  if (to.href !== location.href) void router.navigate(to.pathname + to.search + to.hash)
 })
 
 const reported = new Set<string>()

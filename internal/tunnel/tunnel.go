@@ -36,6 +36,8 @@ var (
 
 const saidLines = 6
 
+var ErrStopping = errors.New("Yoru is stopping")
+
 var errNoAnswer = errors.New("Cloudflare didn't answer in time. A VPN or firewall may be blocking it")
 
 type Tunnel struct {
@@ -91,7 +93,7 @@ func (t *Tunnel) Open(ctx context.Context, target string) (string, error) {
 	t.mu.Lock()
 	if t.stopped {
 		t.mu.Unlock()
-		return "", errors.New("Yoru is stopping")
+		return "", ErrStopping
 	}
 	r := t.run
 	if r == nil || r.target != target || r.over() {

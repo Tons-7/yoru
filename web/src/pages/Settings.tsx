@@ -7,6 +7,7 @@ import {
   useContext,
   useDeferredValue,
   useEffect,
+  useEffectEvent,
   useId,
   useLayoutEffect,
   useMemo,
@@ -14,15 +15,16 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useSearchParams } from 'react-router-dom'
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
+import { Link, NavigationType, useLocation, useNavigationType, useSearchParams } from 'react-router-dom'
 import { api, ApiError, withToken, type Tracker } from '../lib/api'
-import { bytes, cx, relativeTime, speedLimit, WAITS, waitLabel, type SpeedUnit } from '../lib/format'
+import { bytes, cx, relativeTime, sinceLabel, speedLimit, WAITS, waitLabel, type SpeedUnit } from '../lib/format'
 import { castImpossible } from '../player/cast'
 import {
   refreshDownloads,
   refreshListState,
   useAccess,
+  useAlertsOff,
   useHiddenShows,
   useAccessDevices,
   useDecideDevice,
@@ -34,6 +36,9 @@ import {
   type AccessState,
   type ApprovalMode,
   type GPUVideo,
+  type SetupComponent,
+  type SetupState,
+  useNow,
 } from '../lib/queries'
 import { ANIME4K_MODES, ANIME4K_SIZES } from '../lib/anime4k'
 import { RATE_NAMES, SMOOTH_RATES } from '../player/smooth'
@@ -44,14 +49,17 @@ import { WhereThingsGo } from '../components/WhereThingsGo'
 import { LocalFolders } from '../components/LocalFolders'
 import { ValueMenu } from '../components/ValueMenu'
 import { AutoDeleteAsk } from '../components/AutoDeleteChoice'
-import { useAutoDeleteChoice, useFocusBack } from '../lib/autoDelete'
+import { AUTO_DELETE_OPTIONS, useAutoDeleteChoice, useFocusBack } from '../lib/autoDelete'
 import { useCustomValue } from '../components/CustomValue'
+import { BudgetAsk } from '../components/BudgetChoice'
+import { useBudgetChoice } from '../lib/budgetChoice'
 import { SHOW_SHORTCUTS } from '../components/keys'
-import { install, INSTALL_HELP, useInstall } from '../lib/install'
+import { install, INSTALL_HELP, onMac, secureLink, useInstall } from '../lib/install'
 import { asSubLook, previewStyle, SUB_LOOKS } from '../player/subLook'
 import { SKIP_MODES, skipMode } from '../player/skipMode'
 import { ON_MOBILE, QUALITIES, setDeviceQuality, setOnMobile, useNetwork, type OnMobile, type Quality } from '../player/network'
 import { ENCODERS } from '../player/encoders'
+import { closeHint, startMenuHint, type AppStartup } from '../lib/setupGuide'
 import { SEEN_KEY, useNewSettings } from '../lib/whatsNew'
 import { asTheme, previewAccent, THEMES } from '../lib/theme'
 import { parseHex } from '../lib/colour'
@@ -59,8 +67,9 @@ import { ColourPicker } from '../components/ColourPicker'
 import { PopSheet } from '../components/PopSheet'
 import { HOME_ROWS, hiddenRows } from '../lib/homeRows'
 import { ReleasePicker } from '../components/ReleasePicker'
+import { useSignInProblem } from '../lib/signIn'
 import { desktopNotifyWanted } from '../lib/notifications'
-import { pushState, setDeviceAlerts, testPush, type PushState } from '../lib/push'
+import { alertsNeedHttps, pushState, REFUSAL, setDeviceAlerts, testPush, watchPermission, type PushState } from '../lib/push'
 import {
   Button,
   ConfirmInline,
@@ -75,10 +84,14 @@ import {
   Switch as UiSwitch,
   TextInput,
 } from '../components/ui'
-import { buttonClass, ControlLabel } from '../lib/ui'
+import { buttonClass, ControlHint, ControlLabel, saveOnEnter } from '../lib/ui'
 import { useDebounced, useHeldData, useMediaQuery } from '../lib/hooks'
+import { useDeviceWord } from '../lib/shelf'
 import { copyText, PACES } from '../lib/downloads'
+import { keyHint, keyOf, useKeymap } from '../lib/keymap'
 import { useAvatarEdit, useProfile } from '../lib/profile'
+import { useRestoreBackup } from '../lib/restore'
+import { RestoreNote, RestorePicker } from '../components/RestoreBackup'
 import { NameChoice } from '../components/NameChoice'
 import { SECRET, secretClass } from '../lib/secret'
 import { updateMoving, updatePercent, useRestartToUpdate, useUpdateActions, useUpdateStatus } from '../lib/update'
@@ -95,10 +108,10 @@ const TABS = [
   { id: 'Library', label: 'Library', summary: 'Local files, backup', tile: 'bg-[#8a6bd0]' },
   { id: 'Notifications', label: 'Notifications', summary: 'New episode alerts', tile: 'bg-[#c9a23a]' },
   { id: 'Downloads', label: 'Downloads', summary: 'Sites, quality, auto-download, speed', tile: 'bg-[#2f7d5b]' },
-  { id: 'Storage', label: 'Storage', summary: 'Space, cache, folders', tile: 'bg-[#4b7fa8]' },
+  { id: 'Storage', label: 'Storage', summary: 'Space, clean-up, folders', tile: 'bg-[#4b7fa8]' },
   { id: 'Devices', label: 'Devices', summary: 'Phones, TVs, pairing, install', tile: 'bg-[#5d6475]' },
   { id: 'Computer', label: 'This computer', summary: 'Window, startup, sleep', tile: 'bg-[#5d6475]' },
-  { id: 'About', label: 'About', summary: 'Version, updates, log', tile: 'bg-[#3b4152]' },
+  { id: 'About', label: 'About', summary: 'Version, updates, programs', tile: 'bg-[#3b4152]' },
 ] as const
 type Tab = (typeof TABS)[number]['id']
 type Category = Exclude<Tab, 'New'>
@@ -118,6 +131,7 @@ export function Settings() {
   const [params, setParams] = useSearchParams()
   const wide = useMediaQuery('(min-width: 40rem)')
   const connected = params.get('connected')
+  const trackers = useTrackers().data?.trackers
   const wanted = params.get('tab')
   const renamed = wanted ? RENAMED[wanted] : undefined
   const fresh = useNewSettings()
@@ -144,34 +158,63 @@ export function Settings() {
   const setTab = (t: Tab) => {
     const next = new URLSearchParams(params)
     next.set('tab', t)
-    next.delete('q')
+    for (const key of ['q', 'failed', 'why', 'connected']) next.delete(key)
     setText('')
     setParams(next, { replace: window.matchMedia('(min-width: 40rem)').matches })
   }
-  const handlers = useRef({ setTab, clear: () => setText('') })
+  const root = useRef<HTMLDivElement>(null)
+  const { key: visit } = useLocation()
+  const navigation = useNavigationType()
+  const typedIn = useRef('')
+  const type = (next: string) => {
+    typedIn.current = visit
+    setText(next)
+  }
+  const opening = useRef<Tab | null>(null)
+  const open = (t: Tab) => {
+    opening.current = t
+    setTab(t)
+  }
+  const clear = () => {
+    root.current?.querySelector<HTMLElement>('input[type="search"]')?.focus()
+    type('')
+  }
+  const handlers = useRef({ open, clear })
   useLayoutEffect(() => {
-    handlers.current = { setTab, clear: () => setText('') }
+    handlers.current = { open, clear }
   })
-  const openTab = useCallback((t: Tab) => handlers.current.setTab(t), [])
+  const openTab = useCallback((t: Tab) => handlers.current.open(t), [])
   const clearSearch = useCallback(() => handlers.current.clear(), [])
-
-  const view = wide ? 'wide' : query ? 'search' : asked ? tab : 'list'
   useEffect(() => {
-    if (view !== 'wide') window.scrollTo(0, 0)
-  }, [view])
+    if (query || !opening.current || opening.current !== asked) return
+    opening.current = null
+    root.current?.querySelector<HTMLElement>(wide ? 'nav [aria-current="page"]' : 'h1')?.focus({ preventScroll: true })
+  }, [query, asked, wide])
+
+  const place = query ? 'search' : wide || asked ? tab : 'list'
+  const settled = useRef(wide ? place : '')
+  const toTop = useEffectEvent(() => {
+    if (navigation !== NavigationType.Pop || typedIn.current === visit) window.scrollTo(0, 0)
+  })
+  useEffect(() => {
+    if (settled.current === place) return
+    settled.current = place
+    toTop()
+  }, [place])
 
   const search = (
     <SearchInput
       value={text}
-      onChange={(e) => setText(e.target.value)}
-      onClear={() => setText('')}
+      onChange={(e) => type(e.target.value)}
+      onClear={() => type('')}
       placeholder="Search settings"
       aria-label="Search settings"
       className="w-full"
     />
   )
 
-  const banner = connected && (
+  const left = trackers?.some((t) => t.provider === (connected === 'mal' ? 'mal' : 'anilist') && !t.connected)
+  const banner = connected && !left && (
     <div className="animate-fade-in flex items-center justify-between gap-4 rounded-lg border border-accent-500/40 bg-accent-500/10 px-3 py-2">
       <p className="text-sm text-accent-200">Connected to {connected === 'mal' ? 'MyAnimeList' : 'AniList'}.</p>
       <button
@@ -184,21 +227,9 @@ export function Settings() {
     </div>
   )
 
-  if (!wide && asked && !query) {
+  if (!wide && (query || !asked)) {
     return (
-      <div className="space-y-4">
-        <h1 className="page-title">{tab === 'New' ? NEW_TITLE : CATEGORY[tab].label}</h1>
-        {banner}
-        <div className="animate-fade-in">
-          <TabBody tab={tab} />
-        </div>
-      </div>
-    )
-  }
-
-  if (!wide) {
-    return (
-      <div className="space-y-3">
+      <div ref={root} className="space-y-3">
         <h1 className="page-title">Settings</h1>
         {banner}
         {search}
@@ -212,12 +243,18 @@ export function Settings() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-[63rem] space-y-5">
-      <PageHeader title="Settings" />
+    <div ref={root} className={wide ? 'mx-auto w-full max-w-[63rem] space-y-5' : 'space-y-4'}>
+      {wide ? (
+        <PageHeader title="Settings" />
+      ) : (
+        <h1 tabIndex={-1} className="page-title outline-none">{tab === 'New' ? NEW_TITLE : CATEGORY[tab].label}</h1>
+      )}
       {banner}
-      <div className="flex gap-6 lg:gap-8">
-        <SideTabs tab={query ? undefined : tab} news={hasNew ? news : 0} unseen={fresh.unseen} search={search} onChange={setTab} />
-        <div className="animate-fade-in w-full max-w-[47rem] min-w-0">
+      <div className={wide ? 'flex gap-6 lg:gap-8' : undefined}>
+        {wide && (
+          <SideTabs tab={query ? undefined : tab} news={hasNew ? news : 0} unseen={fresh.unseen} search={search} onChange={setTab} />
+        )}
+        <div className={cx('animate-fade-in', wide && 'w-full max-w-[47rem] min-w-0')}>
           {query ? <SearchResults query={shownQuery || query} onOpen={openTab} onClear={clearSearch} /> : <TabBody tab={tab} />}
         </div>
       </div>
@@ -272,9 +309,11 @@ const SearchResults = memo(function SearchResults({
   onOpen: (t: Tab) => void
   onClear: () => void
 }) {
+  const { failed } = useFlag()
   return (
     <SearchQuery value={query}>
       <div className="animate-fade-in space-y-6 [&:not(:has([data-shown])):not(:has([data-loading]))>[data-empty]]:block">
+        {failed}
         {CATEGORIES.map((t) => (
           <div key={t.id} className="space-y-3 [&:not(:has([data-shown]))]:hidden">
             <button
@@ -289,12 +328,14 @@ const SearchResults = memo(function SearchResults({
             </SectionMatched>
           </div>
         ))}
-        <div data-empty className="surface hidden p-6 text-center">
-          <p className="text-sm text-base-300">No setting matches “{query}”.</p>
-          <button onClick={onClear} className={cx(buttonClass(), 'mt-3')}>
-            Clear search
-          </button>
-        </div>
+        {!failed && (
+          <div data-empty className="surface hidden p-6 text-center">
+            <p className="text-sm text-base-300">No setting matches “{query}”.</p>
+            <button onClick={onClear} className={cx(buttonClass(), 'mt-3')}>
+              Clear search
+            </button>
+          </div>
+        )}
       </div>
     </SearchQuery>
   )
@@ -370,7 +411,7 @@ function SideTabs({
   return (
     <nav
       aria-label="Settings sections"
-      className="sticky top-20 -m-1 flex max-h-[calc(100dvh-6rem)] w-[13.5rem] shrink-0 flex-col gap-1 self-start overflow-y-auto p-1 pb-3 no-scrollbar lg:w-[14.5rem]"
+      className="sticky top-[calc(var(--bar,4rem)+1rem)] -m-1 flex max-h-[calc(100dvh-var(--bar,4rem)-2rem)] w-[13.5rem] shrink-0 flex-col gap-1 self-start overflow-y-auto p-1 pb-3 no-scrollbar lg:w-[14.5rem]"
     >
       {search}
       {news > 0 && (
@@ -512,10 +553,11 @@ function Section({ title, hint, keywords, children }: { title: string; hint?: st
   )
 }
 
-function useShownBySearch(...words: string[]) {
+function useShownBySearch(label: string, ...words: string[]) {
   const query = useContext(SearchQuery)
   const sectionMatched = useContext(SectionMatched)
-  return !query || sectionMatched || matches(query, ...words)
+  const only = useContext(OnlyRows)
+  return only ? only.has(label) : !query || sectionMatched || matches(query, label, ...words)
 }
 
 const RowLabel = ControlLabel
@@ -524,6 +566,7 @@ const ROW_CONTROLS = 'a, button, input, select, textarea, label, [role="switch"]
 function Row({
   label,
   hint,
+  error,
   keywords,
   stacked,
   under,
@@ -532,6 +575,7 @@ function Row({
 }: {
   label: string
   hint?: string
+  error?: string
   keywords?: string
   stacked?: boolean
   under?: boolean
@@ -543,7 +587,9 @@ function Row({
   const only = useContext(OnlyRows)
   const shown = only ? only.has(label) : !query || all || matches(query, label, hint, keywords)
   const compact = !stacked && isValidElement(children) && (children.type === Switch || children.type === ValueMenu)
+  const hintId = useId()
   const tap = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.target as Element)) return
     const hit = (e.target as Element).closest(ROW_CONTROLS)
     if ((hit && e.currentTarget.contains(hit)) || window.getSelection()?.toString()) return
     e.currentTarget.querySelector<HTMLElement>('[data-control] [role="switch"], [data-control] [role="combobox"]')?.click()
@@ -569,13 +615,49 @@ function Row({
           {label}
           {only && <span className="ml-2 rounded bg-accent-500/20 px-1.5 py-0.5 text-xs font-medium text-accent-200">New</span>}
         </p>
-        {hint && <p className="mt-0.5 text-[13px] leading-snug text-base-400 sm:text-xs sm:leading-relaxed">{hint}</p>}
+        {(error || hint) && (
+          <p
+            id={hintId}
+            role={error ? 'alert' : undefined}
+            className={cx(
+              'mt-0.5 text-[13px] leading-snug sm:text-xs sm:leading-relaxed',
+              error ? 'break-words text-red-300' : 'text-base-400',
+            )}
+          >
+            {error || hint}
+          </p>
+        )}
       </div>
       <div data-control className={cx('flex', compact ? 'max-w-[50%] shrink-0' : 'max-w-full', !stacked && 'justify-end')}>
-        <RowLabel value={label}>{children}</RowLabel>
+        <RowLabel value={label}>
+          <ControlHint value={error || hint ? hintId : undefined}>{children}</ControlHint>
+        </RowLabel>
       </div>
-      {below && <div className="basis-full">{below}</div>}
+      {below && <div className="min-w-0 basis-full">{below}</div>}
     </div>
+  )
+}
+
+function LoadProblem({ error, retry, trying = false }: { error: Error | null; retry: () => void; trying?: boolean }) {
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-3 py-3 text-sm text-red-300">
+      <span className="min-w-0 break-words">{error?.message ?? "That didn't load."}</span>
+      <Button size="sm" onClick={retry} disabled={trying}>
+        {trying ? 'Trying…' : 'Try again'}
+      </Button>
+    </div>
+  )
+}
+
+const failedBefore = (query: UseQueryResult) => query.isError || query.errorUpdateCount > 0
+
+function FailedRow({ label, keywords, query }: { label: string; keywords: string; query: UseQueryResult }) {
+  return (
+    <Row label={label} error={query.error?.message ?? "That didn't load."} keywords={keywords}>
+      <Button size="sm" onClick={() => void query.refetch()} disabled={query.isFetching}>
+        {query.isFetching ? 'Trying…' : 'Try again'}
+      </Button>
+    </Row>
   )
 }
 
@@ -584,13 +666,15 @@ function Switch({
   onChange,
   label,
   disabled,
+  busy,
 }: {
   on: boolean
   onChange: (v: boolean) => void
   label?: string
   disabled?: boolean
+  busy?: boolean
 }) {
-  return <UiSwitch on={on} onChange={onChange} disabled={disabled} aria-label={label} />
+  return <UiSwitch on={on} onChange={onChange} disabled={disabled} busy={busy} aria-label={label} />
 }
 
 function useFlag() {
@@ -606,12 +690,6 @@ function useFlag() {
     set: (key: string, value: string, done?: () => void) =>
       setPref.mutate({ key, value }, done ? { onSettled: done } : undefined),
   }
-}
-
-interface AppStartup {
-  on: boolean
-  tray: boolean
-  awakeProblem?: string
 }
 
 function useStartup(enabled = true) {
@@ -631,7 +709,7 @@ function WindowSection({ f }: { f: ReturnType<typeof useFlag> }) {
   }
   return (
     <Section title="This computer" hint="How Yoru runs on the computer it's installed on.">
-      <Row label="Open Yoru" hint="From the next start. F11 switches either way." keywords="window fullscreen maximized">
+      <Row label="Open Yoru" hint={onMac ? 'From the next start.' : 'From the next start. F11 switches either way.'} keywords="window fullscreen maximized">
         <ValueMenu
           value={f.value('window.mode') || 'fullscreen'}
           onChange={(v) => f.set('window.mode', v)}
@@ -643,6 +721,7 @@ function WindowSection({ f }: { f: ReturnType<typeof useFlag> }) {
       </Row>
       <CloseWindowRow f={f} />
       <SignInRow />
+      <StartMenuRow />
       <Row
         label="Stay awake while another device watches"
         hint={
@@ -683,40 +762,49 @@ function SignInRow() {
   })
   const on = startup.data?.on ?? false
   const where = startup.data?.tray === false ? 'in the background' : 'in the tray'
-  const hint = startup.isError
-    ? (startup.error as Error).message
-    : set.isError
-      ? (set.error as Error).message
-      : on
-        ? 'Downloads, alerts and your other devices work without opening it.'
-        : 'Yoru starts when you open it.'
+  const other = startup.data?.other
+  const hint = on
+    ? 'Downloads, alerts and your other devices work without opening it.'
+    : other
+      ? `Another copy of Yoru starts instead: ${other}. Turn this on to start this one.`
+      : 'Yoru starts when you open it.'
+  const error = (startup.data ? null : startup.error) ?? set.error
   return (
-    <Row label={`Start Yoru when I sign in, ${where}`} hint={hint} keywords="startup sign in login boot autostart tray">
-      <Switch on={on} onChange={(v) => set.mutate(v)} disabled={set.isPending || startup.isPending} />
+    <Row label={`Start Yoru when I sign in, ${where}`} hint={hint} error={error?.message} keywords="startup sign in login boot autostart tray">
+      <Switch on={on} onChange={(v) => set.mutate(v)} disabled={startup.isPending} busy={set.isPending} />
+    </Row>
+  )
+}
+
+function StartMenuRow() {
+  const qc = useQueryClient()
+  const startMenu = useStartup().data?.startMenu
+  const set = useMutation({
+    meta: { inline: true },
+    mutationFn: (on: boolean) => api.post<AppStartup>('/api/app/start-menu', { on }),
+    onSuccess: (data) => qc.setQueryData(['app-startup'], data),
+  })
+  if (!startMenu) return null
+  return (
+    <Row label="Yoru in the Start menu" hint={startMenuHint(startMenu)} error={set.error?.message} keywords="start menu shortcut search windows icon">
+      <Switch on={startMenu.on} onChange={(v) => set.mutate(v)} busy={set.isPending} />
     </Row>
   )
 }
 
 function CloseWindowRow({ f }: { f: ReturnType<typeof useFlag> }) {
   const startup = useStartup()
-  if (startup.data?.tray !== true) return null
-  const tray = f.value('window.on_close') === 'tray'
+  if (!startup.data) return null
+  const { tray } = startup.data
+  const keeps = f.value('window.on_close') === 'tray'
   return (
-    <Row
-      label="When the window closes"
-      hint={
-        tray
-          ? 'Downloads and your other devices keep going; the tray icon opens or exits Yoru.'
-          : 'Downloads and your other devices stop with it.'
-      }
-      keywords="close exit quit tray background minimize"
-    >
+    <Row label="When the window closes" hint={closeHint(keeps, tray)} keywords="close exit quit tray background minimize">
       <ValueMenu
-        value={tray ? 'tray' : 'exit'}
+        value={keeps ? 'tray' : 'exit'}
         onChange={(v) => f.set('window.on_close', v)}
         options={[
           { value: 'exit', label: 'Exit Yoru' },
-          { value: 'tray', label: 'Keep running in the tray' },
+          { value: 'tray', label: tray ? 'Keep running in the tray' : 'Keep running' },
         ]}
       />
     </Row>
@@ -746,12 +834,24 @@ function CastingSection({ f }: { f: ReturnType<typeof useFlag> }) {
   )
 }
 
-function VLCNote() {
-  const f = useFlag()
-  const setup = useSetup()
-  if (f.value('playback.player') !== 'vlc' || !setup.data || setup.data.vlc) return null
+function usePlayerNote(player: string): ReactNode {
+  const { setup, here, state } = useComponents()
+  if (!setup.data) return null
+  if (player === 'mpv') {
+    const mpv = setup.data.components.find((c) => c.name === 'mpv')
+    if (!mpv || mpv.present) return null
+    if (!here) return <p className="text-xs text-red-300">mpv is not installed on the computer Yoru runs on.</p>
+    return (
+      <>
+        <p className="text-xs text-red-300">mpv is not installed, so nothing plays in it yet.</p>
+        {state(mpv)}
+      </>
+    )
+  }
+  if (player !== 'vlc' || setup.data.vlc) return null
+  if (!here) return <p className="text-xs text-red-300">VLC was not found on the computer Yoru runs on.</p>
   return (
-    <p className="py-3 text-xs text-red-300">
+    <p className="text-xs text-red-300">
       VLC was not found. Install it from{' '}
       <a href="https://www.videolan.org/vlc/" target="_blank" rel="noreferrer" className="underline hover:text-white">
         videolan.org
@@ -762,18 +862,25 @@ function VLCNote() {
   )
 }
 
+function useVlcFlashes(f: ReturnType<typeof useFlag>): ReactNode {
+  if (f.value('playback.player') !== 'vlc' || !f.get('playback.soften_flashing')) return null
+  return <p className="text-xs text-amber-200">VLC can't soften flashing. Use mpv or the browser.</p>
+}
+
 function PlaybackTab() {
   const f = useFlag()
+  const playerNote = usePlayerNote(f.value('playback.player'))
+  const flashes = useVlcFlashes(f)
   if (f.loading) return <Skeleton className="h-64 w-full" />
   if (f.failed) return f.failed
 
   return (
     <div className="space-y-4">
-      <Section title="Automatic" hint="Flipping one in the player changes it here too.">
-        <Row label="Auto play" hint="Starts as soon as the page opens." keywords="autoplay">
+      <Section title="Automatic" hint="Changing Auto play or Auto next in the player changes it here too.">
+        <Row label="Auto play" hint="Starts as soon as the page opens." keywords="autoplay start playing when opened">
           <Switch on={f.get('playback.autoplay')} onChange={(v) => f.set('playback.autoplay', String(v))} />
         </Row>
-        <Row label="Auto next episode" hint="Counts down at the end, then plays the next." keywords="autonext countdown">
+        <Row label="Auto next episode" hint="Counts down at the end, then plays the next." keywords="autonext countdown play next by itself">
           <Switch on={f.get('playback.autonext')} onChange={(v) => f.set('playback.autonext', String(v))} />
         </Row>
         <Row
@@ -802,7 +909,7 @@ function PlaybackTab() {
         </Row>
         <Row
           label="Skip filler and recap episodes"
-          hint="Next and download ahead step over them."
+          hint="Next and download ahead step over them. Each show can differ, from its watch page."
         >
           <Switch on={f.get('playback.skip_filler')} onChange={(v) => f.set('playback.skip_filler', String(v))} />
         </Row>
@@ -832,7 +939,19 @@ function PlaybackTab() {
       <SkippingSection f={f} />
 
       <Section title="Player">
-        <Row label="Default player" hint="mpv and VLC play on this computer only; phones and TVs use the browser." keywords="mpv vlc external">
+        <Row
+          label="Default player"
+          hint="mpv and VLC play on this computer only; phones and TVs use the browser."
+          keywords="mpv vlc external"
+          below={
+            playerNote || flashes ? (
+              <div className="space-y-1.5">
+                {playerNote}
+                {flashes}
+              </div>
+            ) : null
+          }
+        >
           <ValueMenu
             value={f.value('playback.player')}
             onChange={(v) => f.set('playback.player', v)}
@@ -843,7 +962,6 @@ function PlaybackTab() {
             ]}
           />
         </Row>
-        <VLCNote />
         <Row
           label="Keyboard shortcuts"
           hint="Change the player's keys on this device."
@@ -868,7 +986,7 @@ function LanguageTab() {
   return (
     <div className="space-y-4">
       <Section title="Audio and subtitles">
-        <Row label="Audio preference" keywords="sub dub dubbed subbed language">
+        <Row label="Audio preference" keywords="sub dub dubbed subbed language japanese english whichever is ready first">
           <ValueMenu
             value={f.value('audio.prefer')}
             onChange={(v) => f.set('audio.prefer', v)}
@@ -884,10 +1002,10 @@ function LanguageTab() {
         <JimakuKey />
       </Section>
 
-      <Section title="Subtitle style">
+      <Section title="Subtitle style" hint="On every device.">
         <Row
           label="Subtitle look"
-          hint="Dialogue only; signs and songs stay as made."
+          hint="Dialogue only; signs and songs stay as made. Not in VLC."
           keywords="subs captions style colour color outline box yellow readable"
           below={
             <span
@@ -902,16 +1020,16 @@ function LanguageTab() {
         </Row>
         <Row
           label="Raise subtitles"
-          hint="Moves dialogue clear of text in the picture. Not when casting."
+          hint="Moves dialogue clear of text in the picture. Not when casting. Not in VLC."
           keywords="subs position height margin higher"
         >
           <Switch on={f.get('subtitle.raise')} onChange={(v) => f.set('subtitle.raise', String(v))} />
         </Row>
       </Section>
 
-      <Section title="Display">
+      <Section title="Display" hint="On every device.">
         <ThemeRows f={f} />
-        <Row label="Show titles as" keywords="english romaji names">
+        <Row label="Show names in" keywords="english romaji titles language japanese">
           <ValueMenu
             value={f.value('display.titles')}
             onChange={(v) => f.set('display.titles', v)}
@@ -923,7 +1041,7 @@ function LanguageTab() {
         </Row>
         <Row
           label="Hide spoilers"
-          hint="Blurs unwatched episodes and hides their titles. Tap the eye to see one."
+          hint="Blurs unwatched episodes and hides their titles. An episode's ⋯ menu shows it."
           keywords="spoilers blur hide titles synopsis thumbnails"
         >
           <ValueMenu
@@ -942,8 +1060,8 @@ function LanguageTab() {
         <HomeRowsRow f={f} />
         <Row
           label="Adult titles"
-          hint="Off hides 18+ shows that aren't on your list."
-          keywords="adult 18+ nsfw hentai recommendations schedule recent"
+          hint="Off hides 18+ shows on Home, Schedule and Search that aren't on your list."
+          keywords="adult 18+ nsfw hentai recommendations schedule recent search genre"
         >
           <Switch on={f.get('home.adult_picks')} onChange={(v) => f.set('home.adult_picks', String(v))} />
         </Row>
@@ -957,7 +1075,6 @@ function NotInterestedRow() {
   const qc = useQueryClient()
   const hidden = useHiddenShows()
   const show = useMutation({
-    meta: { inline: true },
     mutationFn: (animeId: number) => api.post('/api/bookmarks', { animeId, hidden: false }),
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ['hidden'] })
@@ -1054,13 +1171,18 @@ function ComputerTab() {
 
 function SoundTab() {
   const f = useFlag()
+  const flashes = useVlcFlashes(f)
+  const touch = useMediaQuery('(hover: none) and (pointer: coarse)')
+  const deviceWord = useDeviceWord()
+  useKeymap()
+  const voiceKey = keyOf('voice') ? ` Press ${keyHint('voice')} in the player.` : ''
   if (f.loading) return <Skeleton className="h-64 w-full" />
   if (f.failed) return f.failed
 
   return (
     <div className="space-y-4">
-      <Section title="Sound" hint="Browser player only; also in the player's sound menu.">
-        <Row label="Voice boost" hint="Lifts dialogue over music and effects. Press V in the player." keywords="dialogue speech clear">
+      <Section title="Sound" hint="On every device, in the browser, mpv and VLC. Also in the player's sound menu.">
+        <Row label="Voice boost" hint={`Lifts dialogue over music and effects.${voiceKey}`} keywords="dialogue speech clear">
           <ValueMenu
             value={f.value('playback.voice') || 'off'}
             onChange={(v) => f.set('playback.voice', v)}
@@ -1096,8 +1218,12 @@ function SoundTab() {
       <Section title="Anime4K" keywords="upscale sharpen">
         <Row
           label="Anime4K upscaling"
-          hint="Sharpens the picture. Needs mpv or a browser with WebGPU; phones keep it off unless turned on there."
-          keywords="upscale sharpen"
+          hint={
+            touch
+              ? `For computers. To use it on this ${deviceWord}, open Sharper picture in the player's menu.`
+              : 'Sharpens the picture. Needs mpv or a browser with WebGPU; phones keep it off unless turned on there.'
+          }
+          keywords="upscale sharpen sharper picture"
         >
           <Switch on={f.get('playback.anime4k')} onChange={(v) => f.set('playback.anime4k', String(v))} />
         </Row>
@@ -1136,7 +1262,11 @@ function SoundTab() {
       >
         <Row
           label="Smooth motion"
-          hint="Adds frames for smoother motion. Phones stay off unless turned on there."
+          hint={
+            touch
+              ? `For computers. To use it on this ${deviceWord}, open Smooth motion in the player's menu.`
+              : 'Adds frames for smoother motion. Phones stay off unless turned on there.'
+          }
           keywords="frame generation interpolation fps flyhigh 60fps"
         >
           <Switch on={f.get('playback.smooth')} onChange={(v) => f.set('playback.smooth', String(v))} />
@@ -1164,8 +1294,9 @@ function SoundTab() {
       <Section title="Picture">
         <Row
           label="Soften flashing"
-          hint="Dims sudden bright flashes, on every device and in mpv. Not a guarantee against photosensitive epilepsy. Episodes are converted while it's on."
+          hint="Dims sudden bright flashes, on every device, and in mpv from the next episode. Not in VLC, and not in episodes already saved on a device: save those again. Not a guarantee against photosensitive epilepsy. Episodes are converted while it's on."
           keywords="photosensitive epilepsy seizure flash strobe"
+          below={flashes}
         >
           <Switch on={f.get('playback.soften_flashing')} onChange={(v) => f.set('playback.soften_flashing', String(v))} />
         </Row>
@@ -1200,15 +1331,31 @@ function hdrHint(gpu: GPUVideo): string {
   return 'Brighter highlights and richer colour with RTX Video HDR.'
 }
 
+function vlcLacks(setup: SetupState, enough: boolean | undefined, since: string): string {
+  if (!setup.vlc) return ' VLC is not installed.'
+  return enough ? '' : ` Needs VLC ${since} or newer.`
+}
+
 function GraphicsCardSection({ f }: { f: ReturnType<typeof useFlag> }) {
-  const gpu = useSetup().data?.gpuVideo
-  if (!gpu) return null
+  const wantsHDR = f.get('playback.gpu_hdr')
+  const setup = useSetup({
+    refetchInterval: (q) => {
+      const now = q.state.data?.gpuVideo
+      return wantsHDR && now?.rtx && (!now.hdr || now.hdrOff) ? 5000 : false
+    },
+  }).data
+  const gpu = setup?.gpuVideo
+  if (!setup || !gpu) return null
+  const inVLC = f.value('playback.player') === 'vlc'
+  const upscaleLacks = gpu.vlc && (inVLC || !gpu.upscale) ? vlcLacks(setup, setup.vlcUpscale, '3.0.19') : ''
+  const onRTX = gpu.rtxSecond ? ' Windows must run VLC on the RTX card: set that under System, Display, Graphics.' : ''
+  const hdrLacks = gpu.rtx && inVLC ? vlcLacks(setup, setup.vlcHDR, '3.0.21') || onRTX : ''
   return (
     <Section title="Graphics card" hint="mpv and VLC only." keywords="nvidia rtx intel arc amd driver">
-      <Row label="Graphics card upscaling" hint={upscaleHint(gpu)} keywords="rtx video super resolution vsr upscale sharpen">
+      <Row label="Graphics card upscaling" hint={upscaleHint(gpu) + upscaleLacks} keywords="rtx video super resolution vsr upscale sharpen">
         <Switch on={f.get('playback.gpu_upscale')} onChange={(v) => f.set('playback.gpu_upscale', String(v))} />
       </Row>
-      <Row label="Convert to HDR" hint={hdrHint(gpu)} keywords="rtx video hdr truehdr sdr brightness">
+      <Row label="Convert to HDR" hint={hdrHint(gpu) + hdrLacks} keywords="rtx video hdr truehdr sdr brightness">
         <Switch on={f.get('playback.gpu_hdr')} onChange={(v) => f.set('playback.gpu_hdr', String(v))} />
       </Row>
     </Section>
@@ -1217,13 +1364,20 @@ function GraphicsCardSection({ f }: { f: ReturnType<typeof useFlag> }) {
 
 function DiscordSection({ f }: { f: ReturnType<typeof useFlag> }) {
   const access = useAccess()
-  if (!access.data?.host) return null
+  if (!access.data) return null
+  if (!access.data.host) {
+    return (
+      <Section title="Discord" keywords="rich presence status">
+        <p className="py-3 text-sm text-base-400">Set on the computer Yoru runs on, in its own window.</p>
+      </Section>
+    )
+  }
   const on = f.get('discord.enabled')
   return (
     <Section title="Discord">
       <Row
         label="Show what I'm watching"
-        hint="Your profile shows the show, episode and time left. Needs the Discord desktop app here; adult titles never show."
+        hint="Your profile shows the show, episode and time left. Needs the Discord desktop app here; adult titles and shows marked private on AniList never show."
         keywords="rich presence status"
       >
         <Switch on={on} onChange={(v) => f.set('discord.enabled', String(v))} />
@@ -1385,12 +1539,14 @@ function SubtitleLanguages({ f }: { f: ReturnType<typeof useFlag> }) {
       hint={
         chosen.length === 0
           ? "None chosen: language doesn't affect which release is picked."
-          : 'In order, best first.'
+          : chosen.length === 1
+            ? 'In order, best first.'
+            : 'Best first. To move one to the end, turn it off and on.'
       }
       keywords="subs captions"
       stacked
     >
-      <div className="flex flex-wrap gap-1.5">
+      <div className="flex flex-wrap gap-1.5 pointer-coarse:gap-2">
         {LANGUAGES.map((lang) => {
           const at = chosen.indexOf(lang.code)
           return (
@@ -1399,7 +1555,7 @@ function SubtitleLanguages({ f }: { f: ReturnType<typeof useFlag> }) {
               aria-pressed={at >= 0}
               onClick={() => toggle(lang.code)}
               className={cx(
-                'rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors',
+                'rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors pointer-coarse:min-h-11 pointer-coarse:px-3.5',
                 at >= 0
                   ? 'bg-accent-500/20 text-accent-300 ring-1 ring-accent-500/40'
                   : 'bg-base-850 text-base-400 hover:bg-base-800 hover:text-base-200',
@@ -1430,14 +1586,15 @@ function JimakuKey() {
     },
   })
   const set = state.data?.set
+  const unknown = 'Japanese subtitles in the player, from jimaku.cc.'
   if (!host) {
     return (
       <Row
         label="Jimaku (Japanese subtitles)"
-        hint={set ? "Set on the PC. Jimaku's files show in the player's subtitles menu." : 'Add a Jimaku key on the PC.'}
+        hint={!state.data ? unknown : set ? "Set on the PC. Jimaku's files show in the player's subtitles menu." : 'Add a Jimaku key on the PC.'}
         keywords="japanese subtitles jimaku learning immersion api key"
       >
-        <></>
+        {null}
       </Row>
     )
   }
@@ -1445,16 +1602,17 @@ function JimakuKey() {
     <Row
       label="Jimaku (Japanese subtitles)"
       hint={
-        save.isError
-          ? (save.error as Error).message
+        !state.data
+          ? unknown
           : set
             ? "Saved. Jimaku's files show in the player's subtitles menu."
             : 'Paste an API key from jimaku.cc for Japanese subtitles in the player.'
       }
+      error={save.error?.message}
       keywords="japanese subtitles jimaku learning immersion api key"
     >
       <div className="flex flex-wrap justify-end gap-2">
-        {set && removing ? (
+        {!state.data ? null : set && removing ? (
           <ConfirmInline
             label="Remove key"
             onConfirm={() => save.mutate('', { onSettled: () => setRemoving(false) })}
@@ -1519,11 +1677,16 @@ function StorageTab() {
   const [confirmPurge, setConfirmPurge] = useState(false)
   const deleteChoice = useAutoDeleteChoice(f.value('cache.autodelete') || 'off', (v) => f.set('cache.autodelete', v))
   const deleteSpot = useFocusBack(!!deleteChoice.asking)
-  const cache = useQuery({ queryKey: ['cache'], queryFn: () => api.get<Record<string, number>>('/api/cache') })
+  const cache = useQuery({
+    queryKey: ['cache'],
+    queryFn: () => api.get<{ bytes?: number; keptBytes?: number; away?: boolean }>('/api/cache'),
+    refetchInterval: 30_000,
+  })
   const [confirmClear, setConfirmClear] = useState(false)
   const clear = useMutation({
     meta: { inline: true },
-    mutationFn: () => api.post<{ removed: number; freedBytes: number }>('/api/downloads/clear?scope=completed'),
+    mutationFn: () =>
+      api.post<{ removed: number; freedBytes: number; failed?: number }>('/api/downloads/clear?scope=completed'),
     onSuccess: () => {
       setConfirmClear(false)
       void qc.invalidateQueries({ queryKey: ['cache'] })
@@ -1539,12 +1702,29 @@ function StorageTab() {
     mutationFn: (names: string[]) => api.post<OrphanResult>('/api/cache/orphans', { names }),
     onSuccess: () => {
       preview.reset()
-      qc.invalidateQueries({ queryKey: ['cache'] })
+      void qc.invalidateQueries({ queryKey: ['cache'] })
     },
   })
   const found = useHeldData(preview)
   const cleared = useHeldData(clear)
   const removedOrphans = useHeldData(orphans)
+  const orphanProblem = preview.error ?? orphans.error
+  const clearSaid = !cleared
+    ? ''
+    : cleared.removed > 0
+      ? `Cleared ${cleared.removed} download${cleared.removed === 1 ? '' : 's'}, freed ${bytes(cleared.freedBytes)}`
+      : cleared.failed
+        ? ''
+        : 'Nothing to clear: the rest is playing, still downloading, or kept'
+  const orphanSaid = removedOrphans
+    ? `Removed ${removedOrphans.removed} · freed ${bytes(removedOrphans.freedBytes)}${
+        removedOrphans.kept?.length ? ` · kept ${removedOrphans.kept.length} now in use` : ''
+      }`
+    : found
+      ? found.removed === 0
+        ? 'Nothing orphaned.'
+        : `${found.removed} found · ${bytes(found.freedBytes)}`
+      : ''
 
   if (f.loading) return <Skeleton className="h-48 w-full" />
   if (f.failed) return f.failed
@@ -1553,7 +1733,7 @@ function StorageTab() {
     <div className="space-y-4">
       <Section
         title="Space"
-        hint="Watched episodes stay for an instant rewatch; the oldest go first. Your downloads don't count."
+        hint="Watched episodes stay for an instant rewatch; the oldest go first. Episodes you keep don't count."
         keywords="cache disk"
       >
         <BudgetRow f={f} />
@@ -1566,7 +1746,7 @@ function StorageTab() {
               keep2: 'Keeps the one before, so going back is free.',
             }[f.value('cache.autodelete') || 'off']
           }
-          keywords="remove clean up"
+          keywords="remove clean up tidy"
         >
           <div ref={deleteSpot} className="contents">
             {deleteChoice.asking ? (
@@ -1575,19 +1755,15 @@ function StorageTab() {
               <ValueMenu
                 value={f.value('cache.autodelete') || 'off'}
                 onChange={(v) => void deleteChoice.choose(v)}
-                options={[
-                  { value: 'off', label: 'Off' },
-                  { value: 'now', label: 'Right after watching' },
-                  { value: 'keep2', label: 'Once two more are watched' },
-                ]}
+                options={AUTO_DELETE_OPTIONS}
               />
             )}
           </div>
         </Row>
         {(f.value('cache.autodelete') || 'off') !== 'off' && (
           <Row
-            label="Also delete downloaded episodes"
-            hint="Episodes you kept go too, once watched."
+            label="Also delete kept episodes"
+            hint="Episodes you keep go too, once watched."
             under
           >
             {confirmPurge ? (
@@ -1597,6 +1773,7 @@ function StorageTab() {
                   note="Kept ones already watched go now, for good"
                   onConfirm={() => {
                     f.set('cache.autodelete_downloads', 'true')
+                    window.setTimeout(() => refreshDownloads(qc), 1500)
                     setConfirmPurge(false)
                   }}
                   onCancel={() => setConfirmPurge(false)}
@@ -1615,50 +1792,65 @@ function StorageTab() {
       <Section title="Clean up" keywords="cache disk">
         <Row
           label="In use"
-          hint={
-            clear.isError
-              ? (clear.error as Error).message
-              : cleared && cleared.removed === 0
-                ? "Nothing to clear: what's cached is playing, still downloading, or kept."
-                : [
-                    cleared && `Cleared ${cleared.removed} download${cleared.removed === 1 ? '' : 's'}, freed ${bytes(cleared.freedBytes)}`,
-                    cache.data
-                      ? `${bytes(Number(cache.data.bytes ?? 0))} cached · ${bytes(Number(cache.data.keptBytes ?? 0))} downloaded`
-                      : 'Loading…',
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')
+          hint={[
+            clearSaid,
+            cache.data ? `${bytes(cache.data.keptBytes ?? 0)} kept · ${bytes(cache.data.bytes ?? 0)} not kept` : 'Loading…',
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+          error={(clear.error ?? (cache.data ? null : cache.error))?.message}
+          below={
+            cache.data?.away ? (
+              <p className="text-xs text-amber-200">The episodes drive isn't connected. Connect it before clearing.</p>
+            ) : cleared?.failed ? (
+              <p role="status" className="text-xs text-amber-200">
+                {cleared.failed} {cleared.failed === 1 ? 'episode' : 'episodes'} couldn't be removed. Try again in a minute.
+              </p>
+            ) : null
           }
         >
+          <span role="status" className="sr-only">
+            {clear.isPending ? '' : clearSaid}
+          </span>
           {confirmClear ? (
             <ConfirmInline
-              label={clear.isPending ? 'Clearing…' : 'Clear cache'}
-              note="Streamed episodes go; what's playing or downloading, and downloads you keep, stay"
+              label={clear.isPending ? 'Clearing…' : 'Clear episodes not kept'}
+              note="Kept episodes, and what's playing or downloading, stay"
               pending={clear.isPending}
               onConfirm={() => clear.mutate()}
               onCancel={() => setConfirmClear(false)}
             />
           ) : (
             <button onClick={() => setConfirmClear(true)} className={buttonClass()}>
-              Clear cache
+              Clear episodes not kept
             </button>
           )}
         </Row>
         <Row
           label="Orphaned files"
-          hint={
-            removedOrphans
-              ? `Removed ${removedOrphans.removed} · freed ${bytes(removedOrphans.freedBytes)}${
-                  removedOrphans.kept?.length ? ` · kept ${removedOrphans.kept.length} now in use` : ''
-                }`
-              : found
-                ? found.removed === 0
-                  ? 'Nothing orphaned.'
-                  : `${found.removed} found · ${bytes(found.freedBytes)}`
-                : 'Files left by a crash or a delete outside Yoru.'
-          }
+          hint={orphanSaid || 'Files left by a crash or a delete outside Yoru.'}
           keywords="leftover clean up"
+          below={
+            found && found.removed > 0 ? (
+              <>
+                <ul className="max-h-40 overflow-y-auto rounded-md bg-base-950 px-3 py-2 font-mono text-xs text-base-400 scrollbar-thin">
+                  {found.files.map((f) => (
+                    <li key={f.name} className="flex justify-between gap-4">
+                      <span className="truncate">{f.name}</span>
+                      <span className="shrink-0">{bytes(f.bytes)}</span>
+                    </li>
+                  ))}
+                </ul>
+                {orphanProblem && <p role="alert" className="mt-2 text-xs text-red-300">{orphanProblem.message}</p>}
+              </>
+            ) : (
+              orphanProblem && <p role="alert" className="text-xs text-red-300">{orphanProblem.message}</p>
+            )
+          }
         >
+          <span role="status" className="sr-only">
+            {preview.isPending || orphans.isPending ? '' : orphanSaid}
+          </span>
           {found && found.removed > 0 ? (
             <div className="flex gap-2">
               <ConfirmInline
@@ -1681,19 +1873,6 @@ function StorageTab() {
             </button>
           )}
         </Row>
-        {found && found.removed > 0 && (
-          <ul className="my-3 max-h-40 overflow-y-auto rounded-md bg-base-950 px-3 py-2 font-mono text-xs text-base-400 scrollbar-thin">
-            {found.files.map((f) => (
-              <li key={f.name} className="flex justify-between gap-4">
-                <span className="truncate">{f.name}</span>
-                <span className="shrink-0">{bytes(f.bytes)}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-        {(preview.error ?? orphans.error) && (
-          <p className="py-3 text-xs text-red-300">{((preview.error ?? orphans.error) as Error).message}</p>
-        )}
       </Section>
 
       <WhereSection />
@@ -1705,6 +1884,9 @@ function DownloadsTab() {
   const f = useFlag()
   if (f.loading) return <Skeleton className="h-64 w-full" />
   if (f.failed) return f.failed
+  const budget = Number(f.value('cache.budget_bytes')) || 0
+  const largest = Number(f.value('quality.max_auto_bytes')) || 5 * 1024 ** 3
+  const tight = f.get('cache.prefetch_next') && budget > 0 && budget < 2 * largest
 
   return (
     <div className="space-y-4">
@@ -1732,7 +1914,9 @@ function DownloadsTab() {
         </Row>
         <Row
           label="Download ahead while watching"
-          hint="Downloads whole episodes while one plays. Leave off on a slow line."
+          hint={`Downloads whole episodes while one plays. ${
+            tight ? `Skips one that doesn't fit your ${bytes(budget)} storage budget.` : 'Leave off on a slow line.'
+          }`}
           keywords="prefetch preload next"
         >
           <ValueMenu
@@ -1776,7 +1960,9 @@ function DownloadsTab() {
       <Section title="Queue" keywords="while you watch">
         <Row
           label="Download queue while watching"
-          hint="Pausing gives the episode you're watching the whole connection."
+          hint={`Pausing leaves the connection to the episode you're watching.${
+            f.get('cache.prefetch_next') ? ' Download ahead still shares it.' : ''
+          }`}
           keywords="pause queued wait"
         >
           <ValueMenu
@@ -1821,8 +2007,8 @@ function DownloadsTab() {
           label="Preferred video format"
           hint={
             {
-              av1: 'Smaller files. Older phones use more battery playing it.',
-              hevc: 'Plays smoothly on almost every phone, TV and PC.',
+              av1: 'For Blu-ray releases. Smaller files, but older phones use more battery.',
+              hevc: 'For Blu-ray releases. Plays smoothly on almost every phone, TV and PC.',
               any: 'Resolution, source, seeders and groups decide.',
             }[f.value('quality.codec') || 'hevc'] ?? ''
           }
@@ -1870,7 +2056,7 @@ function DownloadsTab() {
       </Section>
 
       <Section title="Auto-download" hint="Picked by the rules above." keywords="automatic">
-        <Row label="Auto-download followed anime" hint="New episodes of shows you follow download by themselves." keywords="automatic new episodes">
+        <Row label="Auto-download new episodes" hint="For shows with alerts on and shows you're watching." keywords="automatic follow followed anime by themselves">
           <Switch on={f.get('autodownload.enabled')} onChange={(v) => f.set('autodownload.enabled', String(v))} />
         </Row>
         <Row
@@ -1892,7 +2078,7 @@ function DownloadsTab() {
       </Section>
 
       <Section title="Connection">
-        <SpeedLimitRow f={f} />
+        <SpeedLimitRow key={f.value('display.speed') || 'mbps'} f={f} />
         <Row
           label="Show speeds in"
           hint="8 Mbps is about 1 MB/s."
@@ -1935,15 +2121,29 @@ function DownloadsTab() {
 interface PeersFirewall {
   status: { supported: boolean; firewall?: string; hint?: string; command?: string }
   port: number
+  using?: number
   allowed: boolean
   blocked: boolean
+}
+
+const PEERS_WORDS = 'firewall port peers torrent windows'
+const NETWORK_WORDS = 'vpn adapter interface'
+
+function useCheckOnReturn(waiting: boolean, check: () => void) {
+  const again = useEffectEvent(check)
+  useEffect(() => {
+    if (!waiting) return
+    const onFocus = () => again()
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [waiting])
 }
 
 function PeersFirewallRow() {
   const qc = useQueryClient()
   const access = useAccess()
   const host = !!access.data?.host
-  const shown = useShownBySearch('firewall peers torrent port windows')
+  const shown = useShownBySearch('Incoming peers', PEERS_WORDS)
   const fw = useQuery({
     queryKey: ['torrent-firewall'],
     queryFn: () => api.get<PeersFirewall>('/api/torrent/firewall'),
@@ -1952,15 +2152,20 @@ function PeersFirewallRow() {
   const allow = useMutation({
     meta: { inline: true },
     mutationFn: () => api.post<PeersFirewall>('/api/torrent/firewall'),
-    onSuccess: (data) => qc.setQueryData(['torrent-firewall'], data),
+    onSuccess: (data) => {
+      qc.setQueryData(['torrent-firewall'], data)
+      void qc.invalidateQueries({ queryKey: ['firewall'] })
+    },
   })
-  if (!host || !fw.data) return null
+  useCheckOnReturn(host && shown && fw.data?.allowed === false && !allow.isPending, () => void fw.refetch({ cancelRefetch: false }))
+  if (!host) return null
+  if (!fw.data) return failedBefore(fw) ? <FailedRow label="Incoming peers" keywords={PEERS_WORDS} query={fw} /> : null
   const { status, port, allowed, blocked } = fw.data
 
   if (!status.supported) {
     if (!status.firewall) return null
     return (
-      <Row label="Incoming peers" hint={status.hint} keywords="firewall port" stacked>
+      <Row label="Incoming peers" hint={status.hint} keywords={PEERS_WORDS} stacked>
         {status.command && (
           <code className="block rounded bg-base-900 px-2 py-1.5 text-xs break-all text-accent-300 select-all">
             {status.command}
@@ -1970,17 +2175,18 @@ function PeersFirewallRow() {
     )
   }
 
-  const hint = allow.isError
-    ? (allow.error as Error).message
+  const moved = !!fw.data.using && fw.data.using !== port
+  const hint = moved
+    ? `Port ${port} is taken by another program, so Yoru uses ${fw.data.using} until it restarts. Downloads still work, from fewer peers.`
     : allowed
       ? `Peers can connect to Yoru on port ${port}.`
       : blocked
         ? 'Windows Firewall is blocking Yoru, probably from an earlier Cancel on its prompt. Downloads find fewer peers.'
         : `Windows Firewall keeps peers from connecting in on port ${port}. Downloads still work, from fewer peers.`
   return (
-    <Row label="Incoming peers" hint={hint} keywords="firewall port">
+    <Row label="Incoming peers" hint={hint} error={allowed ? undefined : allow.error?.message} keywords={PEERS_WORDS}>
       {allowed ? (
-        <span className="text-sm text-emerald-300">✓ Allowed</span>
+        !moved && <span className="text-sm text-emerald-300">✓ Allowed</span>
       ) : (
         <button onClick={() => allow.mutate()} disabled={allow.isPending} className={buttonClass('secondary', 'sm')}>
           {allow.isPending ? 'Waiting for Windows…' : 'Allow'}
@@ -1993,6 +2199,7 @@ function PeersFirewallRow() {
 const BUDGETS_GB = [5, 10, 20, 40, 80]
 
 function BudgetRow({ f }: { f: ReturnType<typeof useFlag> }) {
+  const choice = useBudgetChoice(f.value('cache.budget_bytes'), (v) => f.set('cache.budget_bytes', v))
   const custom = useCustomValue({
     value: f.value('cache.budget_bytes'),
     presets: BUDGETS_GB.map((gb) => ({ value: String(gb * 1024 ** 3), label: `${gb} GB` })),
@@ -2000,10 +2207,15 @@ function BudgetRow({ f }: { f: ReturnType<typeof useFlag> }) {
     unit: 'GB',
     scale: 1024 ** 3,
     range: f.range('cache.budget_bytes'),
-    onChange: (v) => f.set('cache.budget_bytes', v),
+    onChange: (v) => void choice.choose(v),
   })
   return (
-    <Row label="Budget" hint="How much watched episodes may take." keywords="size space gb cache custom" below={custom.below}>
+    <Row
+      label="Budget"
+      hint="How much watched episodes may take."
+      keywords="size space gb cache custom tidy"
+      below={choice.asking ? <BudgetAsk choice={choice} /> : custom.below}
+    >
       <ValueMenu value={f.value('cache.budget_bytes')} onChange={custom.pick} options={custom.options} />
     </Row>
   )
@@ -2048,35 +2260,51 @@ interface TorrentNetwork {
   network: { adapter: string; address?: string; waiting: boolean }
 }
 
+function switchingTo(chosen: string, { adapters, network }: TorrentNetwork) {
+  if (!chosen) return false
+  if (network.adapter !== chosen) return true
+  const own = adapters.find((a) => a.name === chosen)?.addresses
+  return !!own && !network.waiting && !!network.address && !network.address.split(', ').some((a) => own.includes(a))
+}
+
 function TorrentNetworkRow({ f }: { f: ReturnType<typeof useFlag> }) {
+  const qc = useQueryClient()
   const access = useAccess()
   const host = !!access.data?.host
-  const shown = useShownBySearch('network adapter vpn torrents')
+  const shown = useShownBySearch('Network for torrents', NETWORK_WORDS)
+  const chosen = f.value('downloads.adapter')
   const net = useQuery({
     queryKey: ['network'],
     queryFn: () => api.get<TorrentNetwork>('/api/network'),
     enabled: host && shown,
-    refetchInterval: 5000,
+    refetchInterval: (q) => (!q.state.data ? false : switchingTo(chosen, q.state.data) ? 1000 : 5000),
   })
-  if (!host || !net.data) return null
-  const chosen = f.value('downloads.adapter')
+  if (!host) return null
+  if (!net.data) {
+    return failedBefore(net) ? <FailedRow label="Network for torrents" keywords={NETWORK_WORDS} query={net} /> : null
+  }
   const { adapters, network } = net.data
   const missing = chosen && !adapters.some((a) => a.name === chosen)
 
   let hint =
     "Pick your VPN's adapter to keep torrents on it. Only torrents use it."
-  if (chosen && network.waiting) {
-    hint = `Waiting for ${chosen} to connect. Downloads stay paused until it does; nothing goes out over your normal connection.`
+  if (switchingTo(chosen, net.data)) {
+    hint = `Moving torrents to ${chosen}…`
+  } else if (chosen && network.waiting) {
+    hint = `Torrents are paused until ${chosen} connects. Searches and everything else still use your normal connection.`
+    if (missing && chosen.startsWith('utun') && adapters.some((a) => a.name.startsWith('utun'))) {
+      hint = `Torrents are paused until ${chosen} connects. macOS may have renamed your VPN. If it is on, pick it again.`
+    }
   } else if (chosen) {
     hint =
       `Torrents use only ${chosen}${network.address ? ` (${network.address})` : ''} and pause if it disconnects. ` +
       'The VPN must allow torrent traffic, and peers can rarely connect in through one, so expect fewer peers and slower downloads.'
   }
   return (
-    <Row label="Network for torrents" hint={hint} keywords="vpn adapter interface">
+    <Row label="Network for torrents" hint={hint} keywords={NETWORK_WORDS}>
       <ValueMenu
         value={chosen}
-        onChange={(v) => f.set('downloads.adapter', v)}
+        onChange={(v) => f.set('downloads.adapter', v, () => void qc.invalidateQueries({ queryKey: ['torrent-firewall'] }))}
         options={[
           { value: '', label: 'Any network' },
           ...(missing ? [{ value: chosen, label: `${chosen} (not connected)` }] : []),
@@ -2120,9 +2348,14 @@ function previewWords(row: PreviewRow): string {
 
 function AutoDownloadPreview() {
   const qc = useQueryClient()
+  const rules = JSON.stringify(
+    Object.entries(usePrefs().data?.effective ?? {}).filter(([key]) => /^(quality|release|autodownload)\./.test(key)),
+  )
+  const [asked, setAsked] = useState('')
   const preview = useMutation({
     meta: { inline: true },
     mutationFn: () => api.post<{ items: PreviewRow[] }>('/api/releases/preview'),
+    onSuccess: () => setQueued(new Set()),
   })
   const pick = useMutation({
     meta: { inline: true },
@@ -2142,47 +2375,56 @@ function AutoDownloadPreview() {
       <Row
         label="Preview auto-download"
         hint={
-          preview.isError
-            ? (preview.error as Error).message
-            : pick.isError
-              ? (pick.error as Error).message
-              : 'What it would take next for each show it follows, and why. Nothing is downloaded.'
+          rows && asked !== rules
+            ? 'The rules changed since this preview. Preview again to see what they do.'
+            : 'What it would take next for each show, and why. Nothing is downloaded.'
         }
+        error={(preview.error ?? pick.error)?.message}
         keywords="auto download check dry run why"
+        below={
+          rows &&
+          (rows.length === 0 ? (
+            <p className="text-sm text-base-400">No show has auto-download on.</p>
+          ) : (
+            <ul className="divide-y divide-white/6">
+              {rows.map((row) => (
+                <li key={row.animeId} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
+                  <div className="min-w-0 flex-1 basis-64">
+                    <p className="flex text-sm text-base-100">
+                      <span className="truncate">{row.title}</span>
+                      {row.episode ? <span className="shrink-0 whitespace-pre text-base-400">{` · Episode ${row.episode}`}</span> : null}
+                    </p>
+                    <p className="text-xs text-base-400">{previewWords(row)}</p>
+                  </div>
+                  {row.episode && row.state !== 'have' && row.state !== 'current' &&
+                    (queued.has(row.animeId) ? (
+                      <span className="text-xs font-medium text-amber-300">Queued</span>
+                    ) : (
+                      <button
+                        onClick={() => setPicking({ animeId: row.animeId, episode: row.episode! })}
+                        className={cx(buttonClass(), 'pointer-coarse:min-h-11')}
+                      >
+                        Choose release
+                      </button>
+                    ))}
+                </li>
+              ))}
+            </ul>
+          ))
+        }
       >
-        <button onClick={() => preview.mutate()} disabled={preview.isPending} className={buttonClass()}>
+        <button
+          onClick={() => {
+            pick.reset()
+            setAsked(rules)
+            preview.mutate()
+          }}
+          disabled={preview.isPending}
+          className={buttonClass()}
+        >
           {preview.isPending ? 'Searching…' : rows ? 'Preview again' : 'Preview'}
         </button>
       </Row>
-      {rows &&
-        (rows.length === 0 ? (
-          <p className="pb-3 text-sm text-base-400">No show you follow has auto-download on.</p>
-        ) : (
-          <ul className="divide-y divide-white/6 pb-2">
-            {rows.map((row) => (
-              <li key={row.animeId} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
-                <div className="min-w-0 flex-1 basis-64">
-                  <p className="truncate text-sm text-base-100">
-                    {row.title}
-                    {row.episode ? <span className="text-base-400"> · Episode {row.episode}</span> : null}
-                  </p>
-                  <p className="text-xs text-base-400">{previewWords(row)}</p>
-                </div>
-                {row.episode && row.state !== 'have' && row.state !== 'current' &&
-                  (queued.has(row.animeId) ? (
-                    <span className="text-xs font-medium text-emerald-300">Queued</span>
-                  ) : (
-                    <button
-                      onClick={() => setPicking({ animeId: row.animeId, episode: row.episode! })}
-                      className={cx(buttonClass(), 'pointer-coarse:min-h-11')}
-                    >
-                      Choose release
-                    </button>
-                  ))}
-              </li>
-            ))}
-          </ul>
-        ))}
       {picking && (
         <ReleasePicker
           animeId={picking.animeId}
@@ -2249,8 +2491,8 @@ function AvoidRows({ f }: { f: ReturnType<typeof useFlag> }) {
 function SkippingSection({ f }: { f: ReturnType<typeof useFlag> }) {
   const finder = useQuery({
     queryKey: ['skip-finder'],
-    queryFn: () => api.get<{ available: boolean }>('/api/episode/skips/finder'),
-    staleTime: 10 * 60_000,
+    queryFn: () => api.get<{ available: boolean; missing?: boolean }>('/api/episode/skips/finder'),
+    staleTime: (q) => (q.state.data?.available ? 10 * 60_000 : 0),
   })
   return (
     <Section title="Skipping" hint="Button shows a Skip button; Auto skips for you, with Undo. Each show can differ, from its watch page.">
@@ -2304,14 +2546,16 @@ function SkippingSection({ f }: { f: ReturnType<typeof useFlag> }) {
       <Row
         label="Find openings and endings"
         hint={
-          finder.data?.available === false
+          finder.data?.missing
+            ? "ffmpeg isn't installed on Yoru's computer yet. It is needed to find them by sound."
+            : finder.data?.available === false
             ? "This computer's ffmpeg lacks chromaprint, so only chapters and AniSkip are used."
             : "When chapters and AniSkip don't know them, Yoru finds them by sound."
         }
         keywords="detect find intro chromaprint"
       >
         <span className={cx('text-xs', finder.data?.available === false ? 'text-amber-300' : 'text-base-400')}>
-          {finder.isPending ? '' : finder.data?.available ? 'Available' : 'Unavailable'}
+          {finder.data ? (finder.data.available ? 'Available' : 'Unavailable') : ''}
         </span>
       </Row>
       <Row
@@ -2353,16 +2597,23 @@ function ListPref({
   const [text, setText] = useState(saved)
   const [shown, setShown] = useState(saved)
   const [focused, setFocused] = useState(false)
-  if (shown !== saved && !focused) {
+  const setGroups = useSetPref()
+  if (shown !== saved && !focused && !setGroups.isPending && !setGroups.isError) {
     setShown(saved)
     setText(saved)
   }
 
-  const setGroups = useSetPref()
   const save = () => {
     const items = text.split(',').map((g) => g.trim()).filter(Boolean)
     if (items.join(',') !== stored.join(',')) setGroups.mutate({ key: setting, value: JSON.stringify(items) })
   }
+  const flush = useRef(() => {})
+  useEffect(() => {
+    flush.current = () => {
+      if (focused) save()
+    }
+  })
+  useEffect(() => () => flush.current(), [])
 
   return (
     <Row label={label} hint={hint} keywords={keywords} stacked={!wide}>
@@ -2374,7 +2625,7 @@ function ListPref({
           setFocused(false)
           save()
         }}
-        onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+        onKeyDown={saveOnEnter}
         placeholder={placeholder}
         aria-label={label}
         className={wide ? 'w-56' : 'w-full'}
@@ -2390,6 +2641,7 @@ function PictureSection({ host }: { host: boolean }) {
   const { upload, remove } = useAvatarEdit()
   const input = useRef<HTMLInputElement>(null)
   const [picked, setPicked] = useState<File | null>(null)
+  const [removing, setRemoving] = useState(false)
   const own = profile?.avatar === 'own'
   const from = profile?.avatar === 'anilist' ? 'From AniList. ' : profile?.avatar === 'mal' ? 'From MyAnimeList. ' : ''
   const failed = upload.isError ? upload.error : remove.isError ? remove.error : null
@@ -2428,21 +2680,45 @@ function PictureSection({ host }: { host: boolean }) {
               onCancel={() => setPicked(null)}
               onSave={(image) => {
                 setPicked(null)
+                remove.reset()
                 upload.mutate(image)
               }}
             />
           )}
-          <Button onClick={() => input.current?.click()} disabled={!host || upload.isPending}>
-            {upload.isPending ? 'Saving…' : own ? 'Change' : 'Upload'}
-          </Button>
-          {own && (
-            <Button variant="ghost" onClick={() => remove.mutate()} disabled={!host || remove.isPending}>
-              Remove
-            </Button>
+          {own && removing ? (
+            <ConfirmInline
+              label="Remove picture"
+              pending={remove.isPending}
+              onConfirm={() => {
+                upload.reset()
+                remove.mutate(undefined, { onSettled: () => setRemoving(false) })
+              }}
+              onCancel={() => setRemoving(false)}
+            />
+          ) : (
+            <>
+              <Button onClick={() => input.current?.click()} disabled={!host || upload.isPending}>
+                {upload.isPending ? 'Saving…' : own ? 'Change' : 'Upload'}
+              </Button>
+              {own && (
+                <Button variant="ghost" onClick={() => setRemoving(true)} disabled={!host || upload.isPending}>
+                  Remove
+                </Button>
+              )}
+            </>
           )}
         </div>
       </Row>
-      {failed && <p className="py-3 text-xs text-red-300">{(failed as Error).message}</p>}
+      {failed && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 py-3 text-xs text-red-300">
+          {failed.message}
+          {upload.isError && (
+            <Button size="sm" onClick={() => upload.mutate(upload.variables)}>
+              Try again
+            </Button>
+          )}
+        </div>
+      )}
     </Section>
   )
 }
@@ -2523,7 +2799,7 @@ function TrackerCard({ tracker, host }: { tracker: Tracker; host: boolean }) {
     onSuccess: () => {
       setPasted('')
       setPasting(false)
-      qc.invalidateQueries({ queryKey: ['trackers'] })
+      void qc.invalidateQueries({ queryKey: ['trackers'] })
       void qc.invalidateQueries({ queryKey: ['profile'] })
     },
   })
@@ -2539,7 +2815,7 @@ function TrackerCard({ tracker, host }: { tracker: Tracker; host: boolean }) {
     onSuccess: () => {
       setSecret('')
       setEditing(false)
-      qc.invalidateQueries({ queryKey: ['trackers'] })
+      void qc.invalidateQueries({ queryKey: ['trackers'] })
       void qc.invalidateQueries({ queryKey: ['profile'] })
     },
   })
@@ -2550,7 +2826,7 @@ function TrackerCard({ tracker, host }: { tracker: Tracker; host: boolean }) {
       api.post<{ found: number; matched: number; favourited: number; unmatched: number }>(
         '/api/mal/favourites/import',
       ),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['bookmarks'] }),
+    onSuccess: () => refreshListState(qc),
   })
   const favs = useHeldData(importFavs)
 
@@ -2573,10 +2849,117 @@ function TrackerCard({ tracker, host }: { tracker: Tracker; host: boolean }) {
     mutationFn: () => api.post(logoutPath),
     onSuccess: () => {
       setConfirmingOut(false)
-      qc.invalidateQueries({ queryKey: ['trackers'] })
+      void qc.invalidateQueries({ queryKey: ['trackers'] })
       void qc.invalidateQueries({ queryKey: ['profile'] })
     },
   })
+
+  const signIn = useSignInProblem(tracker)
+  const copiesFavourites = tracker.provider === 'mal' && tracker.connected
+  const rowHint = [
+    !host && 'Connected and changed on the computer Yoru runs on.',
+    copiesFavourites && "Import favourites copies them over once; they don't stay in sync.",
+  ]
+    .filter(Boolean)
+    .join(' ')
+  const details = (signIn || favs || importFavs.isError || confirmingOut || (pasting && quick) || editing) && (
+    <div className="space-y-3">
+      {signIn && (
+        <p role="alert" className="text-xs text-red-300">
+          {signIn}
+        </p>
+      )}
+      {favs && (
+        <p className="text-xs text-base-400">
+          {favs.favourited} favourited of {favs.found} on MyAnimeList
+          {favs.unmatched > 0 && `, ${favs.unmatched} not in the catalogue`}.
+        </p>
+      )}
+      {importFavs.isError && <p role="alert" className="text-xs text-red-300">{importFavs.error.message}</p>}
+
+      {confirmingOut && (
+        <p className="text-xs text-base-500">
+          Forgets the account on this computer. Watch history stays. The
+          authorisation remains on your {tracker.name} account until you remove
+          it there.
+        </p>
+      )}
+
+      {pasting && quick && (
+        <div className="space-y-3 rounded-lg border border-base-850 bg-base-950/40 p-3">
+          <p className="text-xs text-base-400">
+            Approve Yoru on the AniList page that opened, then paste the code it shows here.
+          </p>
+          <Field label="Code from AniList" value={pasted} onChange={setPasted} secret />
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => connect.mutate()}
+              disabled={connect.isPending || pasted.trim() === ''}
+              className={buttonClass('primary')}
+            >
+              {connect.isPending ? 'Connecting…' : 'Connect'}
+            </button>
+            <button
+              onClick={() => {
+                setPasted('')
+                connect.reset()
+                setPasting(false)
+              }}
+              className={buttonClass()}
+            >
+              Cancel
+            </button>
+            {connect.isError && <span role="alert" className="text-xs text-red-300">{connect.error.message}</span>}
+          </div>
+        </div>
+      )}
+
+      {editing && (
+        <div className="space-y-3 rounded-lg border border-base-850 bg-base-950/40 p-3">
+          <p className="text-xs text-base-400">
+            Create an API client at{' '}
+            <a
+              href={tracker.register}
+              target="_blank"
+              rel="noreferrer"
+              className="text-accent-300 hover:underline"
+            >
+              {tracker.register.replace('https://', '')}
+            </a>
+            , then paste its keys here. Give it this redirect URL:
+          </p>
+          <CopyField value={tracker.redirect} />
+          {tracker.ownKeys && (
+            <p className="text-xs text-base-400">To go back to Yoru's own sign-in, empty the Client ID and save.</p>
+          )}
+
+          <Field label="Client ID" value={clientId} onChange={setClientId} placeholder="12345" />
+          <Field
+            label={tracker.secretRequired ? 'Client secret' : 'Client secret (optional)'}
+            value={secret}
+            onChange={setSecret}
+            secret
+            placeholder={tracker.hasSecret ? 'Saved. Leave blank to keep' : ''}
+          />
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => save.mutate()}
+              disabled={save.isPending || (clientId.trim() === '' && !tracker.ownKeys)}
+              className={buttonClass('primary')}
+            >
+              {save.isPending ? 'Saving…' : 'Save'}
+            </button>
+            {save.isError && (
+              <span role="alert" className="text-xs text-red-300">
+                {save.error instanceof Error && save.error.message ? save.error.message : 'Could not save'}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
 
   return (
     <Section
@@ -2588,7 +2971,7 @@ function TrackerCard({ tracker, host }: { tracker: Tracker; host: boolean }) {
       }
       keywords="tracker sync list account login mal"
     >
-      <Row label={status} hint={host ? undefined : 'Connected and changed on the computer Yoru runs on.'}>
+      <Row label={status} hint={rowHint} below={details}>
         <div className="flex flex-wrap justify-end gap-2">
           {tracker.configured && host && (
             <a
@@ -2614,19 +2997,19 @@ function TrackerCard({ tracker, host }: { tracker: Tracker; host: boolean }) {
           )}
           {host && (
             <button
-              onClick={() => setEditing((open) => !open)}
+              onClick={() => {
+                setClientId(tracker.clientId)
+                setSecret('')
+                save.reset()
+                setEditing((open) => !open)
+              }}
               className={buttonClass()}
             >
               {editing ? 'Cancel' : tracker.configured ? 'Edit keys' : quick ? 'Use my own client' : 'Add keys'}
             </button>
           )}
-          {tracker.provider === 'mal' && tracker.connected && (
-            <button
-              onClick={() => importFavs.mutate()}
-              disabled={importFavs.isPending}
-              title="MyAnimeList's API cannot sync favourites; this copies them over once"
-              className={buttonClass()}
-            >
+          {copiesFavourites && (
+            <button onClick={() => importFavs.mutate()} disabled={importFavs.isPending} className={buttonClass()}>
               {importFavs.isPending ? 'Importing…' : 'Import favourites'}
             </button>
           )}
@@ -2651,89 +3034,7 @@ function TrackerCard({ tracker, host }: { tracker: Tracker; host: boolean }) {
         </div>
       </Row>
 
-      {favs && (
-        <p className="py-3 text-xs text-base-400">
-          {favs.favourited} favourited of {favs.found} on MyAnimeList
-          {favs.unmatched > 0 && `, ${favs.unmatched} not in the catalogue`}.
-        </p>
-      )}
-      {importFavs.isError && (
-        <p className="py-3 text-xs text-red-300">{(importFavs.error as Error).message}</p>
-      )}
-
-      {confirmingOut && (
-        <p className="py-3 text-xs text-base-500">
-          Forgets the account on this machine. Watch history stays. The
-          authorisation remains on your {tracker.name} account until you remove
-          it there.
-        </p>
-      )}
-
       {tracker.connected && tracker.provider === 'anilist' && <ImportRow />}
-
-      {pasting && quick && (
-        <div className="my-3 space-y-3 rounded-lg border border-base-850 bg-base-950/40 p-3">
-          <p className="text-xs text-base-400">
-            Approve Yoru on the AniList page that opened, then paste the code it shows here.
-          </p>
-          <Field label="Code from AniList" value={pasted} onChange={setPasted} secret />
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={() => connect.mutate()}
-              disabled={connect.isPending || pasted.trim() === ''}
-              className={buttonClass('primary')}
-            >
-              {connect.isPending ? 'Connecting…' : 'Connect'}
-            </button>
-            <button onClick={() => setPasting(false)} className={buttonClass()}>
-              Cancel
-            </button>
-            {connect.isError && <span className="text-xs text-red-400">{(connect.error as Error).message}</span>}
-          </div>
-        </div>
-      )}
-
-      {editing && (
-        <div className="my-3 space-y-3 rounded-lg border border-base-850 bg-base-950/40 p-3">
-          <p className="text-xs text-base-400">
-            Create an API client at{' '}
-            <a
-              href={tracker.register}
-              target="_blank"
-              rel="noreferrer"
-              className="text-accent-300 hover:underline"
-            >
-              {tracker.register.replace('https://', '')}
-            </a>
-            , then paste its keys here. Give it this redirect URL:
-          </p>
-          <CopyField value={tracker.redirect} />
-
-          <Field label="Client ID" value={clientId} onChange={setClientId} placeholder="12345" />
-          <Field
-            label={tracker.secretRequired ? 'Client secret' : 'Client secret (optional)'}
-            value={secret}
-            onChange={setSecret}
-            secret
-            placeholder={tracker.hasSecret ? 'Saved. Leave blank to keep' : ''}
-          />
-
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => save.mutate()}
-              disabled={save.isPending || clientId.trim() === ''}
-              className={buttonClass('primary')}
-            >
-              {save.isPending ? 'Saving…' : 'Save'}
-            </button>
-            {save.isError && (
-              <span className="text-xs text-red-300">
-                {save.error instanceof Error && save.error.message ? save.error.message : 'Could not save'}
-              </span>
-            )}
-          </div>
-        </div>
-      )}
     </Section>
   )
 }
@@ -2784,7 +3085,7 @@ function CopyField({ value }: { value: string }) {
       </code>
       <button
         onClick={() => void copy(value)}
-        className="shrink-0 rounded-md bg-base-800 px-2.5 py-1.5 text-xs text-base-100 hover:bg-base-700"
+        className="shrink-0 rounded-md bg-base-800 px-2.5 py-1.5 text-xs text-base-100 hover:bg-base-700 pointer-coarse:min-h-11 pointer-coarse:px-3.5"
       >
         {label}
       </button>
@@ -2832,31 +3133,30 @@ function ImportRow() {
           : 'Makes your list exactly what AniList holds. Entries only in Yoru are deleted and unpushed changes are overwritten.'}
       </p>
 
-      {mode === 'replace' && confirming ? (
-        <div className="flex gap-2">
-          <ConfirmInline
-            label={sync.isPending ? 'Replacing…' : 'Yes, replace'}
-            onConfirm={() => sync.mutate()}
-            onCancel={() => setConfirming(false)}
-            pending={sync.isPending}
-          />
-        </div>
-      ) : (
-        <button
-          onClick={() => (mode === 'replace' ? setConfirming(true) : sync.mutate())}
-          disabled={sync.isPending}
-          className={buttonClass()}
-        >
-          {sync.isPending ? 'Importing…' : mode === 'merge' ? 'Merge list' : 'Replace list'}
-        </button>
-      )}
-
-      {result && (
-        <p className="text-xs text-base-400">
-          Imported {result.entries ?? 0} entries
-          {result.removed ? `, removed ${result.removed}` : ''}.
+      <div>
+        {mode === 'replace' && confirming ? (
+          <div className="flex gap-2">
+            <ConfirmInline
+              label={sync.isPending ? 'Replacing…' : 'Yes, replace'}
+              onConfirm={() => sync.mutate()}
+              onCancel={() => setConfirming(false)}
+              pending={sync.isPending}
+            />
+          </div>
+        ) : (
+          <button
+            onClick={() => (mode === 'replace' ? setConfirming(true) : sync.mutate())}
+            disabled={sync.isPending}
+            className={buttonClass()}
+          >
+            {sync.isPending ? 'Importing…' : mode === 'merge' ? 'Merge list' : 'Replace list'}
+          </button>
+        )}
+        <p role="status" className={cx('text-xs text-base-400', result && 'mt-2')}>
+          {result &&
+            `Imported ${result.entries ?? 0} ${result.entries === 1 ? 'entry' : 'entries'}${result.removed ? `, removed ${result.removed}` : ''}.`}
         </p>
-      )}
+      </div>
     </div>
   )
 }
@@ -2876,6 +3176,7 @@ function BackupSection() {
   const qc = useQueryClient()
   const host = useAccess().data?.host === true
   const [message, setMessage] = useState('')
+  const chooser = useRef<HTMLInputElement>(null)
 
   const exportURL = (format: string) => withToken(`/api/library/export?format=${format}`)
 
@@ -2893,11 +3194,9 @@ function BackupSection() {
           (rep.skipped ? `, ${rep.skipped} skipped` : '') +
           '. Connected trackers get them on the next sync.',
       )
-      for (const key of ['library', 'continue', 'bookmarks', 'anime']) {
-        void qc.invalidateQueries({ queryKey: [key] })
-      }
+      refreshListState(qc)
     },
-    onError: (err) => setMessage((err as Error).message),
+    onError: (err) => setMessage(err.message),
   })
 
   return (
@@ -2925,94 +3224,81 @@ function BackupSection() {
         </div>
       </Row>
 
-      <Row label="Import" hint="A file exported here, or a MyAnimeList export (.xml or .xml.gz)">
-        <label className={cx(buttonClass(), 'cursor-pointer')}>
+      <Row
+        label="Import"
+        hint="A file exported here, or a MyAnimeList export (.xml or .xml.gz)"
+        below={
+          message && (
+            <p role={load.isError ? 'alert' : undefined} className={cx('text-xs', load.isError ? 'text-red-300' : 'text-base-400')}>
+              {message}
+            </p>
+          )
+        }
+      >
+        <span role="status" className="sr-only">
+          {load.isSuccess ? message : ''}
+        </span>
+        <button type="button" onClick={() => chooser.current?.click()} disabled={load.isPending} className={buttonClass()}>
           {load.isPending ? 'Importing…' : 'Choose file'}
-          <input
-            type="file"
-            accept=".json,.xml,.gz,application/json,text/xml,application/gzip"
-            className="hidden"
-            disabled={load.isPending}
-            onChange={(e) => {
-              const file = e.target.files?.[0]
-              e.target.value = ''
-              if (!file) return
-              setMessage('')
-              load.mutate(file)
-            }}
-          />
-        </label>
+        </button>
+        <input
+          ref={chooser}
+          type="file"
+          accept=".json,.xml,.gz,application/json,text/xml,application/gzip"
+          className="hidden"
+          disabled={load.isPending}
+          onChange={(e) => {
+            const file = e.target.files?.[0]
+            e.target.value = ''
+            if (!file) return
+            setMessage('')
+            load.mutate(file)
+          }}
+        />
       </Row>
-
-      {message && (
-        <p className={cx('py-3 text-xs', load.isError ? 'text-red-300' : 'text-base-400')}>{message}</p>
-      )}
       {host && <FullBackupRows />}
     </Section>
   )
 }
 
 function FullBackupRows() {
-  const [picked, setPicked] = useState<File | null>(null)
-  const [restarting, setRestarting] = useState(false)
-  const restore = useMutation({
+  const backup = useRestoreBackup(() => window.location.reload())
+  const room = useMutation({
     meta: { inline: true },
-    mutationFn: (file: File) => api.upload<{ restart: boolean }>('/api/backup/full', file),
-    onSuccess: async (res) => {
-      setPicked(null)
-      if (!res.restart) return
-      setRestarting(true)
-      await new Promise((r) => setTimeout(r, 2500))
-      for (let i = 0; i < 120; i++) {
-        if (await fetch('/api/access', { cache: 'no-store' }).then((r) => r.ok, () => false)) break
-        await new Promise((r) => setTimeout(r, 1000))
-      }
-      window.location.reload()
+    mutationFn: () => api.get('/api/backup/full?check=1'),
+    onSuccess: () => {
+      const link = document.createElement('a')
+      link.href = withToken('/api/backup/full')
+      link.download = ''
+      link.click()
     },
   })
   return (
     <>
-      <Row label="Full backup" hint="Everything: history, settings, devices, downloads and sign-ins. Keep it private.">
-        <a href={withToken('/api/backup/full')} download className={buttonClass()}>
+      <Row
+        label="Full backup"
+        hint="History, lists, settings, devices and sign-ins. Episode files and config.toml are not in it. Keep it private."
+        error={room.error?.message}
+      >
+        <a
+          href={withToken('/api/backup/full')}
+          download
+          onClick={(e) => {
+            e.preventDefault()
+            if (!room.isPending) room.mutate()
+          }}
+          className={buttonClass()}
+        >
           Download
         </a>
       </Row>
-      <Row label="Restore a full backup" hint="Replaces everything here, then Yoru restarts. The current data is kept beside it.">
-        {picked ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <ConfirmInline
-              label={restore.isPending ? 'Restoring…' : 'Replace everything'}
-              pending={restore.isPending}
-              onConfirm={() => restore.mutate(picked)}
-              onCancel={() => setPicked(null)}
-            />
-          </div>
-        ) : (
-          <label className={cx(buttonClass(), 'cursor-pointer')}>
-            Choose backup
-            <input
-              type="file"
-              accept=".db,application/vnd.sqlite3,application/octet-stream"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0]
-                e.target.value = ''
-                if (file) {
-                  restore.reset()
-                  setPicked(file)
-                }
-              }}
-            />
-          </label>
-        )}
+      <Row
+        label="Restore a full backup"
+        hint="Replaces everything here, then Yoru restarts. The current data is kept beside it."
+        below={(backup.restarting || backup.restore.isError) && <RestoreNote backup={backup} />}
+      >
+        <RestorePicker backup={backup} label="Choose backup" />
       </Row>
-      {restarting ? (
-        <p role="status" className="py-3 text-xs text-base-300">
-          Restored. Restarting Yoru…
-        </p>
-      ) : (
-        restore.isError && <p className="py-3 text-xs text-red-300">{(restore.error as Error).message}</p>
-      )}
     </>
   )
 }
@@ -3022,15 +3308,17 @@ const ALERT_HINT: Record<PushState, string> = {
   off: 'A new episode shows on this device, even with Yoru closed.',
   denied: 'Blocked by the browser: allow notifications for this site, then turn this on.',
   insecure:
-    'Shows while Yoru is open. With Yoru closed, alerts need its HTTPS address (Settings, Devices, Install as an app).',
+    'Shows while Yoru is open. With Yoru closed, alerts need its HTTPS address (Settings › Devices › Install as an app).',
   install: 'On an iPhone, add Yoru to the Home Screen first (Share, Add to Home Screen), then turn this on there.',
   unsupported: 'Shows while Yoru is open; this browser cannot get alerts with Yoru closed.',
 }
 
 function AlertsRow() {
   const [wanted, setWanted] = useState(desktopNotifyWanted())
-  const state = useQuery({ queryKey: ['push-state'], queryFn: pushState, staleTime: Infinity })
+  const state = useQuery({ queryKey: ['push-state'], queryFn: pushState, staleTime: 0 })
+  const alertsOff = useAlertsOff()
   const qc = useQueryClient()
+  useEffect(() => watchPermission(() => void qc.invalidateQueries({ queryKey: ['push-state'] })), [qc])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const test = useMutation({ meta: { inline: true }, mutationFn: testPush })
@@ -3039,21 +3327,32 @@ function AlertsRow() {
     setBusy(true)
     setError('')
     try {
-      if (await setDeviceAlerts(next)) setWanted(next)
+      const refused = await setDeviceAlerts(next)
+      if (refused) setError(REFUSAL[refused])
+      else setWanted(next)
     } catch (e) {
       setWanted(desktopNotifyWanted())
       setError(next ? `Alerts show while Yoru is open, not with it closed: ${(e as Error).message}` : (e as Error).message)
     } finally {
+      await qc.invalidateQueries({ queryKey: ['push-state'] })
       setBusy(false)
-      void qc.invalidateQueries({ queryKey: ['push-state'] })
     }
   }
 
   if (!state.data) return <div aria-hidden className="min-h-16" />
   const pushed = state.data === 'on'
-  const on = wanted && state.data !== 'denied' && state.data !== 'install'
+  const needsHttps = alertsNeedHttps()
+  const stopped = needsHttps || state.data === 'denied' || state.data === 'install'
+  const on = wanted && !stopped
+  const hint = needsHttps
+    ? REFUSAL.insecure
+    : alertsOff && !stopped
+      ? 'Nothing alerts you until New episode alerts is on.'
+      : on && state.data === 'off' && !busy
+        ? 'Shows while Yoru is open. Alerts with Yoru closed did not turn on in this browser. Turn this off and on to try again.'
+        : ALERT_HINT[state.data]
   return (
-    <Row label="Alerts on this device" hint={ALERT_HINT[state.data]} keywords="desktop push phone notifications closed">
+    <Row label="Alerts on this device" hint={hint} keywords="desktop push phone notifications closed">
       <div className="flex flex-wrap items-center justify-end gap-2">
         {on && pushed && (
           <Button
@@ -3064,9 +3363,9 @@ function AlertsRow() {
             {test.isPending ? 'Sending…' : test.isSuccess ? 'Sent' : 'Send a test'}
           </Button>
         )}
-        <Switch label="Alerts on this device" on={on} onChange={(v) => void toggle(v)} disabled={busy} />
+        <Switch on={on} onChange={(v) => void toggle(v)} disabled={needsHttps} busy={busy} />
         {(error || test.isError) && (
-          <p className="basis-full text-right text-xs text-red-300">{error || (test.error as Error).message}</p>
+          <p role="alert" className="basis-full text-right text-xs text-red-300">{error || (test.error as Error).message}</p>
         )}
         {busy && <span className="sr-only">Working…</span>}
       </div>
@@ -3080,7 +3379,7 @@ function NotificationsTab() {
   if (f.failed) return f.failed
 
   return (
-    <Section title="Release notifications" hint="Checks for new episodes of anime you follow." keywords="alerts new episodes">
+    <Section title="Release notifications" hint="For shows with alerts on and shows you're watching." keywords="alerts new episodes follow">
       <Row label="New episode alerts" keywords="enabled">
         <Switch on={f.get('notify.enabled')} onChange={(v) => f.set('notify.enabled', String(v))} />
       </Row>
@@ -3111,7 +3410,7 @@ function DevicesTab() {
 
 function DevicesAccess() {
   const qc = useQueryClient()
-  const access = useAccess()
+  const access = useAccess(15_000)
   const proxy = access.data?.host ? access.data.proxy : undefined
 
   const setNetwork = useMutation({
@@ -3122,6 +3421,9 @@ function DevicesAccess() {
 
   const host = !!access.data?.host
   const reachable = !!access.data?.reachable
+  const direct = reachable ? access.data?.urls[0] : undefined
+  const viaProxy = proxy ? proxy.site || "the proxy's address" : undefined
+  const pairAt = direct ? new URL(direct).origin : host || !access.data ? viaProxy : window.location.origin
   return (
     <>
       <Section
@@ -3132,23 +3434,38 @@ function DevicesAccess() {
         {access.data?.canSwitch && (
           <Row
             label="Allow other devices"
-            hint={setNetwork.isError ? (setNetwork.error as Error).message : `Listening on ${access.data.listening}`}
+            hint={
+              reachable
+                ? 'Phones and TVs on your network can open Yoru.'
+                : access.data.problem
+                  ? access.data.problem
+                  : proxy
+                    ? 'Only this computer, and the proxy on it, can open Yoru.'
+                    : 'Only this computer can open Yoru.'
+            }
+            error={setNetwork.error?.message}
           >
-            <Switch on={!!access.data.reachable} onChange={(v) => setNetwork.mutate(v)} />
+            <Switch on={reachable} onChange={(v) => setNetwork.mutate(v)} busy={setNetwork.isPending} />
           </Row>
         )}
 
         {access.isPending ? (
           <Skeleton className="my-3 h-40 w-full" />
-        ) : access.isError ? (
-          <p className="py-3 text-sm text-red-300">{(access.error as Error).message}</p>
-        ) : !access.data?.reachable ? (
-          <p className="py-3 text-sm text-base-400">
-            {proxy ? 'Only this machine, and the proxy on it, can reach Yoru.' : 'Only this machine can reach Yoru right now.'}
-          </p>
+        ) : !access.data ? (
+          <LoadProblem error={access.error} retry={() => void access.refetch()} />
+        ) : !access.data.reachable ? (
+          !access.data.canSwitch && (
+            <p className="py-3 text-sm text-base-400">
+              {!host
+                ? 'Devices open Yoru through a proxy on the computer it runs on.'
+                : proxy
+                  ? 'Only this computer, and the proxy on it, can open Yoru right now.'
+                  : 'Only this computer can open Yoru right now.'}
+            </p>
+          )
         ) : access.data.urls.length === 0 ? (
           <p className="py-3 text-sm text-base-300">
-            This machine has no home-network address (not on Wi-Fi or Ethernet, or only on a VPN).
+            This computer has no home-network address (not on Wi-Fi or Ethernet, or only on a VPN).
           </p>
         ) : (
           <div className="flex flex-wrap items-center gap-5 py-3">
@@ -3165,10 +3482,15 @@ function DevicesAccess() {
                   <CopyButton text={url} />
                 </div>
               ))}
+              {host && !access.data.urls.some((url) => url.startsWith('https:')) && (
+                <p className="mt-2 text-xs text-base-400">
+                  If this computer's address changes, phones must scan again. A DuckDNS name below avoids that.
+                </p>
+              )}
             </div>
           </div>
         )}
-        {access.data?.reachable && access.data.urls.length > 0 && <PairDevice url={access.data.urls[0]} />}
+        {pairAt && <PairDevice address={pairAt} elsewhere={!host && access.data?.approval === true} />}
         {proxy && <ProxyRow proxy={proxy} token={access.data?.token ?? ''} />}
       </Section>
 
@@ -3182,6 +3504,13 @@ function DevicesAccess() {
           {reachable && <FirewallPanel />}
           <DeviceApproval />
           <RevokeDevices />
+        </Section>
+      )}
+      {access.data && !host && (
+        <Section title="Security" keywords="devices access approval firewall sign out">
+          <p className="py-3 text-sm text-base-400">
+            New devices, the secure address and the firewall are managed on the computer Yoru runs on, in its own window.
+          </p>
         </Section>
       )}
     </>
@@ -3211,10 +3540,11 @@ function ThisDeviceStreaming() {
 
 function ProxyRow({ proxy, token }: { proxy: NonNullable<AccessState['proxy']>; token: string }) {
   const link = `${proxy.site}/?token=${token}`
+  const now = useNow()
   return (
     <Row
       label="Behind a proxy"
-      hint={`Devices also come through a proxy on this computer, last ${proxy.client ? `from ${proxy.client} ` : ''}${relativeTime(proxy.seen)}. Each opens ${proxy.site ? 'this link' : `the proxy's address with ?token=${token} added`} once to pair.`}
+      hint={`Devices also come through a proxy on this computer, last ${proxy.client ? `from ${proxy.client} ` : ''}${relativeTime(proxy.seen, now)}. Each opens ${proxy.site ? 'this link' : `the proxy's address with ?token=${token} added`} once to pair.`}
       stacked={!!proxy.site}
     >
       {proxy.site && (
@@ -3235,13 +3565,32 @@ interface HTTPSStatus {
   problem?: string
   expires?: number
   atHome?: boolean
+  homeAnswer?: string
+  own?: string
 }
 
 function InstallHere() {
   const state = useInstall()
   const [said, setSaid] = useState('')
+  const secure = secureLink(useAccess().data?.urls)
+  const hint =
+    state === 'ready'
+      ? 'Opens in its own window, with its own icon.'
+      : state === 'https' && secure
+        ? `Installing needs Yoru's secure address. Open ${new URL(secure).origin} on this device, then install it from there.`
+        : INSTALL_HELP[state]
   return (
-    <Row label="Install on this device" hint={said || (state === 'ready' ? 'Opens in its own window, with its own icon.' : INSTALL_HELP[state])}>
+    <Row
+      label="Install on this device"
+      hint={said || hint}
+      below={
+        state === 'https' && secure ? (
+          <a href={secure} className="inline-flex min-h-11 items-center text-sm text-accent-300 hover:underline">
+            Open the secure address
+          </a>
+        ) : null
+      }
+    >
       {state === 'ready' && (
         <Button size="sm" onClick={() => void install().then((yes) => setSaid(yes ? 'Installed.' : 'Not installed; ask again any time.'))}>
           Install Yoru
@@ -3257,8 +3606,14 @@ function InstallAsApp() {
     queryKey: ['access-https'],
     queryFn: () => api.get<HTTPSStatus>('/api/access/https'),
     staleTime: 0,
-    refetchInterval: (q) => (q.state.data?.state === 'working' ? 3000 : q.state.data?.state === 'error' ? 10_000 : false),
+    refetchInterval: (q) => {
+      const now = q.state.data
+      if (now?.state === 'working') return 3000
+      if (now?.state === 'error' || (now?.state === 'ready' && now.atHome === undefined)) return 10_000
+      return now?.state === 'ready' ? 60_000 : false
+    },
   })
+  const urls = useAccess().data?.urls
   const [editing, setEditing] = useState(false)
   const [turningOff, setTurningOff] = useState(false)
   const [domain, setDomain] = useState('')
@@ -3280,120 +3635,196 @@ function InstallAsApp() {
     onSuccess: (status) => qc.setQueryData(['access-https'], status),
     onSettled: () => qc.invalidateQueries({ queryKey: ['access'] }),
   })
-  const state = https.data?.state ?? 'off'
-  const blocked = state === 'ready' && https.data?.atHome === false
+  const now = useNow()
+  const state = https.data?.state
+  const atHome = https.data?.atHome
+  const blocked = state === 'ready' && atHome === false
   useEffect(() => {
     if (state === 'ready') void qc.invalidateQueries({ queryKey: ['access'] })
-  }, [state, qc])
+  }, [state, atHome, qc])
+  const saved = https.data?.domain ?? ''
+  const own = https.data?.own
+  const link = urls?.find((url) => new URL(url).hostname === (own ?? saved).toLowerCase())
+  const address = link ? new URL(link).origin : `https://${own ?? saved}`
+  const short = (name: string) => name.trim().toLowerCase().replace(/\.duckdns\.org$/, '')
+  const renaming = editing && !!saved && !!domain.trim() && short(domain) !== short(saved)
 
-  const hint = save.isError
-    ? (save.error as Error).message
-    : check.isError
-      ? (check.error as Error).message
-      : blocked
-        ? `Your router won't answer ${https.data?.domain} with this PC's address (DNS rebind protection), so phones on this network can't open it. Allow the name in the router's rebind exceptions, then check again. Until then the QR code uses the plain link.`
-        : state === 'ready'
-          ? `Ready at https://${https.data?.domain}. Open it on the phone and choose Install app.${
-              https.data?.expires ? ` Renews itself; current certificate ends ${relativeTime(https.data.expires)}.` : ''
-            }`
-          : state === 'working'
-            ? `Getting a certificate for ${https.data?.domain}. This takes a minute or two.`
-            : state === 'error'
-              ? `Could not get a certificate yet: ${https.data?.problem}. Yoru keeps trying.`
+  const forget = () => {
+    save.reset()
+    check.reset()
+    setToken('')
+  }
+
+  const problem = state === 'ready' ? https.data?.problem : undefined
+  const ends = https.data?.expires ? relativeTime(https.data.expires, now) : ''
+  const answer = https.data?.homeAnswer
+  const hint = !https.data
+    ? https.isError
+      ? 'Could not read whether a secure address is set up.'
+      : 'Phones install Yoru as an app only over HTTPS.'
+    : blocked && answer
+      ? `${https.data.domain} leads to ${answer}, not to this PC, so phones on this network can't open it. Another PC may use the same name. Check again points it here, which can take a few minutes.`
+    : blocked
+      ? `Your router won't answer ${https.data.domain} with this PC's address (DNS rebind protection), so phones on this network can't open it. Allow the name in the router's rebind exceptions, then check again. Until then the QR code uses the plain link.`
+      : state === 'ready'
+        ? `Ready at ${address}. Open it on the phone and choose Install app.${
+            atHome === undefined ? ' Still checking that phones on this network can open it.' : ''
+          }${ends && !problem ? ` Renews itself; current certificate ends ${ends}.` : ''}`
+        : state === 'working'
+          ? `Getting a certificate for ${https.data.domain}. This takes a minute or two.`
+          : state === 'error'
+            ? `Could not get a certificate yet: ${https.data.problem}. Yoru keeps trying.`
+            : own
+              ? `Ready at ${address}, with your own certificate. Open it on the phone and choose Install app.`
               : 'Phones install Yoru as an app only over HTTPS. Make a free name at duckdns.org and paste it and its token here.'
 
-  return (
-    <>
-      <Row label="Install as an app on a phone" hint={hint}>
-        {state === 'off' || editing ? null : turningOff ? (
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <ConfirmInline
-              label={save.isPending ? 'Turning off…' : 'Turn off HTTPS'}
-              note="Phones that installed Yoru as an app stop working until it is set up again"
-              pending={save.isPending}
-              onConfirm={() => save.mutate({ domain: '', token: '' })}
-              onCancel={() => setTurningOff(false)}
-            />
-          </div>
-        ) : (
-          <div className="flex flex-wrap justify-end gap-2">
-            {blocked && (
-              <button onClick={() => check.mutate()} disabled={check.isPending} className={buttonClass('primary')}>
-                {check.isPending ? 'Checking…' : 'Check again'}
-              </button>
-            )}
-            <button
-              onClick={() => {
-                setDomain(https.data?.domain ?? '')
-                setEditing(true)
-              }}
-              className={buttonClass()}
-            >
-              Change
-            </button>
-            <button onClick={() => setTurningOff(true)} className={buttonClass()}>
-              Turn off
-            </button>
-          </div>
-        )}
-      </Row>
-      {(state === 'off' || editing) && (
-        <form
-          className="flex flex-wrap items-center gap-2 py-2.5"
-          onSubmit={(e) => {
-            e.preventDefault()
-            save.mutate({ domain, token })
+  const form = ((state === 'off' && !own) || editing) && (
+    <form
+      className="flex flex-wrap items-center gap-2"
+      onSubmit={(e) => {
+        e.preventDefault()
+        save.mutate({ domain, token })
+      }}
+    >
+      <input
+        value={domain}
+        onChange={(e) => setDomain(e.target.value)}
+        placeholder="myyoru.duckdns.org"
+        aria-label="DuckDNS name"
+        autoComplete="off"
+        className={HTTPS_INPUT}
+      />
+      <input
+        value={token}
+        onChange={(e) => setToken(e.target.value)}
+        placeholder={editing ? 'Token (blank keeps the saved one)' : 'Token from duckdns.org'}
+        aria-label="DuckDNS token"
+        {...SECRET}
+        className={cx(HTTPS_INPUT, secretClass)}
+      />
+      <button type="submit" disabled={save.isPending || !domain.trim()} className={buttonClass('primary')}>
+        {save.isPending ? 'Saving…' : 'Save'}
+      </button>
+      {editing && (
+        <button
+          type="button"
+          onClick={() => {
+            forget()
+            setEditing(false)
           }}
+          className={buttonClass()}
         >
-          <input
-            value={domain}
-            onChange={(e) => setDomain(e.target.value)}
-            placeholder="myyoru.duckdns.org"
-            aria-label="DuckDNS name"
-            autoComplete="off"
-            className={HTTPS_INPUT}
-          />
-          <input
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-            placeholder={editing ? 'Token (blank keeps the saved one)' : 'Token from duckdns.org'}
-            aria-label="DuckDNS token"
-            {...SECRET}
-            className={cx(HTTPS_INPUT, secretClass)}
-          />
-          <button type="submit" disabled={save.isPending || !domain.trim()} className={buttonClass('primary')}>
-            Save
+          Cancel
+        </button>
+      )}
+      {renaming && (
+        <p role="status" className="basis-full text-xs text-amber-200">
+          Phones that installed Yoru from {saved} stop working. Scan the code again on each one. Episodes saved on them stay at the
+          old address, so remove those first.
+        </p>
+      )}
+    </form>
+  )
+
+  const below = (problem || form) && (
+    <div className="space-y-2">
+      {problem && (
+        <p role="status" className="text-xs break-words text-amber-200">
+          {problem.charAt(0).toUpperCase() + problem.slice(1)}. Yoru keeps trying.
+          {!problem.startsWith('the certificate')
+            ? ` Until then phones may not reach this address.${ends && ` The certificate ends ${ends}.`}`
+            : ends && ` The certificate ends ${ends}. After that, phones can't open Yoru at this address.`}
+        </p>
+      )}
+      {form}
+    </div>
+  )
+
+  return (
+    <Row
+      label="Install as an app on a phone"
+      hint={hint}
+      error={(save.error ?? check.error)?.message}
+      keywords="https duckdns certificate secure address"
+      below={below}
+    >
+      {!https.data ? (
+        https.isError && (
+          <button onClick={() => void https.refetch()} disabled={https.isFetching} className={buttonClass()}>
+            {https.isFetching ? 'Checking…' : 'Try again'}
           </button>
-          {editing && (
-            <button type="button" onClick={() => setEditing(false)} className={buttonClass()}>
-              Cancel
+        )
+      ) : state === 'off' || editing ? null : turningOff ? (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <ConfirmInline
+            label={save.isPending ? 'Turning off…' : 'Turn off HTTPS'}
+            note="Phones that installed Yoru as an app stop working until it is set up again. Episodes saved on them stay at that address, so remove those first"
+            pending={save.isPending}
+            onConfirm={() => save.mutate({ domain: '', token: '' })}
+            onCancel={() => {
+              forget()
+              setTurningOff(false)
+            }}
+          />
+        </div>
+      ) : (
+        <div className="flex flex-wrap justify-end gap-2">
+          {blocked && (
+            <button onClick={() => check.mutate()} disabled={check.isPending} className={buttonClass('primary')}>
+              {check.isPending ? 'Checking…' : 'Check again'}
             </button>
           )}
-        </form>
+          <button
+            onClick={() => {
+              forget()
+              setDomain(https.data?.domain ?? '')
+              setEditing(true)
+            }}
+            className={buttonClass()}
+          >
+            Change
+          </button>
+          <button
+            onClick={() => {
+              forget()
+              setTurningOff(true)
+            }}
+            className={buttonClass()}
+          >
+            Turn off
+          </button>
+        </div>
       )}
-    </>
+    </Row>
   )
 }
 
-function PairDevice({ url }: { url: string }) {
+function PairDevice({ address, elsewhere }: { address: string; elsewhere: boolean }) {
   const [code, setCode] = useState('')
   const pair = useMutation({
     meta: { inline: true },
     mutationFn: (typed: string) => api.post<{ paired: string }>('/api/pair', { code: typed }),
     onSuccess: () => setCode(''),
   })
-  const address = new URL(url).origin
   const complete = code.replace(/[\s-]/g, '').length === 6
+  if (elsewhere) {
+    return (
+      <Row
+        label="Pair a device"
+        hint="Pair new devices on the computer running Yoru."
+        keywords="pair code tv console remote link quick connect"
+      >
+        {null}
+      </Row>
+    )
+  }
   return (
     <Row
       label="Pair a device"
       hint={
-        pair.isError
-          ? (pair.error as Error).message
-          : pair.data
-            ? `Paired ${pair.data.paired}.`
-            : `On a TV or console, open ${address}: it shows a code to type here.`
+        pair.data ? `Paired ${pair.data.paired}.` : `On a TV or console, open ${address}: it shows a code to type here.`
       }
+      error={pair.error?.message}
       keywords="pair code tv console remote link quick connect"
     >
       <form
@@ -3403,6 +3834,9 @@ function PairDevice({ url }: { url: string }) {
           pair.mutate(code)
         }}
       >
+        <span role="status" className="sr-only">
+          {pair.data ? `Paired ${pair.data.paired}.` : ''}
+        </span>
         <input
           value={code}
           onChange={(e) => setCode(e.target.value.toUpperCase())}
@@ -3433,18 +3867,24 @@ function DeviceApproval() {
   const devices = useAccessDevices(true)
   const decide = useDecideDevice()
   const [removing, setRemoving] = useState<string | null>(null)
+  const [declining, setDeclining] = useState<string | null>(null)
+  const now = useNow()
   const setMode = useMutation({
     meta: { inline: true },
     mutationFn: (mode: ApprovalMode) => api.post('/api/access/approval', { mode }),
     onSettled: () => qc.invalidateQueries({ queryKey: ['access-devices'] }),
   })
   const mode = devices.data?.mode ?? 'off'
+  const listed = (devices.data?.devices ?? []).filter((d) => mode !== 'off' || d.status !== 'pending')
   const hint =
     mode === 'off'
-      ? 'Any device with the link gets in.'
+      ? 'Any device with the link gets in. Choose Once to accept and remove devices one by one.'
       : mode === 'once'
         ? 'A new device waits until you accept it here, then is remembered.'
         : `A device waits until you accept it, and asks again after ${devices.data?.idleMinutes ?? 30} minutes away or a restart.`
+
+  if (devices.isPending) return <Skeleton className="my-3 h-16 w-full" />
+  if (!devices.data) return <LoadProblem error={devices.error} retry={() => void devices.refetch()} />
 
   return (
     <>
@@ -3452,45 +3892,52 @@ function DeviceApproval() {
         <div className="flex flex-col items-end gap-1">
           <Segmented options={APPROVAL_MODES} value={mode} onChange={(m) => setMode.mutate(m)} size="sm" />
           {setMode.isError && (
-            <p className="flex items-center gap-2 text-xs text-red-300">
-              {(setMode.error as Error).message}
-              <Button size="sm" onClick={() => setMode.mutate(setMode.variables!)}>
-                Retry
+            <p role="alert" className="flex items-center gap-2 text-xs text-red-300">
+              {setMode.error.message}
+              <Button size="sm" onClick={() => setMode.mutate(setMode.variables)}>
+                Try again
               </Button>
             </p>
           )}
         </div>
       </Row>
-      {(devices.data?.devices ?? []).map((d) => (
+      {listed.map((d) => (
         <Row
           key={d.id}
           label={d.name}
-          hint={
-            decide.isError && decide.variables?.id === d.id
-              ? (decide.error as Error).message
-              : `${d.addr || 'through a proxy'} · ${DEVICE_STATUS[d.status]} · asked ${relativeTime(d.requestedAt)}`
-          }
+          hint={`${d.addr || 'through a proxy'} · ${DEVICE_STATUS[d.status]} · asked ${relativeTime(d.requestedAt, now)}${d.seenAt ? ` · used ${sinceLabel(d.seenAt, now)}` : ''}`}
+          error={decide.variables?.id === d.id ? decide.error?.message : undefined}
         >
           <div className="flex flex-wrap justify-end gap-2">
             {d.status !== 'approved' && d.status !== 'lapsed' && (
               <button
                 onClick={() => decide.mutate({ id: d.id, status: 'approved' })}
                 disabled={decide.isPending}
+                aria-label={`Accept ${d.name}`}
                 className={buttonClass(d.status === 'pending' ? 'primary' : undefined)}
               >
                 Accept
               </button>
             )}
-            {d.status === 'pending' && (
-              <button
-                onClick={() => decide.mutate({ id: d.id, status: 'denied' })}
-                disabled={decide.isPending}
-                className={buttonClass()}
-              >
-                Decline
-              </button>
-            )}
-            {removing === d.id ? (
+            {d.status === 'pending' ? (
+              declining === d.id ? (
+                <ConfirmInline
+                  label="Decline"
+                  onConfirm={() => decide.mutate({ id: d.id, status: 'denied' }, { onSettled: () => setDeclining(null) })}
+                  onCancel={() => setDeclining(null)}
+                  pending={decide.isPending}
+                />
+              ) : (
+                <button
+                  onClick={() => setDeclining(d.id)}
+                  disabled={decide.isPending}
+                  aria-label={`Decline ${d.name}`}
+                  className={buttonClass()}
+                >
+                  Decline
+                </button>
+              )
+            ) : removing === d.id ? (
               <ConfirmInline
                 label="Remove"
                 onConfirm={() => decide.mutate({ id: d.id, status: 'removed' }, { onSettled: () => setRemoving(null) })}
@@ -3498,7 +3945,12 @@ function DeviceApproval() {
                 pending={decide.isPending}
               />
             ) : (
-              <button onClick={() => setRemoving(d.id)} disabled={decide.isPending} className={buttonClass()}>
+              <button
+                onClick={() => setRemoving(d.id)}
+                disabled={decide.isPending}
+                aria-label={`Remove ${d.name}`}
+                className={buttonClass()}
+              >
                 Remove
               </button>
             )}
@@ -3521,7 +3973,7 @@ function CopyButton({ text }: { text: string }) {
   return (
     <button
       onClick={() => void copy(text)}
-      className="shrink-0 rounded px-1.5 py-0.5 text-xs text-base-400 hover:bg-base-800 hover:text-white"
+      className="shrink-0 rounded px-1.5 py-0.5 text-xs text-base-400 hover:bg-base-800 hover:text-white pointer-coarse:min-h-11 pointer-coarse:px-3.5"
     >
       {label}
     </button>
@@ -3545,10 +3997,9 @@ function RevokeDevices() {
       hint={
         rotate.isSuccess
           ? 'Every device was signed out. Scan the new code to pair again.'
-          : rotate.isError
-            ? (rotate.error as Error).message
-            : 'Sign out every phone and TV that has the link.'
+          : 'Sign out every phone and TV that has the link.'
       }
+      error={rotate.error?.message}
     >
       {confirming ? (
         <div className="flex gap-2">
@@ -3593,17 +4044,46 @@ function FirewallPanel() {
     queryFn: ({ signal }) => api.get<FirewallState>('/api/access/firewall', signal),
     refetchOnWindowFocus: true,
     enabled: shown,
+    retry: false,
   })
   const allow = useMutation({
     meta: { inline: true },
     mutationFn: () => api.post<FirewallState>('/api/access/firewall', { public: alsoPublic }),
-    onSuccess: (data) => qc.setQueryData(['firewall'], data),
+    onSuccess: (data) => {
+      qc.setQueryData(['firewall'], data)
+      void qc.invalidateQueries({ queryKey: ['torrent-firewall'] })
+    },
   })
   const openSettings = useMutation({ mutationFn: () => api.post('/api/access/network-settings') })
 
+  const waiting = !!fw.data?.status.supported && !fw.data.reachable && !allow.isPending
+  useCheckOnReturn(shown && waiting, () => void fw.refetch({ cancelRefetch: false }))
+
+  const allowButton = (
+    <button onClick={() => allow.mutate()} disabled={allow.isPending} className={buttonClass('primary', 'sm')}>
+      {allow.isPending ? 'Waiting for Windows…' : 'Allow through Windows Firewall'}
+    </button>
+  )
+  const checkButton = (
+    <button onClick={() => void fw.refetch()} disabled={fw.isFetching} className={buttonClass('ghost', 'sm')}>
+      {fw.isFetching ? 'Checking…' : 'Check again'}
+    </button>
+  )
+
   if (!shown) return null
   if (fw.isPending) return <Skeleton className="my-3 h-16 w-full" />
-  if (fw.isError || !fw.data) return null
+  if (!fw.data) {
+    return (
+      <div className="my-3 space-y-2.5 rounded-md border border-recap/40 bg-recap/10 p-3 text-sm">
+        <p className="text-base-100">Couldn't check the firewall, so Yoru can't tell if other devices get in.</p>
+        <div className="flex flex-wrap items-center gap-2">
+          {allowButton}
+          {checkButton}
+        </div>
+        {allow.isError && <p role="alert" className="text-xs text-red-300">{allow.error.message}</p>}
+      </div>
+    )
+  }
   const { status, reachable, blocked } = fw.data
   const publicNets = status.networks.filter((n) => n.category === 'Public')
 
@@ -3625,12 +4105,12 @@ function FirewallPanel() {
     <div
       className={cx(
         'my-3 space-y-2.5 rounded-md border p-3 text-sm',
-        reachable ? 'border-accent-500/30 bg-accent-500/5' : 'border-recap/40 bg-recap/10',
+        reachable ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-recap/40 bg-recap/10',
       )}
     >
       {reachable ? (
         <p className="text-base-200">
-          ✓ Windows Firewall lets devices on {status.networks.map((n) => n.name).join(', ')} connect.
+          <span className="text-emerald-300">✓</span> Windows Firewall lets devices on {status.networks.map((n) => n.name).join(', ')} connect.
         </p>
       ) : blocked ? (
         <p className="text-base-100">
@@ -3657,20 +4137,8 @@ function FirewallPanel() {
               Open network settings
             </button>
           )}
-          <button
-            onClick={() => allow.mutate()}
-            disabled={allow.isPending}
-            className={buttonClass('primary', 'sm')}
-          >
-            {allow.isPending ? 'Waiting for Windows…' : 'Allow through Windows Firewall'}
-          </button>
-          <button
-            onClick={() => void fw.refetch()}
-            disabled={fw.isFetching}
-            className={buttonClass('ghost', 'sm')}
-          >
-            {fw.isFetching ? 'Checking…' : 'Check again'}
-          </button>
+          {allowButton}
+          {checkButton}
         </div>
       )}
       {!reachable && publicNets.length > 0 && (
@@ -3679,10 +4147,10 @@ function FirewallPanel() {
             <span className="block text-xs text-base-200">Also allow on Public networks</span>
             <span className="block text-xs text-base-500">Cafés and hotels. The link's token still keeps strangers out.</span>
           </span>
-          <Switch on={alsoPublic} onChange={setAlsoPublic} aria-label="Also allow on Public networks" />
+          <Switch on={alsoPublic} onChange={setAlsoPublic} label="Also allow on Public networks" />
         </div>
       )}
-      {allow.isError && <p className="text-xs text-red-300">{(allow.error as Error).message}</p>}
+      {!reachable && allow.isError && <p role="alert" className="text-xs text-red-300">{allow.error.message}</p>}
       <p className="text-xs text-base-500">
         Windows will ask for permission. The rule only admits devices on the same local network. Still
         can't connect? Guest networks and routers with "client isolation" keep devices apart.
@@ -3698,6 +4166,7 @@ function AboutTab() {
   const status = useUpdateStatus()
   const { check, download } = useUpdateActions()
   const { choose, checking, ask, close, restart } = useRestartToUpdate()
+  const now = useNow()
 
   const s = status.data
 
@@ -3705,9 +4174,12 @@ function AboutTab() {
 
   if (!s) {
     return (
-      <Section title="Yoru">
-        <p className="py-3 text-sm text-red-300">{(status.error as Error | null)?.message ?? 'Could not read the version.'}</p>
-      </Section>
+      <div className="space-y-4">
+        <Section title="Yoru">
+          <LoadProblem error={status.error} retry={() => void status.refetch()} />
+        </Section>
+        <LogSection />
+      </div>
     )
   }
   if (s.fixed) {
@@ -3741,6 +4213,8 @@ function AboutTab() {
       ? [{ version: s.latest.version, notes: s.latest.notes }]
       : []
 
+  const failedStart = s.stage === 'idle' && !!s.latest && !!s.error?.includes(` ${s.latest.version} `)
+
   const line = (() => {
     switch (s.stage) {
       case 'downloading':
@@ -3748,14 +4222,14 @@ function AboutTab() {
       case 'verifying':
         return 'Verifying…'
       case 'ready':
-        return `${s.staged || s.latest?.version} is downloaded. Restart to finish.`
+        return `${s.staged || s.latest?.version} is downloaded.${host ? ' Restart to finish.' : ''}`
       case 'restarting':
         return 'Restarting into the new version…'
       case 'failed':
         return s.error ?? 'Update failed'
       default:
+        if (s.available && s.latest) return (failedStart && s.error) || `${s.latest.version} is available`
         if (s.checkError) return `Could not check: ${s.checkError}`
-        if (s.available && s.latest) return `${s.latest.version} is available`
         if (s.checkedAt) return 'Up to date'
         return 'Not checked yet'
     }
@@ -3764,15 +4238,29 @@ function AboutTab() {
   return (
     <div className="space-y-4">
       <Section title={`Yoru ${s.current}`} hint="Updates replace only the app. Downloads, settings and history stay.">
-        <Row label={line} hint={s.checkedAt ? `Checked ${relativeTime(Date.parse(s.checkedAt) / 1000)}` : undefined}>
+        <Row
+          label={line}
+          hint={
+            [
+              s.available && s.checkError && `Could not check again: ${s.checkError}.`,
+              s.checkedAt &&
+                `${s.checkError ? 'Tried' : 'Checked'} ${relativeTime(Date.parse(s.checkedAt) / 1000, now)}${host ? '' : '.'}`,
+              !host && (s.available ? 'Update it on the computer Yoru runs on.' : 'Yoru checks by itself on the computer it runs on.'),
+            ]
+              .filter(Boolean)
+              .join(' ') || undefined
+          }
+        >
           <div className="flex flex-wrap justify-end gap-2">
-            <button
-              onClick={() => check.mutate()}
-              disabled={busy || check.isPending}
-              className={buttonClass()}
-            >
-              {check.isPending ? 'Checking…' : 'Check now'}
-            </button>
+            {host && (
+              <button
+                onClick={() => check.mutate()}
+                disabled={busy || check.isPending}
+                className={buttonClass()}
+              >
+                {check.isPending ? 'Checking…' : 'Check now'}
+              </button>
+            )}
             {s.available && host && staged && (
               <button
                 onClick={() => void choose()}
@@ -3795,7 +4283,13 @@ function AboutTab() {
         </Row>
         <Row
           label="Update automatically"
-          hint={host ? 'Downloads new versions by itself. You choose when to restart.' : 'Changed on the computer Yoru runs on.'}
+          hint={
+            !host
+              ? 'Changed on the computer Yoru runs on.'
+              : failedStart && f.get('update.auto')
+                ? `Skips ${s.latest?.version} and waits for the next version.`
+                : 'Downloads new versions by itself. You choose when to restart.'
+          }
           keywords="auto update automatic install upgrade download restart"
         >
           <Switch
@@ -3807,9 +4301,9 @@ function AboutTab() {
           />
         </Row>
         {host && <SetupGuideRow />}
-        {s.stage === 'downloading' && s.total > 0 && <ProgressBar value={percent} className="my-3" />}
+        {s.stage === 'downloading' && s.total > 0 && <ProgressBar value={percent} label="Downloading the update" className="my-3" />}
         {(download.isError || restart.isError) && (
-          <p className="py-3 text-xs text-red-300">{((download.error ?? restart.error) as Error).message}</p>
+          <p role="alert" className="py-3 text-xs text-red-300">{((download.error ?? restart.error) as Error).message}</p>
         )}
         {ask && <UpdateRestartDialog busy={ask} version={s.staged || s.latest?.version || ''} onClose={close} />}
         {s.available && pendingNotes.length > 0 && (
@@ -3848,19 +4342,32 @@ function SetupGuideRow() {
   )
 }
 
-const SOURCES: ReadonlyArray<{ name: string; gives: string; site?: string }> = [
+const SOURCES: ReadonlyArray<{ name: string; gives: string; site?: string; list?: string; listName?: string }> = [
   { name: 'AniList', gives: 'Show details, lists and schedules' },
   { name: 'MyAnimeList, through Tenrai', gives: 'Missing English episode titles, filler and recap flags, cast and staff' },
   { name: 'TheTVDB and AniDB, through ani.zip', gives: 'Episode titles, numbering and pictures', site: 'https://thetvdb.com' },
   { name: 'AniSkip', gives: 'Opening and ending times' },
-  { name: 'SeaDex', gives: 'The best release of a show' },
-  { name: 'TRaSH Guides', gives: 'Release group grades (MIT License)' },
-  { name: 'AniFiller and Anime Filler List', gives: 'Filler episodes' },
-  { name: "manami-project's anime-offline-database", gives: 'Anime names and the links between sites (Open Database License)' },
-  { name: "nattadasu's animeApi", gives: 'The links between sites' },
+  { name: 'SeaDex', gives: 'The best release of a show', list: 'seadex' },
+  { name: 'TRaSH Guides', gives: 'Release group grades (MIT License)', list: 'trash' },
+  { name: 'AniFiller and Anime Filler List', gives: 'Filler episodes', list: 'filler', listName: 'AniFiller' },
+  {
+    name: "manami-project's anime-offline-database",
+    gives: 'Anime names and the links between sites (Open Database License)',
+    list: 'manami',
+  },
+  { name: "nattadasu's animeApi", gives: 'The links between sites', list: 'animeapi' },
 ]
 
+function newDataWords(at: number | undefined, name?: string): string {
+  const day = at && new Date(at * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
+  return `${name ? `Last new data from ${name}` : 'Last new data'}: ${day || 'not known yet'}`
+}
+
 function CreditsSection() {
+  const dates = useQuery({
+    queryKey: ['corpus'],
+    queryFn: ({ signal }) => api.get<{ anime: number; newData?: Record<string, number> }>('/api/corpus', signal),
+  }).data?.newData
   return (
     <Section
       title="Data"
@@ -3868,7 +4375,11 @@ function CreditsSection() {
       keywords="credits license sources"
     >
       {SOURCES.map((s) => (
-        <Row key={s.name} label={s.name} hint={s.gives}>
+        <Row
+          key={s.name}
+          label={s.name}
+          hint={s.list && dates ? `${s.gives} · ${newDataWords(dates[s.list], s.listName)}` : s.gives}
+        >
           {s.site && (
             <a href={s.site} target="_blank" rel="noopener noreferrer" className="text-sm text-accent-300 hover:underline">
               {new URL(s.site).host}
@@ -3885,6 +4396,11 @@ function LogSection() {
   const [copied, setCopied] = useState<'' | 'copied' | 'failed'>('')
   const row = useRef<HTMLDivElement>(null)
   const folder = useMutation({ meta: { inline: true }, mutationFn: () => api.post('/api/log/folder') })
+  useEffect(() => {
+    if (copied !== 'copied') return
+    const t = window.setTimeout(() => setCopied(''), 2000)
+    return () => window.clearTimeout(t)
+  }, [copied])
   if (!access.data?.host) return null
 
   const copy = async () => {
@@ -3899,7 +4415,7 @@ function LogSection() {
   return (
     <Section
       title="Log"
-      hint="What Yoru did this run and the last one. Send it when something goes wrong; it names your shows and files."
+      hint="What Yoru did this run and the last one. Send it only to someone you trust; it names your shows, files, accounts, devices and network addresses."
       keywords="logs debug report bug copy save send"
     >
       <Row label="Yoru's log">
@@ -3915,23 +4431,27 @@ function LogSection() {
           </button>
         </div>
       </Row>
-      {copied === 'failed' && <p className="py-3 text-xs text-red-300">Couldn't copy the log; Save log keeps it as a file.</p>}
-      {folder.isError && <p className="py-3 text-xs text-red-300">{(folder.error as Error).message}</p>}
+      {copied === 'failed' && (
+        <p role="alert" className="py-3 text-xs text-red-300">
+          Couldn't copy the log; Save log keeps it as a file.
+        </p>
+      )}
+      {folder.isError && <p role="alert" className="py-3 text-xs text-red-300">{folder.error.message}</p>}
     </Section>
   )
 }
 
 function WhereSection() {
   const setup = useSetup()
-  if (!setup.data) return null
+  if (!setup.data && !failedBefore(setup)) return null
   return (
-    <Section title="Where things go" hint="Folders Yoru reads and writes." keywords="folder path data cache location move">
-      <WhereThingsGo setup={setup.data} />
+    <Section title="Where things go" hint="Folders Yoru reads and writes." keywords="folder path data cache location move downloads episodes saved drive disk">
+      {setup.data ? <WhereThingsGo setup={setup.data} /> : <LoadProblem error={setup.error} retry={() => void setup.refetch()} trying={setup.isFetching} />}
     </Section>
   )
 }
 
-function ComponentsSection() {
+function useComponents() {
   const qc = useQueryClient()
   const setup = useSetup({
     refetchInterval: (q) =>
@@ -3946,15 +4466,44 @@ function ComponentsSection() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['setup'] }),
   })
 
-  if (setup.isPending || setup.isError || !setup.data) return null
+  const here = !!setup.data?.configPath
+  const progressFor = (name: string) => (setup.data?.progress ?? []).find((p) => p.component === name)
+  const converterDone = progressFor('ffmpeg')?.stage === 'done'
+  useEffect(() => {
+    if (converterDone) void qc.invalidateQueries({ queryKey: ['skip-finder'] })
+  }, [converterDone, qc])
+  const state = (c: SetupComponent) => (
+    <ComponentState
+      progress={progressFor(c.name)}
+      present={c.present}
+      manual={c.manual}
+      restart={c.name === 'ffmpeg'}
+      version={c.version}
+      latest={c.latest}
+      onInstall={here ? () => install.mutate(c.name) : undefined}
+      pending={install.isPending && install.variables === c.name}
+      requestError={install.isError && install.variables === c.name ? install.error.message : undefined}
+    />
+  )
+  return { setup, here, progressFor, state }
+}
+
+function ComponentsSection() {
+  const { setup, here, progressFor, state } = useComponents()
+  if (setup.isPending) return null
+  if (!setup.data) {
+    return (
+      <Section title="Programs Yoru uses" keywords="ffmpeg mpv components install">
+        <LoadProblem error={setup.error} retry={() => void setup.refetch()} />
+      </Section>
+    )
+  }
   const components = setup.data.components ?? []
-  const progressFor = (name: string) =>
-    (setup.data.progress ?? []).find((p) => p.component === name)
 
   return (
     <Section
       title="Programs Yoru uses"
-      hint="Downloaded on demand. Installing one takes effect straight away."
+      hint={here ? 'Downloaded on demand. Installing one takes effect straight away.' : 'Installed on the computer Yoru runs on.'}
       keywords="ffmpeg mpv components install"
     >
       {components.map((c) => {
@@ -3970,33 +4519,43 @@ function ComponentsSection() {
                 : `${c.size}${c.required ? ' · required' : ' · optional'}`)
             }
           >
-            {c.present && progress?.stage !== 'failed' && (!c.latest || c.latest === c.version) ? (
+            {c.present &&
+            progress?.stage !== 'failed' &&
+            !(progress?.stage === 'done' && progress.unchecked) &&
+            (!c.latest || c.latest === c.version) ? (
               <span className="text-sm text-emerald-300">✓</span>
             ) : (
-              <ComponentState
-                progress={progress}
-                present={c.present}
-                manual={c.manual}
-                version={c.version}
-                latest={c.latest}
-                onInstall={() => install.mutate(c.name)}
-                pending={install.isPending && install.variables === c.name}
-                requestError={
-                  install.isError && install.variables === c.name ? (install.error as Error).message : undefined
-                }
-              />
+              state(c)
             )}
           </Row>
         )
       })}
       {setup.data.encoder && (
-        <ConvertingRow encoder={setup.data.encoder} toneMapper={setup.data.toneMapper ?? ''} formats={setup.data.formats ?? []} />
+        <ConvertingRow
+          encoder={setup.data.encoder}
+          resting={setup.data.encoderResting ?? false}
+          toneMapper={setup.data.toneMapper ?? ''}
+          formats={setup.data.formats ?? []}
+          brew={here && (setup.data.encoder.includes('videotoolbox') || components.some((c) => c.manual?.startsWith('brew ')))}
+        />
       )}
     </Section>
   )
 }
 
-function ConvertingRow({ encoder, toneMapper, formats }: { encoder: string; toneMapper: string; formats: string[] }) {
+function ConvertingRow({
+  encoder,
+  resting,
+  toneMapper,
+  formats,
+  brew,
+}: {
+  encoder: string
+  resting: boolean
+  toneMapper: string
+  formats: string[]
+  brew: boolean
+}) {
   const software = encoder === 'libx264'
   const hdr = { libplacebo: 'on the graphics card', zscale: 'on the processor' }[toneMapper]
   const newer = formats.map((f) => (f === 'av1' ? 'AV1' : 'HEVC')).join(' or ')
@@ -4005,13 +4564,23 @@ function ConvertingRow({ encoder, toneMapper, formats }: { encoder: string; tone
       label="Converting"
       keywords="encoder gpu hdr"
       hint={[
-        software
-          ? 'No graphics card encoder works here, so the processor converts: slower, and seeking waits longer.'
-          : newer
-            ? `On the graphics card, in ${newer} for devices that play it: a sharper picture for the same data.`
-            : 'On the graphics card.',
+        resting
+          ? 'The graphics card refused, so the processor converts for now. Yoru tries the card again within 10 minutes.'
+          : software
+            ? 'No graphics card encoder works here, so the processor converts: slower, and seeking waits longer.'
+            : newer
+              ? `On the graphics card, in ${newer} for devices that play it: a sharper picture for the same data.`
+              : 'On the graphics card.',
         hdr ? `HDR is tone-mapped ${hdr}.` : "HDR can't be tone-mapped with this ffmpeg.",
       ].join(' ')}
+      below={
+        !hdr && brew ? (
+          <p className="text-xs text-base-400">
+            For HDR, install the full ffmpeg, then restart Yoru:{' '}
+            <code className="rounded bg-base-800 px-2 py-1 text-base-100 select-all">brew install ffmpeg-full</code>
+          </p>
+        ) : null
+      }
     >
       <span className="text-sm text-base-300">{ENCODERS[encoder] ?? encoder}</span>
     </Row>
@@ -4019,7 +4588,7 @@ function ConvertingRow({ encoder, toneMapper, formats }: { encoder: string; tone
 }
 
 const JOB_NAMES: Record<string, string> = {
-  'cache-sweep': 'Cache clean-up',
+  'cache-sweep': 'Storage clean-up',
   'readied-sweep': 'Unplayed next episodes clean-up',
   'anilist-sync': 'AniList sync',
   'mal-sync': 'MyAnimeList sync',
@@ -4031,6 +4600,7 @@ const JOB_NAMES: Record<string, string> = {
   corpus: 'Anime title list',
   'library-scan': 'Local folder scan',
   'airing-refresh': 'Airing times',
+  'pinned-tools': 'Smooth motion files',
 }
 
 function everyLabel(every: string): string {
@@ -4044,7 +4614,12 @@ function everyLabel(every: string): string {
 }
 
 function JobsSection() {
-  const shown = useShownBySearch('Background jobs', 'Syncing, release checks and data mirrors.', 'tasks schedule sync')
+  const shown = useShownBySearch(
+    'Background jobs',
+    'Syncing, release checks and data mirrors.',
+    'tasks schedule sync',
+    ...Object.entries(JOB_NAMES).flat(),
+  )
   const jobs = useQuery({
     queryKey: ['jobs'],
     queryFn: () => api.get<{ jobs: Array<Record<string, unknown>> }>('/api/jobs'),
@@ -4057,37 +4632,42 @@ function JobsSection() {
     mutationFn: (name: string) => api.post(`/api/jobs/${name}`),
     onSettled: () => qc.invalidateQueries({ queryKey: ['jobs'] }),
   })
-  const busy = run.error instanceof ApiError && run.error.status === 409 ? run.variables : undefined
-  const failed = run.isError && busy === undefined ? run.variables : undefined
+  const started = run.error instanceof ApiError && run.error.status === 409
+  const failed = run.isError && !started ? run.variables : undefined
+  const now = useNow()
 
   return (
     <Section title="Background jobs" hint="Syncing, release checks and data mirrors." keywords="tasks schedule sync">
       {!shown ? null : jobs.isPending ? (
         <Skeleton className="my-3 h-40 w-full" />
+      ) : !jobs.data ? (
+        <LoadProblem error={jobs.error} retry={() => void jobs.refetch()} />
       ) : (
-        jobs.data?.jobs?.map((job) => {
+        jobs.data.jobs?.map((job) => {
           const name = String(job.name)
-          const note =
-            busy === name && !job.running
-              ? 'Already running.'
-              : failed === name
-                ? `Didn't start: ${(run.error as Error).message}`
-                : job.lastError
-                  ? String(job.lastError)
-                  : ''
+          const runs = Number(job.runs)
+          const last = Date.parse(String(job.lastRun)) / 1000
           return (
             <Row
               key={name}
               label={JOB_NAMES[name] ?? name}
               keywords={name}
               hint={[
-                `${everyLabel(String(job.every))} · ${String(job.runs)} runs${Number(job.failures) > 0 ? ` · ${String(job.failures)} failed` : ''}`,
-                note,
+                everyLabel(String(job.every)),
+                last > 0 && `last ${relativeTime(last, now)}`,
+                `${runs} ${runs === 1 ? 'run' : 'runs'}${Number(job.failures) > 0 ? ` · ${String(job.failures)} failed` : ''}`,
+                job.lastError ? 'Last run failed; tries again by itself.' : '',
               ]
                 .filter(Boolean)
                 .join(' · ')}
+              error={failed === name ? `Didn't start: ${run.error?.message}` : undefined}
             >
-              <Button size="sm" onClick={() => run.mutate(name)} disabled={Boolean(job.running)}>
+              <Button
+                size="sm"
+                aria-label={`${job.running ? 'Running' : 'Run'} ${JOB_NAMES[name] ?? name}`}
+                onClick={() => run.mutate(name)}
+                disabled={Boolean(job.running)}
+              >
                 {job.running ? 'Running' : 'Run'}
               </Button>
             </Row>

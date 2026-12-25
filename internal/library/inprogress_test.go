@@ -3,6 +3,7 @@ package library
 import (
 	"context"
 	"testing"
+	"time"
 
 	"yoru/internal/store"
 )
@@ -114,16 +115,28 @@ func TestSweepTakesTheFilmOnceDismissedFromContinueWatching(t *testing.T) {
 	}
 }
 
-func TestSweepTakesTheFilmOncePlayingSomethingElse(t *testing.T) {
-	c, st := filmInCache(t)
-	ctx := context.Background()
-	played(t, st, 1, 120)
-	if err := st.EnsureAnime(ctx, 2); err != nil {
-		t.Fatal(err)
-	}
-	played(t, st, 2, 300)
+func TestSweepSparesAFriendsHalfWatchedFilmForAWeek(t *testing.T) {
+	for name, c := range map[string]struct {
+		left time.Duration
+		gone int
+	}{
+		"left an hour ago":    {time.Hour, 0},
+		"left eight days ago": {8 * 24 * time.Hour, 1},
+	} {
+		cache, st := filmInCache(t)
+		ctx := context.Background()
+		if _, err := st.SavePlayback(ctx, store.PlaybackState{
+			AnimeID: 1, EpKey: "1", Position: 120, Duration: 1400, Played: 120, At: time.Now().Add(-c.left),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.EnsureAnime(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		played(t, st, 2, 300)
 
-	if rep, _ := c.Sweep(ctx); rep.Evicted != 1 || stillThere(t, st, "film") {
-		t.Fatalf("the film stayed after another show was played (report %+v)", rep)
+		if rep, _ := cache.Sweep(ctx); rep.Evicted != c.gone {
+			t.Errorf("%s: report %+v after another show was played, want %d gone", name, rep, c.gone)
+		}
 	}
 }

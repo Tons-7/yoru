@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { cx } from '../lib/format'
 import { useTrackers } from '../lib/queries'
 import { useNameFrom, useProfile, type NameFrom } from '../lib/profile'
+import { saveOnEnter } from '../lib/ui'
 import { SaveHint } from './ui'
 
 const card = 'flex min-h-16 items-center gap-3 rounded-xl border px-3.5 py-2.5 transition-colors'
@@ -59,7 +60,12 @@ export function NameChoice({ host }: { host: boolean }) {
       <div role="radiogroup" aria-label="Name to use" className="grid gap-2.5 md:grid-cols-3">
         {site('anilist', 'My AniList name', 'AniList')}
         {site('mal', 'My MyAnimeList name', 'MyAnimeList')}
-        <div className={cx(card, typed ? 'border-accent-500 bg-accent-500/10' : 'border-base-800 bg-base-900')}>
+        <div
+          className={cx(card, typed ? 'border-accent-500 bg-accent-500/10' : 'border-base-800 bg-base-900')}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) setOwnPicked(false)
+          }}
+        >
           <input
             type="radio"
             name="name-from"
@@ -69,7 +75,9 @@ export function NameChoice({ host }: { host: boolean }) {
             onChange={() => {
               if (name.trim()) choose.mutate({ from: 'own' })
               else setOwnPicked(true)
-              own.current?.focus()
+            }}
+            onClick={(e) => {
+              if (e.detail > 0) own.current?.focus()
             }}
             className={radio}
           />
@@ -78,13 +86,15 @@ export function NameChoice({ host }: { host: boolean }) {
             <input
               ref={own}
               value={name}
-              onChange={(e) => setName(e.target.value)}
-              onFocus={() => setOwnPicked(true)}
+              onChange={(e) => {
+                setName(e.target.value)
+                setOwnPicked(true)
+              }}
               onBlur={() => {
-                setOwnPicked(false)
+                setName(name.trim())
                 if (name.trim() !== saved) choose.mutate(name.trim() ? { from: 'own', name: name.trim() } : { name: '' })
               }}
-              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+              onKeyDown={saveOnEnter}
               placeholder="Type it here"
               aria-label="My own name"
               maxLength={32}

@@ -1,17 +1,18 @@
 import { spawnSync } from 'node:child_process'
-import { copyFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { chromium } from 'playwright'
 
 const BASE = process.env.YORU_URL ?? 'http://127.0.0.1:4399'
 const LIB = process.env.YORU_LIB
 const ANIME = Number(process.env.YORU_ANIME ?? 127230)
+const FRIEREN = 154587
 const shots = process.env.SHOTS ?? '.'
 
 const api = async (path, init) => {
   const res = await fetch(BASE + path, {
     ...init,
-    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+    headers: { 'content-type': 'application/json', ...init?.headers },
   })
   let body
   try {
@@ -122,7 +123,7 @@ if (listed) {
   await confirmRange.click()
   check(await until(() => ticked(3)), 'episode 3 ticks when marked')
   check(await until(() => ticked(2)), 'episodes before it tick too (progress is a count)')
-  check((await tickFor(4).getAttribute('aria-label')) === 'Mark watched', 'episode 4 stays unticked')
+  check((await tickFor(4).getAttribute('aria-label')) === 'Mark episode 4 watched', 'episode 4 stays unticked')
   let entry = await api(`/api/anime/${ANIME}`)
   check(entry.body?.progress === 3, 'tracker progress is 3', String(entry.body?.progress))
 
@@ -140,7 +141,7 @@ if (listed) {
   await page.getByRole('button', { name: 'Mark 2–3' }).click()
   check(await until(() => ticked(3)), 'episode 3 ticks again after an unmark')
 
-  const scoreButton = page.getByRole('button', { name: 'Your score' })
+  const scoreButton = page.getByRole('button', { name: /^(Your score|Rate, not rated yet)/ })
   await scoreButton.click()
   const stars = page.getByRole('slider', { name: 'Your score' })
   check(await until(() => stars.isVisible()), 'score sheet opens with stars')
@@ -151,7 +152,7 @@ if (listed) {
   await page.mouse.click(box.x + box.width * 0.73, box.y + box.height / 2)
   await page.getByRole('button', { name: 'Done' }).click()
   check(await until(() => scoreButton.innerText().then((t) => t.includes('7.5/10'))), 'button shows 7.5/10', await scoreButton.innerText())
-  entry = await api(`/api/anime/${ANIME}`)
+  await until(async () => (entry = await api(`/api/anime/${ANIME}`)).body?.score === 75)
   check(entry.body?.score === 75, 'half a point stored as 75/100', String(entry.body?.score))
   await page.reload({ waitUntil: 'domcontentloaded' })
   check(await until(() => scoreButton.innerText().then((t) => t.includes('7.5/10')), 45_000), 'score survives a reload')
@@ -168,16 +169,26 @@ if (listed) {
   await note.fill('rewatch in winter')
   await note.blur()
   check(await until(async () => (await api(`/api/anime/${ANIME}`)).body?.bookmark?.note === 'rewatch in winter'), 'note saved on blur')
+  await note.fill('rewatch in spring')
+  await note.press('Escape')
+  check(await until(async () => (await api(`/api/anime/${ANIME}`)).body?.bookmark?.note === 'rewatch in spring') &&
+    (await note.inputValue()) === 'rewatch in spring', 'Esc in the note keeps and saves what was typed')
   await page.screenshot({ path: `${shots}/features-series.png` })
 
   await page.goto(`${BASE}/library?status=favourites`, { waitUntil: 'domcontentloaded' })
   check(await until(() => page.locator(`a[href="/anime/${ANIME}"]`).count().then((n) => n > 0)), 'favourites tab lists the show')
-  const favs = await api('/api/bookmarks')
-  check(favs.body?.items?.length === 1, 'bookmarks endpoint has one favourite')
+  await until(async () => (await api(`/api/anime/${FRIEREN}`)).ok, 30_000)
+  await post('/api/status', { animeId: FRIEREN, status: 'PLANNING' })
+  await page.goto(`${BASE}/library`, { waitUntil: 'domcontentloaded' })
+  const cards = (id) => page.locator(`main a[href="/anime/${id}"]`).count()
+  check(await until(async () => (await cards(FRIEREN)) > 0, 30_000), 'the library lists a show that is no favourite')
+  await page.getByRole('button', { name: 'Favourites', exact: true }).click()
+  check(await until(async () => (await cards(FRIEREN)) === 0 && (await cards(ANIME)) > 0), 'the Favourites filter leaves only the favourite')
+  await api(`/api/status/${FRIEREN}`, { method: 'DELETE' })
 }
 
 await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
-const choose = page.getByRole('button', { name: 'Choose release' })
+const choose = page.getByRole('button', { name: 'Choose release' }).last()
 check(await until(() => choose.isVisible(), 30_000), 'watch page offers Choose release')
 await choose.click()
 const dialog = page.getByRole('dialog', { name: 'Choose a release' })
@@ -210,15 +221,25 @@ await page.goto(`${BASE}/settings`, { waitUntil: 'domcontentloaded' })
 await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Storage' }).click()
 const find = page.getByRole('button', { name: 'Find', exact: true })
 check(await until(() => find.isVisible()), 'orphan clean-up is offered')
+const leftover = '[Group] Left Behind - 01.mkv'
+const orphanPosts = []
+await page.route('**/api/cache/orphans', (route) => {
+  if (route.request().method() === 'GET') {
+    return route.fulfill({ json: { files: [{ name: leftover, bytes: 1048576 }], removed: 1, freedBytes: 1048576 } })
+  }
+  orphanPosts.push(route.request().postDataJSON())
+  return route.fulfill({ json: { files: [], removed: 1, freedBytes: 1048576 } })
+})
 await find.click()
-check(
-  await until(
-    async () =>
-      (await page.getByText('Nothing orphaned.').isVisible()) ||
-      (await page.getByRole('button', { name: /^Delete \d+$/ }).isVisible()),
-  ),
-  'clean-up says what it found',
-)
+const deleteOne = page.getByRole('button', { name: 'Delete 1', exact: true })
+check(await until(() => deleteOne.isVisible()), 'clean-up says what it found')
+check(await page.getByText(leftover).isVisible(), 'and names the file')
+check(orphanPosts.length === 0, 'nothing goes before Delete is pressed')
+await deleteOne.click()
+check(await until(() => orphanPosts.length === 1), 'Delete removes it')
+check(JSON.stringify(orphanPosts[0]?.names) === JSON.stringify([leftover]), 'only the file it listed', JSON.stringify(orphanPosts))
+check(await until(() => page.getByText(/^Removed 1 · freed/).first().isVisible()), 'and says how much went')
+await page.unroute('**/api/cache/orphans')
 
 await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Downloads' }).click()
 const groups = page.getByLabel('Preferred release groups')
@@ -301,6 +322,23 @@ if (offered) {
     'file assigned to episode 9 by hand',
   )
   check(await until(() => row.getByRole('link', { name: 'Play Ep 9' }).isVisible()), 'row now offers to play it')
+
+  mkdirSync(join(LIB, 'Odd Folder'), { recursive: true })
+  for (const n of ['35', '36']) copyFileSync(join(LIB, 'Yoru Test Show - 01.mkv'), join(LIB, 'Odd Folder', `Qzx Vbn - ${n}.mkv`))
+  await post('/api/local/scan', {})
+  const odd = async () => ((await api('/api/local/files')).body?.items ?? []).filter((f) => String(f.path ?? '').includes('Qzx Vbn'))
+  check(await until(async () => (await odd()).length === 2, 30_000), 'a folder of two unknown files scanned in')
+  await page.goto(`${BASE}/local`, { waitUntil: 'domcontentloaded' })
+  await page.locator('li', { hasText: 'Qzx Vbn - 35' }).getByRole('button', { name: 'Assign' }).click()
+  await page.getByLabel('Search for the show').fill('Chainsaw Man')
+  await hit.click({ timeout: 30_000 })
+  await page.getByLabel('Episode number').fill('10')
+  check(await until(() => page.getByText('Odd Folder has 2 files like this one, episodes 10 to 11.').isVisible()),
+    'one file of a folder shows what the whole folder would become')
+  await page.getByRole('button', { name: 'Match the whole folder' }).click()
+  check(await until(async () => (await odd()).map((f) => `${f.animeId}:${f.episode}`).sort().join() === `${ANIME}:10,${ANIME}:11`),
+    'and one button matches both', JSON.stringify(await odd()).slice(0, 300))
+  for (const f of await odd()) await post('/api/local/assign', { id: f.id, animeId: 0, episode: 0 })
 }
 const ep1 = (await api('/api/local/files')).body?.items?.find((f) => String(f.path ?? '').includes('Yoru Test Show - 01'))
 check(ep1?.animeId === ANIME && ep1?.episode === 1, 'hand assignment survives a rescan', JSON.stringify(ep1 ?? {}).slice(0, 120))
@@ -347,6 +385,52 @@ check((stats.body?.totalSeconds ?? 0) > 0, 'played time is counted', String(stat
 await page.goto(`${BASE}/history`, { waitUntil: 'domcontentloaded' })
 check(await until(() => page.getByLabel('Watch stats').isVisible()), 'history page shows watch stats')
 
+const played = (episode) => ({
+  animeId: ANIME, title: 'History Check Show', epKey: String(episode), episode, position: 60, duration: 1440, percent: 4,
+  watched: false, finished: false, dismissed: false, playCount: 1, lastPlayed: Math.floor(Date.now() / 1000) - 60 * (4 - episode), progress: 0,
+})
+let history = [played(3), played(2)]
+const forgets = []
+await page.route(/\/api\/history(\/forget)?(\?|$)/, (route) => {
+  if (route.request().method() === 'GET') {
+    return route.fulfill({ json: { items: history, total: history.length, page: 1, perPage: 40, hasMore: false } })
+  }
+  const body = JSON.parse(route.request().postData() ?? '{}')
+  forgets.push(body)
+  history = body.all ? [] : history.filter((e) => e.epKey !== body.epKey)
+  return route.fulfill({ json: { ok: true } })
+})
+await page.goto(`${BASE}/history`, { waitUntil: 'domcontentloaded' })
+const moreThree = page.getByRole('button', { name: 'More for episode 3 of History Check Show', exact: true })
+const removeThree = async () => {
+  await moreThree.click()
+  await page.getByRole('menuitem', { name: 'Remove from history' }).click()
+}
+check(await until(() => moreThree.isVisible(), 30_000), 'History lists what was played')
+await removeThree()
+check(await until(async () => (await moreThree.count()) === 0), 'an episode removed from History leaves the list')
+await page.getByRole('button', { name: 'Undo', exact: true }).click()
+check(await until(() => moreThree.isVisible()), 'and Undo brings it back')
+await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')))
+await sleep(500)
+check(forgets.length === 0, 'with nothing sent', JSON.stringify(forgets))
+await removeThree()
+await until(async () => (await moreThree.count()) === 0)
+await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')))
+check(await until(() => forgets.length > 0), 'leaving the page before Undo runs out sends it')
+await sleep(1000)
+check(JSON.stringify(forgets) === JSON.stringify([{ animeId: ANIME, epKey: '3' }]), 'once, for that episode', JSON.stringify(forgets))
+await page.getByRole('button', { name: 'History options' }).click()
+await page.getByRole('menuitem', { name: 'Clear watch history' }).click()
+const clearAsk = page.getByRole('alertdialog', { name: 'Clear all watch history?' })
+check(await until(() => clearAsk.isVisible()), 'clearing everything asks first')
+check(await until(async () => Math.round((await clearAsk.boundingBox())?.width ?? 0) === 384), 'in a window as wide as the other questions')
+check(forgets.length === 1, 'and sends nothing yet')
+await clearAsk.getByRole('button', { name: 'Clear history', exact: true }).click()
+check(await until(() => forgets.length === 2 && forgets[1].all === true), 'then clears it all', JSON.stringify(forgets))
+check(await until(() => page.getByText('Nothing watched yet').isVisible()), 'and History is empty')
+await page.unroute(/\/api\/history(\/forget)?(\?|$)/)
+
 await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
 const search = page.getByRole('combobox', { name: 'Search anime' })
 await search.fill('Chainsaw')
@@ -367,7 +451,12 @@ check((await aniLink.getAttribute('href')) === `https://anilist.co/anime/${ANIME
 const malLink = page.getByRole('link', { name: /^MyAnimeList/ })
 check(await malLink.isVisible(), 'MyAnimeList link on the series page')
 const trailerBtn = page.getByRole('button', { name: /Trailer/ }).first()
-if (await trailerBtn.isVisible()) {
+const about = (await api(`/api/anime/${ANIME}`)).body?.anime
+const extraTrailer = (await api(`/api/anime/${ANIME}/extra`)).body?.trailer
+const hasTrailer = (about?.trailer?.site?.toLowerCase() === 'youtube' && !!about.trailer.id) ||
+  /youtu\.be\/|[?&]v=|\/embed\//.test(extraTrailer ?? '')
+if (hasTrailer) {
+  check(await until(() => trailerBtn.isVisible(), 30_000), 'a show with a trailer offers it')
   await trailerBtn.click()
   const trailer = page.getByRole('dialog', { name: 'Trailer' })
   check(await until(() => trailer.isVisible()), 'trailer opens over the page')
@@ -375,6 +464,20 @@ if (await trailerBtn.isVisible()) {
   check(page.url().endsWith(`/anime/${ANIME}`), 'still on the series page underneath')
   await page.keyboard.press('Escape')
   check(await until(() => trailer.isVisible().then((v) => !v)), 'Escape closes the trailer')
+  if (about?.trailer?.site?.toLowerCase() === 'youtube' && about.trailer.id) {
+    await page.route(`**/api/anime/${ANIME}/extra`, (r) => r.fulfill({ json: { trailer: 'https://youtu.be/otherOne123' } }))
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await trailerBtn.click({ timeout: 30_000 })
+    const swap = trailer.getByRole('button', { name: 'Try the other trailer' })
+    const showing = () => trailer.locator('iframe').getAttribute('src')
+    check(await until(() => swap.isVisible()), 'two different trailers offer the other one')
+    await swap.click()
+    check(await until(async () => (await showing()).includes('/embed/otherOne123?')), 'which plays instead', await showing())
+    await swap.click()
+    check(await until(async () => (await showing()).includes(`/embed/${about.trailer.id}?`)), 'and back again', await showing())
+    await page.keyboard.press('Escape')
+    await page.unroute(`**/api/anime/${ANIME}/extra`)
+  }
 } else {
   console.log('SKIP trailer: none listed for this show')
 }
@@ -394,8 +497,6 @@ check(await until(() => page.url().includes('sort=title')), 'sort lives in the U
 
 check(seed('-extras'), 'filler and notification rows seeded')
 await post('/api/prefs', { key: 'playback.skip_filler', value: 'true', animeId: ANIME })
-const nextApi = await api(`/api/episodes/next?id=${ANIME}&after=1`)
-check(nextApi.body?.next === 3, 'next after 1 skips the filler episode 2', String(nextApi.body?.next))
 await post('/api/prefs', { key: 'playback.autonext', value: 'false' })
 await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
 check(await until(() => video.evaluate((v) => v.readyState >= 1), 60_000), 'episode 1 loads for the up-next check')
@@ -432,6 +533,21 @@ await video.evaluate((v) => {
   void v.play()
 })
 check(await until(() => page.url().endsWith(`/watch/${ANIME}/3`), 20_000), 'auto-next lands on episode 3 after five seconds', page.url())
+
+await page.route(/\/api\/upnext\/after\?/, (route) =>
+  route.fulfill({ json: { fromList: false, noRelease: { animeId: ANIME, episode: 3 } } }),
+)
+await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+check(await until(() => video.evaluate((v) => v.readyState >= 1), 60_000), 'episode 1 loads for the check without a release')
+await video.evaluate((v) => {
+  v.currentTime = v.duration - 0.5
+  void v.play()
+})
+check(await until(() => upNext.getByText('No release found yet.').isVisible(), 20_000), 'the card says the next episode has no release yet')
+check(await upNext.getByRole('button', { name: 'Play now' }).isVisible(), 'and still offers Play now')
+await sleep(6500)
+check(page.url().endsWith(`/watch/${ANIME}/1`), 'and nothing starts by itself', page.url())
+await page.unroute(/\/api\/upnext\/after\?/)
 await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
 check(await until(() => video.evaluate((v) => v.readyState >= 1), 60_000), 'episode 1 loads for the fullscreen check')
 await page.evaluate(() => {
@@ -521,7 +637,7 @@ await post('/api/prefs', { key: 'notify.enabled', value: 'true' })
 check(seed('-extras'), 'a fresh notification seeded')
 await notifyPage.reload({ waitUntil: 'domcontentloaded' })
 check(
-  await until(() => notifyPage.evaluate(() => window.__notes.length === 1 && /Episode 7/.test(window.__notes[0].title)), 10_000),
+  await until(() => notifyPage.evaluate(() => window.__notes.length === 1 && /Episode 7/.test(`${window.__notes[0].title} ${window.__notes[0].body}`)), 10_000),
   'a new notification pops up on the desktop',
   await notifyPage.evaluate(() => JSON.stringify(window.__notes)),
 )
@@ -555,8 +671,29 @@ await tapAt(0.15)
 check(await until(() => pv.evaluate((v) => v.currentTime >= 29 && v.currentTime <= 31.5)), 'double tap on the left seeks back ten seconds', String(await pv.evaluate((v) => v.currentTime)))
 await pv.evaluate((v) => v.pause())
 await sleep(400)
-await tapAt(0.5)
-check(await until(() => pv.evaluate((v) => !v.paused)), 'single tap plays')
+const middleButton = phonePage.getByRole('region', { name: 'Video player' }).getByRole('button', { name: /^(Play|Pause)$/ }).first()
+const buttonsShown = () => phonePage.evaluate(() => {
+  const back = document.querySelector('[role="region"] button[aria-label="Back 10 seconds"][class*="size-14"]')
+  return !!back && Number(getComputedStyle(back.parentElement).opacity) > 0.9
+})
+const tapPicture = () => phonePage.touchscreen.tap(pbox.x + pbox.width / 2, pbox.y + 12)
+check(await until(buttonsShown), 'a paused picture shows its buttons')
+await tapPicture()
+check(await until(async () => !(await buttonsShown())), 'a tap on the picture hides them')
+await sleep(900)
+check(!(await buttonsShown()) && (await pv.evaluate((v) => v.paused)), 'they stay hidden and it stays paused')
+await tapPicture()
+check(await until(buttonsShown), 'another tap brings them back')
+await middleButton.tap()
+check(await until(() => pv.evaluate((v) => !v.paused)), 'the button in the middle plays')
+await sleep(800)
+await tapPicture()
+await sleep(400)
+if (!(await buttonsShown())) await tapPicture()
+check(await until(buttonsShown), 'a tap shows the buttons while it plays')
+await tapPicture()
+check((await until(async () => !(await buttonsShown()))) && (await pv.evaluate((v) => !v.paused)), 'and a tap hides them without pausing')
+await phonePage.goto(`${BASE}/downloads`, { waitUntil: 'domcontentloaded' })
 await phone.close()
 
 const android = await browser.newContext({
@@ -582,12 +719,12 @@ check(
   String(firstBytes.status),
 )
 const saveHref = (await ap.getByRole('link', { name: 'Download the file' }).getAttribute('href')) ?? ''
-const saved = await fetch(saveHref, { headers: { Range: 'bytes=0-15' } })
+const saved = await fetch(new URL(saveHref, BASE), { headers: { Range: 'bytes=0-15' } })
 check(/^attachment; filename=/.test(saved.headers.get('content-disposition') ?? ''), 'Download the file downloads it',
   `${saved.status} ${saved.headers.get('content-disposition')}`)
+await ap.goto(`${BASE}/downloads`, { waitUntil: 'domcontentloaded' })
 await android.close()
 
-const FRIEREN = 154587
 const upNextKeys = async () =>
   ((await api('/api/upnext')).body?.items ?? []).map((it) => `${it.animeId}:${it.episode}`).join(' ')
 await api('/api/upnext', { method: 'DELETE' })

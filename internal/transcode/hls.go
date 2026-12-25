@@ -3,15 +3,19 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,9 +31,13 @@ const (
 
 	sessionIdle = 10 * time.Minute
 
+	tvIdle = time.Hour
+
 	softwareEncoder = "libx264"
 
 	encoderLogLines = 10
+
+	hardwareRest = 10 * time.Minute
 )
 
 var errSessionClosed = fmt.Errorf("stream session closed")
@@ -40,7 +48,9 @@ type Session struct {
 	Info     *MediaInfo `json:"info"`
 	Plan     Plan       `json:"plan"`
 	Segments int        `json:"segments"`
+	Key      string     `json:"-"`
 
+	stamp      fileStamp
 	dir        string
 	encoder    string
 	ffmpeg     string
@@ -54,6 +64,7 @@ type Session struct {
 	headFrom     int
 	headTo       int
 	touched      time.Time
+	waits        bool
 	audioTrack   int
 	audioPref    string
 	sound        sound.Options
@@ -67,6 +78,11 @@ type Session struct {
 	fellBack     bool
 	initServed   bool
 	initStale    bool
+	header       string
+	generation   int
+	lost         bool
+	cutAt        int
+	cutStamp     fileStamp
 	liveSubs     bool
 	burned       bool
 	uncut        bool
@@ -78,6 +94,8 @@ type Session struct {
 	broken       *Unconvertible
 	starts       []float64
 	segs         map[int]sliceSegment
+	room         int64
+	asked        map[int]time.Time
 }
 
 var passes atomic.Int64
@@ -89,6 +107,34 @@ const failedPasses = 3
 type Unconvertible struct{ Detail string }
 
 func (e *Unconvertible) Error() string { return "the encoder failed on every try: " + e.Detail }
+
+var (
+	ErrSourceLost = errors.New("the file can't be read right now")
+	ErrCutOff     = errors.New("the file ends before this part")
+)
+
+func sourceLost(detail string) bool {
+	return (strings.Contains(detail, "Error opening input") || endedEarly(detail)) && !strings.Contains(detail, "Invalid data found")
+}
+
+func (s *Session) missing(n int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.lost:
+		return fmt.Errorf("segment %d: %w", n, ErrSourceLost)
+	case s.cutAt > 0 && n >= s.cutAt:
+		return fmt.Errorf("segment %d: %w", n, ErrCutOff)
+	}
+	return fmt.Errorf("segment %d was not produced", n)
+}
+
+func (s *Session) cutOff(n int) bool {
+	s.mu.Lock()
+	at, stamp := s.cutAt, s.cutStamp
+	s.mu.Unlock()
+	return at > 0 && n >= at && stamp == stampOf(s.Source)
+}
 
 type run struct {
 	cmd         *exec.Cmd
@@ -104,6 +150,10 @@ type run struct {
 	clean       atomic.Bool
 	gathered    chan struct{}
 	discarded   atomic.Bool
+	kept        atomic.Int64
+	held        bool
+	heldAt      time.Time
+	rested      time.Duration
 }
 
 func (r *run) wrote(path string) bool {
@@ -114,7 +164,7 @@ func (r *run) wrote(path string) bool {
 type SeekHook func(sessionID string, fraction float64)
 
 type Manager struct {
-	ffmpeg     string
+	ffmpeg     *tool
 	prober     *Prober
 	root       string
 	encoder    string
@@ -128,12 +178,16 @@ type Manager struct {
 
 	mu       sync.Mutex
 	sessions map[string]*Session
+	settling chan struct{}
+	detected int
+	rest     time.Duration
+	resting  bool
 }
 
 func (m *Manager) OnSeek(hook SeekHook) { m.onSeek = hook }
 
 func (m *Manager) Installed() bool {
-	for _, p := range []string{m.ffmpeg, m.prober.ffprobe} {
+	for _, p := range []string{m.ffmpeg.path(), m.prober.ffprobe.path()} {
 		if _, err := os.Stat(p); err != nil {
 			return false
 		}
@@ -145,12 +199,13 @@ func (m *Manager) OnIdle(hook func(id string)) { m.onIdle = hook }
 
 func NewManager(ffmpeg, ffprobe, root, encoder string, log *slog.Logger) *Manager {
 	return &Manager{
-		ffmpeg:   absolute(ffmpeg),
+		ffmpeg:   newTool(absolute(ffmpeg)),
 		prober:   NewProber(absolute(ffprobe)),
 		root:     root,
 		encoder:  encoder,
 		log:      log,
 		sessions: map[string]*Session{},
+		rest:     hardwareRest,
 	}
 }
 
@@ -161,6 +216,8 @@ func absolute(path string) string {
 	}
 	return abs
 }
+
+var sessionFolder = regexp.MustCompile(`^-?\d+--?\d+(-[a-z][a-z0-9-]*)?-\d+$`)
 
 func (m *Manager) Purge() (int, error) {
 	root := filepath.Join(m.root, "hls")
@@ -175,6 +232,10 @@ func (m *Manager) Purge() (int, error) {
 
 	var removed int
 	for _, e := range entries {
+		if !sessionFolder.MatchString(e.Name()) {
+			continue
+		}
+		m.endLeftBehind(filepath.Join(root, e.Name()))
 		if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
 			m.log.Warn("purge transcode dir", "dir", e.Name(), "err", err)
 			continue
@@ -234,32 +295,38 @@ func (m *Manager) OpenBurned(ctx context.Context, id, source, probeSource string
 }
 
 func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn *Burn, caps *Caps, want Want) (*Session, error) {
+	stamp, asked, given := stampOf(source), id, caps
 	m.mu.Lock()
+	if known := m.sibling(id, source, stamp); known != nil && m.settling != nil && converts(known.Info, caps, want, burn != nil) {
+		m.mu.Unlock()
+		m.awaitTools(ctx)
+		m.mu.Lock()
+	}
 	encoder, toneMapper := m.encoder, m.toneMapper
 	if usesHardware(encoder) {
 		caps = caps.withNewer(m.newer)
 	}
 	var info *MediaInfo
-	sibling := m.sibling(id, source)
+	sibling := m.sibling(id, source, stamp)
 	if sibling != nil {
 		info = sibling.Info
 		id = variantID(id, plannable(info, toneMapper), encoder, caps, want)
 	}
-	if s, ok := m.sessions[id]; ok && s.Source == source {
+	if name, s := m.nameFor(id, source, stamp); s != nil {
 		s.touch()
 		s.mu.Lock()
 		s.refs++
 		holders := s.refs
 		s.mu.Unlock()
 		m.mu.Unlock()
-		m.log.Info("stream session joined", "id", id, "holders", holders)
+		m.log.Info("stream session joined", "id", name, "holders", holders)
 		return s, nil
 	}
-	stale := m.otherSources(id, source)
+	stale := m.changedFiles(id, source, stamp)
 	m.mu.Unlock()
 
 	for _, old := range stale {
-		m.log.Info("stream session replaced by a new source", "id", old, "for", id)
+		m.log.Info("stream session replaced, its file changed", "id", old, "for", id)
 		m.discard(old)
 		if old != id && m.onIdle != nil {
 			m.onIdle(old)
@@ -283,27 +350,34 @@ func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn
 		if err != nil {
 			return nil, err
 		}
+		if info.Duration <= 0 {
+			return nil, ErrNoLength
+		}
+		if converts(info, caps, want, burn != nil) {
+			m.awaitTools(ctx)
+		}
+		encoder, toneMapper, caps = m.converter(caps)
 		id = variantID(id, plannable(info, toneMapper), encoder, caps, want)
 	}
 
-	dir := filepath.Join(m.root, "hls", fmt.Sprintf("%s-%d", id, sessionDirs.Add(1)))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-
 	m.mu.Lock()
-	if existing, ok := m.sessions[id]; ok && existing.Source == source {
+	id, existing := m.nameFor(id, source, stamp)
+	if existing != nil {
 		existing.mu.Lock()
 		existing.refs++
 		holders := existing.refs
 		existing.mu.Unlock()
 		m.mu.Unlock()
 		existing.touch()
-		os.RemoveAll(dir)
 		m.log.Info("stream session joined", "id", id, "holders", holders, "while", "both were opening")
 		return existing, nil
 	}
 	m.mu.Unlock()
+
+	dir := filepath.Join(m.root, "hls", fmt.Sprintf("%s-%d", id, sessionDirs.Add(1)))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
 
 	plan := planOf(plannable(info, toneMapper), encoder, 0, sound.Options{}, caps, want, burn != nil, false)
 	if burn != nil {
@@ -320,6 +394,8 @@ func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn
 	}
 	uncut := plan.VideoCopy && starts == nil && segmentCount(info.Duration) > 1
 	if uncut {
+		m.awaitTools(ctx)
+		encoder, toneMapper, caps = m.converter(caps)
 		plan = planOf(plannable(info, toneMapper), encoder, 0, sound.Options{}, caps, want, burn != nil, true)
 	}
 	segments := segmentCount(info.Duration)
@@ -327,11 +403,12 @@ func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn
 		segments = len(starts)
 	}
 	s := &Session{
-		ID: id, Source: source, Info: info,
+		ID: id, Source: source, Info: info, stamp: stamp,
+		Key:      rand.Text(),
 		Plan:     plan,
 		Segments: segments,
 		starts:   starts,
-		dir:      dir, encoder: encoder, ffmpeg: m.ffmpeg, log: m.log,
+		dir:      dir, encoder: encoder, ffmpeg: m.ffmpeg.path(), log: m.log,
 		onSeek:     m.onSeek,
 		onFallback: m.abandon,
 		headFrom:   -1,
@@ -342,6 +419,7 @@ func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn
 		uncut:      uncut,
 		caps:       caps,
 		want:       want,
+		room:       filmRoom,
 	}
 	s.tuned, _ = m.tools()
 	s.toneMapper = toneMapper
@@ -351,7 +429,7 @@ func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn
 
 	m.mu.Lock()
 	if existing, ok := m.sessions[id]; ok {
-		if existing.Source == source {
+		if existing.reads(source, stamp) {
 			existing.mu.Lock()
 			existing.refs++
 			existing.mu.Unlock()
@@ -359,6 +437,12 @@ func (m *Manager) open(ctx context.Context, id, source, probeSource string, burn
 			s.stop()
 			os.RemoveAll(dir)
 			return existing, nil
+		}
+		if existing.Source != source {
+			m.mu.Unlock()
+			s.stop()
+			os.RemoveAll(dir)
+			return m.open(ctx, asked, source, probeSource, burn, given, want)
 		}
 		defer m.discardSession(existing)
 	}
@@ -387,7 +471,14 @@ func (m *Manager) SetEncoder(encoder string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.encoder = encoder
+	m.encoder, m.resting = encoder, false
+	m.detected++
+}
+
+func (m *Manager) Resting() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.resting
 }
 
 func (m *Manager) SetTuning(encoder string, tuning []string) {
@@ -448,33 +539,143 @@ func (m *Manager) abandon(codec string) {
 			newer := maps.Clone(m.newer)
 			delete(newer, format)
 			m.newer = newer
-			m.log.Warn("newer format abandoned for this run", "encoder", codec)
+			m.log.Warn("newer format rests", "encoder", codec, "for", m.rest)
+			m.tryAgainLocked(codec)
 		}
 		return
 	}
 	if m.encoder == softwareEncoder {
 		return
 	}
-	m.log.Warn("hardware encoder abandoned for this run",
-		"encoder", codec, "using", softwareEncoder)
-	m.encoder = softwareEncoder
+	m.log.Warn("hardware encoder rests",
+		"encoder", codec, "using", softwareEncoder, "for", m.rest)
+	m.encoder, m.resting = softwareEncoder, true
+	m.tryAgainLocked(codec)
 }
 
-func (m *Manager) sibling(id, source string) *Session {
+func (m *Manager) tryAgainLocked(codec string) {
+	detected := m.detected
+	time.AfterFunc(m.rest, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.detected != detected {
+			return
+		}
+		if format := Format(codec); format != "h264" {
+			newer := maps.Clone(m.newer)
+			newer[format] = codec
+			m.newer = newer
+		} else {
+			m.encoder, m.resting = codec, false
+		}
+		m.log.Info("the next conversion tries the graphics card again", "encoder", codec)
+	})
+}
+
+type fileStamp struct{ size, modified int64 }
+
+func stampOf(source string) fileStamp {
+	if remote(source) {
+		return fileStamp{}
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		return fileStamp{}
+	}
+	return fileStamp{info.Size(), info.ModTime().UnixNano()}
+}
+
+func (s *Session) reads(source string, stamp fileStamp) bool {
+	return s.Source == source && (s.stamp == stamp || s.stamp == fileStamp{} || stamp == fileStamp{})
+}
+
+const toolsWait = 5 * time.Second
+
+func (m *Manager) Settling() (settled func()) {
+	done := make(chan struct{})
+	m.mu.Lock()
+	m.settling = done
+	m.mu.Unlock()
+	return sync.OnceFunc(func() {
+		m.mu.Lock()
+		if m.settling == done {
+			m.settling = nil
+		}
+		m.mu.Unlock()
+		close(done)
+	})
+}
+
+func (m *Manager) awaitTools(ctx context.Context) (waited bool) {
+	m.mu.Lock()
+	settling := m.settling
+	m.mu.Unlock()
+	if settling == nil {
+		return false
+	}
+	select {
+	case <-settling:
+	case <-ctx.Done():
+	case <-time.After(toolsWait):
+	}
+	return true
+}
+
+func (m *Manager) converter(caps *Caps) (encoder, toneMapper string, picked *Caps) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if usesHardware(m.encoder) {
+		caps = caps.withNewer(m.newer)
+	}
+	return m.encoder, m.toneMapper, caps
+}
+
+func converts(info *MediaInfo, caps *Caps, want Want, burned bool) bool {
+	return !planOf(info, softwareEncoder, 0, sound.Options{}, caps, want, burned, false).VideoCopy
+}
+
+func (m *Manager) sibling(id, source string, stamp fileStamp) *Session {
 	base := BaseID(id)
 	for sid, s := range m.sessions {
-		if s.Source == source && BaseID(sid) == base {
+		if s.reads(source, stamp) && BaseID(sid) == base {
 			return s
 		}
 	}
 	return nil
 }
 
-func (m *Manager) otherSources(id, source string) []string {
+func (m *Manager) nameFor(id, source string, stamp fileStamp) (string, *Session) {
+	sum := fnv.New32a()
+	sum.Write([]byte(source))
+	apart := fmt.Sprintf("%s-src%08x", id, sum.Sum32())
+	for _, name := range []string{id, apart} {
+		if s, ok := m.sessions[name]; ok && s.reads(source, stamp) {
+			return name, s
+		}
+	}
+	if s, ok := m.sessions[id]; ok && s.Source != source {
+		return apart, nil
+	}
+	return id, nil
+}
+
+func (m *Manager) OtherSource(id, source string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	base := BaseID(id)
+	for sid, s := range m.sessions {
+		if s.Source != source && BaseID(sid) == base {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) changedFiles(id, source string, stamp fileStamp) []string {
 	base := BaseID(id)
 	var out []string
 	for sid, s := range m.sessions {
-		if s.Source != source && BaseID(sid) == base {
+		if s.Source == source && !s.reads(source, stamp) && BaseID(sid) == base {
 			out = append(out, sid)
 		}
 	}
@@ -493,6 +694,29 @@ func (m *Manager) Episode(id string) (*Session, bool) {
 		}
 	}
 	return nil, false
+}
+
+func (m *Manager) EpisodeOf(id string, length float64) (*Session, bool) {
+	if length <= 0 {
+		return m.Episode(id)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var some *Session
+	several := false
+	for sid, s := range m.sessions {
+		if BaseID(sid) != id {
+			continue
+		}
+		if s.Info != nil && math.Abs(s.Info.Duration-length) <= 1.5 {
+			return s, true
+		}
+		several = several || some != nil && some.Source != s.Source
+		if some == nil || sid == id {
+			some = s
+		}
+	}
+	return some, some != nil && !several
 }
 
 func (m *Manager) Get(id string) (*Session, bool) {
@@ -527,6 +751,17 @@ func (m *Manager) Peek(id string) (*Session, bool) {
 }
 
 func (s *Session) Kept() bool { return s.want.Keep }
+
+func (s *Session) Burned() bool { return s.burned }
+
+func (s *Session) Step() string {
+	for name, step := range Steps {
+		if step == [2]int{s.want.Height, s.want.Rate} {
+			return name
+		}
+	}
+	return ""
+}
 
 func (s *Session) Holders() int {
 	s.mu.Lock()
@@ -641,22 +876,35 @@ func (m *Manager) Reap(ctx context.Context) {
 		}
 
 		m.mu.Lock()
-		var stale []string
+		stale := map[string]*Session{}
 		for id, s := range m.sessions {
-			if time.Since(s.lastTouch()) > sessionIdle {
-				stale = append(stale, id)
+			if time.Since(s.lastTouch()) > s.IdleLimit() {
+				stale[id] = s
 			}
 		}
 		m.mu.Unlock()
 
-		for _, id := range stale {
+		for id, s := range stale {
+			if !m.expire(id, s) {
+				continue
+			}
 			m.log.Info("stream session expired", "id", id)
-			m.discard(id)
+			m.discardSession(s)
 			if m.onIdle != nil {
 				m.onIdle(id)
 			}
 		}
 	}
+}
+
+func (m *Manager) expire(id string, s *Session) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sessions[id] != s || time.Since(s.lastTouch()) <= s.IdleLimit() {
+		return false
+	}
+	delete(m.sessions, id)
+	return true
 }
 
 func (m *Manager) closeAll() {
@@ -686,7 +934,33 @@ func (s *Session) lastTouch() time.Time {
 	return s.touched
 }
 
+func (s *Session) WaitLonger(on bool) {
+	s.mu.Lock()
+	s.waits = on
+	s.mu.Unlock()
+}
+
+func (m *Manager) TVLeft(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for sid, s := range m.sessions {
+		if BaseID(sid) == BaseID(id) {
+			s.WaitLonger(false)
+		}
+	}
+}
+
+func (s *Session) IdleLimit() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.waits {
+		return tvIdle
+	}
+	return sessionIdle
+}
+
 func segmentCount(duration float64) int {
+	duration = min(duration, longestVideo)
 	n := int(duration / SegmentSeconds)
 	if duration-float64(n)*SegmentSeconds >= 1 {
 		n++
@@ -700,14 +974,20 @@ func (s *Session) Playlist() string {
 	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", s.targetDuration())
 	fmt.Fprintf(&b, "#EXT-X-MEDIA-SEQUENCE:0\n")
 	fmt.Fprintf(&b, "#EXT-X-PLAYLIST-TYPE:VOD\n")
-	fmt.Fprintf(&b, "#EXT-X-MAP:URI=\"init.mp4\"\n")
+	s.mu.Lock()
+	marked := ""
+	if s.generation > 0 && !s.want.Keep {
+		marked = fmt.Sprintf("?g=%d", s.generation)
+	}
+	s.mu.Unlock()
+	fmt.Fprintf(&b, "#EXT-X-MAP:URI=\"init.mp4%s\"\n", marked)
 
 	for i := 0; i < s.Segments; i++ {
 		d := max(s.segmentStart(i+1)-s.segmentStart(i), 0.001)
 		if i == s.Segments-1 {
 			d = max(s.Info.Duration-s.segmentStart(i), 0.001)
 		}
-		fmt.Fprintf(&b, "#EXTINF:%.3f,\n%d.mp4\n", d, i)
+		fmt.Fprintf(&b, "#EXTINF:%.3f,\n%d.mp4%s\n", d, i, marked)
 	}
 	b.WriteString("#EXT-X-ENDLIST\n")
 	return b.String()
@@ -771,6 +1051,9 @@ func (s *Session) WaitInit(ctx context.Context, from int, timeout time.Duration)
 			return path, nil
 		}
 		if !s.running() {
+			if s.cutOff(from) {
+				from = 0
+			}
 			if err := s.startIfIdle(from); err != nil {
 				return "", err
 			}
@@ -794,10 +1077,13 @@ func (s *Session) awaitFile(ctx context.Context, path string, deadline <-chan ti
 	for !fileReady(path) {
 		if !s.running() && !fileReady(path) {
 			s.mu.Lock()
-			broken := s.broken
+			broken, lost := s.broken, s.lost
 			s.mu.Unlock()
 			if broken != nil {
 				return broken
+			}
+			if lost {
+				return ErrSourceLost
 			}
 			return fmt.Errorf("%s was not produced", filepath.Base(path))
 		}
@@ -820,10 +1106,23 @@ func (s *Session) unsettled(n int) bool {
 	return r != nil && !s.sliced() && closedChan(r.exited) && r.wrote(s.SegmentPath(n)) && !r.wrote(s.SegmentPath(n+1))
 }
 
+func (s *Session) whole(n int) bool {
+	if !s.segmentDone(n) || s.unsettled(n) {
+		return false
+	}
+	path := s.SegmentPath(n)
+	return s.sliced() || s.nextStarted(n) || s.wroteWhole(path) || segmentComplete(path) || n >= s.Segments-1 && !s.running()
+}
+
 func (s *Session) WaitSegment(ctx context.Context, n int, timeout time.Duration) error {
-	if s.segmentDone(n) && !s.unsettled(n) {
+	s.ask(n)
+	if s.whole(n) {
 		s.touch()
 		return nil
+	}
+	if s.cutOff(n) {
+		s.touch()
+		return s.missing(n)
 	}
 
 	s.addWaiter(n)
@@ -838,14 +1137,14 @@ func (s *Session) WaitSegment(ctx context.Context, n int, timeout time.Duration)
 	for {
 		s.advanceHead()
 
-		if s.segmentDone(n) && !s.unsettled(n) && (s.sliced() || s.nextStarted(n) || n >= s.Segments-1 || s.wroteWhole(s.SegmentPath(n)) || segmentComplete(s.SegmentPath(n))) {
+		if s.whole(n) {
 			s.touch()
 			return nil
 		}
 
 		if !s.running() {
 			if restarted {
-				return fmt.Errorf("segment %d was not produced", n)
+				return s.missing(n)
 			}
 			restarted = true
 			if err := s.start(n); err != nil {
@@ -968,7 +1267,7 @@ func (s *Session) Speed() float64 {
 	if s.run == nil || s.headTo < s.headFrom {
 		return 0
 	}
-	elapsed := time.Since(s.run.began).Seconds()
+	elapsed := s.run.worked().Seconds()
 	if elapsed < 2 {
 		return 0
 	}
@@ -1012,12 +1311,24 @@ func (s *Session) ensureHead(n int) error {
 	s.mu.Lock()
 	active := s.run != nil
 	from, to := s.headFrom, s.headTo
+	jumped := active && !s.want.Keep && s.refs <= 1 && len(s.waiters) <= 1 && n >= to+2 &&
+		pacedWait(s.segmentStart(n+1)-s.segmentStart(from), s.run.worked()) > jumpWait
+	restart := jumped || s.goneLocked(n) || shouldRestart(n, from, to, active)
+	if active && !restart && n > to {
+		s.holdLocked(s.run, false)
+	}
 	s.mu.Unlock()
 
-	if shouldRestart(n, from, to, active) {
+	if restart {
 		return s.start(n)
 	}
 	return nil
+}
+
+const jumpWait = 4 * time.Second
+
+func pacedWait(seconds float64, running time.Duration) time.Duration {
+	return time.Duration((seconds-initialBurstSeconds)/readRate*float64(time.Second)) - running
 }
 
 const strandedGrace = 12 * time.Second
@@ -1030,7 +1341,7 @@ func (s *Session) awaitStranded(from int) {
 		run, cur, to := s.run, s.headFrom, s.headTo
 		stranded := false
 		for n := range s.waiters {
-			servedSoon := !shouldRestart(n, cur, to, run != nil)
+			servedSoon := !shouldRestart(n, cur, to, run != nil) && !s.goneLocked(n)
 			byNewPass := !shouldRestart(n, from, from-1, true)
 			if servedSoon && !byNewPass {
 				stranded = true
@@ -1090,7 +1401,7 @@ func (s *Session) startLocked(from int) error {
 		s.mu.Unlock()
 		return s.broken
 	}
-	if r := s.run; r != nil && from >= s.headFrom && from-s.headFrom <= restartAfterSegments {
+	if r := s.run; r != nil && from >= s.headFrom && from-s.headFrom <= restartAfterSegments && !s.goneLocked(from) {
 		s.mu.Unlock()
 		return nil
 	}
@@ -1148,6 +1459,9 @@ func (s *Session) launch(from int) (*run, error) {
 	} else {
 		close(r.gathered)
 	}
+	if !s.want.Keep {
+		go s.keepAround(r)
+	}
 	return r, nil
 }
 
@@ -1167,7 +1481,8 @@ func (s *Session) await(r *run) {
 	s.run = nil
 
 	if err == nil {
-		s.barren = 0
+		s.barren, s.lost = 0, false
+		s.noteEnd(r, detail)
 		s.finished = r
 		if detail != "" {
 			s.log.Warn("encoder output", "session", s.ID, "detail", detail)
@@ -1183,16 +1498,18 @@ func (s *Session) await(r *run) {
 	s.log.Warn("encoder failed", "session", s.ID, "encoder", s.Plan.VideoCodec,
 		"fromSegment", r.from, "err", err, "detail", detail)
 
-	retry := s.canFallBack(r.from, detail)
+	retry := !r.trimmed() && s.canFallBack(r.from, detail)
 	s.dropTail(r)
 	if !retry || s.closed {
 		s.ended = r
-		if s.madeByLocked(r, r.from) {
-			s.barren = 0
+		if s.madeSomethingLocked(r) {
+			s.barren, s.lost = 0, false
 		} else {
 			s.barren++
 		}
-		if s.barren >= failedPasses && s.broken == nil {
+		if s.barren >= failedPasses && sourceLost(detail) {
+			s.lost = true
+		} else if s.barren >= failedPasses && s.broken == nil {
 			s.broken = &Unconvertible{Detail: detail}
 			s.log.Warn("the encoder fails on every try; the player is told instead", "session", s.ID, "passes", s.barren)
 		}
@@ -1214,6 +1531,33 @@ func (s *Session) await(r *run) {
 	go s.await(next)
 }
 
+func (s *Session) noteEnd(r *run, detail string) {
+	made := s.madeSomethingLocked(r)
+	if made && !remote(s.Source) && !s.sliced() && strings.Contains(detail, "File ended prematurely") && !s.pictured(r.from) {
+		os.Remove(s.SegmentPath(r.from))
+		made = false
+	}
+	switch {
+	case made && r.from >= s.cutAt:
+		s.cutAt = 0
+	case !made && !remote(s.Source) && (s.cutAt == 0 || r.from < s.cutAt || s.cutStamp != stampOf(s.Source)):
+		s.cutAt, s.cutStamp = r.from, stampOf(s.Source)
+	}
+}
+
+func (s *Session) pictured(n int) bool {
+	init, err := os.ReadFile(s.InitPath())
+	if err != nil {
+		return true
+	}
+	tracks, err := initTracks(init)
+	if err != nil {
+		return true
+	}
+	_, ok, err := partStart(tracks, s.SegmentPath(n))
+	return ok || err != nil
+}
+
 func (s *Session) stepDown() (previous string) {
 	previous = s.Plan.VideoCodec
 	if Format(previous) != "h264" && usesHardware(s.encoder) {
@@ -1226,11 +1570,35 @@ func (s *Session) stepDown() (previous string) {
 		s.wipeOutput()
 		s.initStale = s.initServed
 	}
+	s.headerChanged()
 	return previous
+}
+
+func (s *Session) headerChanged() {
+	header := s.headerKind()
+	if header != s.header && s.initServed {
+		s.generation++
+		s.initServed = false
+	}
+	s.header = header
+}
+
+func (s *Session) headerKind() string {
+	p, copied, channels := s.Plan, -1, 0
+	if p.AudioCopy || p.AudioCodec == "flac" {
+		copied = s.audioTrack
+	}
+	if s.Info != nil && s.audioTrack < len(s.Info.Audio) {
+		channels = s.Info.Audio[s.audioTrack].Channels
+	}
+	return fmt.Sprint(p.VideoCodec, p.VideoCopy, p.AudioCodec, p.AudioCopy, p.Channels, copied, channels, s.soundFilter() != "")
 }
 
 func (s *Session) ServedInit() {
 	s.mu.Lock()
+	if !s.initServed {
+		s.header = s.headerKind()
+	}
 	s.initServed, s.initStale = true, false
 	s.mu.Unlock()
 }
@@ -1241,6 +1609,18 @@ func (s *Session) InitStale() bool {
 	return s.initStale
 }
 
+func (s *Session) Generation() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.generation
+}
+
+func (s *Session) Outdated(generation int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return generation != s.generation
+}
+
 func (s *Session) wipeOutput() {
 	s.dropSegments()
 	os.Remove(s.InitPath())
@@ -1248,11 +1628,16 @@ func (s *Session) wipeOutput() {
 
 func (s *Session) canFallBack(from int, detail string) bool {
 	return !s.fellBack && !s.Plan.VideoCopy && usesHardware(s.Plan.VideoCodec) &&
-		!fileReady(s.SegmentPath(from)) && encoderInitFailed(detail)
+		!fileReady(s.SegmentPath(from)) && encoderInitFailed(detail, s.Plan.VideoCodec)
 }
 
-func encoderInitFailed(detail string) bool {
+func encoderInitFailed(detail, codec string) bool {
 	d := strings.ToLower(detail)
+	for line := range strings.Lines(d) {
+		if strings.Contains(line, "error while opening encoder") && strings.Contains(line, "enc:"+codec+" ") {
+			return true
+		}
+	}
 	for _, m := range []string{
 		"initializeencoder", "openencodesessionex", "cannot load", "cannot init",
 		"no capable devices", "doesn't support", "no device", "error initializing",
@@ -1270,7 +1655,7 @@ func (s *Session) dropTail(r *run) {
 		return
 	}
 	last := -1
-	for n := r.from; r.wrote(s.SegmentPath(n)); n++ {
+	for n := max(r.from, int(r.kept.Load())); r.wrote(s.SegmentPath(n)); n++ {
 		last = n
 	}
 	if last >= 0 {

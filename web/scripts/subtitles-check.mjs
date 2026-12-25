@@ -93,6 +93,47 @@ const turnOff = async () => {
   await sleep(1000)
   return count(TEXT)
 }
+const before = (await api('/api/prefs')).effective ?? {}
+const setPref = (key, value) => api('/api/prefs', { key, value })
+let spoken = 'jpn'
+await page.route(/\/api\/stream\/open/, async (route) => {
+  const res = await route.fetch()
+  if (!res.ok()) return route.fulfill({ response: res })
+  const info = await res.json()
+  const url = info.subtitles?.[0]?.url ?? ''
+  await route.fulfill({
+    response: res,
+    json: {
+      ...info,
+      audio: [{ ...(info.audio?.[0] ?? { index: 0 }), language: spoken }],
+      audioTrack: 0,
+      subtitles: [
+        { index: 0, title: 'Signs & Songs', language: 'eng', url, default: true },
+        { index: 1, title: 'Full subtitles', language: 'eng', url },
+        { index: 2, title: 'Spanish', language: 'spa', url },
+      ],
+    },
+  })
+})
+const opensWith = async (audio, languages, withDub, wanted, label) => {
+  spoken = audio
+  await setPref('subtitle.languages', JSON.stringify(languages))
+  await setPref('subtitle.with_dub', withDub)
+  await open(1, 13)
+  await openMenu()
+  const radio = trackGroup.getByRole('radio', { name: wanted, exact: true, checked: true })
+  check(await until(() => radio.isVisible()), label, await trackGroup.getByRole('radio', { checked: true }).innerText({ timeout: 1000 }).catch(() => 'nothing picked'))
+  await closeMenu()
+}
+await opensWith('jpn', ['en'], 'signs', 'English · Full subtitles', 'Japanese audio opens with the full English subtitles, not the signs')
+await opensWith('jpn', ['es', 'en'], 'signs', 'Spanish', 'with Spanish first in the list, it opens with Spanish')
+await opensWith('eng', ['en'], 'signs', 'English · Signs & Songs', 'the English dub opens with the signs only')
+await opensWith('eng', ['en'], 'off', 'Off', 'or with none when set so')
+await opensWith('eng', ['en'], 'same', 'English · Full subtitles', 'or with the same as without the dub')
+await setPref('subtitle.languages', before['subtitle.languages'] || '["en"]')
+await setPref('subtitle.with_dub', before['subtitle.with_dub'] || 'signs')
+await page.unroute(/\/api\/stream\/open/)
+
 await page.goto(`${BASE}/settings?tab=Language`, { waitUntil: 'domcontentloaded' })
 await page.getByRole('combobox', { name: 'Subtitle look' }).click()
 await page.getByRole('option', { name: 'Yellow, outlined', exact: true }).click()
@@ -113,6 +154,8 @@ await page.locator('input[type=file][accept*=".srt"]').setInputFiles({
   mimeType: 'text/plain',
   buffer: Buffer.from(middle('MY OWN FILE MY OWN FILE')),
 })
+const own = trackGroup.getByRole('radio', { name: 'mine.ass', checked: true })
+check(await until(() => own.isVisible()), 'a loaded .ass becomes the track')
 await closeMenu()
 check(await until(async () => Math.abs((await count(YELLOW)) - offYellow) > 500), 'a loaded .ass is drawn')
 await sleep(1500)
@@ -134,6 +177,15 @@ await page.route('**/api/stream/*/jimaku', (r) => {
 })
 await page.route('**/api/stream/*/jimaku/0**', (r) => r.fulfill({ body: jimakuASS, headers: { 'X-Yoru-Complete': 'true' } }))
 await open(1, 13)
+await openMenu()
+check(await until(() => own.isVisible()), 'back in the episode, the loaded file is still the track')
+const forgotten = page.waitForResponse((r) => r.request().method() === 'DELETE' && r.url().includes('/api/own-subtitle/'))
+await menu.getByRole('button', { name: 'Forget the loaded file for this episode' }).click()
+check((await forgotten).ok(), 'Forget drops the kept file')
+await open(1, 13)
+await openMenu()
+check(await until(() => trackGroup.getByRole('radio', { checked: true }).isVisible()) &&
+  (await trackGroup.getByRole('radio', { name: 'mine.ass' }).count()) === 0, 'and the episode opens without it')
 const none = await turnOff()
 await openMenu()
 check(await until(() => menu.getByText('Jimaku · Japanese').isVisible()), 'with a key, the menu lists Jimaku')
@@ -143,6 +195,21 @@ check(await until(() => trackGroup.getByRole('radio', { name: 'Jimaku · Show - 
   'a Jimaku file becomes the track', await picked())
 await closeMenu()
 check(await until(async () => (await count(TEXT)) > none + 1000), 'and is drawn', `${none} → ${await count(TEXT)}`)
+const inkOf = async (name, text) => {
+  await openMenu()
+  await page.locator('input[type=file][accept*=".srt"]').setInputFiles({ name, mimeType: 'text/plain', buffer: Buffer.from(middle(text)) })
+  await until(() => trackGroup.getByRole('radio', { name, checked: true }).isVisible())
+  await closeMenu()
+  await until(async () => (await count(TEXT)) > none + 1000, 20_000)
+  await sleep(3000)
+  return count(TEXT)
+}
+const gotFont = page.waitForResponse((r) => r.url().endsWith('/api/fonts/japanese'), { timeout: 60_000 }).then((r) => r.status(), () => 0)
+const thin = await inkOf('thin.ass', 'ノノノノノノノノノノ')
+check((await gotFont) === 200, 'Japanese lines ask for the Japanese font', String(await gotFont))
+const full = await inkOf('full.ass', '驚驚驚驚驚驚驚驚驚驚のの')
+await page.screenshot({ path: `${SHOTS}/subtitles-japanese.png` })
+check(full - none > (thin - none) * 1.6, 'and they are drawn as letters, not as the same empty box', `${thin - none} and ${full - none} pixels`)
 await page.unroute('**/api/jimaku')
 
 if (pictures) {

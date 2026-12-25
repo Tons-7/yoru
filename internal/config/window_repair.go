@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,10 +27,10 @@ func repairStorage(profile string, log func(msg string, args ...any)) {
 		log("the window's saved page data is damaged and could not be set aside", "err", err)
 		return
 	}
-	older, _ := filepath.Glob(filepath.Join(profile, "Default", storageAside+"*"))
-	for _, path := range older {
-		if path != aside {
-			os.RemoveAll(path)
+	older, _ := fs.Glob(os.DirFS(filepath.Join(profile, "Default")), storageAside+"*")
+	for _, name := range older {
+		if name != filepath.Base(aside) {
+			os.RemoveAll(filepath.Join(profile, "Default", name))
 		}
 	}
 	log("the window's saved page data was damaged; set aside so the browser starts it afresh", "aside", aside)

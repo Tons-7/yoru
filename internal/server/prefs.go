@@ -53,7 +53,7 @@ var allowed = map[string][]string{
 var hexColour = regexp.MustCompile(`^#[0-9a-f]{6}$`)
 
 var numeric = map[string]bool{
-	"cache.budget_bytes": true, "notify.poll_seconds": true, "sync.poll_seconds": true, "cache.prefetch_count": true, "downloads.limit_bytes": true,
+	"cache.budget_bytes": true, "sync.poll_seconds": true, "cache.prefetch_count": true, "downloads.limit_bytes": true,
 }
 
 type valueRange struct {
@@ -166,10 +166,20 @@ func (s *Server) setPref(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.AnimeID == 0 && limitSettings[body.Key] {
-		s.applyLimits(r.Context())
+		if err := s.applyLimits(context.WithoutCancel(r.Context())); err != nil {
+			s.log.Error("apply limits", "err", err)
+			send(w, http.StatusInternalServerError, map[string]any{"error": "Saved, but Yoru couldn't start using it. Choose it again."})
+			return
+		}
+	}
+	if body.AnimeID == 0 && body.Key == "cache.budget_bytes" && s.jobs != nil {
+		time.AfterFunc(budgetSettle, func() { s.jobs.Trigger("cache-sweep") })
 	}
 	if body.AnimeID == 0 && body.Key == "downloads.parallel" {
 		s.downloader.Wake()
+	}
+	if body.AnimeID == 0 && body.Key == "downloads.while_watching" && body.Value == "continue" {
+		s.downloader.Proceed()
 	}
 	if names, ok := retimes[body.Key]; ok && body.AnimeID == 0 && s.jobs != nil {
 		s.jobs.Retime(names...)
@@ -177,6 +187,21 @@ func (s *Server) setPref(w http.ResponseWriter, r *http.Request) {
 	if body.AnimeID == 0 && body.Key == "sync.auto" && body.Value == "true" && s.jobs != nil {
 		for _, name := range retimes["sync.poll_seconds"] {
 			s.jobs.Trigger(name)
+		}
+	}
+	if s.jobs != nil && (body.Key == "autodownload.enabled" && body.Value == "true" || body.Key == "autodownload.wait_hours") {
+		s.jobs.Trigger("release-watch")
+	}
+	rules := body.Key == "audio.prefer" || strings.HasPrefix(body.Key, "release.") || strings.HasPrefix(body.Key, "quality.")
+	if rules {
+		s.prefetch.PrefsChanged()
+	}
+	if s.watcher != nil {
+		switch {
+		case body.Key == "autodownload.enabled" && body.Value != "true":
+			s.watcher.EndStoppedWaits(r.Context())
+		case rules:
+			s.watcher.RulesChanged()
 		}
 	}
 	if s.cache != nil && (body.Key == "cache.autodelete" && body.Value != "off" || body.Key == "cache.autodelete_downloads" && body.Value == "true") {
@@ -197,30 +222,23 @@ func (s *Server) setPref(w http.ResponseWriter, r *http.Request) {
 }
 
 var (
-	retimes       = map[string][]string{"sync.poll_seconds": {"anilist-sync", "mal-sync"}, "notify.poll_seconds": {"release-watch"}}
+	retimes       = map[string][]string{"sync.poll_seconds": {"anilist-sync", "mal-sync"}}
 	limitSettings = map[string]bool{"downloads.limit_bytes": true, "downloads.upload": true, "downloads.adapter": true}
 	hostSettings  = map[string]bool{"downloads.adapter": true, "discord.enabled": true, "discord.everywhere": true,
 		"power.awake_watching": true, "power.awake_downloading": true, "update.auto": true}
 )
 
-func (s *Server) applyLimits(ctx context.Context) {
+var budgetSettle = 10 * time.Second
+
+func (s *Server) applyLimits(ctx context.Context) error {
 	prefs, err := s.store.Prefs(ctx, 0)
 	if err != nil {
-		s.log.Warn("read limits", "err", err)
-		return
+		return err
 	}
 	if s.engine != nil {
 		s.engine.SetLimits(library.TorrentLimits(prefs))
 	}
-}
-
-func (s *Server) bookmarks(w http.ResponseWriter, r *http.Request) {
-	page, err := s.store.Bookmarks(r.Context(), store.ParsePaging(r.URL.Query(), 60, 200))
-	if err != nil {
-		s.fail(w, "bookmarks", err)
-		return
-	}
-	send(w, http.StatusOK, page)
+	return nil
 }
 
 func (s *Server) setBookmark(w http.ResponseWriter, r *http.Request) {
@@ -244,19 +262,11 @@ func (s *Server) setBookmark(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) recent(w http.ResponseWriter, r *http.Request) {
-	page, err := s.store.RecentlyWatched(r.Context(), store.ParsePaging(r.URL.Query(), 30, 100))
-	if err != nil {
-		s.fail(w, "recently watched", err)
-		return
-	}
-	send(w, http.StatusOK, page)
-}
-
 func (s *Server) notifications(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	unread := r.URL.Query().Get("unread") == "true"
 
+	last := s.store.NewestNotification(r.Context())
 	items, err := s.store.Notifications(r.Context(), unread, limit)
 	if err != nil {
 		s.fail(w, "notifications", err)
@@ -264,24 +274,51 @@ func (s *Server) notifications(w http.ResponseWriter, r *http.Request) {
 	}
 	count, _ := s.store.UnreadCount(r.Context())
 	checking := s.jobs != nil && s.jobs.Busy("release-watch", "airing-refresh")
-	send(w, http.StatusOK, map[string]any{"items": s.withShows(r, items), "unread": count, "checking": checking,
-		"releases": s.store.ReleasesStamp(r.Context())})
+	send(w, http.StatusOK, map[string]any{"items": s.withShows(r, items), "unread": count, "last": last, "checking": checking,
+		"releases": s.store.ReleasesStamp(r.Context()) + "/" + s.store.ReadyStamp(r.Context()), "list": s.store.ListStamp(r.Context()), "files": s.store.FilesStamp(r.Context()),
+		"alerts": s.store.AlertsStamp(r.Context())})
 }
 
 func (s *Server) markRead(w http.ResponseWriter, r *http.Request) {
-	id, ok := notificationID(w, r)
+	ids, ok := notificationIDs(w, r)
 	if !ok {
 		return
 	}
-	if err := s.store.MarkRead(r.Context(), id); err != nil {
-		s.fail(w, "mark read", err)
+	last, ok := notificationID(w, r, "through")
+	if !ok {
 		return
+	}
+	for _, id := range ids {
+		mark := func() error { return s.store.MarkRead(r.Context(), id) }
+		if id == 0 && last > 0 {
+			mark = func() error { return s.store.MarkReadThrough(r.Context(), last) }
+		}
+		if err := mark(); err != nil {
+			s.fail(w, "mark read", err)
+			return
+		}
 	}
 	send(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func notificationID(w http.ResponseWriter, r *http.Request) (int64, bool) {
-	raw := r.URL.Query().Get("id")
+func notificationIDs(w http.ResponseWriter, r *http.Request) ([]int64, bool) {
+	if !r.URL.Query().Has("id") {
+		return []int64{0}, true
+	}
+	var ids []int64
+	for raw := range strings.SplitSeq(r.URL.Query().Get("id"), ",") {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			send(w, http.StatusBadRequest, map[string]any{"error": "invalid id"})
+			return nil, false
+		}
+		ids = append(ids, id)
+	}
+	return ids, true
+}
+
+func notificationID(w http.ResponseWriter, r *http.Request, name string) (int64, bool) {
+	raw := r.URL.Query().Get(name)
 	if raw == "" {
 		return 0, true
 	}
@@ -294,37 +331,31 @@ func notificationID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 }
 
 func (s *Server) deleteNotification(w http.ResponseWriter, r *http.Request) {
-	id, ok := notificationID(w, r)
+	ids, ok := notificationIDs(w, r)
+	if !ok {
+		return
+	}
+	last, ok := notificationID(w, r, "through")
 	if !ok {
 		return
 	}
 
-	removed, err := s.store.DeleteNotification(r.Context(), id)
-	if err != nil {
-		s.fail(w, "delete notification", err)
-		return
+	removed := 0
+	for _, id := range ids {
+		var n int
+		var err error
+		if id == 0 && last > 0 {
+			n, err = s.store.DeleteNotificationsThrough(r.Context(), last)
+		} else {
+			n, err = s.store.DeleteNotification(r.Context(), id)
+		}
+		if err != nil {
+			s.fail(w, "delete notification", err)
+			return
+		}
+		removed += n
 	}
 	send(w, http.StatusOK, map[string]any{"removed": removed})
-}
-
-func (s *Server) setFollow(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		AnimeID int  `json:"animeId"`
-		Enabled bool `json:"enabled"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil || body.AnimeID == 0 {
-		send(w, http.StatusBadRequest, map[string]any{"error": "animeId is required"})
-		return
-	}
-
-	if err := s.store.SetFollow(r.Context(), body.AnimeID, body.Enabled); err != nil {
-		s.fail(w, "follow", err)
-		return
-	}
-	if body.Enabled {
-		s.hydrate(r.Context(), []int{body.AnimeID})
-	}
-	send(w, http.StatusOK, map[string]any{"following": body.Enabled})
 }
 
 func (s *Server) setNotify(w http.ResponseWriter, r *http.Request) {
@@ -343,9 +374,9 @@ func (s *Server) setNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.On {
-		s.hydrate(r.Context(), []int{id})
+		s.hydrateBriefly(id)
 	}
-	s.sendFollow(w, r, id)
+	s.sendFollow(w, r, id, 0)
 }
 
 func (s *Server) wantEpisode(w http.ResponseWriter, r *http.Request) {
@@ -359,29 +390,51 @@ func (s *Server) wantEpisode(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	value := ""
+	value, instead := "", 0
 	if body.Episode > 0 {
+		if was, err := s.store.FollowOf(r.Context(), id); err == nil && was.Wanted != body.Episode {
+			instead = was.Wanted
+		}
 		value = strconv.Itoa(body.Episode)
 		if err := s.store.EnsureAnime(r.Context(), id); err != nil {
 			s.fail(w, "want episode", err)
 			return
 		}
-		s.hydrate(r.Context(), []int{id})
+		s.hydrateBriefly(id)
 	}
 	if err := s.store.SetAnimePref(r.Context(), id, "autodownload.want", value); err != nil {
 		s.fail(w, "want episode", err)
 		return
 	}
-	s.sendFollow(w, r, id)
+	s.sendFollow(w, r, id, instead)
 }
 
-func (s *Server) sendFollow(w http.ResponseWriter, r *http.Request, id int) {
+func (s *Server) sendFollow(w http.ResponseWriter, r *http.Request, id, instead int) {
 	f, err := s.store.FollowOf(r.Context(), id)
 	if err != nil {
 		s.fail(w, "follow state", err)
 		return
 	}
-	send(w, http.StatusOK, f)
+	send(w, http.StatusOK, struct {
+		store.FollowState
+		Instead int `json:"instead,omitempty"`
+	}{f, instead})
+}
+
+var hydrateWait = 2 * time.Second
+
+func (s *Server) hydrateBriefly(id int) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx, cancel := detached(time.Minute)
+		defer cancel()
+		s.hydrate(ctx, []int{id})
+	}()
+	select {
+	case <-done:
+	case <-time.After(hydrateWait):
+	}
 }
 
 func (s *Server) hydrate(ctx context.Context, ids []int) {
@@ -450,17 +503,4 @@ func (s *Server) takeWaitingNow(w http.ResponseWriter, r *http.Request) {
 	}
 	s.downloader.Wake()
 	send(w, http.StatusOK, map[string]any{"queued": true})
-}
-
-func (s *Server) checkReleases(w http.ResponseWriter, r *http.Request) {
-	if s.watcher == nil {
-		send(w, http.StatusServiceUnavailable, map[string]any{"error": "watcher unavailable"})
-		return
-	}
-	rep, err := s.watcher.Poll(r.Context())
-	if err != nil {
-		s.fail(w, "check releases", err)
-		return
-	}
-	send(w, http.StatusOK, rep)
 }

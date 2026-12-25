@@ -1,5 +1,5 @@
 import { chromium } from 'playwright'
-import { prepareLocalEpisode } from './harness-lib.mjs'
+import { prepareLocalEpisode, subtitleInk } from './harness-lib.mjs'
 
 const BASE = process.env.YORU_URL ?? 'http://127.0.0.1:4399'
 const ANIME = process.env.YORU_ANIME ?? '127230'
@@ -41,7 +41,7 @@ if (pip) {
     return {
       video: !!v,
       playing: !!v && !v.paused,
-      subtitleCanvas: document.querySelectorAll('canvas').length,
+      subtitleCanvas: document.querySelectorAll('canvas.JASSUB').length,
       back: !!Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('Back to tab')),
       fullscreenButton: !!document.querySelector('button[aria-label="Full screen"]'),
       fontsLoaded: document.fonts.check('12px "Inter Variable"'),
@@ -85,7 +85,7 @@ if (pip) {
   const dragged = { ...(await look()), resizes: await page.evaluate(() => window.subtitleResizes) }
   check(dragged.video > 900, 'the picture follows the window while its edge is dragged', JSON.stringify(dragged))
   check(dragged.dimmed, 'kept off the display overlay meanwhile', JSON.stringify(dragged))
-  check(dragged.canvas === null || Math.abs(dragged.canvas - dragged.video) < 2, 'the subtitles stretch along with it', JSON.stringify(dragged))
+  check(dragged.canvas !== null && Math.abs(dragged.canvas - dragged.video) < 2, 'the subtitles stretch along with it', JSON.stringify(dragged))
   check(dragged.resizes <= 3, 'without redrawing them on every step (30 steps)', JSON.stringify(dragged))
   await pip.waitForTimeout(1500)
   const fitted = { ...(await look()), resizes: await page.evaluate(() => window.subtitleResizes) }
@@ -94,7 +94,7 @@ if (pip) {
     'once the drag stops they are redrawn once, at full opacity',
     JSON.stringify(fitted),
   )
-  check(fitted.canvas === null || Math.abs(fitted.canvas - fitted.video) < 2, 'matching the picture', JSON.stringify(fitted))
+  check(fitted.canvas !== null && Math.abs(fitted.canvas - fitted.video) < 2, 'matching the picture', JSON.stringify(fitted))
 
   await pip.evaluate(() => document.querySelector('video').pause())
   await page.getByRole('link', { name: 'Home', exact: true }).first().click()
@@ -124,29 +124,8 @@ if (pip) {
     await page.evaluate(() => !!document.querySelector('video')),
     'the player is back in the page',
   )
-  await page.evaluate(() => document.querySelector('video').play())
-  const drawn = await page.evaluate(async () => {
-    const seen = []
-    for (let i = 0; i < 6; i++) {
-      await new Promise((r) => setTimeout(r, 900))
-      const all = [...document.querySelectorAll('canvas.JASSUB')]
-      const c = all[all.length - 1]
-      if (!c) {
-        seen.push(-1)
-        continue
-      }
-      const probe = document.createElement('canvas')
-      probe.width = 320
-      probe.height = 180
-      const ctx = probe.getContext('2d', { willReadFrequently: true })
-      ctx.drawImage(c, 0, 0, 320, 180)
-      const d = ctx.getImageData(0, 0, 320, 180).data
-      let inked = 0
-      for (let p = 3; p < d.length; p += 4) if (d[p] > 20) inked++
-      seen.push(inked)
-    }
-    return seen
-  })
+  await page.evaluate(() => void document.querySelector('video').play())
+  const drawn = await subtitleInk(page)
   check(drawn.some((n) => n > 0), 'back from the window by its button, subtitles are drawn again', drawn.join(','))
 }
 

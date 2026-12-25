@@ -98,6 +98,9 @@ func TestMessageKeepsTheDeclarativePartPlain(t *testing.T) {
 	if _, ok := message("https://yoru.example", Alert{Title: "Test"})["yoru"]; ok {
 		t.Error("an alert with no episode or picture carried Yoru's part")
 	}
+	if y, _ := message("https://yoru.example", Alert{Title: "Delayed", NewDate: 1800000000})["yoru"].(map[string]any); y["newDate"] != int64(1800000000) {
+		t.Errorf("a delay's new date is lost: %v", y)
+	}
 }
 
 func TestSendDeliversAndForgetsGoneDevices(t *testing.T) {

@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -28,7 +30,7 @@ const (
 var completionBucketKey = []byte("completion")
 
 type boltPieceCompletion struct {
-	db *bbolt.DB
+	db *guardedBolt
 }
 
 func (me boltPieceCompletion) Persistent() bool {
@@ -40,17 +42,16 @@ var _ PieceCompletion = (*boltPieceCompletion)(nil)
 func NewBoltPieceCompletion(dir string) (ret PieceCompletion, err error) {
 	os.MkdirAll(dir, 0o750)
 	p := filepath.Join(dir, ".torrent.bolt.db")
-	db, err := openBolt(p)
+	db, file, err := openBolt(p)
 	if err != nil {
 		return
 	}
 	db.NoSync = true
-	ret = &boltPieceCompletion{db}
+	ret = &boltPieceCompletion{&guardedBolt{DB: db, file: file}}
 	return
 }
 
-func openBolt(p string) (db *bbolt.DB, err error) {
-	var file *os.File
+func openBolt(p string) (db *bbolt.DB, file *os.File, err error) {
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 	defer func() {
 		if r := recover(); r != nil {
@@ -72,7 +73,10 @@ func openBolt(p string) (db *bbolt.DB, err error) {
 	if err != nil {
 		return
 	}
-	if err = readThrough(db); err != nil {
+	if err = readThrough(db); err == nil {
+		err = checkPages(db)
+	}
+	if err != nil {
 		closeQuietly(db)
 		db = nil
 	}
@@ -91,14 +95,43 @@ func readThrough(db *bbolt.DB) (err error) {
 		}
 	}()
 	return db.View(func(tx *bbolt.Tx) error {
-		c := tx.Bucket(completionBucketKey)
-		if c == nil {
-			return nil
-		}
-		return c.ForEachBucket(func(k []byte) error {
-			return c.Bucket(k).ForEach(func(_, _ []byte) error { return nil })
-		})
+		touch(tx.Cursor(), tx.Cursor(), tx.Bucket)
+		return nil
 	})
+}
+
+func touch(each, find *bbolt.Cursor, open func([]byte) *bbolt.Bucket) (sum uint32) {
+	for k, v := each.First(); k != nil; k, v = each.Next() {
+		sum = crc32.Update(crc32.Update(sum, crc32.IEEETable, k), crc32.IEEETable, v)
+		find.Seek(k)
+		if v != nil {
+			continue
+		}
+		if b := open(k); b != nil {
+			sum ^= touch(b.Cursor(), b.Cursor(), b.Bucket)
+		}
+	}
+	return sum
+}
+
+func checkPages(db *bbolt.DB) error {
+	return db.View(func(tx *bbolt.Tx) (bad error) {
+		for err := range tx.Check() {
+			if bad == nil && !strings.Contains(err.Error(), "unreachable unfreed") {
+				bad = fmt.Errorf("checking pages: %w", err)
+			}
+		}
+		return
+	})
+}
+
+func (me boltPieceCompletion) update(f func(tx *bbolt.Tx) error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("saving finished pieces: %v", r)
+		}
+	}()
+	return me.db.Update(f)
 }
 
 func damaged(err error) bool {
@@ -126,15 +159,16 @@ func NewBoltPieceCompletionRecovering(dir string) (ret PieceCompletion, reset bo
 }
 
 func pruneDamaged(p string, keep int) {
-	old, _ := filepath.Glob(p + ".damaged-*")
+	dir, name := filepath.Dir(p), filepath.Base(p)
+	old, _ := fs.Glob(os.DirFS(dir), name+".damaged-*")
 	slices.Sort(old)
 	for _, f := range old[:max(0, len(old)-keep)] {
-		os.Remove(f)
+		os.Remove(filepath.Join(dir, f))
 	}
 }
 
 func (me boltPieceCompletion) Forget(ih metainfo.Hash) error {
-	return me.db.Update(func(tx *bbolt.Tx) error {
+	return me.update(func(tx *bbolt.Tx) error {
 		c := tx.Bucket(completionBucketKey)
 		if c == nil || c.Bucket(ih[:]) == nil {
 			return nil
@@ -173,7 +207,7 @@ func (me boltPieceCompletion) Set(pk metainfo.PieceKey, b bool) error {
 	if c, err := me.Get(pk); err == nil && c.Ok && c.Complete == b {
 		return nil
 	}
-	return me.db.Update(func(tx *bbolt.Tx) error {
+	return me.update(func(tx *bbolt.Tx) error {
 		c, err := tx.CreateBucketIfNotExists(completionBucketKey)
 		if err != nil {
 			return err
@@ -191,6 +225,41 @@ func (me boltPieceCompletion) Set(pk metainfo.PieceKey, b bool) error {
 				return boltDbIncompleteValue
 			}
 		}()))
+	})
+}
+
+func (me boltPieceCompletion) SetIncomplete(ih metainfo.Hash, pieces []int) error {
+	var stale [][]byte
+	if err := me.db.View(func(tx *bbolt.Tx) error {
+		var known *bbolt.Bucket
+		if c := tx.Bucket(completionBucketKey); c != nil {
+			known = c.Bucket(ih[:])
+		}
+		for _, i := range pieces {
+			key := binary.BigEndian.AppendUint32(nil, uint32(i))
+			if known == nil || string(known.Get(key)) != boltDbIncompleteValue {
+				stale = append(stale, key)
+			}
+		}
+		return nil
+	}); err != nil || len(stale) == 0 {
+		return err
+	}
+	return me.update(func(tx *bbolt.Tx) error {
+		c, err := tx.CreateBucketIfNotExists(completionBucketKey)
+		if err != nil {
+			return err
+		}
+		known, err := c.CreateBucketIfNotExists(ih[:])
+		if err != nil {
+			return err
+		}
+		for _, key := range stale {
+			if err := known.Put(key, []byte(boltDbIncompleteValue)); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 

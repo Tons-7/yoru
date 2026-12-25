@@ -2,13 +2,12 @@ module yoru
 
 go 1.26.5
 
-// Releases build with the patched standard library (net/http, crypto/tls fixes up to 1.26.9).
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/Microsoft/go-winio v0.6.4
-	github.com/RoaringBitmap/roaring/v2 v2.33.0
+	github.com/RoaringBitmap/roaring/v2 v2.33.2
 	github.com/anacrolix/btree v0.1.1
 	github.com/anacrolix/chansync v0.8.0
 	github.com/anacrolix/generics v0.3.0
@@ -36,7 +35,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/ulikunitz/xz v0.5.18
 	github.com/yeqown/go-qrcode/v2 v2.3.0
-	go.etcd.io/bbolt v1.5.0
+	go.etcd.io/bbolt v1.5.1
 	go.uber.org/zap v1.28.0
 	golang.org/x/exp v0.0.0-20261109185158-a52e3aef5920
 	golang.org/x/net v0.63.0

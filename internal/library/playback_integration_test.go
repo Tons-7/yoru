@@ -93,7 +93,7 @@ func TestStreamIntoPlayer(t *testing.T) {
 	streamURL := client.StreamURL(added.ID, index)
 	t.Logf("streaming %s", streamURL)
 
-	p := player.New(mpvPath, `\\.\pipe\yoru-stream-test`, log)
+	p := player.New(func() string { return mpvPath }, `\\.\pipe\yoru-stream-test`, log)
 	defer p.Stop()
 
 	start := time.Now()

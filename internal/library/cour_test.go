@@ -119,7 +119,7 @@ func TestCourTellsTheEntryFromItsSiblings(t *testing.T) {
 	titles, _ = st.SearchTitles(ctx, tybw1)
 	english, _ = st.EnglishTitle(ctx, tybw1)
 	first := f.numbering(ctx, Request{AnimeID: tybw1, Episode: 5}, titles, english)
-	if first.Cour.Later || len(first.Alias.Numbers()) != 1 || first.Alias.Absolute != 371 {
+	if first.Cour.Later || first.Alias.Absolute != 371 || (first.Alias.Tvdb != 0 && first.Alias.Tvdb != 371) {
 		t.Errorf("first cour: later=%v alias=%+v", first.Cour.Later, first.Alias)
 	}
 }

@@ -113,6 +113,7 @@ export function Choices<T extends string>({
 export function ToggleRow({
   title,
   hint,
+  error,
   on,
   onChange,
   disabled,
@@ -120,6 +121,7 @@ export function ToggleRow({
 }: {
   title: string
   hint?: string
+  error?: string
   on?: boolean
   onChange?: (on: boolean) => void
   disabled?: boolean
@@ -129,7 +131,14 @@ export function ToggleRow({
     <li className="flex min-h-[76px] flex-wrap items-center gap-x-6 gap-y-2 border-b border-base-850 px-5 py-3 last:border-b-0 sm:px-7">
       <span className="min-w-0 flex-1 basis-56">
         <span className="block text-[15px] font-semibold text-white">{title}</span>
-        {hint && <span className="mt-0.5 block text-[13px] text-base-400">{hint}</span>}
+        {(error || hint) && (
+          <span
+            role={error ? 'alert' : undefined}
+            className={cx('mt-0.5 block text-[13px]', error ? 'break-words text-red-300' : 'text-base-400')}
+          >
+            {error || hint}
+          </span>
+        )}
       </span>
       {children ?? <Switch on={!!on} onChange={(v) => onChange?.(v)} disabled={disabled} aria-label={title} />}
     </li>

@@ -10,7 +10,7 @@ const shots = process.env.SHOTS ?? '.'
 const api = async (path, init) => {
   const res = await fetch(BASE + path, {
     ...init,
-    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+    headers: { 'content-type': 'application/json', ...init?.headers },
   })
   const text = await res.text()
   let body
@@ -102,11 +102,11 @@ await page.goto(`${BASE}/settings`, { waitUntil: 'domcontentloaded' })
 await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Storage' }).click()
 const autodelete = page.getByRole('combobox', { name: 'Auto-delete watched' })
 check(await autodelete.waitFor({ timeout: 5000 }).then(() => true, () => false), 'auto-delete watched setting is offered')
-check(!(await page.getByText('Also delete downloaded episodes').isVisible()), 'downloads toggle hidden while auto-delete is off')
+check(!(await page.getByText('Also delete kept episodes').isVisible()), 'downloads toggle hidden while auto-delete is off')
 await autodelete.click()
 await page.getByRole('option', { name: 'Once two more are watched', exact: true }).click()
 const toggleShown = await page
-  .getByText('Also delete downloaded episodes')
+  .getByText('Also delete kept episodes')
   .waitFor({ timeout: 5_000 })
   .then(() => true)
   .catch(() => false)
@@ -198,7 +198,7 @@ const session = await page.evaluate(() => ({
   state: navigator.mediaSession?.playbackState ?? null,
 }))
 check(/^Episode \d/.test(session.title ?? '') && !!session.artist, 'the media controls name the episode and the show', JSON.stringify(session))
-check(session.state === 'playing', 'and know it is playing', String(session.state))
+check(session.state === 'playing', 'and know it is playing', session.state)
 
 check(
   streamOpen?.audio?.length === 2 && streamOpen.audioTrack === 0,
@@ -369,7 +369,7 @@ if (streamOpen?.id) {
 await page.goto(`${BASE}/anime/${ANIME}`, { waitUntil: 'domcontentloaded' })
 await sleep(2500)
 const button = await page.locator('a', { hasText: /Resume Ep/ }).first().innerText().catch(() => '')
-check(/Resume Ep 1 · (\d+ min left|\d+:\d\d)/.test(button), 'series page button names the episode and time', button)
+check(/Resume Ep 1 · (\d+ min left|Under a minute left|\d+:\d\d)/.test(button), 'series page button names the episode and time', button)
 
 check(
   prepared.some((p) => p.animeId === ANIME && p.episode === EP),
@@ -386,24 +386,43 @@ check(
   'selection count follows the picks',
 )
 await page.screenshot({ path: `${shots}/select-episodes.png` })
-await page.getByRole('toolbar', { name: 'Selected episodes' }).getByRole('button', { name: 'Download 1', exact: true }).click()
-const queuedNote = await page
-  .getByText(/Queued 1 of 1 episode/)
+let lined
+await page.route('**/api/upnext', (route) => {
+  if (route.request().method() !== 'POST') return route.fallback()
+  lined = route.request().postDataJSON()
+  return route.fulfill({ json: { added: 1 } })
+})
+await page.getByRole('toolbar', { name: 'Selected episodes' }).getByRole('button', { name: 'Add to Up next', exact: true }).click()
+const linedNote = await page
+  .getByText('Added 1 episode to Up next')
   .waitFor({ timeout: 10_000 })
   .then(() => true)
   .catch(() => false)
-check(queuedNote, 'download selected queues the picked episode')
+check(linedNote && lined?.animeId === ANIME && lined.episodes?.length === 1, 'the picked episodes go to Up next together', JSON.stringify(lined))
+check((await page.locator('li > button[aria-pressed]').count()) === 0, 'and select mode closes')
+await page.unroute('**/api/upnext')
+await page.getByRole('button', { name: 'Select episodes…' }).click()
+await firstRow.click()
+await page.getByRole('toolbar', { name: 'Selected episodes' }).getByRole('button', { name: 'Download 1', exact: true }).click()
+const heldNote = await page
+  .getByText('Already queued or downloaded')
+  .waitFor({ timeout: 10_000 })
+  .then(() => true)
+  .catch(() => false)
+check(heldNote, 'downloading an episode already on the PC says so')
 check(
   (await page.locator('li > button[aria-pressed]').count()) === 0,
   'select mode closes after queuing',
 )
-await sleep(2000)
-const queue = await api('/api/download/queue')
-check(
-  queue.ok && !queue.body.items.some((q) => q.animeId === ANIME && q.state === 'failed'),
-  'the queued library episode did not fail',
-  JSON.stringify(queue.body.items),
-)
+let queue
+let inLine
+for (let i = 0; i < 30; i++) {
+  await sleep(1000)
+  queue = await api('/api/download/queue')
+  inLine = (queue.body?.items ?? []).filter((q) => q.animeId === ANIME)
+  if (queue.ok && (inLine.length === 0 || inLine.some((q) => q.state === 'failed'))) break
+}
+check(queue.ok && inLine.length === 0, 'the queued library episode leaves the queue without failing', JSON.stringify(inLine))
 
 await page.goto(`${BASE}/watch/${ANIME}/${EP}`, { waitUntil: 'domcontentloaded' })
 let resumed = null

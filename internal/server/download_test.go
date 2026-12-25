@@ -24,6 +24,7 @@ import (
 type recordingEngine struct {
 	mu      sync.Mutex
 	actions []string
+	stopped bool
 }
 
 func (e *recordingEngine) did(action string) bool {
@@ -47,6 +48,15 @@ func downloadsHarness(t *testing.T) (*harness, *recordingEngine) {
 	})
 	mux.HandleFunc("GET /torrents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"info_hash": heldHash, "output_folder": filepath.Join(dir, "show")})
+	})
+	mux.HandleFunc("GET /torrents/{id}/stats/v1", func(w http.ResponseWriter, r *http.Request) {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		if !eng.stopped {
+			http.NotFound(w, r)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"state": "paused", "total_bytes": 400, "progress_bytes": 40})
 	})
 	mux.HandleFunc("POST /torrents/{id}/{action}", func(w http.ResponseWriter, r *http.Request) {
 		eng.mu.Lock()
@@ -214,23 +224,30 @@ func TestWatchedPreviewThenKeepThem(t *testing.T) {
 
 func TestUndoableWatchedWaitsBeforeDeleting(t *testing.T) {
 	was := undoGrace
-	undoGrace = 400 * time.Millisecond
 	t.Cleanup(func() { undoGrace = was })
-	h, held := watchedShowHarness(t)
 	ctx := context.Background()
-	if err := h.store.SetSetting(ctx, "cache.autodelete", "now"); err != nil {
-		t.Fatal(err)
+	mark := func(grace time.Duration) (*harness, func() map[string]bool) {
+		t.Helper()
+		undoGrace = grace
+		h, held := watchedShowHarness(t)
+		if err := h.store.SetSetting(ctx, "cache.autodelete", "now"); err != nil {
+			t.Fatal(err)
+		}
+		if code, body := h.call(t, "POST", "/api/watched", `{"animeId":1,"episode":1,"undoable":true}`); code != http.StatusOK {
+			t.Fatalf("watched answered %d: %v", code, body)
+		}
+		return h, held
 	}
 
-	if code, body := h.call(t, "POST", "/api/watched", `{"animeId":1,"episode":1,"undoable":true}`); code != http.StatusOK {
-		t.Fatalf("watched answered %d: %v", code, body)
-	}
+	h, held := mark(time.Hour)
 	if _, err := h.server.cache.Tidy(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if !held()["ep1"] {
 		t.Fatal("the regular tidy deleted an episode whose mark can still be undone")
 	}
+
+	_, held = mark(20 * time.Millisecond)
 	for end := time.Now().Add(5 * time.Second); held()["ep1"] && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 	}
 	if got := held(); got["ep1"] || !got["ep2"] {
@@ -325,6 +342,90 @@ func TestChangeReleaseQueuesTheChoiceAtTheFront(t *testing.T) {
 		if code, _ := h.call(t, "POST", "/api/download/release", bad); code != http.StatusBadRequest {
 			t.Errorf("%s answered %d, want 400", bad, code)
 		}
+	}
+}
+
+func TestPuttingAChosenReleaseBackInLineDoesNotStartIt(t *testing.T) {
+	h, _ := downloadsHarness(t)
+	h.server.prefetch = library.NewPrefetcher(h.store, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	const hash = "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
+
+	if code, body := h.call(t, "POST", "/api/download/release", `{"animeId":1,"episode":7,"infoHash":"`+hash+`","inLine":true}`); code != http.StatusAccepted {
+		t.Fatalf("answered %d %v", code, body)
+	}
+	if keys, _ := queuedKeys(t, h); strings.Join(keys, ",") != "2,3,4,7" {
+		t.Errorf("queue is %v, want 7 last", keys)
+	}
+	items, _ := h.store.QueuedDownloads(context.Background())
+	if last := items[len(items)-1]; last.InfoHash != hash || last.State != "pending" {
+		t.Errorf("queued = %+v, want the release waiting in line", last)
+	}
+}
+
+func TestResumingOneEpisodeOfAStoppedPackLeavesTheOthersAsTheyWere(t *testing.T) {
+	h, eng := downloadsHarness(t)
+	ctx := context.Background()
+	for i, ep := range []string{"2", "3", "4", "5"} {
+		if err := h.store.RecordTorrent(ctx, store.TorrentRecord{InfoHash: heldHash, EngineID: 1, Name: "[Pack] Show", AnimeID: 1,
+			EpKey: ep, FilePath: "Show - 0" + ep + ".mkv", FileIndex: i + 1, TotalSize: 100}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pause := func(file string) {
+		t.Helper()
+		if code, body := h.call(t, "POST", "/api/downloads/"+heldHash+"/files/"+file+"/pause", ""); code != http.StatusOK {
+			t.Fatalf("pause answered %d %v", code, body)
+		}
+	}
+	pause("1")
+	pause("2")
+	eng.mu.Lock()
+	eng.actions, eng.stopped = nil, true
+	eng.mu.Unlock()
+
+	if code, body := h.call(t, "POST", "/api/downloads/"+heldHash+"/files/1/resume", ""); code != http.StatusOK || body["inLine"] != float64(1) {
+		t.Fatalf("resume answered %d %v", code, body)
+	}
+	states := map[string]string{}
+	rows, err := h.store.QueuedDownloads(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range rows {
+		states[q.EpKey] = q.State
+	}
+	if states["2"] != "pending" || states["3"] != "paused" || states["4"] != "pending" {
+		t.Errorf("queue is %v, want episode 2 back in line and the others as they were", states)
+	}
+	if h.server.downloader.PausedByHand(library.FileKey(heldHash, 3)) || h.server.downloader.PausedByHand(library.FileKey(heldHash, 4)) {
+		t.Error("an episode nobody paused counts as paused by hand")
+	}
+	if !h.server.downloader.PausedByHand(library.FileKey(heldHash, 2)) {
+		t.Error("the other paused episode was resumed too")
+	}
+	if !eng.did("exclude 4") || eng.did("exclude 1") || eng.did("start") {
+		t.Errorf("the engine was told %v, want the loose episode held back and nothing started ahead of the line", eng.actions)
+	}
+
+	if _, err := h.store.Dequeue(ctx, 1, "2"); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := h.call(t, "POST", "/api/downloads/"+heldHash+"/files/1/resume", ""); code != http.StatusOK || body["inLine"] != float64(0) {
+		t.Fatalf("resume out of line answered %d %v", code, body)
+	}
+	if !eng.did("include 1") || !eng.did("start") {
+		t.Errorf("the engine was told %v, want the episode started", eng.actions)
+	}
+}
+
+func TestCancelDropsSeveralEpisodesAndLeavesTheRest(t *testing.T) {
+	h, _ := downloadsHarness(t)
+
+	if code, body := h.call(t, "DELETE", "/api/download/all/1?episode=2&episode=4", ""); code != http.StatusOK || body["cancelled"] != float64(2) {
+		t.Fatalf("cancelling two answered %d %v", code, body)
+	}
+	if keys, _ := queuedKeys(t, h); strings.Join(keys, ",") != "3" {
+		t.Errorf("queue is %v, want only 3", keys)
 	}
 }
 
@@ -441,8 +542,15 @@ func TestRemoveRefusesWhatIsPlayingThenDeletes(t *testing.T) {
 	if err := h.store.PinCache(ctx, heldHash, store.WholeTorrent, true); err != nil {
 		t.Fatal(err)
 	}
-	if code, _ := h.call(t, "DELETE", "/api/downloads/"+heldHash, ""); code == http.StatusOK || eng.did("delete") {
-		t.Fatalf("a playing episode was removed (status %d)", code)
+	if code, body := h.call(t, "DELETE", "/api/downloads/"+heldHash, ""); code != http.StatusConflict ||
+		body["error"] != "That episode is playing right now." || eng.did("delete") {
+		t.Fatalf("removing a playing episode answered %d %v", code, body)
+	}
+	unknown := strings.Repeat("e", 40)
+	for _, path := range []string{unknown, unknown + "/files/0"} {
+		if code, body := h.call(t, "DELETE", "/api/downloads/"+path, ""); code != http.StatusNotFound || body["error"] != "That download is already gone." {
+			t.Errorf("removing %s answered %d %v", path, code, body)
+		}
 	}
 
 	if err := h.store.PinCache(ctx, heldHash, store.WholeTorrent, false); err != nil {
@@ -501,6 +609,25 @@ func TestQueueSaysItWaitsForTheEpisodeOnScreen(t *testing.T) {
 	}
 	if h.server.downloader.Held() {
 		t.Error("the queue still stands down after Download anyway")
+	}
+}
+
+func TestTurningOffThePauseWhileWatchingFreesTheQueue(t *testing.T) {
+	h, _ := downloadsHarness(t)
+	h.server.downloader.Hold("1-1")
+	set := func(value string) {
+		t.Helper()
+		if code, body := h.call(t, "POST", "/api/prefs", `{"key":"downloads.while_watching","value":"`+value+`"}`); code != http.StatusOK {
+			t.Fatalf("set %s: HTTP %d %v", value, code, body)
+		}
+	}
+	set("pause")
+	if !h.server.downloader.Held() {
+		t.Fatal("the queue runs though it should pause while watching")
+	}
+	set("continue")
+	if h.server.downloader.Held() {
+		t.Error("the queue still waits after the setting was changed to keep downloading")
 	}
 }
 

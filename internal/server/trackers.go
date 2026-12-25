@@ -1,11 +1,15 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
 	"yoru/internal/anilist"
+	"yoru/internal/config"
 	"yoru/internal/library"
+	"yoru/internal/mal"
+	"yoru/internal/store"
 )
 
 type trackerStatus struct {
@@ -20,8 +24,27 @@ type trackerStatus struct {
 	Redirect       string `json:"redirect"`
 	Register       string `json:"register"`
 	SecretRequired bool   `json:"secretRequired"`
+	OwnKeys        bool   `json:"ownKeys"`
 	TokenURL       string `json:"tokenUrl,omitempty"`
 	ScoreFormat    string `json:"scoreFormat,omitempty"`
+}
+
+func sharedMALClient(cfg config.Config) (id, secret string) {
+	if cfg.MAL.ClientID != "" {
+		return cfg.MAL.ClientID, cfg.MAL.ClientSecret
+	}
+	if cfg.MALRedirectURI() == mal.YoruRedirectURI {
+		return mal.YoruClientID, ""
+	}
+	return "", ""
+}
+
+func MALCredentials(ctx context.Context, st *store.Store, cfg config.Config) (id, secret string) {
+	if id, _ = st.Setting(ctx, "mal.client_id"); id == "" {
+		return sharedMALClient(cfg)
+	}
+	secret, _ = st.Setting(ctx, "mal.client_secret")
+	return id, secret
 }
 
 func (s *Server) trackers(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +72,8 @@ func (s *Server) trackers(w http.ResponseWriter, r *http.Request) {
 	}}
 	if anilist.YoruClientID != "" {
 		list[0].TokenURL = s.anilist.AuthorizeTokenURL(anilist.YoruClientID)
+		saved, _ := s.store.Setting(ctx, "anilist.client_id")
+		list[0].OwnKeys = saved != ""
 	}
 
 	mal := trackerStatus{
@@ -61,6 +86,9 @@ func (s *Server) trackers(w http.ResponseWriter, r *http.Request) {
 		secret, _ := s.store.Setting(ctx, "mal.client_secret")
 		mal.ClientID = s.mal.ClientID()
 		mal.HasSecret = secret != ""
+		saved, _ := s.store.Setting(ctx, "mal.client_id")
+		shared, _ := sharedMALClient(s.cfg)
+		mal.OwnKeys = saved != "" && shared != ""
 		mal.Configured = s.mal.Configured()
 		mal.Connected = s.mal.Authenticated()
 		if mal.Connected {
@@ -102,14 +130,16 @@ func (s *Server) setTracker(w http.ResponseWriter, r *http.Request) {
 	if body.ClientSecret != nil {
 		values[prefix+"client_secret"] = strings.TrimSpace(*body.ClientSecret)
 	}
+	if id == "" {
+		values[prefix+"client_secret"] = ""
+	}
 	if err := s.store.SetSettings(ctx, values); err != nil {
 		s.fail(w, "save credentials", err)
 		return
 	}
 
 	if body.Provider == "mal" && s.mal != nil {
-		secret, _ := s.store.Setting(ctx, "mal.client_secret")
-		s.mal.SetCredentials(id, secret)
+		s.mal.SetCredentials(MALCredentials(ctx, s.store, s.cfg))
 	}
 
 	s.log.Info("tracker credentials saved", "provider", body.Provider, "configured", id != "")

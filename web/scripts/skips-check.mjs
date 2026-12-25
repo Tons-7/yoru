@@ -56,12 +56,14 @@ await api('/api/prefs', { key: 'playback.autoplay', value: 'true' })
 
 const skipsOf = (ep) => api(`/api/episode/skips?anime=${ANIME}&episode=${ep}&duration=${LENGTH}`)
 let found
+let said
 await until(async () => {
-  found = ((await skipsOf(8)).ranges ?? []).find((r) => r.kind === 'op' && r.source === 'found')
+  said = await skipsOf(8)
+  found = (said.ranges ?? []).find((r) => r.kind === 'op' && r.source === 'found')
   return !!found
 }, 60_000)
 check(!!found && Math.abs(found.start - 45) < 2.5 && Math.abs(found.end - 105) < 3.5, 'the opening is found in the shared sound',
-  JSON.stringify(found))
+  JSON.stringify(found ?? { said, finder: await api('/api/episode/skips/finder'), files: (await files()).map((f) => [f.path, f.animeId, f.episode]) }))
 if (!found) process.exit(1)
 let seven
 await until(async () => {
@@ -76,9 +78,15 @@ const errors = []
 page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
 const video = page.locator('video')
 const playing = () => until(() => video.evaluate((v) => !v.paused && v.currentTime > 0), 60_000)
+const fromTheStart = async () => {
+  await page.goto('about:blank')
+  await sleep(800)
+  await api('/api/progress', { animeId: ANIME, episode: 8, position: 1, duration: LENGTH })
+  await page.goto(`${BASE}/watch/${ANIME}/8`, { waitUntil: 'domcontentloaded' })
+  await playing()
+}
 
-await page.goto(`${BASE}/watch/${ANIME}/8`, { waitUntil: 'domcontentloaded' })
-await playing()
+await fromTheStart()
 const perShow = page.waitForRequest((r) => r.url().endsWith('/api/prefs') && r.postDataJSON()?.key === 'playback.autoskip_op')
 await page.getByRole('region', { name: 'Video player' }).hover()
 await page.getByRole('button', { name: /^Player settings/ }).click()
@@ -88,8 +96,7 @@ const sent = (await perShow).postDataJSON()
 check(sent.value === 'auto' && sent.animeId === ANIME, 'the watch page sets Skip openings to Auto for this show', JSON.stringify(sent))
 await sleep(800)
 
-await page.goto(`${BASE}/watch/${ANIME}/8`, { waitUntil: 'domcontentloaded' })
-await playing()
+await fromTheStart()
 await video.evaluate((v, at) => (v.currentTime = at), found.start - 1.5)
 const undo = page.getByRole('button', { name: 'Undo', exact: true })
 check(await until(() => undo.isVisible(), 15_000), 'after skipping the opening it offers Undo',
@@ -99,13 +106,15 @@ await sleep(600)
 await undo.click()
 check(await until(() => video.evaluate((v, s) => v.currentTime >= s - 1 && v.currentTime < s + 6, found.start)), 'Undo goes back to the song')
 await sleep(2500)
-check(await video.evaluate((v, s) => v.currentTime > s + 1, found.start), 'and plays it rather than skipping again')
+check(await video.evaluate((v, s) => v.currentTime > s + 1 && v.currentTime < s + 10, found.start), 'and plays it rather than skipping again')
 
-await page.goto(`${BASE}/watch/${ANIME}/8`, { waitUntil: 'domcontentloaded' })
-await playing()
+await fromTheStart()
 await video.evaluate((v, at) => (v.currentTime = at), found.start - 1.5)
-await until(() => undo.isVisible(), 15_000)
-check(await until(async () => !(await undo.isVisible()), 8000), 'Undo goes after about five seconds')
+check(await until(() => undo.isVisible(), 15_000), 'Undo is offered again')
+const undoFrom = Date.now()
+const undoGone = await until(async () => !(await undo.isVisible()), 10_000)
+const undoFor = Date.now() - undoFrom
+check(undoGone && undoFor >= 3000 && undoFor <= 8000, 'Undo goes after about five seconds', `${undoFor} ms`)
 
 await page.mouse.move(640, 400)
 const gear = page.getByRole('button', { name: /^Player settings/ })
@@ -121,7 +130,7 @@ await video.evaluate((v) => {
   v.pause()
   v.currentTime = 120
 })
-await menu.getByRole('menuitemradio', { name: 'Mark where the ending starts' }).click()
+await menu.getByRole('menuitem', { name: 'Mark where the ending starts' }).click()
 await page.keyboard.press('Escape')
 await video.evaluate((v) => (v.currentTime = 140))
 await page.mouse.move(640, 400)
@@ -130,15 +139,16 @@ await skipping.click()
 check(/Marking/.test(await skipRow.innerText()), 'a started mark waits with the menu closed', await skipRow.innerText())
 await skipRow.click()
 const marked = page.waitForRequest((r) => r.url().endsWith('/api/episode/skips/mark'))
-await menu.getByRole('menuitemradio', { name: 'Mark where it ends' }).click()
+await menu.getByRole('menuitem', { name: 'Mark where it ends' }).click()
 const mark = (await marked).postDataJSON()
 check(mark.kind === 'ed' && Math.round(mark.start) === 120 && Math.round(mark.end) === 140, 'a marked ending is kept', JSON.stringify(mark))
 check(await until(() => menu.getByText('Yours', { exact: true }).isVisible()), 'and listed as yours')
 check(await until(() => menu.getByText(/^Ending saved · 2:\d\d–2:\d\d/).isVisible()), 'the menu says what was saved', await menu.innerText())
 await page.screenshot({ path: `${SHOTS}/skips-menu.png` })
-await menu.getByRole('menuitemradio', { name: 'Forget my marks' }).click()
-await menu.getByRole('menuitemradio', { name: /Tap again to forget/ }).click()
+await menu.getByRole('menuitem', { name: 'Forget my marks' }).click()
+await menu.getByRole('menuitem', { name: /Tap again to forget/ }).click()
 check(await until(async () => !((await skipsOf(8)).ranges ?? []).some((r) => r.source === 'marked')), 'Forget my marks drops it')
+check(await until(() => menu.getByText('Marks forgotten', { exact: true }).isVisible()), 'and says so')
 await page.keyboard.press('Escape')
 
 const late = await video.evaluate((v) => Math.round(v.duration * 0.7))
@@ -158,8 +168,7 @@ await api('/api/episode/skips/forget', { animeId: ANIME, episode: 8 })
 
 await page.route(`**/api/episode/skips?anime=${ANIME}&episode=8*`, (r) =>
   r.fulfill({ json: { ranges: [{ kind: 'op', start: 30, end: 60, source: 'aniskip', id: 'abc-1' }], finding: false, share: true } }))
-await page.goto(`${BASE}/watch/${ANIME}/8`, { waitUntil: 'domcontentloaded' })
-await playing()
+await fromTheStart()
 await video.evaluate((v) => (v.currentTime = 29))
 const wrong = page.getByRole('button', { name: 'Wrong skip' })
 check(await until(() => wrong.isVisible(), 15_000), 'an AniSkip skip can be called wrong')
@@ -168,11 +177,26 @@ await sleep(600)
 await wrong.click()
 check(JSON.parse((await down).postData() ?? '{}').up === false, 'which votes it down')
 check(await until(() => video.evaluate((v) => v.currentTime < 35)), 'and goes back to it')
-await page.goto(`${BASE}/watch/${ANIME}/8`, { waitUntil: 'domcontentloaded' })
-await playing()
+await sleep(2000)
+check(await video.evaluate((v) => v.currentTime < 40), 'and stays in it', String(await video.evaluate((v) => v.currentTime)))
+await fromTheStart()
 const up = page.waitForRequest((r) => r.url().endsWith('/api/episode/skips/vote'), { timeout: 15_000 })
 await video.evaluate((v) => (v.currentTime = 29))
 check(JSON.parse((await up).postData() ?? '{}').up === true, 'left standing, it votes it up')
+await page.unroute(`**/api/episode/skips?anime=${ANIME}&episode=8*`)
+
+await page.route(`**/api/episode/skips?anime=${ANIME}&episode=8*`, (r) =>
+  r.fulfill({ json: { ranges: [{ kind: 'op', start: 30, end: 60, source: 'found' }], finding: false, share: false } }))
+await page.route('**/api/episode/skips/vote', (r) => r.fulfill({ status: 204 }))
+await fromTheStart()
+await video.evaluate((v) => (v.currentTime = 29))
+check(await until(() => wrong.isVisible(), 15_000), 'a skip Yoru found by sound can be called wrong without sharing')
+const rejected = page.waitForRequest((r) => r.url().endsWith('/api/episode/skips/vote'))
+await sleep(600)
+await wrong.click()
+const rejectedWhat = JSON.parse((await rejected).postData() ?? '{}')
+check(rejectedWhat.kind === 'op' && rejectedWhat.episode === 8 && rejectedWhat.up === false, 'which drops it for that episode', JSON.stringify(rejectedWhat))
+await page.unroute('**/api/episode/skips/vote')
 await page.unroute(`**/api/episode/skips?anime=${ANIME}&episode=8*`)
 
 await page.route(`**/api/episode/skips?anime=${ANIME}&episode=1*`, (r) =>

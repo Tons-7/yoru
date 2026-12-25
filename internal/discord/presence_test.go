@@ -15,9 +15,16 @@ type fakeApp struct {
 	fail, down bool
 	closed     int
 	stuck      chan struct{}
+	entered    chan struct{}
 }
 
 func (f *fakeApp) setActivity(a any) error {
+	if f.entered != nil {
+		select {
+		case f.entered <- struct{}{}:
+		default:
+		}
+	}
 	if f.stuck != nil {
 		<-f.stuck
 	}
@@ -140,6 +147,24 @@ func TestPresenceSendsOnlyChanges(t *testing.T) {
 	}
 }
 
+func TestTheTimeBarComesOnceTheLengthIsKnown(t *testing.T) {
+	p, app, clock, _ := newTest(t)
+	p.SetEnabled(true)
+	early := frieren(0, false)
+	early.Duration = 0
+	p.Show(early)
+	settle(p)
+	clock.advance(5 * time.Second)
+	p.Show(frieren(5, false))
+	settle(p)
+	if len(app.sent) != 2 {
+		t.Fatalf("sent %d cards, want a second one with the time", len(app.sent))
+	}
+	if _, ok := app.sent[1].(map[string]any)["timestamps"]; !ok {
+		t.Errorf("the card has no time: %v", app.sent[1])
+	}
+}
+
 func TestPresenceWithoutDiscord(t *testing.T) {
 	p, app, clock, dials := newTest(t)
 	app.down = true
@@ -225,14 +250,13 @@ func TestPresenceOffStaysOff(t *testing.T) {
 
 func TestTurningOffWhileACardIsBeingSent(t *testing.T) {
 	p, app, clock, dials := newTest(t)
-	app.stuck = make(chan struct{})
+	app.stuck, app.entered = make(chan struct{}), make(chan struct{}, 1)
 	p.SetEnabled(true)
 	p.Show(frieren(10, false))
-	for range 200 {
-		if len(p.kick) == 0 {
-			break
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-app.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the card was never being sent")
 	}
 	p.SetEnabled(false)
 	close(app.stuck)
@@ -282,22 +306,38 @@ func TestPresenceDelayedChangeArrives(t *testing.T) {
 		t.Fatalf("sent %d inside the gap, want it held", len(app.sent))
 	}
 	clock.advance(sendGap)
-	time.Sleep(sendGap/hurry + 100*time.Millisecond)
-	settle(p)
+	if !waitUnder(p, func() bool { return p.shown != nil && p.shown.w.Paused }) {
+		t.Fatal("the held change was never sent by itself")
+	}
 	if len(app.sent) != 2 || app.sent[1].(map[string]any)["state"] != "Paused · Episode 5 of 28" {
 		t.Fatalf("the held change never arrived: %v", app.sent)
 	}
 }
 
+func waitUnder(p *Presence, reached func() bool) bool {
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		p.mu.Lock()
+		ok := reached()
+		p.mu.Unlock()
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
 func TestPresenceClearsWhenReportsStop(t *testing.T) {
-	was := idleClear
-	idleClear = 50 * time.Millisecond
-	t.Cleanup(func() { idleClear = was })
 	p, app, clock, _ := newTest(t)
 	p.SetEnabled(true)
 	p.Show(frieren(60, false))
 	settle(p)
-	time.Sleep(150 * time.Millisecond)
+	was := idleClear
+	idleClear = 50 * time.Millisecond
+	t.Cleanup(func() { idleClear = was })
+	p.Show(frieren(60, false))
+	if !waitUnder(p, func() bool { return p.want == nil }) {
+		t.Fatal("the card is still wanted after the reports stopped")
+	}
 	clock.advance(sendGap)
 	settle(p)
 	if n := len(app.sent); n < 2 || app.sent[n-1] != nil {

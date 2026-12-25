@@ -51,3 +51,16 @@ func TestCensusNamesOnlyAFewAddresses(t *testing.T) {
 		t.Errorf("named %d of two addresses", len(got))
 	}
 }
+
+func TestTheLogHoldsNoPeerAddresses(t *testing.T) {
+	peers := []string{"203.0.113.7:6881", "198.51.100.4:51413"}
+	got := firstFew(peers)
+	for i, tag := range got {
+		if strings.ContainsAny(tag, ".:") || tag == peers[i] {
+			t.Errorf("%s is logged as %q", peers[i], tag)
+		}
+	}
+	if again := firstFew(peers); got[0] != again[0] || got[0] == got[1] {
+		t.Errorf("one peer can't be followed through the log: %v then %v", got, again)
+	}
+}

@@ -1,6 +1,7 @@
 package k_nearest_nodes
 
 import (
+	"cmp"
 	"hash/maphash"
 
 	"github.com/anacrolix/multiless"
@@ -27,7 +28,7 @@ func New(target int160.T, k int) Type {
 	return Type{
 		k: k,
 		inner: immutable.NewSortedMap[Key, any](lessComparer[Key]{less: func(l, r Key) bool {
-			return multiless.New().Cmp(
+			return multiless.New().Then(
 				l.ID.Int160().Distance(target).Cmp(r.ID.Int160().Distance(target)),
 			).Lazy(func() multiless.Computation {
 				var lh, rh maphash.Hash
@@ -35,7 +36,7 @@ func New(target int160.T, k int) Type {
 				rh.SetSeed(seed)
 				lh.WriteString(l.Addr.String())
 				rh.WriteString(r.Addr.String())
-				return multiless.New().Int64(int64(lh.Sum64()), int64(rh.Sum64()))
+				return multiless.New().Then(cmp.Compare(int64(lh.Sum64()), int64(rh.Sum64())))
 			}).Less()
 		}}),
 	}

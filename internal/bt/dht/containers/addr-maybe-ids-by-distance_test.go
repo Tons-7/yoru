@@ -21,9 +21,9 @@ func TestSampleAddrsDiffer(t *testing.T) {
 }
 
 func TestNodesByDistance(t *testing.T) {
-	a := NewImmutableAddrMaybeIdsByDistance(int160.T{})
+	a := NewAddrMaybeIdsByDistance(int160.T{})
 	push := func(i int) {
-		a = a.Add(testutil.SampleAddrMaybeIds[i])
+		a.Add(testutil.SampleAddrMaybeIds[i])
 	}
 	push(4)
 	c := qt.New(t)
@@ -48,7 +48,7 @@ func TestNodesByDistance(t *testing.T) {
 			}
 			return
 		}(), first)
-		a = a.Delete(first)
+		a.Delete(first)
 	}
 	pop(1)
 	pop(2)

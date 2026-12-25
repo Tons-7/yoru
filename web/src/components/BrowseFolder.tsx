@@ -23,7 +23,7 @@ export function BrowseFolder({
     meta: { inline: true },
     mutationFn: () => api.post<{ path?: string; cancelled?: boolean }>('/api/setup/pick', { title, start: start ?? '' }),
     onSuccess: (r) => r.path && onPick(r.path),
-    onError: (e) => toast((e as Error).message),
+    onError: (e) => toast(e.message),
   })
   if (!can.data?.available) return null
   return (

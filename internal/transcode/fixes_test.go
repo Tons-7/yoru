@@ -19,9 +19,9 @@ func TestSheetSkipsNonKeyframesAndRemembersFailure(t *testing.T) {
 		t.Fatalf("args = %v, want -skip_frame nokey before -i", args)
 	}
 
-	th := NewThumbnails(filepath.Join(t.TempDir(), "no-ffmpeg"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	th := NewThumbnails(t.Context(), filepath.Join(t.TempDir(), "no-ffmpeg"), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	dir := t.TempDir()
-	th.Generate("ep.mkv", dir, 1400, 16.0/9, false)
+	th.Generate("ep.mkv", dir, 1400, 16.0/9, false, false)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		th.mu.Lock()
@@ -37,7 +37,7 @@ func TestSheetSkipsNonKeyframesAndRemembersFailure(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	th.Generate("ep.mkv", dir, 1400, 16.0/9, false)
+	th.Generate("ep.mkv", dir, 1400, 16.0/9, false, false)
 	th.mu.Lock()
 	_, running := th.running[dir]
 	th.mu.Unlock()
@@ -45,15 +45,24 @@ func TestSheetSkipsNonKeyframesAndRemembersFailure(t *testing.T) {
 		t.Fatal("a sheet that just failed was started again")
 	}
 
+	old := time.Now().Add(-thumbRetry - time.Minute)
 	th.mu.Lock()
-	th.failed[dir] = time.Now().Add(-thumbRetry - time.Minute)
+	th.failed[dir] = old
 	th.mu.Unlock()
-	th.Generate("ep.mkv", dir, 1400, 16.0/9, false)
-	th.mu.Lock()
-	_, running = th.running[dir]
-	th.mu.Unlock()
-	if !running {
-		t.Fatal("an old failure should be tried again")
+	th.Generate("ep.mkv", dir, 1400, 16.0/9, false, false)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		th.mu.Lock()
+		_, running = th.running[dir]
+		failedAgain := th.failed[dir].After(old)
+		th.mu.Unlock()
+		if !running && failedAgain {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("an old failure should be tried again")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

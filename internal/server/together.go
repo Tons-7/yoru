@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +27,7 @@ import (
 const (
 	togetherMax    = 8
 	fullRoomAway   = 2 * time.Minute
+	hostAway       = 2 * time.Minute
 	togetherKnocks = 3
 	togetherFor    = 24 * time.Hour
 	togetherIdle   = 10 * time.Minute
@@ -33,6 +36,7 @@ const (
 var (
 	roomTick    = 5 * time.Second
 	roomSilence = 20 * time.Second
+	reopenWait  = 5 * time.Second
 )
 
 var togetherReactions = []string{"👍", "👎", "😂", "😮", "😭", "🔥", "❤️", "👏"}
@@ -69,8 +73,8 @@ type togetherMember struct {
 	portrait  []byte
 	pictured  string
 	token     string
-	streams   int
-	events    chan []byte
+	skipped   bool
+	feeds     []chan []byte
 
 	gone time.Time
 }
@@ -79,10 +83,14 @@ type togetherRoom struct {
 	mu        sync.Mutex
 	code      string
 	secret    string
+	base      string
+	link      string
+	owner     string
 	tunnelled bool
 	title     string
 	created   time.Time
 	empty     time.Time
+	ended     bool
 	ask       bool
 	wait      bool
 	anyone    bool
@@ -102,7 +110,15 @@ const (
 
 type togetherChat struct {
 	ID     int
+	From   string
+	Member string
+	Text   string
+	Key    string
 	Reacts []togetherReact
+}
+
+func (c *togetherChat) event() map[string]any {
+	return map[string]any{"type": "chat", "from": c.From, "member": c.Member, "text": c.Text, "id": c.ID}
 }
 
 type togetherReact struct {
@@ -226,7 +242,23 @@ func (r *togetherRoom) view() map[string]any {
 		picks = []togetherPick{}
 	}
 	return map[string]any{"type": "room", "code": r.code, "title": r.title, "ask": r.ask, "wait": r.wait,
-		"anyone": r.anyone, "picks": picks, "state": r.state, "members": members, "now": nowMillis()}
+		"anyone": r.anyone, "picks": picks, "state": r.state, "members": members, "said": r.said, "now": nowMillis()}
+}
+
+func (r *togetherRoom) missed(heard int) [][]byte {
+	var out [][]byte
+	for _, c := range r.chats {
+		if c.ID <= heard {
+			continue
+		}
+		event := c.event()
+		if len(c.Reacts) > 0 {
+			event["reacts"] = c.Reacts
+		}
+		raw, _ := json.Marshal(event)
+		out = append(out, raw)
+	}
+	return out
 }
 
 func (r *togetherRoom) statuses() string {
@@ -254,10 +286,24 @@ func (r *togetherRoom) send(event map[string]any, to ...*togetherMember) {
 		}
 	}
 	for _, m := range targets {
-		select {
-		case m.events <- raw:
-		default:
+		for _, feed := range m.feeds {
+			select {
+			case feed <- raw:
+			default:
+			}
 		}
+	}
+}
+
+func (r *togetherRoom) over() bool {
+	return r.ended || time.Since(r.created) > togetherFor || !r.empty.IsZero() && time.Since(r.empty) > togetherIdle
+}
+
+func (r *togetherRoom) noteEmpty() {
+	if slices.ContainsFunc(r.members, (*togetherMember).present) {
+		r.empty = time.Time{}
+	} else if r.empty.IsZero() {
+		r.empty = time.Now()
 	}
 }
 
@@ -271,6 +317,7 @@ func (r *togetherRoom) host() *togetherMember {
 }
 
 func (r *togetherRoom) tidy() {
+	var over []*togetherMember
 	r.members = slices.DeleteFunc(r.members, func(m *togetherMember) bool {
 		if m.Connected || m.gone.IsZero() {
 			return false
@@ -279,17 +326,55 @@ func (r *togetherRoom) tidy() {
 		if !m.Admitted {
 			wait = 10 * time.Minute
 		}
-		return time.Since(m.gone) > wait
+		if time.Since(m.gone) <= wait {
+			return false
+		}
+		over = append(over, m)
+		return true
 	})
+	for _, m := range over {
+		r.unknock(m)
+	}
 	if r.host() != nil {
 		return
 	}
-	for _, m := range r.members {
-		if m.Admitted {
-			m.Host = true
-			r.knocksTo(m)
-			return
-		}
+	i := slices.IndexFunc(r.members, (*togetherMember).present)
+	if i < 0 {
+		i = slices.IndexFunc(r.members, func(m *togetherMember) bool { return m.Admitted })
+	}
+	if i < 0 {
+		return
+	}
+	if !slices.ContainsFunc(r.members, func(m *togetherMember) bool { return m.ID == r.owner }) {
+		r.owner = r.members[i].ID
+	}
+	r.hostIs(r.members[i])
+}
+
+func (r *togetherRoom) hostIs(m *togetherMember) {
+	if host := r.host(); host != nil {
+		host.Host = false
+	}
+	m.Host = true
+	r.knocksTo(m)
+	r.tellLink()
+}
+
+func (r *togetherRoom) passOn() {
+	host := r.host()
+	if host == nil || host.Connected || host.gone.IsZero() || time.Since(host.gone) < hostAway {
+		return
+	}
+	if i := slices.IndexFunc(r.members, (*togetherMember).present); i >= 0 {
+		r.hostIs(r.members[i])
+		r.sendView()
+	}
+}
+
+func (r *togetherRoom) tellLink() {
+	if host := r.host(); r.link != "" && host != nil && host.Connected {
+		r.send(map[string]any{"type": "link", "link": r.link}, host)
+		r.link = ""
 	}
 }
 
@@ -304,10 +389,26 @@ func (r *togetherRoom) knocksTo(host *togetherMember) {
 	}
 }
 
-func (m *togetherMember) awaited() bool { return m.Admitted && m.Connected && !m.Browsing && !m.Ready }
+func (r *togetherRoom) unknock(m *togetherMember) {
+	if host := r.host(); host != nil && !m.Admitted {
+		r.send(map[string]any{"type": "unknock", "member": m.ID}, host)
+	}
+}
+
+func (m *togetherMember) present() bool { return m.Admitted && m.Connected }
+
+func (m *togetherMember) watching() bool { return m.present() && !m.Browsing }
+
+func (m *togetherMember) awaited() bool { return m.watching() && !m.Ready && !m.skipped }
 
 func (r *togetherRoom) allReady() bool {
-	return !slices.ContainsFunc(r.members, (*togetherMember).awaited)
+	return slices.ContainsFunc(r.members, (*togetherMember).watching) && !slices.ContainsFunc(r.members, (*togetherMember).awaited)
+}
+
+func (r *togetherRoom) loadAgain() {
+	for _, m := range r.members {
+		m.Ready, m.skipped = false, false
+	}
 }
 
 func (r *togetherRoom) notReady() []string {
@@ -436,6 +537,7 @@ func (s *Server) createTogether(w http.ResponseWriter, req *http.Request) {
 	if !decode(w, req, &body) {
 		return
 	}
+	asked := nowMillis()
 	if body.AnimeID == 0 || body.Episode <= 0 {
 		send(w, http.StatusBadRequest, map[string]any{"error": "Start the episode first."})
 		return
@@ -473,7 +575,11 @@ func (s *Server) createTogether(w http.ResponseWriter, req *http.Request) {
 		url, err := s.tunnel.Open(req.Context(), target)
 		if err != nil {
 			s.log.Warn("watch together tunnel", "err", err)
-			send(w, http.StatusBadGateway, map[string]any{"error": "Couldn't open the room to the internet: " + err.Error()})
+			why := "Couldn't open the room to the internet. Check the connection and try again."
+			if text := err.Error(); !strings.HasPrefix(text, "cloudflared stopped") && !strings.HasPrefix(text, "start cloudflared") {
+				why = "Couldn't open the room to the internet: " + text
+			}
+			send(w, http.StatusBadGateway, map[string]any{"error": why})
 			return
 		}
 		base = url
@@ -489,15 +595,15 @@ func (s *Server) createTogether(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	room := &togetherRoom{
-		tunnelled: strings.Contains(base, "trycloudflare.com"),
-		code:      strings.ToLower(newPairCode()), secret: NewAccessToken(), title: body.Title, created: time.Now(), wait: true,
-		state: togetherState{Playing: body.Playing, Position: body.Position, At: nowMillis(), AnimeID: body.AnimeID,
+		base: base, tunnelled: strings.Contains(base, "trycloudflare.com"),
+		code: strings.ToLower(newPairCode()), secret: NewAccessToken(), title: body.Title, created: time.Now(), empty: time.Now(), wait: true,
+		state: togetherState{Playing: body.Playing, Position: body.Position, At: asked, AnimeID: body.AnimeID,
 			Episode: body.Episode, InfoHash: strings.ToLower(body.InfoHash), Audio: roomAudio(body.Audio)},
 	}
 	host := &togetherMember{ID: randomHex()[:12], Name: cleanName(body.Name, "Host"), Host: true, Admitted: true,
-		token: NewAccessToken(), events: make(chan []byte, 256)}
+		token: NewAccessToken()}
 	host.picture(body.Avatar)
-	room.members = []*togetherMember{host}
+	room.members, room.owner = []*togetherMember{host}, host.ID
 	s.togetherMu.Lock()
 	s.expireRooms()
 	for s.rooms[room.code] != nil {
@@ -514,12 +620,29 @@ func (s *Server) createTogether(w http.ResponseWriter, req *http.Request) {
 func (s *Server) expireRooms() {
 	for code, room := range s.rooms {
 		room.mu.Lock()
-		gone := time.Since(room.created) > togetherFor || !room.empty.IsZero() && time.Since(room.empty) > togetherIdle
+		gone := room.over()
 		room.mu.Unlock()
 		if gone {
 			delete(s.rooms, code)
 		}
 	}
+}
+
+func (s *Server) roomGuests() int {
+	s.togetherMu.Lock()
+	defer s.togetherMu.Unlock()
+	s.expireRooms()
+	guests := 0
+	for _, room := range s.rooms {
+		room.mu.Lock()
+		for _, m := range room.members {
+			if !m.Host && m.present() {
+				guests++
+			}
+		}
+		room.mu.Unlock()
+	}
+	return guests
 }
 
 func cleanName(name, fallback string) string { return cleanText(name, fallback, 32) }
@@ -610,7 +733,7 @@ func (s *Server) joinTogether(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	m := &togetherMember{ID: randomHex()[:12], Name: uniqueName(room.members, cleanName(body.Name, "Friend")), Admitted: !room.ask,
-		token: NewAccessToken(), events: make(chan []byte, 256), gone: time.Now()}
+		token: NewAccessToken(), gone: time.Now()}
 	m.picture(body.Avatar)
 	room.members = append(room.members, m)
 	if room.ask {
@@ -655,7 +778,11 @@ func (s *Server) togetherSocket(w http.ResponseWriter, req *http.Request) {
 					ws.SetReadDeadline(time.Now().Add(roomSilence))
 				}
 			}()
-			followRoom(room, m, closed, func(raw []byte) bool {
+			heard := -1
+			if n, err := strconv.Atoi(req.URL.Query().Get("said")); err == nil {
+				heard = n
+			}
+			followRoom(room, m, heard, closed, func(raw []byte) bool {
 				ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
 				return websocket.Message.Send(ws, string(raw)) == nil
 			})
@@ -665,29 +792,33 @@ func (s *Server) togetherSocket(w http.ResponseWriter, req *http.Request) {
 
 const togetherStreams = 4
 
-func followRoom(room *togetherRoom, m *togetherMember, done <-chan struct{}, write func([]byte) bool) {
+func followRoom(room *togetherRoom, m *togetherMember, heard int, done <-chan struct{}, write func([]byte) bool) {
 	room.mu.Lock()
-	if !slices.Contains(room.members, m) || m.streams >= togetherStreams {
+	if !slices.Contains(room.members, m) || len(m.feeds) >= togetherStreams {
 		room.mu.Unlock()
 		return
 	}
-	if m.streams == 0 {
-	drain:
-		for {
-			select {
-			case <-m.events:
-			default:
-				break drain
+	events, pending := make(chan []byte, 256), !m.Admitted
+	m.feeds = append(m.feeds, events)
+	m.Connected = true
+	room.noteEmpty()
+	if m.ID == room.owner && !m.Host {
+		if host := room.host(); host != nil {
+			host.Host = false
+		}
+		m.Host = true
+	}
+	if m.Admitted {
+		room.sendView()
+		if heard >= 0 {
+			for _, raw := range room.missed(heard) {
+				events <- raw
 			}
 		}
 	}
-	m.streams++
-	m.Connected, room.empty = true, time.Time{}
-	if m.Admitted {
-		room.sendView()
-	}
 	if m.Host {
 		room.knocksTo(m)
+		room.tellLink()
 	}
 	room.mu.Unlock()
 
@@ -695,35 +826,37 @@ func followRoom(room *togetherRoom, m *togetherMember, done <-chan struct{}, wri
 	defer tick.Stop()
 	defer func() {
 		room.mu.Lock()
-		if m.streams--; m.streams == 0 {
+		m.feeds = slices.DeleteFunc(m.feeds, func(feed chan []byte) bool { return feed == events })
+		if len(m.feeds) == 0 {
 			m.Connected, m.Ready, m.gone = false, false, time.Now()
 			if room.state.Waiting && room.allReady() {
 				room.play(false)
 				room.send(map[string]any{"type": "state", "state": room.state})
 			}
 			room.sendView()
-			if !slices.ContainsFunc(room.members, func(o *togetherMember) bool { return o.Connected }) {
-				room.empty = time.Now()
-			}
+			room.noteEmpty()
 		}
 		room.mu.Unlock()
 	}()
-	if !m.Admitted {
+	if pending {
 		write([]byte(`{"type":"pending"}`))
 	}
 	for {
 		select {
 		case <-done:
 			return
-		case raw := <-m.events:
+		case raw := <-events:
 			if !write(raw) {
 				return
 			}
 		case <-tick.C:
-			if time.Since(room.created) > togetherFor {
-				return
+			room.mu.Lock()
+			over := room.over()
+			if !over {
+				room.passOn()
 			}
-			if !write(fmt.Appendf(nil, `{"type":"tick","now":%d}`, nowMillis())) {
+			room.mu.Unlock()
+			if over || !write(fmt.Appendf(nil, `{"type":"tick","now":%d}`, nowMillis())) {
 				return
 			}
 		}
@@ -746,6 +879,7 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 		Episode  int     `json:"episode"`
 		InfoHash string  `json:"infoHash"`
 		Text     string  `json:"text"`
+		Key      string  `json:"key"`
 		Title    string  `json:"title"`
 		Audio    string  `json:"audio"`
 		Pick     int     `json:"pick"`
@@ -787,6 +921,9 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 			send(w, http.StatusForbidden, map[string]any{"error": "Only the room's host can start without everyone."})
 			return
 		}
+		for _, o := range room.members {
+			o.skipped = o.skipped || o.awaited()
+		}
 		room.play(true)
 		state("play")
 	case "pause":
@@ -795,9 +932,7 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 	case "seek":
 		resume := st.Playing || st.Waiting
 		st.Position, st.At, st.Playing = max(0, body.Position), now, false
-		for _, o := range room.members {
-			o.Ready = false
-		}
+		room.loadAgain()
 		st.Waiting = false
 		if resume {
 			room.play(false)
@@ -805,11 +940,14 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 		state("seek")
 	case "ready":
 		m.Ready = body.Ready
+		if m.Ready {
+			m.skipped = false
+		}
 		switch {
 		case st.Waiting && room.allReady():
 			room.play(false)
 			state("ready")
-		case !body.Ready && st.Playing && room.wait:
+		case !body.Ready && st.Playing && room.wait && !m.skipped:
 			st.Position, st.At, st.Playing, st.Waiting = st.at(now), now, false, true
 			state("buffering")
 		default:
@@ -847,19 +985,26 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 			audio = roomAudio(body.Audio)
 		}
 		*st = togetherState{AnimeID: body.AnimeID, Episode: body.Episode, InfoHash: strings.ToLower(body.InfoHash),
-			Audio: audio, At: now}
+			Audio: audio, Position: max(0, body.Position), At: now}
 		if title := cleanTitle(body.Title, ""); title != "" {
 			room.title = title
 		}
-		for _, o := range room.members {
-			o.Ready = false
-		}
+		room.loadAgain()
 		room.picks = slices.DeleteFunc(room.picks, func(p togetherPick) bool {
 			return p.AnimeID == body.AnimeID && p.Episode == body.Episode
 		})
 		room.play(false)
 		room.shown = ""
 		state(reason)
+	case "release":
+		if !room.canPick(m) {
+			send(w, http.StatusForbidden, map[string]any{"error": "Only the host changes what's playing in this room."})
+			return
+		}
+		if body.AnimeID == st.AnimeID && body.Episode == st.Episode && body.InfoHash != "" {
+			st.InfoHash = strings.ToLower(body.InfoHash)
+			room.sendView()
+		}
 	case "audio":
 		if !room.canPick(m) {
 			send(w, http.StatusForbidden, map[string]any{"error": "Only the host picks the audio in this room."})
@@ -868,9 +1013,7 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 		if next := roomAudio(body.Audio); next != st.Audio {
 			st.Position, st.At = st.at(now), now
 			st.Audio = next
-			for _, o := range room.members {
-				o.Ready = false
-			}
+			room.loadAgain()
 			state("audio")
 		}
 	case "suggest":
@@ -911,16 +1054,23 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 		if utf8.RuneCountInString(text) > 500 {
 			text = string([]rune(text)[:500])
 		}
-		event := map[string]any{"type": body.Type, "from": m.Name, "member": m.ID, "text": text}
-		if body.Type == "chat" {
-			room.said++
-			room.chats = append(room.chats, togetherChat{ID: room.said})
-			if extra := len(room.chats) - togetherChatsKept; extra > 0 {
-				room.chats = slices.Delete(room.chats, 0, extra)
-			}
-			event["id"] = room.said
+		if body.Type == "react" {
+			room.send(map[string]any{"type": "react", "from": m.Name, "member": m.ID, "text": text})
+			break
 		}
-		room.send(event)
+		if len(body.Key) > 64 {
+			body.Key = ""
+		}
+		if body.Key != "" && slices.ContainsFunc(room.chats, func(c togetherChat) bool { return c.Member == m.ID && c.Key == body.Key }) {
+			break
+		}
+		room.said++
+		chat := togetherChat{ID: room.said, From: m.Name, Member: m.ID, Text: text, Key: body.Key}
+		room.chats = append(room.chats, chat)
+		if extra := len(room.chats) - togetherChatsKept; extra > 0 {
+			room.chats = slices.Delete(room.chats, 0, extra)
+		}
+		room.send(chat.event())
 	case "reaction":
 		emoji := strings.TrimSpace(body.Text)
 		if !reactionEmoji(emoji) {
@@ -960,6 +1110,9 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 		}
 		if body.Wait != nil {
 			room.wait = *body.Wait
+			if !room.wait && st.Waiting {
+				room.play(false)
+			}
 		}
 		if body.Anyone != nil {
 			room.anyone = *body.Anyone
@@ -979,10 +1132,13 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 				break
 			}
 		}
+		room.noteEmpty()
 		room.sendView()
 	case "leave":
 		room.members = slices.DeleteFunc(room.members, func(o *togetherMember) bool { return o == m })
+		room.unknock(m)
 		room.tidy()
+		room.ended = room.host() == nil
 		room.sendView()
 	default:
 		send(w, http.StatusBadRequest, map[string]any{"error": "Unknown action."})
@@ -993,8 +1149,8 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 
 func (s *Server) togetherPage(w http.ResponseWriter, req *http.Request) {
 	link := "https://" + req.Host + req.URL.RequestURI()
-	if config.Env("TOGETHER_LOCAL") != "" {
-		link = requestOrigin(req) + req.URL.RequestURI()
+	if req.TLS == nil && !relayed(req) {
+		link = "http://" + req.Host + req.URL.RequestURI()
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -1007,46 +1163,71 @@ main{max-width:32rem;padding:2rem;text-align:center}h1{font-size:1.5rem;margin:0
 code{display:block;margin:1rem 0;padding:.75rem;border-radius:.6rem;background:#161a23;color:#fff;font-size:.8rem;word-break:break-all}
 button,a.open{display:inline-block;font:inherit;font-weight:600;padding:.6rem 1.2rem;border:0;border-radius:.6rem;background:#5865f2;color:#fff;cursor:pointer;text-decoration:none;min-height:1.5rem}
 button.quiet{background:#1e212a;color:#d6dbe6}.row{display:flex;gap:.6rem;justify-content:center;flex-wrap:wrap}small{display:block;margin-top:1rem;color:#6b7386;font-size:.85rem}
+.touch{display:none}@media (hover:none) and (pointer:coarse){.computer{display:none!important}.touch{display:block}button.quiet{background:#5865f2;color:#fff;min-height:44px}}
 </style></head><body><main><h1>Watch together on Yoru</h1>
-<p>Yoru running on this computer opens the room in one step. It fetches the episode itself and joins.</p>
-<div class="row"><a class="open" href="http://localhost:4321/open?url=`+url.QueryEscape(link)+`">Open in my Yoru</a>
-<button class="quiet" onclick="navigator.clipboard.writeText(document.getElementById('link').textContent).then(()=>this.textContent='Copied')">Copy link</button></div>
+<p class="computer">Yoru running on this computer opens the room in one step. It fetches the episode itself and joins.</p>
+<p class="touch">Copy the link, open Yoru and paste it into its search.</p>
+<div class="row"><a class="open computer" href="http://localhost:4321/open?url=`+url.QueryEscape(link)+`">Open in my Yoru</a>
+<button class="quiet" onclick="copyLink(this)">Copy link</button></div>
 <code id="link">`+html.EscapeString(link)+`</code>
-<small>On a phone with the Yoru app installed, use Share, then Yoru. Or paste the link into Yoru's search.</small>
-</main></body></html>`)
+<small class="computer">Or paste the link into Yoru's search.</small>
+<small class="touch">On Android you can also use Share, then Yoru.</small>
+</main><script>function copyLink(button){const link=document.getElementById('link');
+const copied=()=>{button.textContent='Copied'};
+const older=()=>{getSelection().selectAllChildren(link);if(document.execCommand('copy'))copied()};
+if(navigator.clipboard)navigator.clipboard.writeText(link.textContent).then(copied,older);else older()}</script></body></html>`)
 }
 
-func (s *Server) reopenTunnel() {
+func (s *Server) tunnelledRooms() []*togetherRoom {
 	s.togetherMu.Lock()
+	defer s.togetherMu.Unlock()
+	s.expireRooms()
 	var rooms []*togetherRoom
 	for _, r := range s.rooms {
 		if r.tunnelled {
 			rooms = append(rooms, r)
 		}
 	}
-	s.togetherMu.Unlock()
-	if len(rooms) == 0 || s.tunnel == nil {
-		return
+	return rooms
+}
+
+func (s *Server) reopenTunnel() {
+	if s.tunnel != nil {
+		s.reopenRooms(s.tunnel.Open)
 	}
-	target, err := s.roomAddress()
-	if err != nil {
-		s.log.Warn("reopen the watch together tunnel", "err", err)
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	base, err := s.tunnel.Open(ctx, target)
-	if err != nil {
-		s.log.Warn("reopen the watch together tunnel", "err", err)
-		return
-	}
-	s.log.Info("watch together tunnel reopened", "url", base)
-	for _, r := range rooms {
-		r.mu.Lock()
-		link := fmt.Sprintf("%s/together/%s?k=%s", base, r.code, r.secret)
-		if host := r.host(); host != nil {
-			r.send(map[string]any{"type": "link", "link": link}, host)
+}
+
+func (s *Server) reopenRooms(open func(context.Context, string) (string, error)) {
+	s.reopenMu.Lock()
+	defer s.reopenMu.Unlock()
+	attempt := func() (string, error) {
+		target, err := s.roomAddress()
+		if err != nil {
+			return "", err
 		}
-		r.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		return open(ctx, target)
+	}
+	for wait := reopenWait; len(s.tunnelledRooms()) > 0; wait = min(wait*2, time.Minute) {
+		base, err := attempt()
+		if errors.Is(err, tunnel.ErrStopping) {
+			return
+		}
+		if err != nil {
+			s.log.Warn("reopen the watch together tunnel", "err", err, "again", wait)
+			time.Sleep(wait)
+			continue
+		}
+		s.log.Info("watch together tunnel reopened", "url", base)
+		for _, r := range s.tunnelledRooms() {
+			r.mu.Lock()
+			if r.base != base {
+				r.base, r.link = base, fmt.Sprintf("%s/together/%s?k=%s", base, r.code, r.secret)
+				r.tellLink()
+			}
+			r.mu.Unlock()
+		}
+		return
 	}
 }

@@ -32,7 +32,10 @@ function assTime(t: number): string {
 function assText(lines: string[]): string {
   let text = lines
     .join('\\N')
-    .replace(/[{}]/g, '')
+    .replace(/\{(\\[^}]*)\}|[{}]/g, (_, tags?: string) => {
+      const kept = tags?.match(/\\an[1-9](?!\d)|\\[ibu][01](?!\d)/g)
+      return kept ? `{${kept.join('')}}` : ''
+    })
     .replace(/<\/?i>/g, (t) => (t[1] === '/' ? '{\\i0}' : '{\\i1}'))
     .replace(/<\/?b>/g, (t) => (t[1] === '/' ? '{\\b0}' : '{\\b1}'))
   for (let was = ''; was !== text; ) {
@@ -49,7 +52,7 @@ function assText(lines: string[]): string {
 
 function textToASS(text: string): string {
   const events: string[] = []
-  for (const block of text.replace(/\r/g, '').split(/\n{2,}/)) {
+  for (const block of text.replace(/\r/g, '').split(/\n{2,}|\n(?:[ \t]*\n)+(?=(?:[^\n]*\n)?[^\n]*-->)/)) {
     const lines = block.split('\n')
     const at = lines.findIndex((l) => l.includes('-->'))
     if (at < 0) continue
@@ -63,8 +66,21 @@ function textToASS(text: string): string {
   return HEAD + events.join('\n') + '\n'
 }
 
+function decoded(raw: ArrayBuffer): string {
+  const [a, b] = new Uint8Array(raw)
+  if (a === 0xff && b === 0xfe) return new TextDecoder('utf-16le').decode(raw)
+  if (a === 0xfe && b === 0xff) return new TextDecoder('utf-16be').decode(raw)
+  for (const encoding of ['utf-8', 'shift_jis', 'euc-jp']) {
+    try {
+      const text = new TextDecoder(encoding, { fatal: true }).decode(raw)
+      if (encoding === 'utf-8' || /[\u3041-\u30fa]/.test(text)) return text
+    } catch {}
+  }
+  return new TextDecoder('windows-1252').decode(raw)
+}
+
 export async function readSubtitleFile(file: File): Promise<string> {
-  const text = await file.text()
+  const text = decoded(await file.arrayBuffer())
   if (/^\s*\[Script Info\]/i.test(text)) return text
   const ass = textToASS(text)
   if (!/^Dialogue:/m.test(ass)) throw new Error(`No subtitle lines in ${file.name}; Yoru reads .ass, .ssa, .srt and .vtt`)

@@ -92,15 +92,27 @@ func TestHandEditsArePushedAtOnce(t *testing.T) {
 	if len(saves) != 4 || saves[3]["status"] != "PAUSED" {
 		t.Fatalf("status pushed %v", saves)
 	}
-	if dirty, _ := h.store.DirtyEntries(context.Background(), 0); len(dirty) != 0 {
-		t.Fatalf("still dirty after push: %+v", dirty)
+	awaitClean(t, h)
+}
+
+func awaitClean(t *testing.T, h *harness) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		dirty, _ := h.store.DirtyEntries(context.Background(), 0)
+		if len(dirty) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still dirty after the push: %+v", dirty)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
 func TestEpisodeSourcesListsRankedReleases(t *testing.T) {
-	h := newHarness(t, config.Config{}, nil, func(d *Deps) {
-		d.Finder = library.NewFinder(d.Store, d.Indexer, d.Log)
-	})
+	h := newHarness(t, config.Config{}, nil)
+	h.server.finder = library.NewFinder(h.store, h.indexer, quiet)
 	seedShow(t, h, 1, 12)
 	h.indexer.results = []indexer.Torrent{
 		{Title: "[Good] Show - 01 [1080p].mkv", InfoHash: "AAAA", Size: 900 << 20, Seeders: 40},
@@ -131,9 +143,8 @@ func TestEpisodeSourcesListsRankedReleases(t *testing.T) {
 }
 
 func TestEpisodeSourcesKeepsAPastedMagnetOnlyFromAPost(t *testing.T) {
-	h := newHarness(t, config.Config{}, nil, func(d *Deps) {
-		d.Finder = library.NewFinder(d.Store, d.Indexer, d.Log)
-	})
+	h := newHarness(t, config.Config{}, nil)
+	h.server.finder = library.NewFinder(h.store, h.indexer, quiet)
 	seedShow(t, h, 1, 12)
 	const hash = "dddddddddddddddddddddddddddddddddddddddd"
 	path := "/api/episode/sources?id=1&episode=1&magnet=" + url.QueryEscape("magnet:?xt=urn:btih:"+hash+"&dn=Pasted")
@@ -172,7 +183,7 @@ func TestDownloadsReportCheckingAndEpisodes(t *testing.T) {
 		case r.URL.Path == "/torrents":
 			io.WriteString(w, `{"torrents":[{"id":1,"info_hash":"PACK","name":"pack"},{"id":2,"info_hash":"SOLO","name":"solo"}]}`)
 		case strings.Contains(r.URL.Path, "/1/stats"):
-			io.WriteString(w, `{"state":"initializing","finished":false,"progress_bytes":100,"total_bytes":1000}`)
+			io.WriteString(w, `{"state":"initializing","finished":false,"progress_bytes":100,"total_bytes":1000,"lead":0}`)
 		case strings.Contains(r.URL.Path, "/2/stats"):
 			io.WriteString(w, `{"state":"paused","finished":false,"progress_bytes":500,"total_bytes":1000}`)
 		}
@@ -207,6 +218,9 @@ func TestDownloadsReportCheckingAndEpisodes(t *testing.T) {
 	pack, solo := byHash["pack"], byHash["solo"]
 	if pack["checking"] != true || pack["paused"] != false || pack["episode"] != "4, 5" {
 		t.Fatalf("pack = %v", pack)
+	}
+	if first, named := solo["lead"]; pack["lead"] != float64(0) || named {
+		t.Errorf("the file fetched first: pack %v, want 0; solo %v, want none", pack["lead"], first)
 	}
 	if eps, _ := pack["episodes"].([]any); len(eps) != 2 || eps[0] != "4" {
 		t.Fatalf("pack episodes = %v", pack["episodes"])
@@ -249,12 +263,24 @@ func TestRandomDrawsFromTheCorpusThenAniList(t *testing.T) {
 	}
 }
 
-func TestRandomWithGenresSurfacesUpstreamFailure(t *testing.T) {
+func TestRandomSaysWhyThereIsNoShow(t *testing.T) {
+	down := false
 	h := newHarness(t, config.Config{}, func(w http.ResponseWriter, r *http.Request) {
+		if down {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"errors":[{"message":"The AniList API has been temporarily disabled","status":403}]}`)
+			return
+		}
 		io.WriteString(w, `{"data":{"Page":{"pageInfo":{"total":0},"media":[]}}}`)
 	})
-	if res, _ := h.do(t, "GET", "/api/random?genres=Nothing"); res.StatusCode != 502 {
-		t.Fatalf("HTTP %d, want 502", res.StatusCode)
+	res, body := h.do(t, "GET", "/api/random?genres=Nothing")
+	if res.StatusCode != http.StatusNotFound || body["error"] != "No popular show matches these filters. Remove one and try again." {
+		t.Fatalf("no match: HTTP %d %v", res.StatusCode, body)
+	}
+	down = true
+	res, body = h.do(t, "GET", "/api/random?genres=Action")
+	if res.StatusCode != http.StatusServiceUnavailable || body["error"] != "Couldn't reach AniList. Try again in a minute." {
+		t.Fatalf("AniList down: HTTP %d %v", res.StatusCode, body)
 	}
 }
 
@@ -278,19 +304,11 @@ func TestMALImportPullsTheList(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, body := h.do(t, "POST", "/api/mal/import")
-	if res.StatusCode != 200 || body["matched"] != float64(1) || body["applied"] != float64(1) {
-		t.Fatalf("HTTP %d %v", res.StatusCode, body)
+	if rep, err := h.server.malSync.Pull(ctx); err != nil || rep.Matched != 1 || rep.Applied != 1 {
+		t.Fatalf("%+v %v", rep, err)
 	}
 	if e, _ := h.store.ListEntry(ctx, 1); e.Progress != 5 || e.Score != 70 {
 		t.Fatalf("entry = %+v", e)
-	}
-}
-
-func TestMALImportRequiresAConnection(t *testing.T) {
-	h := newHarness(t, config.Config{}, nil)
-	if res, _ := h.do(t, "POST", "/api/mal/import"); res.StatusCode != 412 {
-		t.Fatalf("HTTP %d, want 412", res.StatusCode)
 	}
 }
 
@@ -358,15 +376,5 @@ func TestPlayedEpisodeIsPushedToAniList(t *testing.T) {
 	if len(saves) == 0 || saves[len(saves)-1]["progress"] != float64(1) {
 		t.Fatalf("a watched episode pushed %v, want progress 1", saves)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		dirty, _ := h.store.DirtyEntries(context.Background(), 0)
-		if len(dirty) == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("still dirty after the push: %+v", dirty)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	awaitClean(t, h)
 }

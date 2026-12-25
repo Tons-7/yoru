@@ -28,30 +28,31 @@ func TestMALCallbackChecksTheStateOnce(t *testing.T) {
 			mal.WithCredentials("id", ""), mal.WithoutRateLimit())
 	})
 	ctx := t.Context()
-	callback := func(state string) int {
+	const expired = "/settings?tab=Accounts&failed=mal&why=expired"
+	callback := func(state string) string {
 		res, _ := h.do(t, "GET", "/mal/callback?state="+state+"&code=c")
-		return res.StatusCode
+		return res.Header.Get("Location")
 	}
 
-	if code := callback(""); code != http.StatusBadRequest {
-		t.Fatalf("no stored state: HTTP %d, want 400", code)
+	if to := callback(""); to != expired {
+		t.Fatalf("no stored state: sent to %q", to)
 	}
 	h.store.SetSettings(ctx, map[string]string{"mal.state": "s", "mal.verifier.token": "v"})
-	if code := callback("wrong"); code != http.StatusBadRequest {
-		t.Fatalf("wrong state: HTTP %d, want 400", code)
+	if to := callback("wrong"); to != expired {
+		t.Fatalf("wrong state: sent to %q", to)
 	}
 	if n := exchanges.Load(); n != 0 {
 		t.Fatalf("%d code exchanges before a matching state, want none", n)
 	}
 
-	if code := callback("s"); code != http.StatusFound {
-		t.Fatalf("matching state: HTTP %d, want 302", code)
+	if to := callback("s"); to != "/settings?connected=mal" {
+		t.Fatalf("matching state: sent to %q", to)
 	}
 	if tok, _ := h.store.Setting(ctx, "mal.token"); tok != "acc" {
 		t.Fatalf("stored token = %q", tok)
 	}
-	if code := callback("s"); code != http.StatusBadRequest {
-		t.Fatalf("replayed callback: HTTP %d, want 400", code)
+	if to := callback("s"); to != expired {
+		t.Fatalf("replayed callback: sent to %q", to)
 	}
 	if n := exchanges.Load(); n != 1 {
 		t.Fatalf("%d code exchanges, want the one", n)

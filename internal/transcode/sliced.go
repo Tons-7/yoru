@@ -31,8 +31,12 @@ func (m *Manager) indexKeyframes(ctx context.Context, id string, info *MediaInfo
 	if !plan.VideoCopy || !isMatroska(info.Container) {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, keyframeIndexWait)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	go func() {
+		m.awaitIndex(ctx, id)
+		cancel()
+	}()
 	err := errNoIndex
 	for _, source := range slices.Compact(sources) {
 		var keys []float64
@@ -46,6 +50,28 @@ func (m *Manager) indexKeyframes(ctx context.Context, id string, info *MediaInfo
 	}
 	m.log.Info("segments evenly spaced", "session", id, "reason", err)
 	return nil
+}
+
+func (m *Manager) awaitIndex(ctx context.Context, id string) {
+	var seen int64
+	if m.arriving != nil {
+		seen = m.arriving(ctx, id)
+	}
+	for range indexExtensions + 1 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(keyframeIndexWait):
+		}
+		if m.arriving == nil {
+			return
+		}
+		got := m.arriving(ctx, id)
+		if got <= seen {
+			return
+		}
+		seen = got
+	}
 }
 
 const maxKeyframeGap = 30.0
@@ -202,9 +228,16 @@ type sliceSegment struct {
 	by    *run
 	parts []string
 	at    time.Time
+	size  int64
 }
 
 func (s *Session) publish(r *run, n int, parts []string) {
+	var size int64
+	for _, p := range parts {
+		if info, err := os.Stat(p); err == nil {
+			size += info.Size()
+		}
+	}
 	s.mu.Lock()
 	if r.discarded.Load() {
 		s.mu.Unlock()
@@ -215,7 +248,7 @@ func (s *Session) publish(r *run, n int, parts []string) {
 		s.segs = map[int]sliceSegment{}
 	}
 	old := s.segs[n]
-	s.segs[n] = sliceSegment{by: r, parts: parts, at: time.Now()}
+	s.segs[n] = sliceSegment{by: r, parts: parts, at: time.Now(), size: size}
 	s.mu.Unlock()
 	removeFiles(old.parts)
 }

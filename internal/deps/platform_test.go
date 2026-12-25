@@ -42,6 +42,18 @@ func TestManualCommandOnlyForUnfetchable(t *testing.T) {
 	}
 }
 
+func TestAMacGetsTheWholeFFmpeg(t *testing.T) {
+	if got := manualCommandFor("ffmpeg", "darwin"); got != "brew install ffmpeg-full" {
+		t.Errorf("ffmpeg: %q", got)
+	}
+	if got := manualCommandFor("mpv", "darwin"); got != "brew install mpv" {
+		t.Errorf("mpv: %q", got)
+	}
+	if got := manualCommandFor("mpv", "linux"); got != "sudo apt install mpv" {
+		t.Errorf("mpv on Linux: %q", got)
+	}
+}
+
 func TestFfmpegLinuxURL(t *testing.T) {
 	for _, arch := range []string{"amd64", "arm64"} {
 		url, err := ffmpegLinuxURLFor(arch)

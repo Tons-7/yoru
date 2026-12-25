@@ -79,7 +79,7 @@ func TestDiscoverAsksForTheRankingItWasGiven(t *testing.T) {
 		SortFavourite: "sort: FAVOURITES_DESC)",
 		SortTopRated:  "sort: SCORE_DESC, popularity_greater: 5000)",
 		SortSeason:    fmt.Sprintf("sort: POPULARITY_DESC, season: %s, seasonYear: %d)", season, year),
-		SortUpcoming:  fmt.Sprintf("sort: POPULARITY_DESC, season: %s, seasonYear: %d)", next, nextYear),
+		SortUpcoming:  fmt.Sprintf("sort: POPULARITY_DESC, season: %s, seasonYear: %d, status: NOT_YET_RELEASED)", next, nextYear),
 	} {
 		page, err := c.Discover(ctx, strings.ToUpper(sort), 2, 20)
 		if err != nil {

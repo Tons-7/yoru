@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -32,56 +34,64 @@ func csv(v string) []string {
 func browseFilter(q url.Values) anilist.Browse {
 	num := func(key string) int { n, _ := strconv.Atoi(q.Get(key)); return n }
 	return anilist.Browse{
-		Search:        q.Get("q"),
-		Genres:        csv(q.Get("genres")),
-		ExcludeGenres: csv(q.Get("excludeGenres")),
-		Tags:          csv(q.Get("tags")),
-		Year:          num("year"),
-		Season:        q.Get("season"),
-		Formats:       csv(q.Get("formats")),
-		Statuses:      csv(q.Get("statuses")),
-		MinScore:      num("minScore"),
-		MinEpisodes:   num("minEpisodes"),
-		MaxEpisodes:   num("maxEpisodes"),
-		Country:       q.Get("country"),
-		Source:        q.Get("source"),
-		Sort:          q.Get("sort"),
-		Page:          num("page"),
-		PerPage:       num("perPage"),
+		Search:   q.Get("q"),
+		Genres:   csv(q.Get("genres")),
+		Tags:     csv(q.Get("tags")),
+		Year:     num("year"),
+		Season:   q.Get("season"),
+		Formats:  csv(q.Get("formats")),
+		Statuses: csv(q.Get("statuses")),
+		Sort:     q.Get("sort"),
+		Page:     num("page"),
+		PerPage:  num("perPage"),
+
+		WithAdult: q.Get("adult") == "true",
 	}
 }
 
 func (s *Server) browse(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+	q := s.browseQuery(r)
 	if studio, _ := strconv.Atoi(q.Get("studio")); studio > 0 {
 		s.browseStudio(w, r, studio)
 		return
 	}
 
 	filter := browseFilter(q)
+	japaneseOrder := false
+	if strings.EqualFold(filter.Sort, "title") && s.store.TitleMode(r.Context(), 0) == store.TitleEnglish {
+		page, more, whole, err := s.byShownTitle(r.Context(), filter)
+		if err != nil {
+			s.fail(w, "browse by title", err)
+			return
+		}
+		if whole {
+			send(w, http.StatusOK, map[string]any{"items": s.decorate(r, page), "page": max(filter.Page, 1), "hasMore": more})
+			return
+		}
+		japaneseOrder = true
+	}
 	result, err := s.anilist.BrowseMedia(r.Context(), filter)
 	if err != nil {
 		s.fail(w, "browse", err)
 		return
 	}
+	if !result.HasNextPage && !anilist.UsedSaved(r.Context()) {
+		s.countFromPage(r.Context(), countKey(q), filter, len(result.Media))
+	}
 
 	send(w, http.StatusOK, map[string]any{
-		"items":   s.decorate(r, result.Media),
-		"page":    max(filter.Page, 1),
-		"hasMore": result.HasNextPage,
+		"items":         s.decorate(r, result.Media),
+		"page":          max(filter.Page, 1),
+		"hasMore":       result.HasNextPage,
+		"japaneseOrder": japaneseOrder,
 	})
 }
 
 func (s *Server) browseCount(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+	q := s.browseQuery(r)
 	filter := browseFilter(q)
-	key := countKey(q)
 
-	n, err := s.counts.get(key, func() (int, bool, error) {
-		known := max(filter.Page, 1)*max(filter.PerPage, 1) + 1
-		n, err := s.anilist.BrowseCount(r.Context(), filter, known)
-		return n, !anilist.UsedSaved(r.Context()), err
-	})
+	n, err := s.countResults(r.Context(), countKey(q), filter)
 	if errors.Is(err, anilist.ErrBusy) || anilist.Unreachable(r.Context(), err) {
 		send(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error(), "busy": true})
 		return
@@ -95,58 +105,140 @@ func (s *Server) browseCount(w http.ResponseWriter, r *http.Request) {
 
 func countKey(q url.Values) string {
 	k := url.Values{}
-	for name, v := range q {
-		if name != "page" && name != "perPage" {
-			k[name] = v
+	for _, name := range []string{"genres", "tags", "formats", "statuses"} {
+		if list := csv(q.Get(name)); len(list) > 0 {
+			slices.Sort(list)
+			k[name] = list
 		}
 	}
-	return k.Encode()
+	for _, name := range []string{"q", "year", "season", "adult"} {
+		if v := strings.TrimSpace(q.Get(name)); v != "" {
+			k.Set(name, v)
+		}
+	}
+	return "browse-count?" + k.Encode()
 }
+
+const (
+	countFresh = 6 * time.Hour
+	countHeld  = 10 * time.Minute
+)
 
 type browseCounts struct {
 	mu      sync.Mutex
-	done    map[string]countEntry
+	begun   map[string]begunCount
 	running map[string]chan struct{}
 }
 
-type countEntry struct {
-	n  int
-	at time.Time
+type begunCount struct {
+	search *anilist.Counting
+	at     time.Time
 }
 
-const countTTL = 30 * time.Minute
-
-func (c *browseCounts) get(key string, measure func() (n int, keep bool, err error)) (int, error) {
+func (c *browseCounts) hold(ctx context.Context, key string) (release func(), err error) {
 	for {
 		c.mu.Lock()
-		if e, ok := c.done[key]; ok && time.Since(e.at) < countTTL {
-			c.mu.Unlock()
-			return e.n, nil
-		}
 		wait, busy := c.running[key]
 		if !busy {
 			if c.running == nil {
-				c.running, c.done = map[string]chan struct{}{}, map[string]countEntry{}
+				c.running = map[string]chan struct{}{}
 			}
-			wait = make(chan struct{})
-			c.running[key] = wait
+			mine := make(chan struct{})
+			c.running[key] = mine
+			c.mu.Unlock()
+			return func() {
+				c.mu.Lock()
+				delete(c.running, key)
+				c.mu.Unlock()
+				close(mine)
+			}, nil
 		}
 		c.mu.Unlock()
-		if busy {
-			<-wait
-			continue
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
+	}
+}
 
-		n, keep, err := measure()
-		c.mu.Lock()
-		delete(c.running, key)
-		if err == nil && keep {
-			maps.DeleteFunc(c.done, func(_ string, e countEntry) bool { return time.Since(e.at) >= countTTL })
-			c.done[key] = countEntry{n: n, at: time.Now()}
+func (c *browseCounts) unfinished(key string) *anilist.Counting {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	maps.DeleteFunc(c.begun, func(_ string, b begunCount) bool { return time.Since(b.at) > countHeld })
+	return c.begun[key].search
+}
+
+func (c *browseCounts) begin(key string, last int) *anilist.Counting {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.begun == nil {
+		c.begun = map[string]begunCount{}
+	}
+	search := anilist.CountFrom(last)
+	c.begun[key] = begunCount{search: search, at: time.Now()}
+	return search
+}
+
+func (c *browseCounts) finish(key string) {
+	c.mu.Lock()
+	delete(c.begun, key)
+	c.mu.Unlock()
+}
+
+func (s *Server) countResults(ctx context.Context, key string, b anilist.Browse) (int, error) {
+	release, err := s.counts.hold(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+
+	known := 1
+	if b.Page > 0 {
+		known = b.Page*perPageOf(b.PerPage) + 1
+	}
+	search := s.counts.unfinished(key)
+	if search == nil {
+		last, at := s.lastCount(ctx, key)
+		age := time.Since(at)
+		if age > -time.Minute && age < countFresh && (known <= last || last >= anilist.BrowseCap) {
+			return last, nil
 		}
-		c.mu.Unlock()
-		close(wait)
-		return n, err
+		search = s.counts.begin(key, last)
+	}
+	n, err := s.anilist.BrowseCount(ctx, b, search, known)
+	if err != nil {
+		return 0, err
+	}
+	s.keepCount(ctx, key, n)
+	return n, nil
+}
+
+func (s *Server) lastCount(ctx context.Context, key string) (n int, at time.Time) {
+	body, at, ok := s.store.LoadAnswer(ctx, key)
+	if !ok || json.Unmarshal(body, &n) != nil {
+		return 0, time.Time{}
+	}
+	return n, at
+}
+
+func (s *Server) keepCount(ctx context.Context, key string, n int) {
+	s.counts.finish(key)
+	if err := s.store.SaveAnswer(context.WithoutCancel(ctx), key, []byte(strconv.Itoa(n))); err != nil {
+		s.log.Warn("keep a browse count", "err", err)
+	}
+}
+
+func (s *Server) countFromPage(ctx context.Context, key string, b anilist.Browse, items int) {
+	before := (max(b.Page, 1) - 1) * perPageOf(b.PerPage)
+	last, at := s.lastCount(ctx, key)
+	n := min(before+items, anilist.BrowseCap)
+	switch {
+	case items == 0 && last > before:
+		s.counts.begin(key, before)
+	case items == 0 || before == 0 && at.IsZero():
+	case n != last || time.Since(at) >= countFresh:
+		s.keepCount(ctx, key, n)
 	}
 }
 
@@ -277,8 +369,17 @@ func (s *Server) recommend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	adult, _ := s.store.IsAdult(r.Context(), animeID)
+	adult = adult || s.adultPicks(r.Context())
+	listed, err := s.store.ListProgress(r.Context())
+	if err != nil {
+		s.log.Warn("list progress", "err", err)
+	}
 	media := make([]anilist.Media, 0, len(rec.Items))
 	for _, item := range rec.Items {
+		if _, mine := listed[item.Media.ID]; item.Media.IsAdult && !mine && !adult {
+			continue
+		}
 		media = append(media, item.Media)
 	}
 	source := "community"
@@ -319,13 +420,13 @@ func (s *Server) filters(w http.ResponseWriter, r *http.Request) {
 	genres, tags := s.vocab.genres, s.vocab.tags
 	s.vocab.mu.Unlock()
 
+	partial := false
 	if stale {
 		fresh, freshTags, err := s.anilist.Vocabulary(r.Context())
 		if err != nil {
-
 			if len(genres) == 0 {
-				s.fail(w, "filters", err)
-				return
+				s.log.Warn("genres and tags", "err", err)
+				genres, tags, partial = []string{}, []anilist.TagOption{}, true
 			}
 		} else {
 			genres, tags = fresh, freshTags
@@ -350,9 +451,9 @@ func (s *Server) filters(w http.ResponseWriter, r *http.Request) {
 		"formats":  anilist.Formats,
 		"statuses": anilist.Statuses,
 		"seasons":  anilist.Seasons,
-		"sources":  anilist.Sources,
 		"sorts":    anilist.BrowseSorts(),
 		"years":    years,
 		"current":  map[string]any{"season": season, "year": year},
+		"partial":  partial,
 	})
 }

@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { focusManager } from '@tanstack/react-query'
 import { readKey, writeKey } from './storage'
 
 let video: HTMLVideoElement | null = null
@@ -35,6 +36,7 @@ let floating = false
 
 export function setFloating(on: boolean) {
   floating = on
+  focusManager.setFocused(on ? true : undefined)
   emit()
 }
 
@@ -48,7 +50,9 @@ export function useFloating(): boolean {
   )
 }
 
-export const playingNow = () => playing() || minimized || floating
+let tv: { playing: boolean; toggle: () => void } | null = null
+
+export const playingNow = () => playing() || minimized || floating || !!tv
 
 export const currentVideo = () => video
 
@@ -68,11 +72,17 @@ export function usePlayingNow(): boolean {
       listeners.add(l)
       return () => listeners.delete(l)
     },
-    playing,
+    () => (tv ? tv.playing : playing()),
   )
 }
 
+export function setTV(next: typeof tv) {
+  tv = next
+  emit()
+}
+
 export function togglePlay() {
+  if (tv) return tv.toggle()
   if (!video) return
   if (video.paused) void video.play().catch(() => {})
   else video.pause()
@@ -124,7 +134,7 @@ export function useDockDrag(on: boolean, key = CORNER_KEY, fallback: Corner = 'b
     el.style.transform = ''
     const now = el.getBoundingClientRect()
     el.style.transform = `translate(${was.left - now.left}px, ${was.top - now.top}px)`
-    void el.offsetWidth
+    el.getBoundingClientRect()
     el.style.transition = 'transform 280ms cubic-bezier(0.2, 0.8, 0.2, 1)'
     el.style.transform = ''
     const done = () => (el.style.willChange = el.style.transition = '')
@@ -134,12 +144,12 @@ export function useDockDrag(on: boolean, key = CORNER_KEY, fallback: Corner = 'b
 
   const onPointerDownCapture = (e: ReactPointerEvent<HTMLDivElement>) => {
     const el = ref.current
+    moved.current = false
     if (!on || !el || e.button !== 0 || !el.contains(e.target as Node)) return
     const sx = e.clientX
     const sy = e.clientY
     const now = getComputedStyle(el).transform
     const at = new DOMMatrix(now === 'none' ? undefined : now)
-    moved.current = false
     const move = (ev: PointerEvent) => {
       const dx = ev.clientX - sx
       const dy = ev.clientY - sy
@@ -169,7 +179,7 @@ export function useDockDrag(on: boolean, key = CORNER_KEY, fallback: Corner = 'b
   }
 
   const onClickCapture = (e: MouseEvent) => {
-    if (!moved.current) return
+    if (!on || !moved.current) return
     moved.current = false
     e.preventDefault()
     e.stopPropagation()

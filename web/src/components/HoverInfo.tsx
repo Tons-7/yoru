@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { cx, episodeCount, readableTint, relativeTime } from '../lib/format'
+import { airedBy, formatName, toCard } from '../lib/cards'
+import { cx, episodeCount, playLabel, readableTint, relativeTime } from '../lib/format'
 import { focusRing } from '../lib/ui'
-import { useNow } from '../lib/queries'
+import { savedCard, useHalfWatched, useNow, useSeasonCount } from '../lib/queries'
 import { ProgressBar } from './ui'
 
 export interface HoverAnime {
@@ -21,7 +23,7 @@ export interface HoverAnime {
   color?: string | null
   description?: string | null
   progress?: number
-  play?: { to: string; label: string }
+  play?: { episode: number; film?: boolean; started?: boolean }
   cover?: string | null
   coverLarge?: string | null
   banner?: string | null
@@ -37,10 +39,12 @@ export interface HoverAnime {
 
 const PANEL_WIDTH = 340
 const GAP = 12
+const FILL_DELAY = 130
 const OPEN_DELAY = 380
 const CLOSE_DELAY = 140
 
-export function HoverInfo({ anime, children }: { anime: HoverAnime; children: ReactNode }) {
+export function HoverInfo({ anime, fill = false, children }: { anime: HoverAnime; fill?: boolean; children: ReactNode }) {
+  const qc = useQueryClient()
   const anchor = useRef<HTMLDivElement>(null)
   const timer = useRef(0)
   const [box, setBox] = useState<{ top: number; left: number } | null>(null)
@@ -59,36 +63,45 @@ export function HoverInfo({ anime, children }: { anime: HoverAnime; children: Re
     if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return
     window.clearTimeout(timer.current)
     if (!unscroll.current) {
+      const hide = () => {
+        window.clearTimeout(timer.current)
+        placedAt.current = null
+        setBox(null)
+        unscroll.current?.()
+      }
       const scrolled = () => {
         const el = anchor.current
         const was = placedAt.current
         if (!el || !was) return
         const now = el.getBoundingClientRect()
         if (Math.abs(now.top - was.top) < 4 && Math.abs(now.left - was.left) < 4) return
-        window.clearTimeout(timer.current)
-        placedAt.current = null
-        setBox(null)
-        unscroll.current?.()
+        hide()
+      }
+      const escaped = (e: KeyboardEvent) => {
+        if (e.key === 'Escape' && placedAt.current) hide()
       }
       window.addEventListener('scroll', scrolled, { capture: true, passive: true })
+      window.addEventListener('keydown', escaped)
       unscroll.current = () => {
         window.removeEventListener('scroll', scrolled, { capture: true })
+        window.removeEventListener('keydown', escaped)
         unscroll.current = null
       }
     }
-    timer.current = window.setTimeout(() => {
+    const show = () => {
       const el = anchor.current
       if (!el) return
       const rect = el.getBoundingClientRect()
-      placedAt.current = { top: rect.top, left: rect.left }
       const right = rect.right + GAP
       const left = right + PANEL_WIDTH < window.innerWidth ? right : rect.left - GAP - PANEL_WIDTH
-      const top = Math.min(
-        Math.max(GAP, rect.top + rect.height / 2 - 220),
-        window.innerHeight - 470,
-      )
-      setBox({ top: Math.max(GAP, top), left: Math.max(GAP, left) })
-    }, OPEN_DELAY)
+      if (left < 0) return
+      placedAt.current = { top: rect.top, left: rect.left }
+      setBox({ top: rect.top + rect.height / 2 - 220, left: Math.max(GAP, left) })
+    }
+    timer.current = window.setTimeout(() => {
+      if (fill) void qc.query(savedCard(anime.id)).catch(() => {})
+      timer.current = window.setTimeout(show, OPEN_DELAY - FILL_DELAY)
+    }, FILL_DELAY)
   }
 
   const close = () => {
@@ -104,18 +117,18 @@ export function HoverInfo({ anime, children }: { anime: HoverAnime; children: Re
       {children}
       {box &&
         createPortal(
-          <Panel anime={anime} top={box.top} left={box.left} onEnter={open} onLeave={close} />,
+          <Panel anime={anime} fill={fill} top={box.top} left={box.left} onEnter={open} onLeave={close} />,
           document.body,
         )}
     </div>
   )
 }
 
-const FORMATS: Record<string, string> = {
-  TV_SHORT: 'TV Short',
-  MOVIE: 'Movie',
-  SPECIAL: 'Special',
-  MUSIC: 'Music',
+function useFilled(anime: HoverAnime, fill: boolean): HoverAnime {
+  const { data } = useQuery({ ...savedCard(anime.id), enabled: fill })
+  if (!fill || !data) return anime
+  const { banner, coverLarge, score, duration, description, genres, studios, malId, seasonYear, startDate, endDate } = toCard(data)
+  return { ...anime, banner, coverLarge, score, duration, description, genres, studios, malId, seasonYear, startDate, endDate }
 }
 
 function airingState(anime: HoverAnime): { label: string; tone: string; live?: boolean } | null {
@@ -129,9 +142,10 @@ function airingState(anime: HoverAnime): { label: string; tone: string; live?: b
     case 'HIATUS':
       return { label: 'On hiatus', tone: 'text-amber-300' }
     case 'CANCELLED':
-      return { label: 'Cancelled', tone: 'text-red-300' }
+      return { label: 'Cancelled', tone: 'text-base-400' }
+    default:
+      return null
   }
-  return null
 }
 
 function day(date: string): string {
@@ -144,54 +158,74 @@ function day(date: string): string {
   })
 }
 
-function aired(anime: HoverAnime): string | null {
+function run(anime: HoverAnime): string | null {
   const { startDate, endDate } = anime
   if (!startDate) return anime.seasonYear ? String(anime.seasonYear) : null
   const start = day(startDate)
-  if (anime.status === 'RELEASING') return `${start} – now`
-  if (endDate && endDate !== startDate) return `${start} – ${day(endDate)}`
+  if (anime.status === 'RELEASING') return `${start} to now`
+  if (endDate && endDate !== startDate) return `${start} to ${day(endDate)}`
   return start
 }
 
+function seasonWords(found: { season: number; total: number } | undefined, status?: string | null): string | null {
+  if (!found?.total) return null
+  if (found.total === 1) return status === 'NOT_YET_RELEASED' ? null : '1 season'
+  return `Season ${found.season} of ${found.total}`
+}
+
 function Panel({
-  anime,
+  anime: given,
+  fill,
   top,
   left,
   onEnter,
   onLeave,
 }: {
   anime: HoverAnime
+  fill: boolean
   top: number
   left: number
   onEnter: () => void
   onLeave: () => void
 }) {
   const now = useNow()
+  const anime = useFilled(given, fill)
+  const card = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = card.current
+    if (el) el.style.top = `${Math.max(GAP, Math.min(top, window.innerHeight - GAP - el.offsetHeight))}px`
+  })
   const hue = readableTint(anime.color) ?? 'var(--color-accent-400)'
   const art = anime.banner ?? anime.coverLarge ?? anime.cover
   const state = airingState(anime)
-  const count = episodeCount(anime)
+  const aired = airedBy(anime, now / 1000)
+  const count = episodeCount({ ...anime, aired })
+  const seasons = seasonWords(useSeasonCount(anime.id).data, anime.status)
   const other = anime.romaji && anime.romaji !== anime.title ? anime.romaji : anime.english
   const synopsis = anime.description?.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
   const upcoming =
     anime.nextEpisode && anime.nextAiringAt && anime.nextAiringAt * 1000 > now
       ? `Ep ${anime.nextEpisode} ${relativeTime(anime.nextAiringAt)}`
       : null
-  const total = anime.episodes ?? anime.aired
+  const total = anime.episodes ?? aired
+  const { play } = anime
+  const halfway = useHalfWatched(anime.id, play?.episode)
+  const playWords = play && playLabel(play.episode, play.started ?? halfway, play.film)
   const rows = [
-    { label: 'Aired', value: aired(anime) },
+    { label: anime.status === 'NOT_YET_RELEASED' ? 'Starts' : 'Aired', value: run(anime) },
     { label: 'Studio', value: anime.studios?.map((s) => s.name).join(', ') },
     { label: 'Genres', value: anime.genres?.slice(0, 4).join(', ') },
   ].filter((r) => r.value)
 
   return (
     <div
+      ref={card}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
-      style={{ top, left, width: PANEL_WIDTH }}
-      className="fixed z-50 animate-rise overflow-hidden rounded-sheet bg-base-800 shadow-panel"
+      style={{ left, width: PANEL_WIDTH }}
+      className="fixed z-50 flex max-h-[calc(100dvh-1.5rem)] animate-rise flex-col overflow-hidden rounded-sheet bg-base-800 shadow-panel"
     >
-      <div className="relative h-28 overflow-hidden bg-base-850">
+      <div className="relative h-28 shrink-0 overflow-hidden bg-base-850 [@media(max-height:32rem)]:h-16">
         {art && (
           <img
             src={art}
@@ -200,11 +234,16 @@ function Panel({
           />
         )}
         <div className="absolute inset-0 bg-linear-to-t from-base-800 via-base-800/30 to-transparent" />
-        {anime.format && (
-          <span className="absolute top-2.5 left-2.5 rounded-md bg-base-950/85 px-2 py-0.5 text-xs font-semibold text-base-100 backdrop-blur-sm">
-            {FORMATS[anime.format] ?? anime.format.replace('_', ' ')}
-          </span>
-        )}
+        <div className="absolute top-2.5 left-2.5 flex gap-1.5 text-xs font-semibold text-base-100">
+          {anime.format && (
+            <span className="rounded-md bg-base-950/85 px-2 py-0.5 backdrop-blur-sm">
+              {formatName(anime.format)}
+            </span>
+          )}
+          {seasons && (
+            <span className="animate-fade-in rounded-md bg-base-950/85 px-2 py-0.5 backdrop-blur-sm">{seasons}</span>
+          )}
+        </div>
         {state && (
           <span
             className={cx(
@@ -214,7 +253,7 @@ function Panel({
           >
             {state.live && (
               <span className="relative flex size-1.5">
-                <span className="absolute inset-0 animate-ping rounded-full bg-sky-300 opacity-75" />
+                <span className="absolute inset-0 animate-ping rounded-full bg-sky-300 opacity-75 [animation-iteration-count:3]" />
                 <span className="relative size-1.5 rounded-full bg-sky-300" />
               </span>
             )}
@@ -223,8 +262,8 @@ function Panel({
         )}
       </div>
 
-      <div className="-mt-6 space-y-3 px-4 pb-4">
-        <div className="relative">
+      <div className="relative -mt-6 min-h-0 space-y-3 overflow-hidden px-4">
+        <div>
           <p className="line-clamp-2 text-base leading-tight font-bold text-white">{anime.title}</p>
           {other && other !== anime.title && (
             <p className="mt-1 line-clamp-1 text-xs text-base-400">{other}</p>
@@ -242,8 +281,8 @@ function Panel({
             <span
               className="flex items-center gap-1 rounded-md bg-base-750 px-2 py-1 text-base-100"
               title={
-                anime.status === 'RELEASING' && anime.aired
-                  ? `${anime.aired} out${anime.episodes ? ` of ${anime.episodes}` : ''}`
+                anime.status === 'RELEASING' && aired
+                  ? `${aired} out${anime.episodes ? ` of ${anime.episodes}` : ''}`
                   : undefined
               }
             >
@@ -265,7 +304,7 @@ function Panel({
 
         {synopsis && (
           <p
-            className="line-clamp-4 border-l-2 pl-3 text-[13px] leading-relaxed text-base-300"
+            className="line-clamp-4 border-l-2 [@media(max-height:32rem)]:line-clamp-2 pl-3 text-[13px] leading-relaxed text-base-300"
             style={{ borderColor: hue }}
           >
             {synopsis}
@@ -289,35 +328,35 @@ function Panel({
               Watched {anime.progress}
               {total ? ` of ${total}${anime.episodes ? '' : ' out'}` : ''}
             </p>
-            <ProgressBar value={total ? (anime.progress / total) * 100 : 0} />
+            <ProgressBar value={total ? (anime.progress / total) * 100 : 0} label="Watched" />
           </div>
         )}
 
-        <div className="flex items-stretch gap-1.5 pt-1">
-          <div className="flex overflow-hidden rounded-lg bg-base-750">
-            {anime.malId ? (
-              <ExternalChip href={`https://myanimelist.net/anime/${anime.malId}`} label="MAL" />
-            ) : null}
-            {anime.id > 0 && <ExternalChip href={`https://anilist.co/anime/${anime.id}`} label="AL" />}
-          </div>
-          <Link
-            to={`/anime/${anime.id}`}
-            className="flex-1 rounded-lg bg-base-750 px-2 py-2 text-center text-xs font-semibold text-base-100 transition-colors hover:bg-base-700"
-          >
-            Details
-          </Link>
-          {anime.play && (
-            <Link
-              to={anime.play.to}
-              title={anime.play.label}
-              aria-label={anime.play.label}
-              className={`flex items-center gap-1.5 rounded-lg bg-accent-500 px-3 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-600 ${focusRing}`}
-            >
-              <PlayGlyph />
-              {anime.play.label}
-            </Link>
-          )}
+      </div>
+      <div className="flex shrink-0 items-stretch gap-1.5 px-4 pt-4 pb-4">
+        <div className="flex overflow-hidden rounded-lg bg-base-750">
+          {anime.malId ? (
+            <ExternalChip href={`https://myanimelist.net/anime/${anime.malId}`} label="MAL" />
+          ) : null}
+          {anime.id > 0 && <ExternalChip href={`https://anilist.co/anime/${anime.id}`} label="AL" />}
         </div>
+        <Link
+          to={`/anime/${anime.id}`}
+          className="flex-1 rounded-lg bg-base-750 px-2 py-2 text-center text-xs font-semibold text-base-100 transition-colors hover:bg-base-700"
+        >
+          Details
+        </Link>
+        {play && (
+          <Link
+            to={`/watch/${anime.id}/${play.episode}`}
+            title={playWords}
+            aria-label={playWords}
+            className={`flex items-center gap-1.5 rounded-lg bg-accent-500 px-3 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-600 ${focusRing}`}
+          >
+            <PlayGlyph />
+            {playWords}
+          </Link>
+        )}
       </div>
     </div>
   )

@@ -8,6 +8,8 @@ export function clockTime(seconds: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`
 }
 
+export const sentence = (text: string) => text.replace(/^(?!mpv\b)[a-z]/, (c) => c.toUpperCase())
+
 export function bytes(n: number): string {
   if (!n || !Number.isFinite(n) || n < 1) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -52,14 +54,19 @@ export function relativeTime(unix: number, now = Date.now()): string {
       ? `${mins}m`
       : Math.abs(delta) < DAY_MS
         ? `${Math.min(23, Math.round(mins / 60))}h`
-        : `${Math.max(1, Math.round(mins / 1440))}d`
+        : `${Math.max(1, Math.abs(daysBetween(now, unix * 1000)))}d`
   return delta >= 0 ? `in ${text}` : `${text} ago`
 }
 
+export function sinceLabel(unix: number, now = Date.now()): string {
+  return now - unix * 1000 < 60_000 ? 'just now' : relativeTime(unix, now)
+}
+
 const startOfDay = (ms: number) => new Date(ms).setHours(0, 0, 0, 0)
+const daysBetween = (from: number, to: number) => Math.round((startOfDay(to) - startOfDay(from)) / DAY_MS)
 
 export function airDay(unix: number, now = Date.now()): string {
-  const days = Math.round((startOfDay(unix * 1000) - startOfDay(now)) / DAY_MS)
+  const days = daysBetween(now, unix * 1000)
   if (days === 0) return 'Today'
   if (days === 1) return 'Tomorrow'
   if (days === -1) return 'Yesterday'
@@ -73,8 +80,24 @@ export function whenLabel(unix: number, now = Date.now()): string {
   return Math.abs(unix * 1000 - now) < DAY_MS ? relativeTime(unix, now) : airDay(unix, now)
 }
 
+export function whenPast(unix: number, now = Date.now()): string {
+  return now - unix * 1000 < 60_000 ? 'just now' : whenLabel(unix, now)
+}
+
 export function dayAndTime(unix: number, now = Date.now()): string {
   return `${airDay(unix, now)} ${airTime(unix)}`
+}
+
+export function starts(date?: string | null): string | null {
+  const m = date?.match(/^(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?$/)
+  const [year, month, day] = [Number(m?.[1] ?? 0), Number(m?.[2] ?? 0), Number(m?.[3] ?? 0)]
+  if (!year) return null
+  const over = day ? new Date(year, month - 1, day + 1) : new Date(year, month || 12, 1)
+  const word = over.getTime() <= Date.now() ? 'Was due' : 'Starts'
+  if (!month) return `${word} ${year}`
+  const when = new Date(year, month - 1, day || 1)
+  const near = Math.abs(when.getTime() - Date.now()) < 330 * 86_400_000
+  return `${word} ${when.toLocaleDateString(undefined, day && near ? { month: 'short', day: 'numeric' } : { month: 'short', year: 'numeric' })}`
 }
 
 export function episodeCount(anime: {
@@ -85,7 +108,7 @@ export function episodeCount(anime: {
   const { episodes, aired } = anime
   if (anime.status === 'RELEASING' && aired && episodes && aired < episodes) return `${aired}/${episodes} eps`
   if (episodes) return `${episodes} ${episodes === 1 ? 'ep' : 'eps'}`
-  if (aired) return `${aired} eps`
+  if (aired) return `${aired} ${aired === 1 ? 'ep' : 'eps'}`
   return null
 }
 
@@ -133,8 +156,8 @@ export function readableTint(color?: string | null): string | undefined {
   return `rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`
 }
 
-export function groupByDay<T>(items: T[], at: (item: T) => number): Array<[string, T[]]> {
-  const today = new Date()
+export function groupByDay<T>(items: T[], at: (item: T) => number, now = Date.now()): Array<[string, T[]]> {
+  const today = new Date(now)
   today.setHours(0, 0, 0, 0)
   const groups = new Map<string, T[]>()
   for (const item of items) {
@@ -153,7 +176,7 @@ export function groupByDay<T>(items: T[], at: (item: T) => number): Array<[strin
 }
 
 export function episodeSpan(numbers: number[]): string {
-  const sorted = [...new Set(numbers)].sort((a, b) => a - b)
+  const sorted = [...new Set(numbers)].toSorted((a, b) => a - b)
   if (sorted.length === 1) return `Episode ${sorted[0]}`
   const runs: string[] = []
   for (let i = 0; i < sorted.length; ) {
@@ -170,7 +193,7 @@ export function cx(...parts: Array<string | false | null | undefined>): string {
 }
 
 export function scoreText(score: number): string {
-  const tens = Math.round(score / 5) / 2
+  const tens = score / 10
   return Number.isInteger(tens) ? String(tens) : tens.toFixed(1)
 }
 
@@ -209,8 +232,12 @@ export function youtubeID(url?: string | null): string | undefined {
   return m?.[1]
 }
 
-export function playLabel(episode: number | string, started: boolean): string {
-  return `${started ? 'Resume' : 'Play'} Ep ${episode}`
+export const isFilm = (show: { format?: string | null; episodes?: number | null }) =>
+  show.format?.toUpperCase() === 'MOVIE' && (show.episodes ?? 1) <= 1
+
+export function playLabel(episode: number | string, started: boolean, film = false): string {
+  const verb = started ? 'Resume' : 'Play'
+  return film ? verb : `${verb} Ep ${episode}`
 }
 
 export function motion(): ScrollBehavior {

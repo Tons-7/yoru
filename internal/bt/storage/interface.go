@@ -4,8 +4,6 @@ import (
 	"context"
 	"io"
 
-	g "github.com/anacrolix/generics"
-
 	"yoru/internal/bt/metainfo"
 )
 
@@ -18,15 +16,9 @@ type ClientImpl interface {
 	OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (TorrentImpl, error)
 }
 
-type TorrentCapacity *func() (cap int64, capped bool)
-
 type TorrentImpl struct {
-	Piece         func(p metainfo.Piece) PieceImpl
-	PieceWithHash func(p metainfo.Piece, pieceHash g.Option[[]byte]) PieceImpl
-	Close         func() error
-	Capacity      TorrentCapacity
-
-	NewReader func() TorrentReader
+	Piece func(p metainfo.Piece) PieceImpl
+	Close func() error
 }
 
 type PieceImpl interface {
@@ -41,10 +33,6 @@ type Completion struct {
 	Err      error
 	Ok       bool
 	Complete bool
-}
-
-type SelfHashing interface {
-	SelfHash() (metainfo.Hash, error)
 }
 
 type PieceReaderer interface {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -67,7 +68,7 @@ func writeLibraryText(w http.ResponseWriter, entries []store.ExportEntry) {
 		}
 		fmt.Fprintf(&b, " — %s — %s", orDash(e.Status), progress)
 		if e.Score > 0 {
-			fmt.Fprintf(&b, " — scored %d", e.Score)
+			fmt.Fprintf(&b, " — scored %s/10", strconv.FormatFloat(float64(e.Score)/10, 'f', -1, 64))
 		}
 		if e.Repeat > 0 {
 			fmt.Fprintf(&b, " — rewatched %d", e.Repeat)
@@ -99,6 +100,12 @@ func (s *Server) importLibrary(w http.ResponseWriter, r *http.Request) {
 		entries, missed, err := s.malEntries(r.Context(), raw)
 		if err != nil {
 			send(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if at, err := s.store.SourceRefreshedAt(r.Context(), "manami"); missed > 0 && err == nil && at.IsZero() {
+			send(w, http.StatusServiceUnavailable, map[string]any{
+				"error": "Yoru is still loading its catalogue. Try again in a minute.",
+			})
 			return
 		}
 		file.Entries, unmatched = entries, missed

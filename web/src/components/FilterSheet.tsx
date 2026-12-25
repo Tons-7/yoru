@@ -1,45 +1,41 @@
 import { useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api, query } from '../lib/api'
+import { arrowFocus } from '../lib/arrowFocus'
 import { cx } from '../lib/format'
 import { useDebounced } from '../lib/hooks'
 import { buttonClass } from '../lib/ui'
-import { csv, FILTER_KEYS, tagChoices, useBrowse, type FilterVocabulary } from './browseQuery'
+import {
+  choiceLabel,
+  csv,
+  FILTER_KEYS,
+  FORMAT_LABELS,
+  STATUS_LABELS,
+  tagChoices,
+  useBrowse,
+  type FilterVocabulary,
+} from './browseQuery'
+import { ListMissing, type ListSource } from './FilterMenu'
 import { Sheet } from './Sheet'
 import { Select, TextInput } from './ui'
-
-
-const FORMAT_LABELS: Record<string, string> = {
-  TV: 'TV',
-  TV_SHORT: 'TV short',
-  OVA: 'OVA',
-  ONA: 'ONA',
-}
-
-const STATUS_LABELS: Record<string, string> = {
-  RELEASING: 'Airing',
-  NOT_YET_RELEASED: 'Not yet aired',
-  HIATUS: 'On hiatus',
-}
-
-function pretty(value: string, labels?: Record<string, string>) {
-  return labels?.[value] ?? value.replace(/_/g, ' ').toLowerCase().replace(/^\w/, (c) => c.toUpperCase())
-}
 
 export function FilterSheet({
   params,
   q,
   vocab,
+  list,
   onApply,
   onClose,
 }: {
   params: Record<string, string>
   q?: string
   vocab?: FilterVocabulary
+  list: ListSource
   onApply: (next: Record<string, string>) => void
   onClose: () => void
 }) {
   const [draft, setDraft] = useState(() => Object.fromEntries(Object.entries(params).filter(([k]) => k !== 'page')))
+  const tags = tagChoices(vocab)
   const asked = useDebounced(draft, 400)
   const { results, count, capped } = useBrowse(q ? { ...asked, q } : asked)
   const settled = JSON.stringify(asked) === JSON.stringify(draft) && !results.isPending
@@ -91,7 +87,7 @@ export function FilterSheet({
             )}
           >
             {on && <CheckGlyph />}
-            {pretty(option, labels)}
+            {choiceLabel(option, labels)}
           </button>
         )
       })}
@@ -108,7 +104,7 @@ export function FilterSheet({
       footer={
         <>
           <button type="button" onClick={clearAll} disabled={!filtering} className={buttonClass('ghost', 'lg')}>
-            Clear all
+            Clear filters
           </button>
           <button
             type="button"
@@ -122,27 +118,39 @@ export function FilterSheet({
       }
     >
       <div className="space-y-6 pt-1">
-        <Group title="Genre">{chips('genres', vocab?.genres ?? [], true)}</Group>
-        <Group title="Tags">
-          <TagSearch
-            chosen={csv(draft.tags)}
-            choices={tagChoices(vocab)}
-            chips={(options) => chips('tags', options, true, tagChoices(vocab).labels)}
-          />
-        </Group>
-        <Group title="Format">{chips('formats', vocab?.formats ?? [], true, FORMAT_LABELS)}</Group>
-        <Group title="Status">{chips('statuses', vocab?.statuses ?? [], true, STATUS_LABELS)}</Group>
-        <Group title="Season">{chips('season', vocab?.seasons ?? [], false)}</Group>
-        <Group title="Year">
-          <Select value={draft.year ?? ''} onChange={(v) => set('year', v)} aria-label="Year" className="w-full">
-            <option value="">Any year</option>
-            {(vocab?.years ?? []).map((y) => (
-              <option key={y} value={String(y)}>
-                {y}
-              </option>
-            ))}
-          </Select>
-        </Group>
+        {vocab ? (
+          <>
+            <Group title="Genre">
+              {vocab.genres?.length ? chips('genres', vocab.genres, true) : <ListMissing list={list} />}
+            </Group>
+            <Group title="Tags">
+              {tags.all.length ? (
+                <TagSearch
+                  chosen={csv(draft.tags)}
+                  choices={tags}
+                  chips={(options) => chips('tags', options, true, tags.labels)}
+                />
+              ) : (
+                <ListMissing list={list} />
+              )}
+            </Group>
+            <Group title="Format">{chips('formats', vocab.formats, true, FORMAT_LABELS)}</Group>
+            <Group title="Status">{chips('statuses', vocab.statuses, true, STATUS_LABELS)}</Group>
+            <Group title="Season">{chips('season', vocab.seasons, false)}</Group>
+            <Group title="Year">
+              <Select value={draft.year ?? ''} onChange={(v) => set('year', v)} aria-label="Year" className="w-full">
+                <option value="">Any year</option>
+                {vocab.years.map((y) => (
+                  <option key={y} value={String(y)}>
+                    {y}
+                  </option>
+                ))}
+              </Select>
+            </Group>
+          </>
+        ) : (
+          <ListMissing list={list} />
+        )}
         <Group title="Studio">
           <StudioSearch
             value={draft.studio ? { id: Number(draft.studio), name: draft.studioName ?? 'Studio' } : undefined}
@@ -246,7 +254,7 @@ function StudioSearch({ value, onChange }: { value?: Studio; onChange: (studio?:
           ) : (found.data?.studios ?? []).length === 0 ? (
             <li className="px-1 py-2 text-[13px] text-base-400">No studio by that name.</li>
           ) : (
-            found.data!.studios.slice(0, 8).map((s) => (
+            found.data.studios.slice(0, 8).map((s) => (
               <li key={s.id}>
                 <button
                   type="button"
@@ -282,11 +290,11 @@ export function SortSheet({
   onChange: (sort?: string) => void
   onClose: () => void
 }) {
-  const rows = [...(searching ? [{ value: '', label: 'Best match' }] : []), ...options.map((o) => ({ value: o, label: pretty(o, labels) }))]
+  const rows = [...(searching ? [{ value: '', label: 'Best match' }] : []), ...options.map((o) => ({ value: o, label: choiceLabel(o, labels) }))]
   const current = value ?? (searching ? '' : 'popular')
   return (
     <Sheet open onClose={onClose} title="Sort" side={false}>
-      <div role="radiogroup" aria-label="Sort" className="space-y-1">
+      <div role="radiogroup" aria-label="Sort" onKeyDown={arrowFocus} className="space-y-1">
         {rows.map((row) => {
           const on = row.value === current
           return (

@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 
@@ -53,6 +54,33 @@ func TestReopeningAnEpisodePlaysTheReleasePickedByHand(t *testing.T) {
 	}
 	if old, err := p.store.Superseded(ctx, 1, "1"); err != nil || slices.Contains(old, otherHash) {
 		t.Fatalf("superseded %v (%v): the clean-up would delete the pick", old, err)
+	}
+}
+
+func TestPlayingTheOldCopyKeepsABetterOneThatFailed(t *testing.T) {
+	p, engine := replacedFirstEpisode(t, true)
+	ctx := context.Background()
+	if err := p.store.EnqueueRelease(ctx, 1, 1, 1, otherHash, "[Picked] Sousou no Frieren - 01 [1080p].mkv"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := p.store.ClaimQueued(ctx, 1, "1"); err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	if err := p.store.FinishQueued(ctx, 1, "1", otherHash, errors.New("no peers")); err != nil {
+		t.Fatal(err)
+	}
+	if session := reopenFirst(t, p); session.InfoHash != goodHash {
+		t.Fatalf("playing %s, want the finished copy once the better one failed", session.InfoHash)
+	}
+	dropSuperseded(ctx, p.store, nil, p.log, 1, "1", nil)
+	if engine.ids[2] != otherHash {
+		t.Error("the unfinished better copy left the engine")
+	}
+	if got, ok, _ := p.store.TorrentForEpisode(ctx, 1, "1"); !ok || got.InfoHash != otherHash {
+		t.Errorf("episode 1 holds %s, want the unfinished better copy kept for another try", got.InfoHash)
+	}
+	if old, err := p.store.Superseded(ctx, 1, "1"); err != nil || slices.Contains(old, otherHash) {
+		t.Errorf("superseded %v (%v): the clean-up would delete what the better copy has so far", old, err)
 	}
 }
 

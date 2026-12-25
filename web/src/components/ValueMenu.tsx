@@ -2,7 +2,7 @@ import { useCallback, useContext, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { cx } from '../lib/format'
 import { useAnchorBox, useDismiss, useMediaQuery, useModalFocus } from '../lib/hooks'
-import { ControlLabel } from '../lib/ui'
+import { ControlHint, ControlLabel } from '../lib/ui'
 import { BottomSheet } from './BottomSheet'
 
 export interface ValueOption {
@@ -16,15 +16,18 @@ export function ValueMenu({
   options,
   onChange,
   disabled,
+  row = false,
   'aria-label': ariaLabel,
 }: {
   value: string
   options: readonly ValueOption[]
   onChange: (value: string) => void
   disabled?: boolean
+  row?: boolean
   'aria-label'?: string
 }) {
   const rowLabel = useContext(ControlLabel)
+  const rowHint = useContext(ControlHint)
   const label = ariaLabel ?? rowLabel ?? ''
   const wide = useMediaQuery('(min-width: 40rem)')
   const [open, setOpen] = useState(false)
@@ -64,7 +67,7 @@ export function ValueMenu({
             type="button"
             role="option"
             aria-selected={on}
-            autoFocus={on}
+            data-autofocus={on || undefined}
             onClick={() => pick(o.value)}
             className={cx(
               'flex w-full items-center gap-3 rounded-lg px-3 text-left outline-none transition-colors hover:bg-base-700 focus-visible:bg-base-700 focus-visible:ring-2 focus-visible:ring-accent-400 focus-visible:ring-inset',
@@ -89,7 +92,7 @@ export function ValueMenu({
   const below = !!box && box.bottom + 6 + height <= window.innerHeight - 8
 
   return (
-    <div ref={root} className="relative flex min-w-0 max-w-full justify-end">
+    <div ref={root} className={cx('relative flex min-w-0', row ? '-mx-2' : 'max-w-full justify-end')}>
       <button
         ref={trigger}
         type="button"
@@ -98,6 +101,7 @@ export function ValueMenu({
         aria-expanded={open}
         aria-controls={open ? list : undefined}
         aria-label={label}
+        aria-describedby={ariaLabel ? undefined : rowHint}
         disabled={disabled}
         onClick={() => (open ? close() : show())}
         onKeyDown={(e) => {
@@ -105,9 +109,21 @@ export function ValueMenu({
           e.preventDefault()
           show()
         }}
-        className="tap press relative flex min-h-10 max-w-full items-center gap-1 rounded-lg py-1 pl-2 text-right text-[15px] text-base-400 transition-colors hover:text-base-100 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-accent-400 disabled:opacity-50 aria-expanded:text-base-100 sm:text-sm"
+        className={cx(
+          'press relative flex items-center rounded-lg transition-colors focus:outline-hidden focus-visible:ring-2 focus-visible:ring-accent-400 disabled:opacity-50',
+          row
+            ? 'min-h-13 w-full gap-3 px-2 py-1.5 text-left hover:bg-base-800 aria-expanded:bg-base-800'
+            : 'tap min-h-10 max-w-full gap-1 py-1 pl-2 text-right text-[15px] text-base-400 hover:text-base-100 aria-expanded:text-base-100 sm:text-sm',
+        )}
       >
-        <span className="min-w-0 [overflow-wrap:anywhere]">{current?.label}</span>
+        {row ? (
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm text-base-100">{label}</span>
+            <span className="block text-[13px] text-base-400 tabular-nums">{current?.label}</span>
+          </span>
+        ) : (
+          <span className="min-w-0 [overflow-wrap:anywhere]">{current?.label}</span>
+        )}
         <svg viewBox="0 0 24 24" className="size-4 shrink-0 text-base-500" aria-hidden>
           <path d="m9.5 6 6 6-6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
         </svg>

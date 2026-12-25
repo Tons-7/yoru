@@ -15,7 +15,6 @@ func (p fakePiece) Available() bool                { return p.available }
 func (t fakeTorrent) Piece(i int) Piece            { return t.pieces[i] }
 func (fakeTorrent) PieceLength() int64             { return 1 }
 func (in fakeInput) Torrent(metainfo.Hash) Torrent { return in.t }
-func (fakeInput) Capacity() (int64, bool)          { return 0, false }
 func (fakeInput) MaxUnverifiedBytes() int64        { return 1 }
 
 type fakeTorrent struct{ pieces []fakePiece }

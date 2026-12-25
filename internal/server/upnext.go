@@ -2,7 +2,10 @@ package server
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
+
+	"yoru/internal/store"
 )
 
 func (s *Server) upNext(w http.ResponseWriter, r *http.Request) {
@@ -16,10 +19,29 @@ func (s *Server) upNext(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) addUpNext(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		AnimeID int `json:"animeId"`
-		Episode int `json:"episode"`
+		AnimeID  int   `json:"animeId"`
+		Episode  int   `json:"episode"`
+		Episodes []int `json:"episodes"`
 	}
 	if !decode(w, r, &body) {
+		return
+	}
+	if body.AnimeID != 0 && len(body.Episodes) > 0 {
+		added := 0
+		for _, episode := range body.Episodes {
+			if episode <= 0 {
+				continue
+			}
+			ok, err := s.store.AddUpNext(r.Context(), body.AnimeID, episode)
+			if err != nil {
+				s.fail(w, "add to up next", err)
+				return
+			}
+			if ok {
+				added++
+			}
+		}
+		send(w, http.StatusOK, map[string]any{"added": added})
 		return
 	}
 	if body.AnimeID == 0 || body.Episode <= 0 {
@@ -96,12 +118,18 @@ func (s *Server) upNextAfter(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, "up next after", err)
 		return
 	}
+	if s.playback != nil && !fromHost(r) {
+		items = slices.DeleteFunc(items, func(it store.UpNextItem) bool { return s.playback.InWindow(it.AnimeID, it.Episode) })
+	}
 	out := map[string]any{"fromList": len(items) > 0}
 	if len(items) > 0 {
 		out["next"] = items[0]
 	}
 	if len(items) > 1 {
 		out["then"] = items[1]
+	}
+	if next, none := s.playback.NextWithoutRelease(r.Context(), id, episode); none {
+		out["noRelease"] = next
 	}
 	send(w, http.StatusOK, out)
 }

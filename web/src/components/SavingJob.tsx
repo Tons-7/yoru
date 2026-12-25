@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../lib/api'
 import { bytes, cx } from '../lib/format'
+import { useFocusBack } from '../lib/hooks'
 import {
   pauseSave,
   removeSaved,
@@ -11,13 +12,21 @@ import {
   savedKey,
   savedShare,
   saveWords,
+  useSavedTitle,
   type Job,
   type SaveStatus,
 } from '../lib/offline'
 import { CrossGlyph, iconButton, PauseGlyph, PlayGlyph } from './DownloadsBits'
 import { Button, ProgressBar } from './ui'
 
-export function SavingJob({
+function keptStatus(job: Job): SaveStatus | undefined {
+  const reached = job.reached ?? { done: 0, total: 0, bytes: 0 }
+  if (job.failed) return { ...reached, phase: 'failed', message: job.failed }
+  if (job.paused) return { ...reached, phase: 'paused' }
+  return undefined
+}
+
+export const SavingJob = memo(function SavingJob({
   job,
   status,
   place,
@@ -34,20 +43,27 @@ export function SavingJob({
     queryFn: () => api.get<{ title: string }>(`/api/anime/${job.animeId}`),
     staleTime: 5 * 60_000,
   })
-  const eta = saveEta(status)
+  const savedTitle = useSavedTitle(job.animeId)
+  const title = show.data?.title ?? job.title ?? savedTitle
+  const live = status ?? keptStatus(job)
+  const eta = saveEta(live)
   const [asking, setAsking] = useState(false)
-  const phase = status?.phase
-  const share =
-    phase === 'saving' ? savedShare(status) * 100 : phase === 'waiting' && status?.percent != null ? status.percent : null
-  const name = [show.data?.title, `Episode ${job.episode}`, job.quality === '720' && '720p'].filter(Boolean).join(' · ')
-  const words = [saveWords(status, place), eta].filter(Boolean).join(' · ')
-  const cancel = () => (status?.bytes ? setAsking(true) : void removeSaved(key))
+  const opener = useFocusBack(asking)
+  const phase = live?.phase
+  const partly = phase === 'saving' || ((phase === 'stopped' || phase === 'paused') && !!live?.done)
+  const share = partly ? savedShare(live) * 100 : phase === 'waiting' && live?.percent != null ? live.percent : null
+  const which = [`Episode ${job.episode}`, job.quality === '720' && '720p'].filter(Boolean).join(' · ')
+  const words = [saveWords(live, place), eta].filter(Boolean).join(' · ')
+  const cancel = () => (live?.bytes || !status ? setAsking(true) : void removeSaved(key))
 
   return (
     <li className={cx('relative', compact ? 'py-2' : 'py-3')}>
       <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <p className={cx('truncate text-base-100', compact ? 'text-xs font-medium' : 'text-sm')}>{name}</p>
+          <p className={cx('flex text-base-100', compact ? 'text-xs font-medium' : 'text-sm')}>
+            {title && <span className="truncate">{title}</span>}
+            <span className="shrink-0 whitespace-pre">{`${title ? ' · ' : ''}${which}`}</span>
+          </p>
           <p
             className={cx(
               compact ? 'text-xs' : 'text-[13px]',
@@ -67,16 +83,17 @@ export function SavingJob({
               <button
                 type="button"
                 onClick={() => (phase === 'paused' ? resumeSave(key) : pauseSave(key))}
-                aria-label={`${phase === 'paused' ? 'Resume' : 'Pause'} saving ${show.data?.title ? `${show.data.title} ` : ''}episode ${job.episode}`}
+                aria-label={`${phase === 'paused' ? 'Resume' : 'Pause'} saving ${title ? `${title} ` : ''}episode ${job.episode}`}
                 className={iconButton}
               >
                 {phase === 'paused' ? <PlayGlyph /> : <PauseGlyph />}
               </button>
             )}
             <button
+              ref={opener}
               type="button"
               onClick={cancel}
-              aria-label={`${phase === 'failed' ? 'Remove' : 'Cancel saving'} ${show.data?.title ? `${show.data.title} ` : ''}episode ${job.episode}`}
+              aria-label={`${phase === 'failed' ? 'Remove' : 'Cancel saving'} ${title ? `${title} ` : ''}episode ${job.episode}`}
               className={iconButton}
             >
               <CrossGlyph />
@@ -85,9 +102,17 @@ export function SavingJob({
         )}
       </div>
       {asking && (
-        <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+        <div
+          onKeyDown={(e) => {
+            if (e.key !== 'Escape') return
+            e.preventDefault()
+            e.stopPropagation()
+            setAsking(false)
+          }}
+          className="mt-2 flex flex-wrap items-center justify-end gap-2"
+        >
           <span className="text-[13px] text-base-300 max-sm:basis-full">
-            Cancel and lose {bytes(status?.bytes ?? 0)} saved so far?
+            Cancel and lose {live?.bytes ? bytes(live.bytes) : 'anything'} saved so far?
           </span>
           <Button size="sm" variant="ghost" onClick={() => setAsking(false)} autoFocus>
             Keep saving
@@ -106,4 +131,4 @@ export function SavingJob({
       )}
     </li>
   )
-}
+})

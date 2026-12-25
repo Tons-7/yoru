@@ -1,5 +1,5 @@
 import { chromium } from 'playwright'
-import { prepareLocalEpisode } from './harness-lib.mjs'
+import { prepareLocalEpisode, subtitleInk } from './harness-lib.mjs'
 
 const BASE = process.env.YORU_URL ?? 'http://127.0.0.1:4399'
 const ANIME = Number(process.env.YORU_ANIME ?? 127230)
@@ -51,13 +51,20 @@ try {
   await page.getByRole('button', { name: 'Save to this device' }).click()
   check(await until(() => page.getByRole('link', { name: 'On this device', exact: true }).isVisible(), 120_000),
     'the episode saves', await page.locator('a[href="/saved"]').first().textContent().catch(() => ''))
-  check(await until(async () => (await kept()).apps === 1, 30_000), 'with a copy of the app to open it in')
+  check((await kept()).apps === 1, 'with a copy of the app to open it in, as soon as it says saved')
   const pieces = await kept()
   check(pieces.segments >= 30 && pieces.subtitles >= 1 && pieces.info === 1, 'every piece kept, subtitles too', JSON.stringify(pieces))
 
   await page.goto(`${BASE}/saved`, { waitUntil: 'domcontentloaded' })
   check(await until(() => page.getByRole('link', { name: 'Play' }).isVisible()), 'it lists in Downloads, on the This device side')
   check(await page.getByRole('radio', { name: /^This (device|phone)/, checked: true }).isVisible(), 'with This device chosen')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await sleep(500)
+  const past = await page.evaluate(() => [...document.querySelectorAll('main a, main button, main p, main h1, main li')]
+    .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 1 && (r.right > innerWidth + 1 || r.left < -1) })
+    .map((el) => el.textContent.trim().slice(0, 40)))
+  check((await page.getByRole('link', { name: 'Play' }).isVisible()) && past.length === 0, 'and at phone width nothing on it runs off the side', past.join(' | '))
+  await page.setViewportSize({ width: 1400, height: 1000 })
   const before = await position()
 
   const cut = (route) => route.abort('internetdisconnected')
@@ -79,16 +86,22 @@ try {
     v.play().catch(() => {})
   })
   check(await until(async () => (await at()) > 104, 20_000), 'the saved copy plays offline', String(await at()))
-  check(await page.evaluate(() => performance.getEntriesByType('resource').some((e) => e.name.includes('/subtitle/'))),
-    'with its subtitles')
+  const drawn = await subtitleInk(page)
+  check(drawn.some((n) => n > 0), 'with its subtitles drawn', drawn.join(','))
   await page.getByRole('link', { name: '‹ Downloads' }).click()
   check(await until(() => page.evaluate(() =>
     Object.values(JSON.parse(localStorage.getItem('yoru.saved.watch') || '{}')).some((w) => w.dirty && w.position > 100)),
   ), 'what was watched is kept on the device')
 
+  await page.goto(`${BASE}/anime/${ANIME}`, { waitUntil: 'domcontentloaded' }).catch(() => {})
+  check(await until(() => page.getByText("Can't reach the PC. Saved episodes still play.").isVisible(), 20_000),
+    'a page asked for while the PC is away opens on what is saved', page.url())
+
   await context.unroute('**/*', cut)
   await context.setOffline(false)
   check(await until(() => page.evaluate(() => fetch('/api/access').then((r) => r.ok, () => false))), 'the PC answers again')
+  await page.getByRole('button', { name: 'Open Yoru' }).click({ timeout: 20_000 })
+  check(await until(async () => new URL(page.url()).pathname === `/anime/${ANIME}`), 'and Open Yoru goes to the page that was asked for', page.url())
   await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
   check(await until(async () => new URL(page.url()).pathname === '/'), 'and Yoru opens as usual', page.url())
   check(await until(async () => (await position()) > 100, 30_000), 'back in reach, Yoru has where it was left',
@@ -100,6 +113,27 @@ try {
   check(await until(() => page.getByRole('button', { name: 'Undo' }).isVisible()), 'Remove offers Undo')
   check(await until(() => page.getByText('Nothing saved yet').isVisible()), 'and removes it once Undo has passed')
   check(await until(async () => { const k = await kept(); return k.segments === 0 && k.apps === 0 }), 'and every piece, the app copy too')
+
+  let served = 0
+  const slowly = async (route) => {
+    if (++served > 6) await sleep(3000)
+    await route.continue().catch(() => {})
+  }
+  const pieceOf = /\/api\/stream\/[^/]+\/\d+\.mp4/
+  await context.route(pieceOf, slowly)
+  await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+  await page.getByRole('button', { name: 'Save to this device' }).click({ timeout: 30_000 })
+  await page.goto(`${BASE}/saved`, { waitUntil: 'domcontentloaded' })
+  check(await until(async () => Number(await page.getByRole('progressbar', { name: 'Saved' }).getAttribute('aria-valuenow')) > 0, 60_000), 'an episode saves part way')
+  const cancelSave = page.getByRole('button', { name: /^Cancel saving .*episode 1$/ })
+  await cancelSave.click()
+  check(await until(() => page.getByText(/^Cancel and lose .* saved so far\?$/).isVisible()), 'cancelling it asks first')
+  await page.getByRole('button', { name: 'Keep saving' }).click()
+  check(await until(() => cancelSave.isVisible()), 'Keep saving goes on with it')
+  await cancelSave.click()
+  await page.getByRole('button', { name: 'Cancel save' }).click()
+  check(await until(async () => { const k = await kept(); return (await cancelSave.count()) === 0 && k.segments === 0 && k.apps === 0 }), 'Cancel save drops it and what it had saved')
+  await context.unroute(pieceOf, slowly)
 
   const offlinePage = () => page.evaluate(async () => (await (await caches.open('yoru-offline-1')).match('/offline.html'))?.text())
   await page.evaluate(async () => (await caches.open('yoru-offline-1')).put('/offline.html', new Response('an older copy')))

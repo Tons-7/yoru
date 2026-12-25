@@ -38,9 +38,6 @@ func (cl *Client) addPortMapping(d upnp.Device, proto upnp.Protocol, internalPor
 		return m.proto == proto && m.externalPort == externalPort && m.d.GetLocalIPAddress().Equal(d.GetLocalIPAddress())
 	})
 	cl.upnpMappings = append(cl.upnpMappings, &upnpMapping{d, proto, externalPort})
-	if proto == upnp.TCP {
-		cl.mappedPort.Store(int32(externalPort))
-	}
 	cl.unlock()
 	level := log.Info
 	if externalPort != internalPort {

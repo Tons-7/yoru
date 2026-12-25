@@ -2,7 +2,6 @@ package indexed
 
 import (
 	g "github.com/anacrolix/generics"
-	"github.com/anacrolix/generics/option"
 	"github.com/anacrolix/missinggo/v2/panicif"
 )
 
@@ -97,7 +96,7 @@ func (me *Map[K, V]) OnValueChange(do mapTriggerFunc[K, V]) {
 		} else {
 			key = new.Unwrap().Left
 		}
-		do(key, option.Map(pairMapRight, old), option.Map(pairMapRight, new))
+		do(key, mapOption(pairMapRight, old), mapOption(pairMapRight, new))
 	})
 }
 

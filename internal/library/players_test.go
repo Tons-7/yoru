@@ -39,7 +39,7 @@ func TestMpvEOFFollowsThePlayedShareRule(t *testing.T) {
 		}
 		pl.events <- player.Event{Kind: player.EventEnd, Reason: "eof"}
 		close(pl.events)
-		p.track(pl, 9, 1, 1, p.trackGen.Load(), 0)
+		p.track(pl, desktopRun{animeID: 9, episode: 1, season: 1})
 
 		progress, _ := st.ListProgress(ctx)
 		return progress[9]
@@ -96,7 +96,7 @@ func TestEOFWithoutPositionsCountsAsWatched(t *testing.T) {
 	pl := &fakePlayer{events: make(chan player.Event, 1)}
 	pl.events <- player.Event{Kind: player.EventEnd, Reason: "eof"}
 	close(pl.events)
-	p.track(pl, 9, 1, 1, p.trackGen.Load(), 0)
+	p.track(pl, desktopRun{animeID: 9, episode: 1, season: 1})
 
 	if progress, _ := st.ListProgress(ctx); progress[9] != 1 {
 		t.Fatalf("progress = %d after an end of file with no position reports, want 1", progress[9])
@@ -147,7 +147,7 @@ func TestAutoNextStartsTheNextEpisode(t *testing.T) {
 	pl := &fakePlayer{events: make(chan player.Event, 1)}
 	pl.events <- player.Event{Kind: player.EventEnd, Reason: "eof"}
 	close(pl.events)
-	p.track(pl, 9, 1, 1, p.trackGen.Load(), 0)
+	p.track(pl, desktopRun{animeID: 9, episode: 1, season: 1})
 
 	deadline := time.Now().Add(5 * time.Second)
 	for len(mpv.played()) == 0 && time.Now().Before(deadline) {

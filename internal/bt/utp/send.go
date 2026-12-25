@@ -54,6 +54,7 @@ func (s *send) timeoutResend() {
 		return
 	}
 	rt := s.conn.resendTimeout()
+	s.conn.slowDown()
 	s.resend()
 	s.numResends++
 	s.resendTimer.Reset(rt * time.Duration(s.numResends))
@@ -64,7 +65,7 @@ func (s *send) resend() {
 		return
 	}
 	err := s.conn.send(s._type, s.connID, s.payload, s.seqNr)
-	if err != nil {
+	if err != nil && logLevel >= 1 {
 		log.Printf("error resending packet: %s", err)
 	}
 }

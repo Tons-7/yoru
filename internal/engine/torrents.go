@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"yoru/internal/bt"
@@ -38,12 +40,30 @@ func (e *Engine) awaitInfo(ctx context.Context, t *bt.Torrent) error {
 	}
 }
 
+func (e *Engine) lockUnlessRemoving(ctx context.Context, hash metainfo.Hash) error {
+	for {
+		e.mu.Lock()
+		gone := e.removing[hash]
+		if gone == nil {
+			return nil
+		}
+		e.mu.Unlock()
+		select {
+		case <-gone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 func (e *Engine) inspect(ctx context.Context, magnet string) (torrent.Detail, error) {
 	hash, _, err := hashOf(magnet)
 	if err != nil {
 		return torrent.Detail{}, err
 	}
-	e.mu.Lock()
+	if err := e.lockUnlessRemoving(ctx, hash); err != nil {
+		return torrent.Detail{}, err
+	}
 	if e.offline {
 		e.mu.Unlock()
 		return torrent.Detail{}, errRestarting
@@ -62,6 +82,13 @@ func (e *Engine) inspect(ctx context.Context, magnet string) (torrent.Detail, er
 			e.mu.Unlock()
 			return torrent.Detail{}, err
 		}
+		if en := e.entryOfLocked(hash, t); en != nil {
+			e.mu.Unlock()
+			if err := e.awaitInfo(ctx, t); err != nil {
+				return torrent.Detail{}, err
+			}
+			return e.detail(en), nil
+		}
 		t.DisallowDataDownload()
 		e.added(t)
 		in = &inspection{t: t}
@@ -77,17 +104,29 @@ func (e *Engine) inspect(ctx context.Context, magnet string) (torrent.Detail, er
 		return torrent.Detail{}, err
 	}
 	e.mu.Lock()
-	en, managed := e.byHash[hash]
-	if !managed {
+	en := e.entryOfLocked(hash, in.t)
+	if en == nil {
 		for _, f := range in.t.Files() {
 			f.SetPriority(bt.PiecePriorityNone)
 		}
 	}
 	e.mu.Unlock()
-	if managed {
+	if en != nil {
 		return e.detail(en), nil
 	}
 	return detailOf(in.t, e.names, nil), nil
+}
+
+func (e *Engine) entryOfLocked(hash metainfo.Hash, t *bt.Torrent) *entry {
+	if en, ok := e.byHash[hash]; ok {
+		return en
+	}
+	for _, en := range e.byID {
+		if en.t == t {
+			return en
+		}
+	}
+	return nil
 }
 
 func (e *Engine) add(ctx context.Context, magnet, only string) (*entry, error) {
@@ -102,7 +141,9 @@ func (e *Engine) add(ctx context.Context, magnet, only string) (*entry, error) {
 		}
 	}
 
-	e.mu.Lock()
+	if err := e.lockUnlessRemoving(ctx, hash); err != nil {
+		return nil, err
+	}
 	if e.offline {
 		e.mu.Unlock()
 		return nil, errRestarting
@@ -119,7 +160,12 @@ func (e *Engine) add(ctx context.Context, magnet, only string) (*entry, error) {
 		} else {
 			e.added(t)
 		}
-		en = e.track(t, trackers)
+		if en = e.entryOfLocked(hash, t); en != nil {
+			ok = true
+		} else {
+			en = e.track(t, trackers)
+			e.firstSinceCrashLocked(hash)
+		}
 	}
 	e.mu.Unlock()
 	if !ok {
@@ -132,13 +178,15 @@ func (e *Engine) add(ctx context.Context, magnet, only string) (*entry, error) {
 	if !ok {
 		e.forgetMissing(en.t)
 	}
+	en.files.Lock()
 	e.mu.Lock()
 	for i, f := range en.t.Files() {
 		if pattern == nil || pattern.MatchString(fileName(en.t, f)) {
-			en.selected[i] = true
+			en.take(i)
 		}
 	}
 	e.mu.Unlock()
+	en.files.Unlock()
 	e.apply(en)
 	e.refocus()
 	e.saveSession()
@@ -150,14 +198,29 @@ func (e *Engine) forgetMissing(t *bt.Torrent) {
 	if pieces == nil {
 		return
 	}
+	var gone []int
 	for _, f := range t.Files() {
-		if _, err := os.Stat(e.names.filePath(t, f)); err == nil {
+		if !e.fileGone(t, f) {
 			continue
 		}
 		for i := f.BeginPieceIndex(); i < f.EndPieceIndex(); i++ {
-			pieces.Set(metainfo.PieceKey{InfoHash: t.InfoHash(), Index: i}, false)
+			gone = append(gone, i)
 		}
 	}
+	if err := markMissing(pieces, t.InfoHash(), slices.Compact(gone)); err != nil {
+		e.log.Warn("forget missing files", "name", t.Name(), "err", err)
+	}
+}
+
+func (e *Engine) fileGone(t *bt.Torrent, f *bt.File) bool {
+	if f.Length() == 0 || strings.Contains(f.FileInfo().Attr, "p") {
+		return false
+	}
+	if _, err := os.Stat(e.names.filePath(t, f)); !os.IsNotExist(err) {
+		return false
+	}
+	_, err := os.Stat(e.opts.CacheDir)
+	return err == nil
 }
 
 func (e *Engine) pieceStore() storage.PieceCompletion {
@@ -172,7 +235,8 @@ func (e *Engine) track(t *bt.Torrent, trackers []string) *entry {
 		id = e.nextID
 		e.nextID++
 	}
-	en := &entry{id: id, t: t, trackers: trackers, selected: map[int]bool{}, lead: -1, first: -1}
+	en := &entry{id: id, t: t, trackers: trackers, selected: map[int]bool{}, resting: map[int]bool{}, freeing: map[int]bool{},
+		lead: -1, first: -1}
 	e.byID[en.id] = en
 	e.byHash[t.InfoHash()] = en
 	if len(trackers) > 0 {
@@ -191,7 +255,32 @@ func (e *Engine) vanished(hash metainfo.Hash, first, last int) {
 	}
 	e.log.Info("a downloaded file was deleted outside Yoru; its pieces download again", "torrent", en.t.Name())
 	for i := first; i <= last && i < en.t.NumPieces(); i++ {
-		en.t.Piece(i).UpdateCompletion()
+		en.t.Piece(i).Reset()
+	}
+}
+
+func (e *Engine) driveBack(entries []*entry) {
+	if !e.away.Load() {
+		return
+	}
+	if _, err := os.Stat(e.opts.CacheDir); err != nil {
+		return
+	}
+	e.away.Store(false)
+	store := e.pieceStore()
+	if store == nil {
+		return
+	}
+	for _, en := range entries {
+		if en.t.Info() == nil {
+			continue
+		}
+		for i := range en.t.NumPieces() {
+			c, err := store.Get(metainfo.PieceKey{InfoHash: en.t.InfoHash(), Index: i})
+			if p := en.t.Piece(i); err == nil && c.Ok && c.Complete && !p.State().Complete {
+				p.UpdateCompletion()
+			}
+		}
 	}
 }
 
@@ -201,10 +290,12 @@ func (e *Engine) writeFailed(en *entry, err error) {
 	if errors.Is(err, errStorageClosed) {
 		return
 	}
-	if badName(err) {
+	en.applying.Lock()
+	defer en.applying.Unlock()
+	if badName(err) || refusedName(err) {
 		e.mu.Lock()
 		first := en.err == ""
-		en.err = "A file name in this release can't be saved on this drive"
+		en.err, en.refused = "A file name in this release can't be saved on this drive", true
 		e.mu.Unlock()
 		if first {
 			e.log.Error("chunk write failed on a file name the drive refuses", "torrent", en.t.Name(), "err", err)
@@ -223,7 +314,14 @@ func (e *Engine) writeFailed(en *entry, err error) {
 	en.t.DisallowDataDownload()
 }
 
+func refusedName(err error) bool {
+	at, ok := errors.AsType[*fs.PathError](err)
+	return ok && (at.Op == "open" || at.Op == "mkdir") && errors.Is(at.Err, syscall.EINVAL)
+}
+
 func (e *Engine) retryWrites(en *entry, now time.Time) {
+	en.applying.Lock()
+	defer en.applying.Unlock()
 	e.mu.Lock()
 	due := en.writeErr != "" && now.Sub(en.writeErrAt) >= writeRetry
 	if due {
@@ -240,10 +338,15 @@ func (e *Engine) apply(en *entry) {
 	if en.t.Info() == nil {
 		return
 	}
+	en.applying.Lock()
+	defer en.applying.Unlock()
 	e.mu.Lock()
 	paused := en.paused
 	if !paused {
 		en.writeErr = ""
+		if en.refused {
+			en.err, en.refused = "", false
+		}
 	}
 	e.mu.Unlock()
 	e.prioritize(en)
@@ -375,11 +478,28 @@ func (e *Engine) setPaused(en *entry, paused bool) {
 }
 
 func (e *Engine) remove(en *entry, data bool) error {
+	if data && e.folderAway() {
+		return errAway
+	}
+	hash := en.t.InfoHash()
 	e.mu.Lock()
+	if going := e.removing[hash]; going != nil {
+		e.mu.Unlock()
+		<-going
+		return nil
+	}
+	gone := make(chan struct{})
+	e.removing[hash] = gone
 	delete(e.byID, en.id)
-	delete(e.byHash, en.t.InfoHash())
-	delete(e.known, en.t.InfoHash())
+	delete(e.byHash, hash)
+	delete(e.known, hash)
 	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		delete(e.removing, hash)
+		e.mu.Unlock()
+		close(gone)
+	}()
 
 	var paths []string
 	var pieces int
@@ -397,13 +517,15 @@ func (e *Engine) remove(en *entry, data bool) error {
 			unlisted = p
 		}
 	}
-	hash := en.t.InfoHash()
 	folder := e.names.folder(en.t)
 	en.t.Drop()
 	<-en.t.Closed()
 	e.refocus()
 
+	e.saveMu.Lock()
+	delete(e.kept, hash)
 	os.Remove(filepath.Join(e.opts.SessionDir, hash.HexString()+".torrent"))
+	e.saveMu.Unlock()
 	e.saveSession()
 	if !data {
 		e.names.forget(hash)
@@ -417,14 +539,19 @@ func (e *Engine) remove(en *entry, data bool) error {
 		}
 	}
 	var failed []string
+	doomed := false
 	for _, p := range paths {
 		switch err := os.Remove(p); {
 		case err == nil || os.IsNotExist(err):
 		case inUse(err):
 			e.doom(p, folder, err)
+			doomed = true
 		default:
 			failed = append(failed, p)
 		}
+	}
+	if doomed {
+		e.saveSession()
 	}
 	if unlisted != "" {
 		if err := os.RemoveAll(unlisted); err != nil {
@@ -460,15 +587,26 @@ func (e *Engine) doom(path, folder string, err error) {
 
 func (e *Engine) reap(now time.Time) {
 	e.mu.Lock()
-	doomed := maps.Clone(e.doomed)
+	doomed, closed := maps.Clone(e.doomed), e.closed
 	e.mu.Unlock()
-	if len(doomed) == 0 {
+	if closed || len(doomed) == 0 || e.folderAway() {
 		return
 	}
+	settled := false
+	defer func() {
+		if settled {
+			e.saveSession()
+		}
+	}()
 	held := e.held()
 	for path, d := range doomed {
-		claimed := e.names.shared(path, metainfo.Hash{}, held)
-		if !claimed {
+		if e.names.shared(path, metainfo.Hash{}, held) {
+			if en, i, choosing := e.unwanted(path); choosing || en != nil && e.deleteFile(en, i) != nil {
+				if !now.After(d.until) {
+					continue
+				}
+			}
+		} else {
 			switch err := os.Remove(path); {
 			case err == nil || os.IsNotExist(err):
 				e.log.Info("removed a deleted download's file once it was released", "path", path)
@@ -484,7 +622,34 @@ func (e *Engine) reap(now time.Time) {
 		e.mu.Lock()
 		delete(e.doomed, path)
 		e.mu.Unlock()
+		settled = true
 	}
+}
+
+func (e *Engine) unwanted(path string) (en *entry, file int, choosing bool) {
+	e.mu.Lock()
+	entries := slices.Collect(maps.Values(e.byID))
+	e.mu.Unlock()
+	for _, en := range entries {
+		if en.t.Info() == nil {
+			continue
+		}
+		for i, f := range en.t.Files() {
+			if !samePath(e.names.filePath(en.t, f), path) {
+				continue
+			}
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if len(en.selected)+len(en.resting) == 0 {
+				return nil, 0, true
+			}
+			if en.selected[i] || en.resting[i] {
+				return nil, 0, false
+			}
+			return en, i, false
+		}
+	}
+	return nil, 0, false
 }
 
 func (e *Engine) held() []*bt.Torrent {

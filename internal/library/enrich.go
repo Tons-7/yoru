@@ -11,8 +11,11 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"yoru/internal/anilist"
 	"yoru/internal/metadata"
+	"yoru/internal/player"
 	"yoru/internal/score"
 	"yoru/internal/store"
 )
@@ -30,9 +33,15 @@ type Enricher struct {
 	extra         map[int]extraEntry
 	people        map[int]cached[metadata.Person]
 	characters    map[int]cached[metadata.CharacterPage]
-	skipsAsked    map[[2]int]time.Time
+	shows         map[int]cached[metadata.AnimeDetail]
+	skipsAsked    map[[2]int]askedSkips
+	skipFlight    singleflight.Group
 	fillerShows   map[string]string
 	fillerShowsAt time.Time
+
+	refreshing     map[int]chan struct{}
+	episodesFailed map[int]time.Time
+	siteFailed     map[string]time.Time
 }
 
 func NewEnricher(s *store.Store, m *metadata.Client, log *slog.Logger) *Enricher {
@@ -45,9 +54,27 @@ func NewEnricher(s *store.Store, m *metadata.Client, log *slog.Logger) *Enricher
 
 		people:     map[int]cached[metadata.Person]{},
 		characters: map[int]cached[metadata.CharacterPage]{},
+		shows:      map[int]cached[metadata.AnimeDetail]{},
 
-		skipsAsked: map[[2]int]time.Time{},
+		skipsAsked: map[[2]int]askedSkips{},
+
+		refreshing:     map[int]chan struct{}{},
+		episodesFailed: map[int]time.Time{},
+		siteFailed:     map[string]time.Time{},
 	}
+}
+
+func (e *Enricher) justFailed(key string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return time.Since(e.siteFailed[key]) < episodesRetry
+}
+
+func (e *Enricher) noteFailed(key string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	maps.DeleteFunc(e.siteFailed, func(_ string, at time.Time) bool { return time.Since(at) >= episodesRetry })
+	e.siteFailed[key] = time.Now()
 }
 
 func (e *Enricher) WithAniList(c *anilist.Client) *Enricher {
@@ -56,8 +83,27 @@ func (e *Enricher) WithAniList(c *anilist.Client) *Enricher {
 }
 
 func (e *Enricher) Anime(ctx context.Context, malID int) (metadata.AnimeDetail, error) {
-	return e.meta.Anime(ctx, malID)
+	e.mu.Lock()
+	hit, kept := e.shows[malID]
+	e.mu.Unlock()
+	if kept && time.Since(hit.at) < showTTL {
+		return hit.value, nil
+	}
+	detail, err := e.meta.Anime(ctx, malID)
+	if err != nil {
+		if kept {
+			return hit.value, nil
+		}
+		return detail, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	prune(e.shows, func(c cached[metadata.AnimeDetail]) time.Time { return c.at }, castTTL)
+	e.shows[malID] = cached[metadata.AnimeDetail]{value: detail, at: time.Now()}
+	return detail, nil
 }
+
+const showTTL = time.Hour
 
 const castTTL = 12 * time.Hour
 
@@ -183,32 +229,83 @@ func (e *Enricher) Characters(ctx context.Context, animeID int) ([]metadata.Char
 	return cast, nil
 }
 
-func (e *Enricher) Episodes(ctx context.Context, animeID int) (int, error) {
-	var saved int
+const (
+	episodesWait  = 15 * time.Second
+	episodesRetry = 10 * time.Minute
+	emptyGrace    = 4 * time.Second
+	savedGrace    = time.Second
+)
 
-	if e.store.EpisodesStale(ctx, animeID, episodeRefresh) {
-		mapping, err := e.meta.Episodes(ctx, animeID)
+func (e *Enricher) Episodes(ctx context.Context, animeID int) (pending bool) {
+	if !e.store.EpisodesStale(ctx, animeID, episodeRefresh) {
+		e.flagsAsync(animeID)
+		return false
+	}
+	done := e.refreshEpisodes(animeID)
+	if done == nil {
+		e.flagsAsync(animeID)
+		return false
+	}
+	grace := emptyGrace
+	if saved, err := e.store.Episodes(ctx, animeID); err == nil && len(saved) > 0 {
+		grace = savedGrace
+	}
+	select {
+	case <-done:
+		return false
+	case <-ctx.Done():
+	case <-time.After(grace):
+	}
+	return true
+}
+
+func (e *Enricher) refreshEpisodes(animeID int) <-chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if done, busy := e.refreshing[animeID]; busy {
+		return done
+	}
+	if time.Since(e.episodesFailed[animeID]) < episodesRetry {
+		return nil
+	}
+	done := make(chan struct{})
+	e.refreshing[animeID] = done
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), episodesWait)
+		defer cancel()
+		err := e.fetchEpisodes(ctx, animeID)
 		if err != nil {
-			e.flagsAsync(animeID)
-			return 0, err
+			e.log.Warn("fetch episodes", "anime", animeID, "err", err)
 		}
-		if len(mapping.Episodes) > 0 {
-			if err := e.store.EnsureAnime(ctx, animeID); err != nil {
-				return 0, err
-			}
-			if saved, err = e.store.SaveEpisodes(ctx, animeID, mapping.Episodes); err != nil {
-				return 0, err
-			}
+		e.flagsAsync(animeID)
+		e.mu.Lock()
+		delete(e.refreshing, animeID)
+		maps.DeleteFunc(e.episodesFailed, func(_ int, at time.Time) bool { return time.Since(at) >= episodesRetry })
+		if err != nil {
+			e.episodesFailed[animeID] = time.Now()
 		}
-		e.stillsAsync(animeID)
+		e.mu.Unlock()
+		close(done)
+	}()
+	return done
+}
 
-		if err := e.store.MarkEpisodesFetched(ctx, animeID, saved); err != nil {
-			e.log.Warn("mark episodes fetched", "anime", animeID, "err", err)
+func (e *Enricher) fetchEpisodes(ctx context.Context, animeID int) error {
+	mapping, err := e.meta.Episodes(ctx, animeID)
+	if err != nil {
+		return err
+	}
+	var saved int
+	if len(mapping.Episodes) > 0 {
+		if err := e.store.EnsureAnime(ctx, animeID); err != nil {
+			return err
+		}
+		if saved, err = e.store.SaveEpisodes(ctx, animeID, mapping.Episodes); err != nil {
+			return err
 		}
 	}
-
-	e.flagsAsync(animeID)
-	return saved, nil
+	e.stillsAsync(animeID)
+	return e.store.MarkEpisodesFetched(ctx, animeID, saved)
 }
 
 var episodeLabel = regexp.MustCompile(`(?i)(?:\bepisode|\bep\.?|第)\s*0*(\d+)`)
@@ -231,7 +328,7 @@ func (e *Enricher) stillsAsync(animeID int) {
 			delete(e.stilling, animeID)
 			e.mu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(anilist.Background(context.Background()), 2*time.Minute)
 		defer cancel()
 		e.fillStills(ctx, animeID)
 	}()
@@ -299,7 +396,7 @@ func (e *Enricher) flagsAsync(animeID int) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		crawl := sync.OnceValues(func() (metadata.Listing, error) { return e.meta.Listing(ctx, malID) })
+		crawl := e.crawl(ctx, animeID, malID)
 		e.flags(ctx, animeID, malID, crawl)
 		e.listingFrom(ctx, animeID, crawl)
 		e.englishTitles(ctx, animeID, crawl)
@@ -309,13 +406,22 @@ func (e *Enricher) flagsAsync(animeID int) {
 	}()
 }
 
+func (e *Enricher) crawl(ctx context.Context, animeID, malID int) func() (metadata.Listing, error) {
+	return sync.OnceValues(func() (metadata.Listing, error) {
+		listed, err := e.meta.Listing(ctx, malID)
+		if err == nil {
+			e.saveFlags(ctx, animeID, malID, listed.Flags)
+		}
+		return listed, err
+	})
+}
+
 func (e *Enricher) flags(ctx context.Context, animeID, malID int, crawl func() (metadata.Listing, error)) {
-	if e.store.FlagsFetched(ctx, malID) {
+	if e.store.FlagsFetched(ctx, animeID, malID) {
 		return
 	}
 
-	listed, err := crawl()
-	found := listed.Flags
+	_, err := crawl()
 	if errors.Is(err, metadata.ErrNotListed) {
 		if err := e.store.MarkFlagsFetched(ctx, malID, false); err != nil {
 			e.log.Warn("mark flags fetched", "err", err)
@@ -324,9 +430,10 @@ func (e *Enricher) flags(ctx context.Context, animeID, malID int, crawl func() (
 	}
 	if err != nil {
 		e.log.Warn("episode flags", "anime", animeID, "err", err)
-		return
 	}
+}
 
+func (e *Enricher) saveFlags(ctx context.Context, animeID, malID int, found []metadata.EpisodeFlags) {
 	recaps, err := e.store.SaveFlags(ctx, malID, found)
 	if err != nil {
 		e.log.Warn("save episode flags", "anime", animeID, "err", err)
@@ -355,7 +462,9 @@ func (e *Enricher) scores(ctx context.Context, animeID, malID int, crawl func() 
 }
 
 func (e *Enricher) listingFrom(ctx context.Context, animeID int, crawl func() (metadata.Listing, error)) {
-	if !e.store.Finished(ctx, animeID) || !e.store.EpisodesBare(ctx, animeID) || e.store.ListingTried(ctx, animeID) {
+	total, _ := e.store.EpisodeCount(ctx, animeID)
+	complete := e.store.Finished(ctx, animeID) || store.MALIDOf(animeID) > 0 && total > 0
+	if !complete || !e.store.EpisodesBare(ctx, animeID) || e.store.ListingTried(ctx, animeID) {
 		return
 	}
 
@@ -364,7 +473,7 @@ func (e *Enricher) listingFrom(ctx context.Context, animeID int, crawl func() (m
 		e.log.Warn("episode listing", "anime", animeID, "err", err)
 		return
 	}
-	if total, _ := e.store.EpisodeCount(ctx, animeID); len(found.Episodes) < total {
+	if len(found.Episodes) < total {
 		found.Episodes = nil
 	}
 	saved, err := e.store.FillEpisodes(ctx, animeID, found.Episodes)
@@ -388,19 +497,19 @@ func (e *Enricher) TitlesPending(ctx context.Context, animeID int) bool {
 	e.mu.Lock()
 	_, busy := e.fetching[malID]
 	e.mu.Unlock()
-	return busy && e.store.TitlesDue(ctx, animeID)
+	return busy && !e.justFailed(titlesFailed(animeID)) && e.store.TitlesDue(ctx, animeID)
 }
 
+func titlesFailed(animeID int) string { return fmt.Sprintf("titles:%d", animeID) }
+
 func (e *Enricher) englishTitles(ctx context.Context, animeID int, crawl func() (metadata.Listing, error)) {
-	if !e.store.TitlesDue(ctx, animeID) {
+	if e.justFailed(titlesFailed(animeID)) || !e.store.TitlesDue(ctx, animeID) {
 		return
 	}
 	found, err := crawl()
 	if err != nil && !errors.Is(err, metadata.ErrNotListed) {
 		e.log.Warn("episode titles", "anime", animeID, "err", err)
-		if err := e.store.MarkTitlesTried(ctx, animeID, 0); err != nil {
-			e.log.Warn("mark episode titles", "err", err)
-		}
+		e.noteFailed(titlesFailed(animeID))
 		return
 	}
 	filled, err := e.store.FillEnglishTitles(ctx, animeID, found.Episodes)
@@ -420,14 +529,19 @@ var fillerSiteRetry = 24 * time.Hour
 
 func (e *Enricher) fillerGaps(ctx context.Context, animeID, malID int) {
 	missing, err := e.store.UnclassifiedEpisodes(ctx, animeID)
-	if err != nil || missing == 0 {
+	if err != nil || missing == 0 || !e.store.RelationsFetched(ctx, animeID) {
 		return
 	}
 	key := fmt.Sprintf("fillersite:%d", malID)
-	if at, err := e.store.SourceRefreshedAt(ctx, key); err == nil && time.Since(at) < fillerSiteRetry {
+	if at, err := e.store.SourceRefreshedAt(ctx, key); err == nil && time.Since(at) < fillerSiteRetry || e.justFailed(key) {
 		return
 	}
+	var siteErr error
 	defer func() {
+		if siteErr != nil && !errors.Is(siteErr, metadata.ErrNotListed) {
+			e.noteFailed(key)
+			return
+		}
 		if err := e.store.MarkSource(context.WithoutCancel(ctx), key, missing); err != nil {
 			e.log.Debug("note the filler site check", "anime", animeID, "err", err)
 		}
@@ -441,14 +555,21 @@ func (e *Enricher) fillerGaps(ctx context.Context, animeID, malID int) {
 		titles = append(titles, english)
 	}
 
-	slug := e.fillerSlug(ctx, titles)
-	if slug == "" {
+	slug, err := e.fillerSlug(ctx, titles)
+	if err != nil || slug == "" {
+		siteErr = err
 		return
 	}
 
 	rows, err := e.meta.FillerSiteEpisodes(ctx, slug)
 	if err != nil {
 		e.log.Debug("filler site", "anime", animeID, "slug", slug, "err", err)
+		siteErr = err
+		return
+	}
+	count, _ := e.store.EpisodeCount(ctx, animeID)
+	if franchise, err := e.store.Franchise(ctx, animeID); err != nil ||
+		len(rows) > count && len(franchise.Seasons) > 0 && franchise.Seasons[0].ID != animeID {
 		return
 	}
 
@@ -463,7 +584,7 @@ func (e *Enricher) fillerGaps(ctx context.Context, animeID, malID int) {
 	}
 }
 
-func (e *Enricher) fillerSlug(ctx context.Context, titles []string) string {
+func (e *Enricher) fillerSlug(ctx context.Context, titles []string) (string, error) {
 	e.mu.Lock()
 	index, fresh := e.fillerShows, time.Since(e.fillerShowsAt) < fillerRefresh
 	e.mu.Unlock()
@@ -472,7 +593,7 @@ func (e *Enricher) fillerSlug(ctx context.Context, titles []string) string {
 		found, err := e.meta.FillerSiteShows(ctx)
 		if err != nil {
 			e.log.Debug("filler site index", "err", err)
-			return ""
+			return "", err
 		}
 		e.mu.Lock()
 		e.fillerShows, e.fillerShowsAt = found, time.Now()
@@ -482,11 +603,13 @@ func (e *Enricher) fillerSlug(ctx context.Context, titles []string) string {
 
 	for _, title := range titles {
 		if slug, ok := index[metadata.NormaliseTitle(title)]; ok {
-			return slug
+			return slug, nil
 		}
 	}
-	return ""
+	return "", nil
 }
+
+var skipsRetryEvery = 30 * time.Second
 
 func (e *Enricher) Skips(ctx context.Context, animeID, episode int, durationSeconds int) error {
 	malID, err := e.store.MalID(ctx, animeID)
@@ -496,37 +619,72 @@ func (e *Enricher) Skips(ctx context.Context, animeID, episode int, durationSeco
 	if durationSeconds <= 0 {
 		return nil
 	}
-	key := [2]int{animeID, episode}
-	e.mu.Lock()
-	maps.DeleteFunc(e.skipsAsked, func(_ [2]int, at time.Time) bool { return time.Since(at) >= skipsAskEvery })
-	if time.Since(e.skipsAsked[key]) < skipsAskEvery {
+	_, err, _ = e.skipFlight.Do(fmt.Sprint(animeID, episode, durationSeconds), func() (any, error) {
+		key := [2]int{animeID, episode}
+		e.mu.Lock()
+		maps.DeleteFunc(e.skipsAsked, func(_ [2]int, a askedSkips) bool { return time.Now().After(a.until) })
+		asked, known := e.skipsAsked[key]
 		e.mu.Unlock()
-		return nil
-	}
-	e.skipsAsked[key] = time.Now()
-	e.mu.Unlock()
+		if known && asked.length == durationSeconds {
+			return nil, asked.err
+		}
 
-	skips, err := e.meta.Skips(ctx, malID, episode, durationSeconds)
-	if err != nil || len(skips) == 0 {
-		return err
+		behind, cancel := context.WithTimeout(context.WithoutCancel(ctx), skipsAskLimit)
+
+		defer cancel()
+		skips, err := e.meta.Skips(behind, malID, episode, durationSeconds)
+		if err == nil {
+			err = e.store.SaveSkips(behind, malID, episode, skips)
+		}
+		every := skipsAskEvery
+		if err != nil {
+			every = skipsRetryEvery
+		}
+		e.mu.Lock()
+		e.skipsAsked[key] = askedSkips{length: durationSeconds, until: time.Now().Add(every), err: err}
+		e.mu.Unlock()
+		return nil, err
+	})
+	return err
+}
+
+type askedSkips struct {
+	length int
+	until  time.Time
+	err    error
+}
+
+var SkipsWait = 2 * time.Second
+
+func SkipsWanted(ranges, stored []player.SkipRange, prefs store.Prefs) bool {
+	return !player.HasPart(ranges, "op") || !player.HasPart(ranges, "ed") ||
+		prefs.Bool("playback.autoskip_recap") && !player.HasPart(player.Merge(ranges, stored), "recap")
+}
+
+func (e *Enricher) SkipsWithin(ctx context.Context, animeID, episode, durationSeconds int, wait time.Duration) (answered bool, err error) {
+	done := make(chan error, 1)
+	go func() { done <- e.Skips(context.WithoutCancel(ctx), animeID, episode, durationSeconds) }()
+	select {
+	case err = <-done:
+		return true, err
+	case <-ctx.Done():
+	case <-time.After(wait):
 	}
-	return e.store.SaveSkips(ctx, malID, episode, skips)
+	return false, nil
 }
 
 const (
 	fillerRefresh = 7 * 24 * time.Hour
 	seadexRefresh = 3 * 24 * time.Hour
 	skipsAskEvery = 10 * time.Minute
+	skipsAskLimit = 15 * time.Second
 
 	episodeRefresh = 6 * time.Hour
 )
 
 func (e *Enricher) SeaDex(ctx context.Context, force bool) (int, error) {
-	if !force {
-		at, err := e.store.SourceRefreshedAt(ctx, "seadex")
-		if err == nil && !at.IsZero() && time.Since(at) < seadexRefresh {
-			return 0, nil
-		}
+	if !force && e.held(ctx, "seadex", seadexRefresh) {
+		return 0, nil
 	}
 
 	releases, err := e.meta.SeaDex(ctx)
@@ -539,17 +697,24 @@ func (e *Enricher) SeaDex(ctx context.Context, force bool) (int, error) {
 		return 0, err
 	}
 	e.log.Info("seadex mirrored", "releases", n)
-	return n, e.store.MarkSource(ctx, "seadex", n)
+	return n, e.mark(ctx, "seadex", n)
+}
+
+func (e *Enricher) held(ctx context.Context, source string, within time.Duration) bool {
+	at, err := e.store.SourceRefreshedAt(ctx, source)
+	return err == nil && !at.IsZero() && time.Since(at) < within && e.store.DataNoted(ctx, source)
+}
+
+func (e *Enricher) mark(ctx context.Context, source string, records int) error {
+	seen, at := e.meta.Made(source)
+	return errors.Join(e.store.MarkSource(ctx, source, records), e.store.NoteData(ctx, source, seen, at))
 }
 
 const tiersRefresh = 7 * 24 * time.Hour
 
 func (e *Enricher) GroupTiers(ctx context.Context, force bool) (int, error) {
-	if !force {
-		at, err := e.store.SourceRefreshedAt(ctx, "trash")
-		if err == nil && !at.IsZero() && time.Since(at) < tiersRefresh {
-			return 0, e.UseGroupTiers(ctx)
-		}
+	if !force && e.held(ctx, "trash", tiersRefresh) {
+		return 0, e.UseGroupTiers(ctx)
 	}
 	tiers, err := e.meta.GroupTiers(ctx)
 	if err != nil {
@@ -559,7 +724,7 @@ func (e *Enricher) GroupTiers(ctx context.Context, force bool) (int, error) {
 		return 0, err
 	}
 	e.log.Info("release group tiers mirrored", "groups", len(tiers))
-	if err := e.store.MarkSource(ctx, "trash", len(tiers)); err != nil {
+	if err := e.mark(ctx, "trash", len(tiers)); err != nil {
 		return 0, err
 	}
 	return len(tiers), e.UseGroupTiers(ctx)
@@ -579,11 +744,8 @@ func (e *Enricher) UseGroupTiers(ctx context.Context) error {
 }
 
 func (e *Enricher) Fillers(ctx context.Context, force bool) (int, error) {
-	if !force {
-		at, err := e.store.SourceRefreshedAt(ctx, "filler")
-		if err == nil && !at.IsZero() && time.Since(at) < fillerRefresh {
-			return 0, nil
-		}
+	if !force && e.held(ctx, "filler", fillerRefresh) {
+		return 0, nil
 	}
 
 	rows, err := e.meta.Fillers(ctx)
@@ -596,5 +758,5 @@ func (e *Enricher) Fillers(ctx context.Context, force bool) (int, error) {
 		return 0, err
 	}
 	e.log.Info("filler data refreshed", "episodes", n)
-	return n, e.store.MarkSource(ctx, "filler", n)
+	return n, e.mark(ctx, "filler", n)
 }

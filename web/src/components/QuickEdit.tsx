@@ -4,6 +4,7 @@ import { api, statusLabel, type LibraryItem, type ListStatus } from '../lib/api'
 import { cx } from '../lib/format'
 import { useMediaQuery } from '../lib/hooks'
 import {
+  patchFirst,
   patchItem,
   progressPatch,
   refreshElsewhere,
@@ -12,9 +13,11 @@ import {
   useRemoveFromLibrary,
 } from '../lib/library'
 import { airedOf } from '../lib/libraryText'
+import { holdLibrary, rememberAlert, type ListChange } from '../lib/queries'
+import { toast } from '../lib/toast'
 import { PopSheet } from './PopSheet'
-import { ScoreSync } from './Rating'
-import { ConfirmInline, StarRating, Switch } from './ui'
+import { RemoveNote, ScoreSync } from './Rating'
+import { ConfirmInline, inputClass, StarRating, Switch } from './ui'
 
 export function QuickEdit({
   item,
@@ -71,6 +74,7 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
   const wide = useMediaQuery('(min-width: 40rem)')
   const remove = useRemoveFromLibrary()
   const [count, setCount] = useState(item.progress)
+  const [typed, setTyped] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [confirmRewatch, setConfirmRewatch] = useState(false)
   const shown = useRef(item.progress)
@@ -84,8 +88,10 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
   }, [item.status])
 
   const total = item.episodes || null
-  const aired = airedOf(item)
-  const ceiling = total ?? aired
+  const [opened] = useState(() => Date.now() / 1000)
+  const aired = airedOf(item, opened)
+  const [start] = useState(item.progress)
+  const ceiling = aired === null ? total : Math.max(Math.min(aired, total ?? aired), start)
 
   const flush = () => {
     window.clearTimeout(timer.current)
@@ -95,7 +101,7 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
     sent.current = to
     onChanged()
     const was = status.current
-    patchItem(qc, item.id, progressPatch({ ...item, progress: from, status: was }, to))
+    patchFirst(qc, item.id, progressPatch({ ...item, progress: from, status: was }, to))
     const queuedAt = failures.current
     inFlight.current = inFlight.current
       .then(() => (failures.current === queuedAt ? track(sendProgress(item.id, from, to)) : undefined))
@@ -108,45 +114,72 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
           setCount(from)
           status.current = was
           patchItem(qc, item.id, { progress: from, status: was })
-          setError(`Couldn't save episodes watched: ${e.message}`)
+          fail("Couldn't save episodes watched", e)
         },
       )
     return inFlight.current
   }
   const leave = useEffectEvent(() => {
+    keepTyped()
     void Promise.allSettled([flush(), ...work.current]).then(() => {
-      if (changed.current) void qc.invalidateQueries({ queryKey: ['library'] })
+      void qc.invalidateQueries({ queryKey: ['library'], predicate: (q) => changed.current || q.state.isInvalidated })
     })
   })
-  useEffect(() => () => leave(), [])
+  const showing = useRef(true)
+  useEffect(() => {
+    showing.current = true
+    const release = holdLibrary()
+    return () => {
+      showing.current = false
+      release()
+      leave()
+    }
+  }, [])
+  const fail = (what: string, e: Error) => {
+    if (showing.current) setError(`${what}: ${e.message}`)
+    else toast(`${what} for ${item.title}: ${e.message}`)
+  }
 
-  const step = (delta: number) => {
-    const next = Math.max(0, Math.min(ceiling ?? Infinity, shown.current + delta))
+  const show = (to: number) => {
+    const next = Math.max(0, Math.min(ceiling ?? Infinity, to))
     shown.current = next
     setCount(next)
     setError(null)
+  }
+  const step = (delta: number) => {
+    show(shown.current + delta)
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(flush, 600)
+  }
+  const keepTyped = () => {
+    setTyped(null)
+    if (!typed) return
+    show(Number(typed))
+    void flush()
   }
 
   const setStatus = useMutation({
     meta: { inline: true },
     mutationFn: (next: ListStatus) =>
-      track(flush().then(() => api.post('/api/status', { animeId: item.id, status: next }))),
+      track(flush().then(() => api.post<ListChange>('/api/status', { animeId: item.id, status: next }))),
     onMutate: (next) => {
       setError(null)
       onChanged()
       const before = { status: item.status, progress: shown.current }
       const sentBefore = sent.current
       const restart = next === 'REPEATING' && item.status !== 'REPEATING'
-      patchItem(qc, item.id, restart ? { status: next, progress: 0 } : { status: next })
+      if (!restart) void flush()
+      patchFirst(qc, item.id, restart ? { status: next, progress: 0 } : { status: next })
       if (restart) {
         shown.current = sent.current = 0
         setCount(0)
       }
       return { before, restart, sentBefore }
     },
-    onSuccess: () => refreshElsewhere(qc),
+    onSuccess: (res) => {
+      rememberAlert(qc, item.id, res.notify)
+      refreshElsewhere(qc)
+    },
     onError: (e, _next, ctx) => {
       if (ctx) {
         patchItem(qc, item.id, ctx.before)
@@ -157,7 +190,7 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
           if (shown.current !== sent.current) void flush()
         }
       }
-      setError(`Couldn't change the status: ${e.message}`)
+      fail("Couldn't change the status", e)
     },
   })
 
@@ -168,13 +201,13 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
     onMutate: (n) => {
       setError(null)
       onChanged()
-      patchItem(qc, item.id, { score: n })
-      return { before: item.score, tap: ++scoreTap.current }
+      patchFirst(qc, item.id, item.status ? { score: n } : { score: n, status: 'PLANNING' })
+      return { before: { score: item.score, status: item.status }, tap: ++scoreTap.current }
     },
     onSuccess: () => refreshElsewhere(qc),
     onError: (e, _n, ctx) => {
-      if (ctx && ctx.tap === scoreTap.current) patchItem(qc, item.id, { score: ctx.before })
-      setError(`Couldn't save your score: ${e.message}`)
+      if (ctx && ctx.tap === scoreTap.current) patchItem(qc, item.id, ctx.before)
+      fail("Couldn't save your score", e)
     },
   })
 
@@ -184,12 +217,15 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
     onMutate: (on) => {
       setError(null)
       onChanged()
-      patchItem(qc, item.id, { favourite: on })
+      patchFirst(qc, item.id, { favourite: on })
     },
-    onSuccess: () => refreshElsewhere(qc),
+    onSuccess: () => {
+      refreshElsewhere(qc)
+      void qc.invalidateQueries({ queryKey: ['hidden'] })
+    },
     onError: (e, on) => {
       patchItem(qc, item.id, { favourite: !on })
-      setError(`Couldn't change Favourite: ${e.message}`)
+      fail("Couldn't change Favourite", e)
     },
   })
 
@@ -238,20 +274,44 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
           >
             −
           </button>
-          <p className="min-w-0 flex-1 text-center text-base font-semibold text-white tabular-nums" aria-live="polite">
-            {total ? `${count} of ${total}` : aired !== null ? `${count} of ${aired} out` : `${count}`}
-          </p>
+          <label className="flex min-h-12 min-w-0 flex-1 cursor-text items-center justify-center gap-2 text-base font-semibold text-white tabular-nums">
+            <input
+              value={typed ?? count}
+              onChange={(e) => setTyped(e.target.value.replace(/\D/g, '').slice(0, 5))}
+              onFocus={(e) => e.currentTarget.select()}
+              onBlur={keepTyped}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') e.currentTarget.blur()
+                else if (e.key === 'Escape' && typed !== null) {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setTyped(null)
+                }
+              }}
+              disabled={ceiling === 0}
+              inputMode="numeric"
+              enterKeyHint="done"
+              autoComplete="off"
+              aria-label="Episodes watched"
+              className={cx(inputClass.replace('text-sm', 'text-base'), 'h-12 w-18 text-center')}
+            />
+            {total ? `of ${total}` : aired !== null && `of ${aired} out`}
+          </label>
+          <span role="status" className="sr-only">
+            {total ? `${count} of ${total}` : count}
+          </span>
           <button
             type="button"
             onClick={() => step(1)}
             disabled={ceiling !== null && count >= ceiling}
+            data-autofocus={(count <= 0 && ceiling !== 0) || undefined}
             aria-label="One episode more"
             className="press grid size-12 shrink-0 place-items-center rounded-xl bg-base-800 text-xl text-base-100 transition-colors hover:bg-base-700 disabled:opacity-40"
           >
             +
           </button>
         </div>
-        {atLast && item.status !== 'COMPLETED' && (
+        {atLast && count > item.progress && item.status !== 'COMPLETED' && (
           <p className="mt-1.5 text-[13px] text-emerald-400">The last episode: this marks it Completed.</p>
         )}
         {blocked && <p className="mt-1.5 text-[13px] text-base-400">Episode {count + 1} isn't out yet.</p>}
@@ -279,7 +339,7 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
         {confirmRewatch && (
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <ConfirmInline
-              note="Starting a rewatch resets episodes watched to 0."
+              note="Progress and ticks reset"
               label="Rewatch"
               tone="accent"
               size="sm"
@@ -308,12 +368,16 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
         <Switch
           on={!!item.favourite}
           onChange={(on) => setFavourite.mutate(on)}
-          disabled={setFavourite.isPending}
+          busy={setFavourite.isPending}
           aria-label="Favourite"
         />
       </label>
 
-      {error && <p className="text-[13px] text-red-300">{error}</p>}
+      {error && (
+        <p role="alert" className="text-[13px] text-red-300">
+          {error}
+        </p>
+      )}
 
       <button
         type="button"
@@ -324,8 +388,12 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
         }}
         className="press flex min-h-11 w-full flex-col items-start justify-center rounded-lg text-left text-[15px] font-medium text-red-300 transition-colors hover:text-red-200"
       >
-        {item.status ? 'Remove from library' : 'Remove from favourites'}
-        {item.status && <span className="text-xs font-normal text-base-400">Also removes it from AniList and MyAnimeList</span>}
+        {item.status ? 'Remove from list' : 'Remove from favourites'}
+        {item.status && (
+          <span className="text-xs font-normal text-base-400 empty:hidden">
+            <RemoveNote />
+          </span>
+        )}
       </button>
     </div>
   )

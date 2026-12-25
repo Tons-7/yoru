@@ -48,6 +48,7 @@
     <main>
       <h1>Can't reach Yoru</h1>
       <p>The computer Yoru runs on may be asleep, Yoru may be closed, or this device is on another network.</p>
+      <p>If Yoru's address changed, scan the code again under Settings › Devices on the PC.</p>
       <button id="retry" type="button">Try again</button>
       <p id="status" role="status">Trying again every few seconds.</p>
       <p>Next time, save episodes to this device in Yoru to watch them without the computer.</p>
@@ -60,7 +61,8 @@
         busy = true
         if (byHand) status.textContent = 'Trying…'
         try {
-          await fetch('/manifest.webmanifest', { cache: 'no-store', signal: AbortSignal.timeout(4000) })
+          const res = await fetch('/manifest.webmanifest', { cache: 'no-store', signal: AbortSignal.timeout(4000) })
+          if ([502, 503, 504].includes(res.status)) throw new Error('Yoru is closed')
           location.reload()
         } catch {
           status.textContent = byHand ? 'Still not answering. Trying again every few seconds.' : status.textContent

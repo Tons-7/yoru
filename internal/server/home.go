@@ -118,7 +118,8 @@ func (s *Server) forYouIDs(ctx context.Context, seeds []int, adult bool) ([]int,
 }
 
 func (s *Server) homeSequels(w http.ResponseWriter, r *http.Request) {
-	ids, err := s.store.SequelsMissed(r.Context(), 20)
+	adult := s.adultPicks(r.Context())
+	ids, err := s.store.SequelsMissed(r.Context(), 20, adult)
 	if err != nil {
 		s.fail(w, "sequels", err)
 		return
@@ -130,9 +131,14 @@ func (s *Server) homeSequels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	media = slices.DeleteFunc(media, func(m anilist.Media) bool {
-		return m.Status == nil || (*m.Status != "FINISHED" && *m.Status != "RELEASING")
+		return m.IsAdult && !adult || m.Status == nil || (*m.Status != "FINISHED" && *m.Status != "RELEASING")
 	})
 	send(w, http.StatusOK, map[string]any{"items": s.decorate(r, media)})
+}
+
+func (s *Server) adultPicks(ctx context.Context) bool {
+	prefs, err := s.store.Prefs(ctx, 0)
+	return err == nil && prefs.Bool("home.adult_picks")
 }
 
 func (s *Server) hiddenShows(w http.ResponseWriter, r *http.Request) {

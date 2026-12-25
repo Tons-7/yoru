@@ -68,10 +68,7 @@ func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex
 	priority := func() PiecePriority {
 		leftPriority := leftPiece.Priority
 		rightPriority := rightPiece.Priority
-		ml = ml.Int(
-			-int(leftPriority),
-			-int(rightPriority),
-		)
+		ml = ml.Then(cmp.Compare(rightPriority, leftPriority))
 		if !ml.Ok() {
 			if leftPriority != rightPriority {
 				panic("expected equal")
@@ -83,11 +80,11 @@ func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex
 		return ml.MustLess()
 	}
 	if priority == PiecePriorityNow {
-		ml = ml.Int(leftPieceIndex, rightPieceIndex)
+		ml = ml.Then(cmp.Compare(leftPieceIndex, rightPieceIndex))
 		if from, ok := p.readFrom(leftPieceIndex); ok && !ml.Ok() {
 			ml = ml.Bool(leftRequest < from, rightRequest < from)
 		}
-		return multiless.EagerOrdered(ml, leftRequest, rightRequest).MustLess()
+		return ml.Then(cmp.Compare(leftRequest, rightRequest)).MustLess()
 	}
 	leftRequestState := t.requestState[leftRequest]
 	rightRequestState := t.requestState[rightRequest]
@@ -99,10 +96,10 @@ func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex
 		return ml.MustLess()
 	}
 	if leftPeer != nil {
-		ml = ml.Uint64(
+		ml = ml.Then(cmp.Compare(
 			rightPeer.requestState.Requests.GetCardinality(),
 			leftPeer.requestState.Requests.GetCardinality(),
-		)
+		))
 		leftLast := leftRequestState.when
 		rightLast := rightRequestState.when
 		if leftLast.IsZero() || rightLast.IsZero() {
@@ -111,17 +108,15 @@ func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex
 		ml = ml.CmpInt64(rightLast.Sub(leftLast).Nanoseconds())
 	}
 	if p.webseeding {
-		ml = ml.Cmp(-cmp.Compare(leftRequest, rightRequest))
+		ml = ml.Then(-cmp.Compare(leftRequest, rightRequest))
 	} else {
-		ml = ml.Int(
-			leftPiece.Availability,
-			rightPiece.Availability)
+		ml = ml.Then(cmp.Compare(leftPiece.Availability, rightPiece.Availability))
 		if priority == PiecePriorityReadahead {
-			ml = ml.Int(leftPieceIndex, rightPieceIndex)
+			ml = ml.Then(cmp.Compare(leftPieceIndex, rightPieceIndex))
 		} else {
-			ml = ml.Int(t.pieceRequestOrder[leftPieceIndex], t.pieceRequestOrder[rightPieceIndex])
+			ml = ml.Then(cmp.Compare(t.pieceRequestOrder[leftPieceIndex], t.pieceRequestOrder[rightPieceIndex]))
 		}
-		ml = multiless.EagerOrdered(ml, leftRequest, rightRequest)
+		ml = ml.Then(cmp.Compare(leftRequest, rightRequest))
 	}
 	return ml.MustLess()
 }
@@ -131,14 +126,8 @@ type desiredRequestState struct {
 	Interested bool
 }
 
-func (cl *Client) getRequestablePieces(key clientPieceRequestOrderKeySumType, f requestStrategy.RequestPieceFunc) {
-	input := key.getRequestStrategyInput(cl)
-	order := cl.pieceRequestOrder[key].pieces
-	requestStrategy.GetRequestablePieces(input, order, f)
-}
-
 func (t *Torrent) getRequestablePieces(f requestStrategy.RequestPieceFunc) {
-	t.cl.getRequestablePieces(t.clientPieceRequestOrderKey(), f)
+	requestStrategy.GetRequestablePieces(requestStrategyInput{t}, t.cl.pieceRequestOrder[t], f)
 }
 
 func (p *PeerConn) getDesiredRequestState() (desired desiredRequestState) {

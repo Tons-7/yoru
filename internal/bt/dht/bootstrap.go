@@ -29,6 +29,29 @@ func (s *Server) BootstrapContext(ctx context.Context) (_ TraversalStats, err er
 		defer s.mu.Unlock()
 		s.bootstrappingNow = false
 	}()
+	nodes, err := s.TraversalStartingNodes()
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.lastBootstrap = time.Now()
+	s.mu.Unlock()
+	stats, err := s.bootstrapFrom(ctx, nodes)
+	if err != nil || stats.NumResponses > 0 || s.config.StartingNodes == nil {
+		return stats, err
+	}
+	addrs, startErr := s.config.StartingNodes()
+	if startErr != nil {
+		return stats, nil
+	}
+	nodes = nil
+	for _, a := range addrs {
+		nodes = append(nodes, addrMaybeId{Addr: a.KRPC().ToNodeAddrPort()})
+	}
+	return s.bootstrapFrom(ctx, nodes)
+}
+
+func (s *Server) bootstrapFrom(ctx context.Context, nodes []addrMaybeId) (_ TraversalStats, err error) {
 	t := traversal.Start(traversal.OperationInput{
 		Target: s.id.AsByteArray(),
 		K:      16,
@@ -37,15 +60,7 @@ func (s *Server) BootstrapContext(ctx context.Context) (_ TraversalStats, err er
 		},
 		NodeFilter: s.TraversalNodeFilter,
 	})
-	nodes, err := s.TraversalStartingNodes()
-	if err != nil {
-		t.Stop()
-		return
-	}
 	t.AddNodes(nodes)
-	s.mu.Lock()
-	s.lastBootstrap = time.Now()
-	s.mu.Unlock()
 	select {
 	case <-ctx.Done():
 		err = ctx.Err()

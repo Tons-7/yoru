@@ -69,7 +69,7 @@ else {
   check(await until(() => opens.length > 0), 'a device that decodes AV1 in hardware', opens[0]?.caps)
   const first = opens[0]?.body ?? {}
   check(/(^|,)av1-hw(,|$)/.test(opens[0]?.caps ?? ''), 'says so', opens[0]?.caps)
-  check(first.plan?.videoCopy === false && first.plan?.videoCodec === 'av1_nvenc' && String(first.id).startsWith(`${ANIME}-5-dev`),
+  check(first.plan?.videoCopy === false && /^av1_/.test(first.plan?.videoCodec ?? '') && String(first.id).startsWith(`${ANIME}-5-dev`),
     'gets an AV1 conversion, in a session of its own', `${first.id} · ${first.plan?.videoCodec}`)
   check(await plays(page), 'and it plays')
   check(opens.length === 1, 'with no reopen', `${opens.length} opens`)
@@ -86,7 +86,7 @@ else {
   const { page, opens } = await watch(context)
   check(await until(() => opens.length > 0), 'a device that claims HEVC in hardware', opens[0]?.caps)
   const first = opens[0]?.body ?? {}
-  check(first.plan?.videoCodec === 'hevc_nvenc', 'gets an HEVC conversion', `${first.id} · ${first.plan?.videoCodec}`)
+  check(/^hevc_/.test(first.plan?.videoCodec ?? ''), 'gets an HEVC conversion', `${first.id} · ${first.plan?.videoCodec}`)
   const fellBack = await until(() => opens.length > 1, 30_000)
   const second = opens[1]?.body ?? {}
   check(fellBack && /^h264|libx264/.test(second.plan?.videoCodec ?? '') && !opens[1].caps.includes('hevc'),

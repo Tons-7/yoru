@@ -14,9 +14,12 @@ func (c *Cache) PauseFile(ctx context.Context, infoHash string, index int, pause
 	if c.torrent == nil {
 		return fmt.Errorf("torrent engine unavailable")
 	}
-	id, ok := c.liveID(ctx, infoHash)
+	id, ok, err := c.findLive(ctx, infoHash)
+	if err != nil {
+		return err
+	}
 	if !ok {
-		return fmt.Errorf("not held by the engine")
+		return ErrNotHeld
 	}
 	return c.torrent.IncludeFile(ctx, id, index, !paused)
 }
@@ -49,10 +52,13 @@ func (c *Cache) RemoveFile(ctx context.Context, infoHash string, index int) (int
 		}
 	}
 	if !found {
-		return 0, fmt.Errorf("no such episode in the download")
+		return 0, ErrGone
 	}
 	if others == 0 && !c.holdsUnrecorded(ctx, infoHash, map[int]bool{index: true}) {
 		return c.Remove(ctx, infoHash)
+	}
+	if c.Away() {
+		return 0, errAway
 	}
 
 	entries, err := c.store.CacheEntries(ctx)
@@ -65,7 +71,7 @@ func (c *Cache) RemoveFile(ctx context.Context, infoHash string, index int) (int
 			continue
 		}
 		if e.Pinned {
-			return 0, fmt.Errorf("that episode is playing right now")
+			return 0, ErrPlaying
 		}
 		freed = e.Bytes
 	}
@@ -74,10 +80,12 @@ func (c *Cache) RemoveFile(ctx context.Context, infoHash string, index int) (int
 		return 0, err
 	}
 	if ok {
-		if err := c.torrent.DeleteFile(ctx, id, index); err != nil {
+		if err := c.undeleted(infoHash, c.torrent.DeleteFile(ctx, id, index)); err != nil {
 			return 0, err
 		}
-	} else if !c.removeRecordedFile(ctx, infoHash, index) {
+	} else if gone, err := c.removeRecordedFile(ctx, infoHash, index); err != nil {
+		return 0, c.undeleted(infoHash, err)
+	} else if !gone {
 		freed = 0
 	}
 	if err := c.store.DropTorrentFile(ctx, infoHash, index); err != nil {
@@ -87,26 +95,36 @@ func (c *Cache) RemoveFile(ctx context.Context, infoHash string, index int) (int
 	return freed, nil
 }
 
-func (c *Cache) removeRecordedFile(ctx context.Context, infoHash string, index int) bool {
-	recorded, err := c.store.TorrentFilePath(ctx, infoHash, index)
-	if err != nil || recorded == "" {
-		return false
+func (c *Cache) removeRecordedFile(ctx context.Context, infoHash string, index int) (found bool, err error) {
+	name, recorded, err := c.store.TorrentFilePath(ctx, infoHash, index)
+	if err != nil || name == "" || recorded == "" || strings.ContainsAny(name, `/\`) || torrent.OwnFolder(name) {
+		return false, nil
 	}
 	parts := strings.FieldsFunc(recorded, func(r rune) bool { return r == '/' || r == '\\' })
-	if len(parts) == 0 {
-		return false
+	if len(parts) > 1 && strings.EqualFold(parts[0], name) {
+		parts = parts[1:]
 	}
-	tops := torrent.DiskNames(parts[0], infoHash)
-	if host, ok := torrent.StreamHost(parts[0]); ok {
-		tops = append(tops, host)
+	if len(parts) == 0 {
+		return false, nil
+	}
+	for i, part := range parts {
+		parts[i] = torrent.SafeName(part)
+	}
+	shared := c.namesOfOthers(ctx, infoHash)
+	tag := " [" + strings.ToLower(infoHash)[:min(8, len(infoHash))] + "]"
+	var tops []string
+	for _, n := range torrent.DiskNames(name, infoHash) {
+		if low := strings.ToLower(n); strings.Contains(low, tag) || !shared[low] {
+			tops = append(tops, n)
+		}
 	}
 	root, err := os.OpenRoot(c.dir)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	defer root.Close()
 	for _, top := range tops {
-		rel := filepath.Join(append([]string{top}, parts[1:]...)...)
+		rel := filepath.Join(append([]string{top}, parts...)...)
 		if !filepath.IsLocal(rel) || !torrent.Within(c.dir, filepath.Join(c.dir, rel)) {
 			continue
 		}
@@ -114,11 +132,7 @@ func (c *Cache) removeRecordedFile(ctx context.Context, infoHash string, index i
 		if err != nil || info.IsDir() {
 			continue
 		}
-		if err := root.Remove(rel); err != nil {
-			c.log.Warn("remove an episode file", "file", rel, "err", err)
-			return false
-		}
-		return true
+		return true, root.Remove(rel)
 	}
-	return false
+	return false, nil
 }

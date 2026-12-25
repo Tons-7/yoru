@@ -59,6 +59,27 @@ check(await until(() => card.isVisible()), 'its card links straight to episode 2
 const named = (await card.getAttribute('aria-label').catch(() => '')) ?? ''
 check(/\bepisode 2\b/i.test(named), 'and says which episode', named)
 
+const hoverPlay = async () => {
+  await page.goto(`${BASE}/library`, { waitUntil: 'domcontentloaded' })
+  const poster = page.locator(`main a[href="/anime/${ANIME}"]`).first()
+  await poster.waitFor({ timeout: 30_000 })
+  await page.mouse.move(0, 0)
+  await poster.hover({ position: { x: 20, y: 60 } })
+  const play = page.locator('div.fixed.z-50.rounded-sheet').locator(`a[href="/watch/${ANIME}/2"]`)
+  await play.waitFor({ timeout: 5000 }).catch(() => {})
+  return play
+}
+check(await until(async () => (await (await hoverPlay()).getAttribute('aria-label')) === 'Play Ep 2'), 'a card says Play for an episode never started')
+await page.route('**/api/continue?*', async (route) => {
+  const res = await route.fetch()
+  const body = await res.json()
+  for (const i of body.items) if (i.id === ANIME) i.resume = { epKey: '2', episode: 2, position: 300, duration: 1400, watched: false }
+  await route.fulfill({ response: res, json: body })
+})
+check(await until(async () => (await (await hoverPlay()).getAttribute('aria-label')) === 'Resume Ep 2'), 'and Resume for one left halfway')
+await page.unroute('**/api/continue?*')
+await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
+
 await post('/api/watched', { animeId: ANIME, episode: 12 })
 check(!(await pick()), 'a finished show drops off the row')
 
@@ -77,8 +98,18 @@ await page.reload({ waitUntil: 'domcontentloaded' })
 check(await until(() => rail.locator(`a[href="/watch/${ANIME}/2"]`).first().isVisible()),
   'the rewatch card is on the home page')
 
-await post('/api/continue/dismiss', { animeId: ANIME, episode: 2 })
-check(!(await pick()), 'dismissing the card removes it')
+const hide = async () => {
+  await rail.getByRole('button', { name: `More for ${item.title}`, exact: true }).first().click()
+  await page.getByRole('menuitem', { name: /^Hide from Up next/ }).click()
+}
+const onRail = () => rail.locator(`a[href="/watch/${ANIME}/2"]`).first().isVisible()
+await hide()
+check(await until(async () => !(await onRail())), 'Hide from Up next in its menu takes the card away at once')
+check(!(await pick()), 'and off the list')
+await page.getByRole('button', { name: 'Undo' }).last().click()
+check(await until(onRail), 'Undo brings it back')
+await hide()
+check(await until(async () => !(await pick())), 'hidden again, it goes')
 await page.reload({ waitUntil: 'domcontentloaded' })
 await sleep(1500)
 check(!(await rail.locator(`a[href="/watch/${ANIME}/2"]`).first().isVisible().catch(() => false)), 'and it stays gone after a reload')

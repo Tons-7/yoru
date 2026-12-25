@@ -20,7 +20,11 @@ func (e *Enricher) ShareSkip(ctx context.Context, animeID, episode int, r player
 	if err != nil || malID == 0 {
 		return errNotSharing
 	}
+	r.End = min(r.End, length)
 	key := fmt.Sprintf("submit:%d:%d:%s", malID, episode, part)
+	if r.Source == "marked" {
+		key += fmt.Sprintf(":%.0f-%.0f", r.Start, r.End)
+	}
 	if first, err := e.store.MarkShared(ctx, key); err != nil || !first {
 		return err
 	}

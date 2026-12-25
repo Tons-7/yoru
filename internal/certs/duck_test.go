@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -146,6 +147,13 @@ func TestAFailedRenewalLeavesAWorkingCertificateReady(t *testing.T) {
 	d.mu.Unlock()
 	if state != StateReady || s.Status().State != StateReady {
 		t.Fatalf("a failed renewal set %q, shown as %+v", state, s.Status())
+	}
+	if st := s.Status(); !strings.Contains(st.Problem, "renewed") || st.Expires == 0 {
+		t.Errorf("a failed renewal is not mentioned: %+v", st)
+	}
+	d.config.OnEvent(t.Context(), "cert_obtained", nil)
+	if st := s.Status(); strings.Contains(st.Problem, "renewed") {
+		t.Errorf("a renewed certificate still shows %q", st.Problem)
 	}
 }
 

@@ -21,19 +21,30 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/japanese"
 
 	"yoru/internal/jimaku"
 	"yoru/internal/proc"
+	"yoru/internal/transcode"
 )
 
 const jimakuKey = "jimaku.token"
 
 const jimakuFresh = 10 * time.Minute
 
+const jimakuNoneFresh = time.Minute
+
 type jimakuListing struct {
 	files []jimaku.File
 	at    time.Time
+}
+
+func (l jimakuListing) fresh() bool {
+	if len(l.files) == 0 {
+		return time.Since(l.at) < jimakuNoneFresh
+	}
+	return time.Since(l.at) < jimakuFresh
 }
 
 func (s *Server) jimakuState(w http.ResponseWriter, r *http.Request) {
@@ -65,7 +76,7 @@ func (s *Server) setJimakuKey(w http.ResponseWriter, r *http.Request) {
 func (s *Server) jimakuListFor(ctx context.Context, animeID, episode int) ([]jimaku.File, error) {
 	key, _ := s.store.Setting(ctx, jimakuKey)
 	if key == "" {
-		return nil, errors.New("add a Jimaku API key under Settings, Language & display first")
+		return nil, errors.New("Add a Jimaku API key under Settings › Language and display first")
 	}
 	if animeID <= 0 {
 		return []jimaku.File{}, nil
@@ -74,15 +85,20 @@ func (s *Server) jimakuListFor(ctx context.Context, animeID, episode int) ([]jim
 	s.jimakuMu.Lock()
 	cached, ok := s.jimakuFiles[id]
 	s.jimakuMu.Unlock()
-	if ok && time.Since(cached.at) < jimakuFresh {
+	if ok && cached.fresh() {
 		return cached.files, nil
 	}
-	files, err := s.jimaku.Files(ctx, key, animeID, episode)
+	numbered := episode
+	if count, err := s.store.EpisodeCount(ctx, animeID); err == nil && count == 1 {
+		numbered = 0
+	}
+	files, err := s.jimaku.Files(ctx, key, animeID, numbered)
 	if err != nil {
+		s.log.Warn("jimaku list", "anime", animeID, "episode", episode, "err", jimaku.Cause(err))
 		return nil, err
 	}
 	s.jimakuMu.Lock()
-	maps.DeleteFunc(s.jimakuFiles, func(_ string, l jimakuListing) bool { return time.Since(l.at) >= jimakuFresh })
+	maps.DeleteFunc(s.jimakuFiles, func(_ string, l jimakuListing) bool { return !l.fresh() })
 	s.jimakuFiles[id] = jimakuListing{files: files, at: time.Now()}
 	s.jimakuMu.Unlock()
 	return files, nil
@@ -184,14 +200,15 @@ func (s *Server) streamJimakuFile(w http.ResponseWriter, r *http.Request) {
 		if err := os.WriteFile(in, asUTF8(raw), 0o644); err != nil {
 			return err
 		}
-		cmd := proc.Hide(exec.CommandContext(r.Context(), s.cfg.Tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
-			"-i", in, "-c:s", "ass", part))
+		args := append([]string{"-hide_banner", "-loglevel", "error", "-y"}, transcode.Input(in)...)
+		cmd := proc.Hide(exec.CommandContext(r.Context(), s.cfg.Tool("ffmpeg"), append(args, "-c:s", "ass", part)...))
 		if msg, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("%v: %s", err, bytes.TrimSpace(msg))
 		}
 		return nil
 	})
 	if fetchErr != nil {
+		s.log.Warn("jimaku file", "file", file.Name, "err", jimaku.Cause(fetchErr))
 		send(w, http.StatusBadGateway, map[string]any{"error": fetchErr.Error()})
 		return
 	}
@@ -207,13 +224,37 @@ func asUTF8(raw []byte) []byte {
 		bytes.HasPrefix(raw, []byte{0xFE, 0xFF}) || utf8.Valid(raw) {
 		return raw
 	}
+	if mostlyUTF8(raw) {
+		return bytes.ToValidUTF8(raw, []byte(string(utf8.RuneError)))
+	}
 	for _, enc := range []encoding.Encoding{japanese.ShiftJIS, japanese.EUCJP} {
-		if out, err := enc.NewDecoder().Bytes(raw); err == nil && utf8.Valid(out) && !bytes.ContainsRune(out, utf8.RuneError) {
+		if out, err := enc.NewDecoder().Bytes(raw); err == nil && utf8.Valid(out) && !bytes.ContainsRune(out, utf8.RuneError) &&
+			bytes.ContainsFunc(out, kana) {
 			return out
 		}
 	}
+	if out, err := charmap.Windows1252.NewDecoder().Bytes(raw); err == nil {
+		return out
+	}
 	return raw
 }
+
+func mostlyUTF8(raw []byte) bool {
+	whole, broken := 0, 0
+	for len(raw) > 0 {
+		r, size := utf8.DecodeRune(raw)
+		switch {
+		case r == utf8.RuneError && size == 1:
+			broken++
+		case size > 1:
+			whole++
+		}
+		raw = raw[size:]
+	}
+	return whole > broken
+}
+
+func kana(r rune) bool { return r >= 'ぁ' && r <= 'ヺ' }
 
 func (s *Server) serveJimakuTrack(w http.ResponseWriter, path string) {
 	track, err := os.ReadFile(path)

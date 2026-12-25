@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -58,16 +57,19 @@ func TestAddDropTorrent(t *testing.T) {
 	tt.Drop()
 }
 
-func TestAddTorrentNoSupportedTrackerSchemes(t *testing.T) {
-	t.SkipNow()
-}
-
-func TestAddTorrentNoUsableURLs(t *testing.T) {
-	t.SkipNow()
-}
-
-func TestAddPeersToUnknownTorrent(t *testing.T) {
-	t.SkipNow()
+func waitForCount(t *testing.T, what string, want int64, count func() int64) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		got := count()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d %s after 30 seconds, want %d", got, what, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func TestPieceHashSize(t *testing.T) {
@@ -355,7 +357,7 @@ func TestTorrentDroppedBeforeGotInfo(t *testing.T) {
 func TestAddMetainfoWithNodes(t *testing.T) {
 	cfg := TestingConfig(t)
 	cfg.NoDHT = false
-	cfg.DhtStartingNodes = func(string) dht.StartingNodesGetter { return func() ([]dht.Addr, error) { return nil, nil } }
+	cfg.DhtStartingNodes = func() ([]dht.Addr, error) { return nil, nil }
 	cl, err := NewClient(cfg)
 	require.NoError(t, err)
 	defer cl.Close()
@@ -369,9 +371,7 @@ func TestAddMetainfoWithNodes(t *testing.T) {
 	tt, err := cl.AddTorrentFromFile("metainfo/testdata/issue_65a.torrent")
 	require.NoError(t, err)
 	assert.Len(t, tt.announceList, 5)
-	for sum() != int64(6*len(cl.dhtServers)) {
-		time.Sleep(time.Millisecond)
-	}
+	waitForCount(t, "queries", int64(6*len(cl.dhtServers)), sum)
 }
 
 type testDownloadCancelParams struct {
@@ -406,31 +406,19 @@ func testDownloadCancel(t *testing.T, ps testDownloadCancelParams) {
 	}())
 	require.NoError(t, err)
 	assert.True(t, new)
-	psc := leecherGreeting.SubscribePieceStateChanges()
-	defer psc.Close()
-
 	leecherGreeting.cl.lock()
 	leecherGreeting.downloadPiecesLocked(0, leecherGreeting.numPieces())
 	if ps.Cancel {
 		leecherGreeting.cancelPiecesLocked(0, leecherGreeting.NumPieces(), "")
 	}
 	leecherGreeting.cl.unlock()
-	done := make(chan struct{})
-	defer close(done)
-	go leecherGreeting.AddClientPeer(seeder)
-	completes := make(map[int]bool, 3)
-	expected := func() map[int]bool {
-		if ps.Cancel {
-			return map[int]bool{0: false, 1: false, 2: false}
-		} else {
-			return map[int]bool{0: true, 1: true, 2: true}
-		}
-	}()
-	for !reflect.DeepEqual(completes, expected) {
-		v := <-psc.Values
-		completes[v.Index] = v.Complete
-	}
+	leecherGreeting.AddClientPeer(seeder)
 	if !ps.Cancel {
+		waitForCount(t, "complete pieces", 3, func() int64 {
+			leecherGreeting.cl.rLock()
+			defer leecherGreeting.cl.rUnlock()
+			return int64(leecherGreeting.numPiecesCompleted())
+		})
 		return
 	}
 	time.Sleep(300 * time.Millisecond)
@@ -486,15 +474,15 @@ func TestPieceCompletedInStorageButNotClient(t *testing.T) {
 	defer os.RemoveAll(greetingTempDir)
 	cfg := TestingConfig(t)
 	cfg.DataDir = greetingTempDir
-	seeder, err := NewClient(TestingConfig(t))
+	seeder, err := NewClient(cfg)
 	require.NoError(t, err)
 	defer seeder.Close()
-	_, new := seeder.AddTorrentOpt(AddTorrentOpts{
+	tt, new := seeder.AddTorrentOpt(AddTorrentOpts{
 		InfoBytes: greetingMetainfo.InfoBytes,
 		InfoHash:  greetingMetainfo.HashInfoBytes(),
 	})
-	qt.Check(t, qt.IsNil(err))
 	qt.Check(t, qt.IsTrue(new))
+	waitForCount(t, "bytes found", int64(len(testutil.GreetingFileContents)), tt.BytesCompleted)
 }
 
 func TestClientDynamicListenPortAllProtocols(t *testing.T) {
@@ -559,11 +547,15 @@ func TestSetMaxEstablishedConn(t *testing.T) {
 			}
 		}
 	}
-	waitTotalConns := func(num int) {
-		for totalConns(tts) != num {
-			addPeers()
-			time.Sleep(time.Millisecond)
-		}
+	waitTotalConns := func(num int64) {
+		t.Helper()
+		waitForCount(t, "connections", num, func() int64 {
+			n := int64(totalConns(tts))
+			if n != num {
+				addPeers()
+			}
+			return n
+		})
 	}
 	addPeers()
 	waitTotalConns(6)
@@ -672,17 +664,17 @@ func TestObfuscatedHeaderFallbackSeederRequiresLeecherPrefersNot(t *testing.T) {
 }
 
 func TestClientAddressInUse(t *testing.T) {
-	s, _ := NewUtpSocket("udp", "localhost:50007", log.Default)
-	if s != nil {
-		defer s.Close()
-	}
-	cfg := TestingConfig(t).SetListenAddr("localhost:50007")
+	s, err := NewUtpSocket("udp4", "127.0.0.1:0", log.Default)
+	require.NoError(t, err)
+	defer s.Close()
+	cfg := TestingConfig(t).SetListenAddr(s.Addr().String())
 	cfg.DisableUTP = false
+	cfg.DisableTCP = true
 	cl, err := NewClient(cfg)
 	if err == nil {
 		assert.Nil(t, cl.Close())
 	}
-	require.Error(t, err)
+	require.True(t, err != nil && (missinggo.IsAddrInUse(err) || addrTakenOS(err)), "%v", err)
 	require.Nil(t, cl)
 }
 
@@ -720,13 +712,13 @@ func TestBadPeerIpPort(t *testing.T) {
 		{"empty/nil ip", nil, 6666, true, func(*Client) {}},
 		{
 			"empty port",
-			net.ParseIP("127.0.0.1/32"),
+			net.ParseIP("10.0.0.1"),
 			0, true,
 			func(*Client) {},
 		},
 		{
 			"in doppleganger addresses",
-			net.ParseIP("127.0.0.1/32"),
+			net.ParseIP("10.0.0.1"),
 			2322,
 			true,
 			func(cl *Client) {

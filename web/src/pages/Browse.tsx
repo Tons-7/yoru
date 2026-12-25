@@ -1,14 +1,26 @@
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+import { NavigationType, useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { api, query, type DiscoverItem } from '../lib/api'
+import { api, ApiError, query, type DiscoverItem } from '../lib/api'
 import { toCard } from '../lib/cards'
 import { cx } from '../lib/format'
-import { useDebounced, useMediaQuery } from '../lib/hooks'
-import { useAlertsOff, useFilters } from '../lib/queries'
+import { focusBeside, useDebounced, useMediaQuery } from '../lib/hooks'
+import { useAlertsOff, useFilters, usePrefs, useSetPref } from '../lib/queries'
 import { forgetAllSearches, forgetSearch, rememberSearch, useRecentSearches } from '../lib/recentSearches'
+import { nextSeason } from '../lib/season'
 import { openableLink, openLinkPath, openLinkWords } from '../lib/showLink'
-import { csv, FILTER_KEYS, PER_PAGE, tagChoices, useBrowse, type FilterVocabulary } from '../components/browseQuery'
+import {
+  choiceLabel,
+  csv,
+  FILTER_KEYS,
+  FORMAT_LABELS,
+  JAPANESE_ORDER,
+  PER_PAGE,
+  STATUS_LABELS,
+  tagChoices,
+  useBrowse,
+  type FilterVocabulary,
+} from '../components/browseQuery'
 import { FilterMenu } from '../components/FilterMenu'
 import { FilterSheet, SortSheet } from '../components/FilterSheet'
 import { PosterCard, PosterGrid } from '../components/PosterCard'
@@ -16,7 +28,7 @@ import { SearchResults } from '../components/SearchResults'
 import { RecentMenu } from '../components/SearchStart'
 import { StudioFilter } from '../components/StudioFilter'
 import { START_GROUPS, startGroup } from '../components/upcoming'
-import { Button, Empty, ErrorState, LinkButton, Pager, Skeleton } from '../components/ui'
+import { Button, Empty, ErrorState, Pager, RefreshFailed, Skeleton } from '../components/ui'
 
 const SORT_LABELS: Record<string, string> = {
   popular: 'Most popular',
@@ -25,23 +37,18 @@ const SORT_LABELS: Record<string, string> = {
   favourites: 'Most favourited',
   newest: 'Newest',
   oldest: 'Oldest',
-  title: 'Title A–Z',
+  title: 'Title A to Z',
   episodes: 'Most episodes',
 }
 
-const SHORT_SORT: Record<string, string> = {
-  popular: 'Popular',
-  score: 'Top rated',
-  favourites: 'Favourites',
-  title: 'A–Z',
-  episodes: 'Episodes',
-}
-
-const pretty = (v: string) => v.replace(/_/g, ' ').toLowerCase().replace(/^\w/, (c) => c.toUpperCase())
+const WHOLE_CATALOGUE = 15_000
 
 const asked = (text: string) => (text.trim().length >= 2 ? text : '')
 
 export function Browse() {
+  const cameBack = useNavigationType() === NavigationType.Pop
+  const asksFocus = !!(useLocation().state as { focusSearch?: boolean } | null)?.focusSearch
+  const focusSearch = asksFocus && !cameBack
   const [params, setParams] = useSearchParams()
   const [text, setText] = useState(params.get('q') ?? '')
   const debounced = useDebounced(text, 250)
@@ -53,22 +60,35 @@ export function Browse() {
   const recent = useRecentSearches()
 
   const filters = useFilters()
-  const vocab = filters.data as unknown as FilterVocabulary | undefined
+  const adult = usePrefs().data?.effective['home.adult_picks'] === 'true'
+  const vocab = useMemo(() => {
+    const all = filters.data as unknown as FilterVocabulary | undefined
+    return all && !adult ? { ...all, genres: all.genres.filter((g) => g !== 'Hentai') } : all
+  }, [filters.data, adult])
+  const list = { loading: filters.isFetching, retry: () => void filters.refetch() }
+  const sorts = vocab?.sorts ?? Object.keys(SORT_LABELS)
   const tags = tagChoices(vocab)
   const catalogue = useQuery({
     queryKey: ['corpus'],
     queryFn: ({ signal }) => api.get<{ anime: number }>('/api/corpus', signal),
-    staleTime: 6 * 60 * 60_000,
+    staleTime: (q) => ((q.state.data?.anime ?? 0) < WHOLE_CATALOGUE ? 60_000 : 6 * 60 * 60_000),
   })
   const held = catalogue.data?.anime ?? 0
   const placeholder = held >= 1000 ? `Search ${(Math.floor(held / 1000) * 1000).toLocaleString()} anime` : 'Search anime'
+
+  const toTop = useCallback(() => {
+    if (!wide) window.scrollTo(0, 0)
+  }, [wide])
 
   const writeQuery = (value: string) => {
     const q = asked(value)
     const next = new URLSearchParams(params)
     if (q) next.set('q', q)
     else next.delete('q')
-    if (next.get('q') !== params.get('q')) next.delete('page')
+    if (next.get('q') !== params.get('q')) {
+      next.delete('page')
+      toTop()
+    }
     if (next.toString() !== params.toString()) setParams(next, { replace: true })
   }
 
@@ -101,16 +121,31 @@ export function Browse() {
   const random = useMutation({
     meta: { inline: true },
     mutationFn: async () => {
-      const shown = results.data?.items ?? []
-      if (narrowed && shown.length > 0) return { id: shown[Math.floor(Math.random() * shown.length)].id }
+      let shown = results.data?.items ?? []
+      const fromShown = () => ({ id: shown[Math.floor(Math.random() * shown.length)].id })
+      if (narrowed) {
+        if (shown.length === 0) {
+          const found = await api.get<{ items: DiscoverItem[] }>(
+            `/api/browse${query({ ...gridParams, page: undefined, perPage: PER_PAGE })}`,
+          )
+          shown = found.items
+        }
+        if (shown.length === 0) throw new Error('Nothing matches these filters')
+        return fromShown()
+      }
       const formats = csv(active.formats)
-      return api.get<{ id: number }>(
-        `/api/random${query({
-          genres: active.genres,
-          format: formats.length ? formats[Math.floor(Math.random() * formats.length)] : undefined,
-          year: active.year,
-        })}`,
-      )
+      return api
+        .get<{ id: number }>(
+          `/api/random${query({
+            genres: active.genres,
+            format: formats.length ? formats[Math.floor(Math.random() * formats.length)] : undefined,
+            year: active.year,
+          })}`,
+        )
+        .catch((err: unknown) => {
+          if (err instanceof ApiError && err.status === 404 && shown.length > 0) return fromShown()
+          throw err
+        })
     },
     onSuccess: (r) => navigate(`/anime/${r.id}`),
   })
@@ -122,20 +157,30 @@ export function Browse() {
     else next.delete(key)
     next.delete('page')
     setParams(next)
+    toTop()
   }
 
-  const goToPage = (n: number) => {
-    const next = new URLSearchParams(params)
-    next.set('page', String(n))
-    setParams(next)
-  }
+  const goToPage = useCallback(
+    (n: number) => {
+      const next = new URLSearchParams(params)
+      next.set('page', String(n))
+      setParams(next)
+    },
+    [params, setParams],
+  )
 
-  const clearFilters = () => {
+  const clearFilters = useCallback(() => {
     const next = new URLSearchParams()
     if (active.q) next.set('q', active.q)
     if (active.sort) next.set('sort', active.sort)
     setParams(next)
-  }
+    toTop()
+  }, [active, setParams, toTop])
+
+  const rememberShown = useCallback(() => rememberSearch(active.q ?? ''), [active])
+
+  const shown = results.data?.items
+  const cards = useMemo(() => shown?.map((anime) => <PosterCard key={anime.id} anime={toCard(anime)} />), [shown])
 
   const setStudio = (s?: { id: number; name: string }) => {
     const next = new URLSearchParams(params)
@@ -148,6 +193,7 @@ export function Browse() {
     }
     next.delete('page')
     setParams(next)
+    toTop()
   }
 
   const applySheet = (draft: Record<string, string>) => {
@@ -156,6 +202,7 @@ export function Browse() {
     for (const [key, value] of Object.entries(draft)) if (value) next.set(key, value)
     setParams(next)
     setSheet(null)
+    toTop()
   }
 
   const field = () => form.current?.querySelector('input')
@@ -165,7 +212,20 @@ export function Browse() {
     setText(search)
     writeQuery(search)
     rememberSearch(search)
-    field()?.blur()
+    settle()
+  }
+  const settle = () => {
+    if (window.matchMedia('(pointer: coarse)').matches) field()?.blur()
+    else field()?.focus()
+  }
+  const holdPlace = () => {
+    if (form.current?.contains(document.activeElement)) field()?.focus()
+  }
+  const chipBox = useRef<HTMLDivElement>(null)
+  const afterChips = () => {
+    if (window.matchMedia('(pointer: coarse)').matches) return
+    field()?.focus()
+    setRecentShut(true)
   }
   const cancel = () => {
     setText('')
@@ -183,21 +243,20 @@ export function Browse() {
   const chips: Array<{ key: string; value: string; label: string; remove: () => void }> = [
     ...csv(active.genres).map((g) => ({ key: 'genres', value: g, label: g, remove: without('genres', g) })),
     ...csv(active.tags).map((t) => ({ key: 'tags', value: t, label: t, remove: without('tags', t) })),
-    ...csv(active.formats).map((f) => ({ key: 'formats', value: f, label: f.replaceAll('_', ' '), remove: without('formats', f) })),
-    ...csv(active.statuses).map((s) => ({ key: 'statuses', value: s, label: pretty(s), remove: without('statuses', s) })),
+    ...csv(active.formats).map((f) => ({ key: 'formats', value: f, label: choiceLabel(f, FORMAT_LABELS), remove: without('formats', f) })),
+    ...csv(active.statuses).map((s) => ({ key: 'statuses', value: s, label: choiceLabel(s, STATUS_LABELS), remove: without('statuses', s) })),
     ...(active.studio
       ? [{ key: 'studio', value: active.studio, label: `Studio: ${active.studioName ?? active.studio}`, remove: () => setStudio() }]
       : []),
     ...(active.year ? [{ key: 'year', value: active.year, label: active.year, remove: () => set('year') }] : []),
-    ...(active.season ? [{ key: 'season', value: active.season, label: pretty(active.season), remove: () => set('season') }] : []),
+    ...(active.season ? [{ key: 'season', value: active.season, label: choiceLabel(active.season), remove: () => set('season') }] : []),
   ]
   const filtered = FILTER_KEYS.some((k) => active[k])
+  const coming = nextSeason()
+  const comingSeason = active.season === coming.season && active.year === String(coming.year)
 
-  const sortLabel = active.sort
-    ? (SHORT_SORT[active.sort] ?? SORT_LABELS[active.sort] ?? pretty(active.sort))
-    : searching
-      ? 'Best match'
-      : 'Popular'
+  const baseSort = searching ? 'Best match' : SORT_LABELS.popular
+  const sortLabel = active.sort ? choiceLabel(active.sort, SORT_LABELS) : baseSort
   const countText =
     results.data && results.data.items.length > 0
       ? resultCount !== undefined
@@ -208,12 +267,16 @@ export function Browse() {
       : null
 
   const chipRow = (count: string | null) => (
-    <div className={cx('flex items-center gap-2', wide ? 'flex-wrap' : 'no-scrollbar -mx-4 overflow-x-auto px-4 py-1')}>
+    <div ref={chipBox} className={cx('flex items-center gap-2', wide ? 'flex-wrap' : 'no-scrollbar -mx-4 overflow-x-auto px-4 py-1')}>
       {chips.map((c) => (
         <button
           key={`${c.key}-${c.value}`}
           type="button"
-          onClick={c.remove}
+          data-chip
+          onClick={(e) => {
+            focusBeside(e.currentTarget, '[data-chip]', chipBox.current, afterChips)
+            c.remove()
+          }}
           aria-label={`Remove ${c.label}`}
           className="tap relative flex h-9 shrink-0 items-center gap-1.5 rounded-poster bg-accent-500/15 pr-2 pl-3 text-[13px] font-medium whitespace-nowrap text-accent-300 transition-colors hover:bg-accent-500/25"
         >
@@ -224,10 +287,13 @@ export function Browse() {
       {(wide ? chips.length > 1 : chips.length > 0) && (
         <button
           type="button"
-          onClick={clearFilters}
+          onClick={(e) => {
+            if (document.activeElement === e.currentTarget) afterChips()
+            clearFilters()
+          }}
           className="tap relative h-9 shrink-0 px-2 text-[13px] font-medium whitespace-nowrap text-base-400 transition-colors hover:text-white"
         >
-          Clear all
+          Clear filters
         </button>
       )}
       {count && (
@@ -245,7 +311,7 @@ export function Browse() {
         <Button
           onClick={() => random.mutate()}
           disabled={random.isPending}
-          title="A random anime matching the genre, format and year chosen"
+          title="A random anime that matches your filters"
         >
           <ShuffleIcon />
           {random.isPending ? 'Picking…' : 'Surprise me'}
@@ -260,11 +326,11 @@ export function Browse() {
           if (link) return void openLink(text)
           writeQuery(text)
           rememberSearch(text)
-          field()?.blur()
+          settle()
         }}
         onFocus={() => setFocused(true)}
         onBlur={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false)
+          if (!e.currentTarget.contains(e.relatedTarget)) setFocused(false)
         }}
         data-stuck="narrow"
         className="sticky top-[var(--bar,4rem)] z-30 -mx-4 -my-2 bg-base-950 px-4 py-2 transition-[top] duration-200 sm:static sm:m-0 sm:bg-transparent sm:p-0"
@@ -281,6 +347,7 @@ export function Browse() {
           <input
             id="yoru-page-search"
             type="search"
+            autoFocus={focusSearch}
             value={text}
             onChange={(e) => {
               const value = e.target.value
@@ -337,8 +404,14 @@ export function Browse() {
             <RecentMenu
               searches={recent}
               onPick={pickRecent}
-              onForget={forgetSearch}
-              onForgetAll={forgetAllSearches}
+              onForget={(search) => {
+                holdPlace()
+                forgetSearch(search)
+              }}
+              onForgetAll={() => {
+                holdPlace()
+                forgetAllSearches()
+              }}
               onLeave={(shut) => {
                 field()?.focus()
                 setRecentShut(shut)
@@ -360,9 +433,15 @@ export function Browse() {
         )}
       </form>
 
+      {text.trim().length === 1 && !link && (
+        <p role="status" className="px-1 text-[13px] text-base-400">
+          Type at least 2 letters to search.
+        </p>
+      )}
+
       {random.isError && (
         <p className="flex flex-wrap items-center gap-3 text-[13px] text-red-300">
-          {(random.error as Error).message}
+          {random.error.message}
           <Button size="sm" onClick={() => random.mutate()}>
             Try again
           </Button>
@@ -376,6 +455,7 @@ export function Browse() {
               label="Genre"
               values={csv(active.genres)}
               options={vocab?.genres ?? []}
+              list={list}
               onChange={(v) => set('genres', v.join(','))}
             />
             <FilterMenu
@@ -384,18 +464,23 @@ export function Browse() {
               options={tags.all}
               featured={tags.popular}
               labels={tags.labels}
+              list={list}
               onChange={(v) => set('tags', v.join(','))}
             />
             <FilterMenu
               label="Format"
               values={csv(active.formats)}
               options={vocab?.formats ?? []}
+              labels={FORMAT_LABELS}
+              list={list}
               onChange={(v) => set('formats', v.join(','))}
             />
             <FilterMenu
               label="Status"
               values={csv(active.statuses)}
               options={vocab?.statuses ?? []}
+              labels={STATUS_LABELS}
+              list={list}
               onChange={(v) => set('statuses', v.join(','))}
             />
             <StudioFilter
@@ -407,6 +492,7 @@ export function Browse() {
               multiple={false}
               values={csv(active.year)}
               options={(vocab?.years ?? []).map(String)}
+              list={list}
               onChange={(v) => set('year', v[0])}
             />
             <FilterMenu
@@ -414,6 +500,7 @@ export function Browse() {
               multiple={false}
               values={csv(active.season)}
               options={vocab?.seasons ?? []}
+              list={list}
               onChange={(v) => set('season', v[0])}
             />
           </div>
@@ -421,12 +508,16 @@ export function Browse() {
           <div className="flex min-h-9 items-center justify-between gap-3">
             {!searching && countText && <h2 className="text-[15px] font-semibold text-white tabular-nums">{countText}</h2>}
             <div className="ml-auto flex shrink-0 items-center gap-2">
-              <span className="text-[13px] font-medium text-base-500">Sort</span>
+              <span id="browse-sort" className="text-[13px] font-medium text-base-500">
+                Sort
+              </span>
               <FilterMenu
-                label={searching ? 'Best match' : 'Most popular'}
+                describedBy="browse-sort"
+                label={baseSort}
+                base={baseSort}
                 multiple={false}
-                values={csv(active.sort)}
-                options={vocab?.sorts ?? []}
+                values={csv(active.sort).filter((s) => searching || s !== 'popular')}
+                options={sorts.filter((s) => searching || s !== 'popular')}
                 labels={SORT_LABELS}
                 onChange={(v) => set('sort', v[0])}
               />
@@ -446,9 +537,14 @@ export function Browse() {
               <FilterGlyph />
               <span className="tabular-nums">{chips.length > 0 ? `Filters · ${chips.length}` : 'Filters'}</span>
             </Button>
-            <Button className="min-w-0 flex-1" onClick={() => setSheet('sort')} aria-haspopup="dialog">
+            <Button
+              className="min-w-0 flex-1"
+              onClick={() => setSheet('sort')}
+              aria-haspopup="dialog"
+              aria-label={`Sort: ${sortLabel}`}
+            >
               <SortGlyph />
-              <span className="truncate">Sort: {sortLabel}</span>
+              <span className="truncate">{sortLabel}</span>
             </Button>
           </div>
           {chips.length > 0 && chipRow(searching ? null : countText)}
@@ -460,11 +556,13 @@ export function Browse() {
           params={active}
           filtered={filtered}
           onPage={goToPage}
-          onOpen={() => rememberSearch(text)}
+          onOpen={rememberShown}
           onClearFilters={clearFilters}
         />
       ) : (
         <>
+          {results.isError && results.data && <RefreshFailed retry={() => void results.refetch()} />}
+          {results.data?.japaneseOrder && <p className="text-[13px] text-base-400">{JAPANESE_ORDER}</p>}
           {results.isError && !results.data ? (
             <ErrorState error={results.error} retry={() => results.refetch()} />
           ) : results.isPending ? (
@@ -478,6 +576,11 @@ export function Browse() {
                 ))}
               </PosterGrid>
             </div>
+          ) : results.data.items.length === 0 && page > 1 ? (
+            <>
+              <Empty title="Nothing more on this page" />
+              <Pager page={page} hasMore={false} last={lastPage} onPage={goToPage} />
+            </>
           ) : results.data.items.length === 0 ? (
             <Empty
               title="Nothing matched"
@@ -486,14 +589,10 @@ export function Browse() {
             />
           ) : (
             <>
-              {results.data.items.every((a) => a.status === 'NOT_YET_RELEASED') ? (
+              {comingSeason || results.data.items.every((a) => a.status === 'NOT_YET_RELEASED') ? (
                 <Upcoming items={results.data.items} alertsOff={alertsOff} />
               ) : (
-                <PosterGrid>
-                  {results.data.items.map((anime) => (
-                    <PosterCard key={anime.id} anime={toCard(anime)} />
-                  ))}
-                </PosterGrid>
+                <PosterGrid>{cards}</PosterGrid>
               )}
 
               <Pager page={page} hasMore={results.data.hasMore} last={lastPage} onPage={goToPage} />
@@ -507,6 +606,7 @@ export function Browse() {
           params={gridParams}
           q={searching ? active.q : undefined}
           vocab={vocab}
+          list={list}
           onApply={applySheet}
           onClose={() => setSheet(null)}
         />
@@ -514,7 +614,7 @@ export function Browse() {
       {sheet === 'sort' && (
         <SortSheet
           value={active.sort}
-          options={vocab?.sorts ?? []}
+          options={sorts}
           labels={SORT_LABELS}
           searching={searching}
           onChange={(v) => set('sort', v)}
@@ -526,18 +626,25 @@ export function Browse() {
 }
 
 function Upcoming({ items, alertsOff }: { items: DiscoverItem[]; alertsOff: boolean }) {
+  const setPref = useSetPref()
+  const waiting = items.filter((a) => a.status === 'NOT_YET_RELEASED')
+  const rest = items.filter((a) => a.status !== 'NOT_YET_RELEASED')
   return (
     <div className="space-y-8">
-      {alertsOff && (
+      {alertsOff && waiting.length > 0 && (
         <p className="surface flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm text-base-300">
           Alerts are off for every show, so you can't set one here.
-          <LinkButton to="/settings?tab=Notifications" size="sm">
+          <Button
+            size="sm"
+            onClick={() => setPref.mutate({ key: 'notify.enabled', value: 'true' })}
+            disabled={setPref.isPending}
+          >
             Turn alerts on
-          </LinkButton>
+          </Button>
         </p>
       )}
       {START_GROUPS.map((group) => {
-        const shows = items.filter((a) => startGroup(a.startDate) === group)
+        const shows = waiting.filter((a) => startGroup(a) === group)
         if (shows.length === 0) return null
         return (
           <section key={group}>
@@ -550,6 +657,16 @@ function Upcoming({ items, alertsOff }: { items: DiscoverItem[]; alertsOff: bool
           </section>
         )
       })}
+      {rest.length > 0 && (
+        <section>
+          <h2 className="section-title mb-3">Already out or cancelled</h2>
+          <PosterGrid>
+            {rest.map((anime) => (
+              <PosterCard key={anime.id} anime={toCard(anime)} />
+            ))}
+          </PosterGrid>
+        </section>
+      )}
     </div>
   )
 }

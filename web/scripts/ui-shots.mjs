@@ -68,7 +68,7 @@ const overflow = () =>
       if (box.width === 0 || box.height === 0) continue
       if (box.right > width + 1 || box.left < -1) {
         if (scrolls(el) || getComputedStyle(el).position === 'fixed') continue
-        out.push(`${el.tagName.toLowerCase()}.${String(el.className).split(' ').slice(0, 3).join('.')} ${Math.round(box.left)}..${Math.round(box.right)}`)
+        out.push(`${el.tagName.toLowerCase()}.${(el.getAttribute('class') ?? '').split(' ').slice(0, 3).join('.')} ${Math.round(box.left)}..${Math.round(box.right)}`)
       }
     }
     return { page: document.documentElement.scrollWidth - width, out: out.slice(0, 6) }

@@ -37,7 +37,6 @@ export function AlertPill({
       type="button"
       onClick={onToggle}
       disabled={pending || disabled}
-      aria-pressed={on}
       aria-label={`${on ? 'Alert on' : 'Alert'}: ${title}`}
       className={cx(
         'press relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 px-3 text-[13px] font-medium whitespace-nowrap ring-1 transition-colors disabled:opacity-50 pointer-coarse:h-11',

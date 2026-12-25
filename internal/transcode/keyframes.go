@@ -305,7 +305,9 @@ func readBody(r io.ReaderAt, off, limit int64) ([]byte, error) {
 	return body, nil
 }
 
-func openReaderAt(ctx context.Context, source string) (io.ReaderAt, int64, func(), error) {
+var openReaderAt = readerAt
+
+func readerAt(ctx context.Context, source string) (io.ReaderAt, int64, func(), error) {
 	if !remote(source) {
 		f, err := openShared(source)
 		if err != nil {
@@ -359,6 +361,8 @@ func (h *rangeReader) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-const keyframeIndexWait = 4 * time.Second
+var keyframeIndexWait = 4 * time.Second
+
+const indexExtensions = 2
 
 func isMatroska(container string) bool { return strings.Contains(container, "matroska") }

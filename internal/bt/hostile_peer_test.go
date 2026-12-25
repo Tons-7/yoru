@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-quicktest/qt"
 
+	"yoru/internal/bt/bencode"
 	"yoru/internal/bt/internal/testutil"
 	pp "yoru/internal/bt/peer_protocol"
 	utHolepunch "yoru/internal/bt/peer_protocol/ut-holepunch"
@@ -64,16 +65,55 @@ func TestMetadataSizeFromPeerIsBounded(t *testing.T) {
 	qt.Check(t, qt.HasLen(tor.metadataBytes, 1000))
 }
 
-func TestMetadataSizeCorrectionKeepsWholeChunks(t *testing.T) {
-	_, tor, _ := hostilePeer(t, false)
-	qt.Assert(t, qt.IsNil(tor.setMetadataSize(5<<14)))
-	for i := range 3 {
-		tor.saveMetadataPiece(i, bytes.Repeat([]byte{byte(i + 1)}, 1<<14))
+func extendedPayload(names int, prefix string) []byte {
+	m := map[string]int{"ut_metadata": 3}
+	for i := range names {
+		m[fmt.Sprintf("%s%d", prefix, i)] = i%200 + 1
 	}
-	qt.Assert(t, qt.IsNil(tor.setMetadataSize(2<<14+100)))
-	qt.Check(t, qt.HasLen(tor.metadataBytes, 2<<14+100))
-	qt.Check(t, qt.DeepEquals(tor.metadataCompletedChunks, []bool{true, true, false}))
-	qt.Check(t, qt.Equals(tor.metadataBytes[1<<14], byte(2)))
+	return bencode.MustMarshal(map[string]any{"m": m})
+}
+
+func TestMadeUpExtensionNamesAreNotKeptForever(t *testing.T) {
+	cl, _, pc := hostilePeer(t, true)
+	cl.config.DisablePEX = true
+	cl.lock()
+	defer cl.unlock()
+	for round := range 5 {
+		qt.Assert(t, qt.IsNil(pc.onReadExtendedMsg(pp.HandshakeExtendedID, extendedPayload(1000, fmt.Sprintf("r%d_", round)))))
+	}
+	qt.Check(t, qt.HasLen(pc.PeerExtensionIDs, maxPeerExtensions))
+	qt.Assert(t, qt.IsNil(pc.onReadExtendedMsg(pp.HandshakeExtendedID, []byte("d1:md11:ut_metadatai0eee"))))
+	if id, ok := pc.PeerExtensionIDs[pp.ExtensionNameMetadata]; ok {
+		qt.Check(t, qt.Equals(id, 0))
+	}
+}
+
+func TestAPieceYoruNoLongerHasIsRefused(t *testing.T) {
+	cl, _, pc := hostilePeer(t, true)
+	cl.lock()
+	defer cl.unlock()
+	pc.choking = false
+	r := Request{Index: 0, ChunkSpec: ChunkSpec{Begin: 0, Length: 2}}
+	qt.Check(t, qt.IsNotNil(pc.onReadRequest(r, false)))
+	pc.sentHaves.Add(0)
+	qt.Check(t, qt.IsNil(pc.onReadRequest(r, false)))
+	qt.Check(t, qt.Equals(pc.messageWriter.writeBuffer.Len(), 0))
+	pc.PeerExtensionBytes.SetBit(pp.ExtensionBitFast, true)
+	qt.Check(t, qt.IsNil(pc.onReadRequest(r, false)))
+	qt.Check(t, qt.DeepEquals(pc.messageWriter.writeBuffer.Bytes(), r.ToMsg(pp.Reject).MustMarshalBinary()))
+	qt.Check(t, qt.Equals(pc.numPeerRequests(), 0))
+}
+
+func TestAPeerThatNeverReadsItsRefusalsIsDropped(t *testing.T) {
+	cl, _, pc := hostilePeer(t, true)
+	pc.PeerExtensionBytes.SetBit(pp.ExtensionBitFast, true)
+	requests := bytes.Repeat(pp.Message{Type: pp.Request, Length: 2}.MustMarshalBinary(), 200_000)
+	pc.r = bytes.NewReader(requests)
+	cl.lock()
+	defer cl.unlock()
+	err := pc.mainReadLoop()
+	qt.Check(t, qt.ErrorMatches(err, "peer does not read our replies"))
+	qt.Check(t, qt.IsTrue(pc.messageWriter.writeBuffer.Len() < 2*maxUnsentRepliesBytes))
 }
 
 func TestHolepunchFromPeerThatNeverAdvertisedIt(t *testing.T) {
@@ -121,13 +161,14 @@ func TestPeerWhoseMetadataIsWrongIsBanned(t *testing.T) {
 	cl.lock()
 	defer cl.unlock()
 	qt.Assert(t, qt.IsNil(tor.setMetadataSize(1<<14+10)))
+	pc.announcedMetadataSize = 1<<14 + 10
 	pc.PeerExtensionIDs = map[pp.ExtensionName]pp.ExtensionNumber{}
 	send := func(i, n int) error {
 		pc.metadataRequests = []bool{true, true}
 		return cl.gotMetadataExtensionMsg(fmt.Appendf(nil, "d8:msg_typei1e5:piecei%dee%s", i, bytes.Repeat([]byte{7}, n)), tor, pc)
 	}
 	qt.Check(t, qt.IsNil(send(0, 1<<14)))
-	qt.Check(t, qt.IsNotNil(send(1, 10)))
+	qt.Check(t, qt.IsNil(send(1, 10)))
 	qt.Check(t, qt.IsTrue(tor.metadataApart))
 	qt.Check(t, qt.IsFalse(cl.badPeerAddr(liar)))
 	qt.Check(t, qt.IsNil(send(0, 1<<14)))

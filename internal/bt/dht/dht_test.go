@@ -186,26 +186,11 @@ func TestResolveBadAddr(t *testing.T) {
 	assert.False(t, validNodeAddr(ua))
 }
 
-func TestAddrsForNetwork(t *testing.T) {
-	v4 := NewAddr(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 6881})
-	v6 := NewAddr(&net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 6881})
-	all := []Addr{v4, v6}
-	if got := AddrsForNetwork("udp4", append([]Addr(nil), all...)); len(got) != 1 || got[0].String() != v4.String() {
-		t.Fatalf("udp4 kept %v", got)
-	}
-	if got := AddrsForNetwork("udp6", append([]Addr(nil), all...)); len(got) != 1 || got[0].String() != v6.String() {
-		t.Fatalf("udp6 kept %v", got)
-	}
-	if got := AddrsForNetwork("udp", append([]Addr(nil), all...)); len(got) != 2 {
-		t.Fatalf("udp kept %v", got)
-	}
-}
-
 func TestGlobalBootstrapAddrs(t *testing.T) {
 	if os.Getenv("YORU_LIVE") == "" {
 		t.Skip("set YORU_LIVE=1 to resolve the bootstrap routers")
 	}
-	addrs, err := GlobalBootstrapAddrs("udp")
+	addrs, err := GlobalBootstrapAddrs()
 	if err != nil {
 		t.Skip(err)
 	}

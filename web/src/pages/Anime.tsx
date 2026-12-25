@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type Ref } from 'react'
+import { Fragment, useEffect, useEffectEvent, useMemo, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type Ref } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
@@ -11,21 +11,26 @@ import {
   type FollowState,
   type ListStatus,
 } from '../lib/api'
-import { bytes, clockTime, cx, relativeTime, scoreText, youtubeID } from '../lib/format'
-import { ControlLabel } from '../lib/ui'
-import { cannotSave, saveEpisodes } from '../lib/offline'
+import { bytes, clockTime, cx, relativeTime, scoreText, whenLabel, youtubeID } from '../lib/format'
+import { ControlLabel, saveOnEnter } from '../lib/ui'
+import { cannotSave, saveEpisodes, savedKey, useSaved } from '../lib/offline'
+import { useDeviceWord } from '../lib/shelf'
+import { byEpisode, sortDownloads } from '../lib/downloads'
+import { isUnaired, notOutNumbers } from '../lib/episodes'
+import { toast } from '../lib/toast'
 import {
   refreshDownloads,
+  refreshListState,
   useAccess,
   useAlertsOff,
   useAnimeExtra,
-  useBetterCopies,
   useDownloadQueue,
   useDownloads,
   useDriveRoom,
   useEpisodes,
   untilAiring,
   AIRED_RECHECK,
+  applyFollow,
   useFranchise,
   useNow,
   usePrefs,
@@ -35,20 +40,24 @@ import {
   useSetNotify,
   useSetPref,
   useSetStatus,
+  useTrackerNames,
+  type Prefs,
   type RelatedEntry,
   type Season,
 } from '../lib/queries'
 import { CharacterRail } from '../components/CharacterRail'
 import { ShowCredits } from '../components/ShowCredits'
 import { EpisodeList } from '../components/EpisodeList'
-import { isUnaired } from '../lib/episodes'
+import { inHand, notOutYet, timeLeft } from '../lib/libraryText'
 import { PlayIcon, PosterCard } from '../components/PosterCard'
-import { toCard } from '../lib/cards'
-import { Rail, RailItem } from '../components/Rail'
+import { whyNoAlerts } from '../lib/alerts'
+import { formatName, partName, toCard } from '../lib/cards'
+import { Rail, RailFailed, RailItem } from '../components/Rail'
 import { PopSheet } from '../components/PopSheet'
 import { Sheet } from '../components/Sheet'
 import { WaitSelect } from '../components/WaitSelect'
 import { BetterCopyOffer } from '../components/BetterCopy'
+import { useOffers } from '../components/betterOffers'
 import { TrailerOverlay } from '../components/TrailerOverlay'
 import {
   Badge,
@@ -63,8 +72,8 @@ import {
   Switch,
   TextInput,
 } from '../components/ui'
-import { ScoreSync } from '../components/Rating'
-import { useDocumentTitle, useMediaQuery } from '../lib/hooks'
+import { RemoveNote, ScoreSync } from '../components/Rating'
+import { useDocumentTitle, useMediaQuery, walkMenu } from '../lib/hooks'
 
 interface AnimeDetail {
   id: number
@@ -106,6 +115,8 @@ interface Media {
   endDate?: FuzzyDate
   nextAiringEpisode?: { episode: number; airingAt: number } | null
   romaji?: string
+  english?: string
+  native?: string
   cover?: string
   Description?: string
 }
@@ -141,17 +152,20 @@ const STATUS: Record<string, { label: string; tone: string }> = {
   CANCELLED: { label: 'Cancelled', tone: 'text-base-400' },
 }
 
-const FORMATS: Record<string, string> = {
-  TV: 'TV',
-  TV_SHORT: 'TV short',
-  MOVIE: 'Movie',
-  SPECIAL: 'Special',
-  OVA: 'OVA',
-  ONA: 'ONA',
-  MUSIC: 'Music video',
-}
+const passedOver = (episode: Episode) => episode.filler === 'filler' || episode.recap
 
 const isFilm = (media: Media) => media.format?.toUpperCase() === 'MOVIE'
+
+function sequelToPlay(id: number, seasons: Season[]): Season | undefined {
+  const at = seasons.find((s) => s.id === id)?.ordinal
+  if (at === undefined) return undefined
+  const next = seasons
+    .filter((s) => s.ordinal > at && s.status !== 'CANCELLED' && s.listStatus !== 'DROPPED')
+    .toSorted((a, b) => a.ordinal - b.ordinal)[0]
+  if (!next || (next.status !== 'RELEASING' && next.status !== 'FINISHED')) return undefined
+  if (next.listStatus === 'COMPLETED' || (!!next.episodes && next.progress >= next.episodes)) return undefined
+  return next
+}
 
 function seasonName(media: Media): string | null {
   if (media.season && media.seasonYear) {
@@ -165,26 +179,26 @@ function airLabel(unix: number, now: number): string {
   return new Date(unix * 1000).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
 }
 
-function outLabel(unix: number, now: number): string {
-  const ms = unix * 1000 - now
-  if (ms < DAY) return relativeTime(unix, now)
-  return new Date(unix * 1000).toLocaleDateString(undefined, ms < 6 * DAY ? { weekday: 'short' } : { day: 'numeric', month: 'short' })
-}
-
-function resumeLabel(episode: number, resume: { position: number; duration: number }): string {
+function resumeLabel(name: string, resume: { position: number; duration: number }): string {
   const left = resume.duration - resume.position
   return resume.duration > 0 && left > 0
-    ? `Resume Ep ${episode} · ${Math.max(1, Math.round(left / 60))} min left`
-    : `Resume Ep ${episode} · ${clockTime(resume.position)}`
+    ? `${name} · ${timeLeft(resume.position, resume.duration)}`
+    : `${name} · ${clockTime(resume.position)}`
 }
 
 function otherTitles(media: Media, title?: string): string[] {
-  const names = [media.title?.native, media.title?.romaji ?? media.romaji, media.title?.english]
+  const names = [media.title?.native ?? media.native, media.title?.romaji ?? media.romaji, media.title?.english ?? media.english]
   return [...new Set(names.filter((n): n is string => !!n && n !== title))]
 }
 
+function startWords(media: Media): string | null {
+  const next = media.nextAiringEpisode
+  if (next?.episode !== 1) return fuzzy(media.startDate)
+  return new Date(next.airingAt * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
+}
+
 function airedWords(media: Media): string | null {
-  const start = fuzzy(media.startDate)
+  const start = startWords(media)
   const end = fuzzy(media.endDate)
   if (!start) return null
   if (media.status === 'RELEASING') return `${start} to now`
@@ -234,10 +248,25 @@ function Studios({ studios }: { studios: Media['studios'] }) {
   )
 }
 
-function MetaLine({ media, delay, repeat }: { media: Media; delay?: AnimeDetail['delay']; repeat?: number }) {
+function MetaLine({
+  media,
+  list,
+  delay,
+  repeat,
+}: {
+  media: Media
+  list: Episode[]
+  delay?: AnimeDetail['delay']
+  repeat?: number
+}) {
   const now = useNow()
   const status = media.status ? STATUS[media.status] : undefined
-  const aired = media.nextAiringEpisode ? media.nextAiringEpisode.episode - 1 : null
+  const dated = media.status === 'RELEASING' ? list.filter((e) => !!e.airDate && !isUnaired(e, now)) : []
+  const aired = media.nextAiringEpisode
+    ? media.nextAiringEpisode.episode - 1
+    : dated.length > 0
+      ? Math.max(...dated.map((e) => e.number))
+      : null
   const film = isFilm(media)
   const episodes = film
     ? null
@@ -253,7 +282,7 @@ function MetaLine({ media, delay, repeat }: { media: Media; delay?: AnimeDetail[
 
   const facts: Array<[string, ReactNode]> = []
   if (media.averageScore) facts.push(['score', <span key="score" className="text-amber-300">★ {(media.averageScore / 10).toFixed(1)}</span>])
-  if (media.format) facts.push(['format', FORMATS[media.format] ?? media.format.replace(/_/g, ' ')])
+  if (media.format) facts.push(['format', formatName(media.format)])
   if (season) facts.push(['season', season])
   if (episodes) facts.push(['episodes', episodes])
   if (film && media.duration) facts.push(['duration', `${media.duration} min`])
@@ -314,8 +343,9 @@ function FactsLine({ media }: { media: Media }) {
 
 function FactList({ media }: { media: Media }) {
   const rows: Array<[string, ReactNode]> = []
-  const aired = airedWords(media)
-  if (aired) rows.push(['Aired', aired])
+  const upcoming = media.status === 'NOT_YET_RELEASED'
+  const aired = upcoming ? startWords(media) : airedWords(media)
+  if (aired) rows.push([upcoming ? 'Starts' : 'Aired', aired])
   const studios = studioList(media.studios)
   if (studios.length > 0) rows.push([studios.length > 1 ? 'Studios' : 'Studio', <Studios key="studio" studios={media.studios} />])
   const source = sourceName(media.source)
@@ -405,7 +435,7 @@ function Synopsis({ text }: { text: string }) {
   )
 }
 
-function TrailerButton({ videoId, className }: { videoId: string; className?: string }) {
+function TrailerButton({ videoId, otherId, className }: { videoId: string; otherId?: string; className?: string }) {
   const [showing, setShowing] = useState(false)
   return (
     <>
@@ -420,12 +450,14 @@ function TrailerButton({ videoId, className }: { videoId: string; className?: st
         <PlayIcon className="size-4" />
         Trailer
       </button>
-      {showing && <TrailerOverlay videoId={videoId} onClose={() => setShowing(false)} />}
+      {showing && <TrailerOverlay videoId={videoId} otherId={otherId} onClose={() => setShowing(false)} />}
     </>
   )
 }
 
 const EPISODE_BYTES_GUESS = 1.5 * 1024 ** 3
+const MANY_TO_SAVE = 24
+const MANY_TO_DOWNLOAD = 26
 
 export function Anime() {
   const { animeId } = useParams()
@@ -444,35 +476,63 @@ export function Anime() {
   const franchise = useFranchise(id !== 0 ? id : undefined)
   const recommended = useRecommendations(id > 0 ? id : undefined)
   const wide = useMediaQuery('(min-width: 80rem)')
+  const prefs = usePrefs(id || undefined)
 
   const clock = useNow()
   const list = episodes.data?.items ?? []
   const progress = detail.data?.progress ?? 0
   const resume = detail.data?.resume
   const now = clock / 1000
-  const next = list.find((e) => e.number > progress)
-  const total = detail.data?.episodeCount || detail.data?.anime.episodes || list.length
+  const following = list.find((e) => e.number > progress)
+  const skipFiller = prefs.data?.effective['playback.skip_filler'] === 'true'
+  const next = (skipFiller ? list.find((e) => e.number > progress && !passedOver(e)) : undefined) ?? following
+  const status = detail.data?.anime.status
+  const unreleased = status === 'NOT_YET_RELEASED'
+  const premiered = (detail.data?.anime.nextAiringEpisode?.episode ?? 1) > 1
+  const film = !!detail.data && isFilm(detail.data.anime) && list.length <= 1
+  const known = detail.data?.episodeCount || detail.data?.anime.episodes || 0
+  const total = known || (status === 'RELEASING' || status === 'HIATUS' ? 0 : list.length)
   const first = resume?.episode ?? next?.number ?? (Math.min(progress + 1, list.length || progress + 1) || 1)
   const firstLabel = list.find((e) => e.number === first)?.display ?? first
   const finished =
     !resume &&
     (detail.data?.listStatus === 'COMPLETED' || (progress > 0 && total > 0 && progress >= total && !next))
-  const unaired = !resume && !finished && !!next?.airDate && next.airDate > now
-  const notOut = !resume && !finished && !unaired && progress === 0 && detail.data?.anime.status === 'NOT_YET_RELEASED'
+  const unaired = !resume && !finished && !!next?.airDate && next.airDate > now && !inHand(next)
+  const notOut =
+    !resume &&
+    !finished &&
+    !unaired &&
+    progress === 0 &&
+    unreleased &&
+    !premiered &&
+    (!next || notOutYet(next, clock, unreleased))
+  const undated =
+    !resume && !finished && !next && progress > 0 && list.length > 0 && (status === 'RELEASING' || status === 'HIATUS')
   const lead: Lead = resume
     ? {
         kind: 'play',
-        label: resumeLabel(firstLabel, resume),
+        label: resumeLabel(film ? 'Resume' : `Resume Ep ${firstLabel}`, resume),
         done: resume.duration > 0 ? Math.min(1, resume.position / resume.duration) : undefined,
       }
     : finished
       ? { kind: 'rewatch' }
       : unaired
-        ? { kind: 'wait', label: `Ep ${next!.display} out ${outLabel(next!.airDate!, clock)}` }
+        ? { kind: 'wait', label: `${film ? 'Out' : `Ep ${next.display} out`} ${whenLabel(next.airDate!, clock).replace('Tomorrow', 'tomorrow')}` }
         : notOut
           ? { kind: 'wait', label: 'Not out yet' }
-          : { kind: 'play', label: `Play Ep ${firstLabel}` }
-  const ready = !!detail.data && !episodes.isPending
+          : undated
+            ? { kind: 'wait', label: `No date for Ep ${progress + 1} yet` }
+            : { kind: 'play', label: film ? 'Play' : `Play Ep ${firstLabel}` }
+  const choosing = !resume && !!following && passedOver(following) && prefs.isPending
+  const ready = !!detail.data && !episodes.isPending && !choosing
+  const sequel = finished ? sequelToPlay(id, franchise.data?.seasons ?? []) : undefined
+  const sequelAiring = !!sequel && sequel.progress > 0 && sequel.status !== 'FINISHED'
+  const sequelList = useEpisodes(sequelAiring ? sequel?.id : undefined)
+  const sequelNotOut = notOutNumbers(sequelList.data?.items ?? [], clock)
+  const sequelFrom = (sequel?.progress ?? 0) + 1
+  const goesOn =
+    !!sequel && (!sequelAiring || !!sequelList.data?.items.some((e) => e.number === sequelFrom && !sequelNotOut.has(e.number)))
+  const leadReady = ready && !(finished && ((franchise.isPending && franchise.failureCount === 0) || (sequelAiring && sequelList.isPending)))
 
   const navigate = useNavigate()
   useDocumentTitle(detail.data?.title)
@@ -485,6 +545,16 @@ export function Anime() {
       { onSuccess: () => navigate(`/watch/${id}/1`) },
     )
   }
+
+  const qc = useQueryClient()
+  const mal = detail.data?.malId
+  useEffect(() => {
+    if (!mal) return
+    const cast = qc.getQueryData<{ items?: unknown[] }>(['characters', id])
+    const more = qc.getQueryData<object>(['anime-extra', id])
+    if (cast && !cast.items?.length) void qc.invalidateQueries({ queryKey: ['characters', id] })
+    if (more && !Object.values(more).some(Boolean)) void qc.invalidateQueries({ queryKey: ['anime-extra', id] })
+  }, [qc, id, mal])
 
   useEffect(() => {
     if (!ready || !Number.isFinite(id) || !id || !first || lead.kind !== 'play') return
@@ -502,18 +572,18 @@ export function Anime() {
   const cover = media?.coverImage?.extraLarge ?? media?.cover
   const banner = media?.bannerImage
   const art = banner ?? cover
+  const roomy = !!art || detail.isPending
   const description = plainText(media?.description ?? media?.Description ?? '')
-  const trailer =
-    (media?.trailer?.site?.toLowerCase() === 'youtube' ? media.trailer.id : undefined) ??
-    youtubeID(extra.data?.trailer) ??
-    undefined
+  const malTrailer = youtubeID(extra.data?.trailer)
+  const trailer = (media?.trailer?.site?.toLowerCase() === 'youtube' ? media.trailer.id : undefined) ?? malTrailer
+  const otherTrailer = malTrailer !== trailer ? malTrailer : undefined
   const anilist = detail.data?.source === 'anilist' ? id : undefined
-  const mal = detail.data?.malId
   const others = media ? otherTitles(media, detail.data?.title) : []
 
   return (
     <div className="space-y-8">
-      <section className={cx('relative -mx-4 -mt-4 sm:-mx-6', art && 'sm:min-h-[26rem]')}>
+      <section className={cx('relative -mx-4 -mt-4 sm:-mx-6', roomy && 'sm:min-h-[26rem]')}>
+        {detail.isPending && <div aria-hidden className="aspect-video bg-base-900 sm:hidden" />}
         {art && (
           <div className="relative aspect-video overflow-hidden sm:absolute sm:top-0 sm:right-[calc(50%_-_min(50vw,1425px))] sm:left-[calc(50%_-_min(50vw,1425px))] sm:aspect-auto sm:h-[26rem] min-[1700px]:[mask-image:linear-gradient(to_right,transparent,black_6rem,black_calc(100%-6rem),transparent)]">
             <img
@@ -527,17 +597,17 @@ export function Anime() {
             <div className="absolute inset-0 bg-linear-to-t from-base-950 to-transparent to-40% sm:hidden" />
             <div className="absolute inset-0 hidden bg-linear-to-t from-base-950 via-base-950/80 to-base-950/30 sm:block" />
             <div className="absolute inset-0 hidden bg-linear-to-r from-base-950/70 to-transparent sm:block" />
-            {trailer && <TrailerButton videoId={trailer} className="absolute right-4 bottom-3 z-10 sm:hidden" />}
+            {trailer && <TrailerButton videoId={trailer} otherId={otherTrailer} className="absolute right-4 bottom-3 z-10 sm:hidden" />}
           </div>
         )}
 
         <div
           className={cx(
             'relative mx-auto flex max-w-[1600px] flex-col gap-6 px-4 sm:flex-row sm:p-6',
-            art ? 'pt-1 sm:pt-28' : 'pt-4 sm:pt-8',
+            roomy ? 'pt-1 sm:pt-28' : 'pt-4 sm:pt-8',
           )}
         >
-          {art && trailer && <TrailerButton videoId={trailer} className="absolute top-4 right-6 z-10 max-sm:hidden" />}
+          {art && trailer && <TrailerButton videoId={trailer} otherId={otherTrailer} className="absolute top-4 right-6 z-10 max-sm:hidden" />}
           {detail.isPending ? (
             <Skeleton className="hidden h-72 w-48 shrink-0 rounded-card sm:block" />
           ) : cover ? (
@@ -558,15 +628,31 @@ export function Anime() {
               </h1>
             )}
             {others.length > 0 && <p className="mt-1.5 max-w-4xl text-sm text-base-400">{others.join(' · ')}</p>}
-            {media && <MetaLine media={media} delay={detail.data?.delay} repeat={detail.data?.repeat} />}
+            {media && <MetaLine media={media} list={list} delay={detail.data?.delay} repeat={detail.data?.repeat} />}
             {detail.data?.source === 'corpus' && (
-              <p className="mt-2">
+              <p className="mt-2 flex flex-wrap items-center gap-2">
                 <Badge tone="warning">Limited info: MyAnimeList unreachable</Badge>
+                <Button size="sm" onClick={() => void detail.refetch()} disabled={detail.isFetching}>
+                  {detail.isFetching ? 'Trying…' : 'Try again'}
+                </Button>
               </p>
             )}
 
             <div className="mt-4 flex flex-col gap-3 sm:mt-5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2">
-              {!ready ? (
+              {leadReady && goesOn && !confirmRewatch && (
+                <LinkButton
+                  to={`/watch/${sequel.id}/${sequelFrom}`}
+                  variant="primary"
+                  size="lg"
+                  title={sequel.title || sequel.english || sequel.romaji}
+                  className="font-semibold max-sm:w-full"
+                >
+                  <PlayIcon />
+                  Play next {partName(sequel.format)}
+                  {sequelFrom > 1 && ` · Ep ${sequelFrom}`}
+                </LinkButton>
+              )}
+              {!leadReady ? (
                 <Skeleton className="h-12 w-full rounded-card sm:h-11 sm:w-56" />
               ) : lead.kind === 'play' ? (
                 <LinkButton
@@ -586,7 +672,7 @@ export function Anime() {
               ) : lead.kind === 'rewatch' && confirmRewatch ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <ConfirmInline
-                    label={rewatch.isPending ? 'Starting…' : 'Restart from Ep 1'}
+                    label={rewatch.isPending ? 'Starting…' : film ? 'Start again' : 'Restart from Ep 1'}
                     note="Progress and ticks reset"
                     tone="accent"
                     size="lg"
@@ -599,16 +685,16 @@ export function Anime() {
                 <Button
                   onClick={startRewatch}
                   title="Marks the show as rewatching, which counts progress from the start again"
-                  variant="primary"
+                  variant={goesOn ? 'secondary' : 'primary'}
                   size="lg"
                   className="font-semibold max-sm:w-full"
                 >
                   <RewatchIcon />
-                  Rewatch from Ep 1
+                  {film ? 'Watch again' : 'Rewatch from Ep 1'}
                 </Button>
               ) : (
                 <p
-                  title="You are caught up. The next episode has not aired yet."
+                  title={progress > 0 ? 'You are caught up. The next episode has not aired yet.' : undefined}
                   className="flex min-h-11 items-center gap-2 text-[15px] font-medium text-sky-300 max-sm:justify-center"
                 >
                   <ClockIcon />
@@ -621,7 +707,13 @@ export function Anime() {
                   <ListAction animeId={id} current={detail.data.listStatus} />
                   <RateAction animeId={id} score={detail.data.score ?? 0} />
                   <FavouriteAction animeId={id} bookmark={detail.data.bookmark} />
-                  <DownloadAction animeId={id} episodes={list} />
+                  <DownloadAction
+                    animeId={id}
+                    episodes={list}
+                    unreleased={unreleased}
+                    failed={episodes.isError && !episodes.data}
+                    retry={() => void episodes.refetch()}
+                  />
                 </div>
               ) : (
                 <div className="grid grid-cols-4 gap-2 sm:flex">
@@ -636,11 +728,12 @@ export function Anime() {
             {description && <Synopsis text={description} />}
             {media && !wide && <FactsLine media={media} />}
             {media?.genres && media.genres.length > 0 && <Genres genres={media.genres} />}
-            {trailer && !art && <TrailerButton videoId={trailer} className="mt-3 bg-base-800 ring-0 hover:bg-base-750" />}
+            {trailer && !art && <TrailerButton videoId={trailer} otherId={otherTrailer} className="mt-3 bg-base-800 ring-0 hover:bg-base-750" />}
             {detail.data && !wide && (
               <ThisShowRow
                 animeId={id}
                 notify={detail.data.notify}
+                status={detail.data.listStatus}
                 bookmark={detail.data.bookmark}
                 sync={detail.data.sync}
               />
@@ -651,6 +744,17 @@ export function Anime() {
 
       <div className="xl:grid xl:grid-cols-[minmax(0,1fr)_21.25rem] xl:items-start xl:gap-10">
         <div className="min-w-0 space-y-8">
+          {id > 0 && franchise.isError && !franchise.data && (
+            <section>
+              <h2 className="mb-3 section-title">Seasons</h2>
+              <p className="flex flex-wrap items-center gap-3 text-sm text-red-300">
+                The seasons couldn't be loaded.
+                <Button size="sm" onClick={() => void franchise.refetch()} disabled={franchise.isFetching}>
+                  {franchise.isFetching ? 'Trying…' : 'Try again'}
+                </Button>
+              </p>
+            </section>
+          )}
           {(franchise.data?.seasons?.length ?? 0) > 1 && (
             <Rail title="Seasons">
               {franchise.data!.seasons.map((season) => (
@@ -680,6 +784,8 @@ export function Anime() {
                 animeId={id}
                 episodes={list}
                 upNext={lead.kind === 'play' ? first : undefined}
+                unreleased={unreleased}
+                count={known}
                 selectable
               />
             )}
@@ -697,6 +803,9 @@ export function Anime() {
               ))}
             </Rail>
           )}
+          {recommended.isError && !recommended.data && (
+            <RailFailed title="More like this" retry={() => void recommended.refetch()} />
+          )}
 
           {!wide && (anilist || mal) && (
             <section className="space-y-3">
@@ -709,13 +818,14 @@ export function Anime() {
         {wide && detail.data && (
           <aside
             aria-label="This show"
-            className="sticky top-20 max-h-[calc(100dvh-6rem)] space-y-6 overflow-y-auto surface p-4 scrollbar-thin"
+            className="sticky top-[calc(var(--bar,4rem)+1rem)] max-h-[calc(100dvh-var(--bar,4rem)-2rem)] space-y-6 overflow-y-auto surface p-4 scrollbar-thin"
           >
             <section>
               <h2 className="text-base font-semibold text-base-100">This show</h2>
               <ShowSettings
                 animeId={id}
                 notify={detail.data.notify}
+                status={detail.data.listStatus}
                 bookmark={detail.data.bookmark}
                 sync={detail.data.sync}
               />
@@ -757,10 +867,7 @@ function Tile({
   return (
     <button ref={ref} type="button" className={cx(TILE, className)} {...props}>
       {icon}
-      <span className="flex max-w-full min-w-0 items-center gap-0.5 sm:hidden">
-        <span className="truncate">{label}</span>
-        {chevron && <ChevronDown />}
-      </span>
+      <span className="max-w-full text-balance wrap-break-word max-[23.5rem]:text-xs sm:hidden">{label}</span>
       {caption && <span className="max-w-full truncate text-xs font-normal text-base-400 sm:hidden">{caption}</span>}
       <span className="hidden items-center gap-1.5 sm:flex">
         {wide ?? label}
@@ -773,10 +880,9 @@ function Tile({
 const CHOICE =
   'flex min-h-11 w-full items-center justify-between gap-3 rounded-lg px-3 text-left text-[15px] transition-colors hover:bg-base-700 disabled:opacity-50 sm:min-h-10 sm:text-sm'
 
-function Confirming({ note, children }: { note: string; children: ReactNode }) {
+function Confirming({ children }: { children: ReactNode }) {
   return (
-    <div className="mt-1 flex flex-wrap items-center gap-2 rounded-lg bg-base-800 px-3 py-2.5">
-      <span className="basis-full text-[13px] text-base-300">{note}</span>
+    <div className="mt-1 flex flex-wrap items-center gap-2 rounded-lg bg-base-800 px-3 py-2.5 **:data-confirm-note:basis-full **:data-confirm-note:text-[13px] **:data-confirm-note:text-base-300">
       {children}
     </div>
   )
@@ -796,9 +902,16 @@ function ListAction({ animeId, current }: { animeId: number; current?: string })
   const choose = (status: ListStatus) => {
     if (status === 'REPEATING' && current !== 'REPEATING') return setConfirm('rewatch')
     setConfirm(null)
+    remove.reset()
     setStatus.mutate({ animeId, status }, { onSuccess: close })
   }
-  const error = (setStatus.error ?? remove.error) as Error | null
+  const error = setStatus.error ?? remove.error
+  const failed = useEffectEvent((e: Error) => {
+    if (!open) toast(`Couldn't change your list: ${e.message}`)
+  })
+  useEffect(() => {
+    if (error) failed(error)
+  }, [error])
 
   return (
     <>
@@ -818,7 +931,7 @@ function ListAction({ animeId, current }: { animeId: number; current?: string })
         }}
       />
       <PopSheet open={open} onClose={close} title="Your list" anchor={trigger} width={256}>
-        <div role="menu" aria-label="Your list">
+        <div role="menu" aria-label="Your list" onKeyDown={walkMenu}>
           {LIST_STATUSES.map((status) => (
             <button
               key={status.value}
@@ -835,25 +948,33 @@ function ListAction({ animeId, current }: { animeId: number; current?: string })
           ))}
         </div>
         {confirm === 'rewatch' && (
-          <Confirming note="Progress and ticks reset">
+          <Confirming>
             <ConfirmInline
+              note="Progress and ticks reset"
               label={setStatus.isPending ? 'Starting…' : 'Rewatch'}
               tone="accent"
               size="sm"
               pending={setStatus.isPending}
-              onConfirm={() => setStatus.mutate({ animeId, status: 'REPEATING' }, { onSuccess: close })}
+              onConfirm={() => {
+                remove.reset()
+                setStatus.mutate({ animeId, status: 'REPEATING' }, { onSuccess: close })
+              }}
               onCancel={() => setConfirm(null)}
             />
           </Confirming>
         )}
         {current &&
           (confirm === 'remove' ? (
-            <Confirming note="Also removes it from AniList and MyAnimeList">
+            <Confirming>
               <ConfirmInline
+                note={<RemoveNote />}
                 label={remove.isPending ? 'Removing…' : 'Remove'}
                 size="sm"
                 pending={remove.isPending}
-                onConfirm={() => remove.mutate(animeId, { onSuccess: close })}
+                onConfirm={() => {
+                  setStatus.reset()
+                  remove.mutate(animeId, { onSuccess: close })
+                }}
                 onCancel={() => setConfirm(null)}
               />
             </Confirming>
@@ -885,13 +1006,17 @@ function ListAction({ animeId, current }: { animeId: number; current?: string })
 function RateAction({ animeId, score }: { animeId: number; score: number }) {
   const qc = useQueryClient()
   const [saved, setSaved] = useState(false)
+  const sheet = useRef<HTMLDivElement>(null)
   const set = useMutation({
+    meta: { inline: true },
     mutationFn: (value: number) => api.post('/api/score', { animeId, score: value }),
     onMutate: () => setSaved(false),
     onSuccess: () => {
       setSaved(true)
-      void qc.invalidateQueries({ queryKey: ['anime', animeId] })
-      void qc.invalidateQueries({ queryKey: ['library'] })
+      refreshListState(qc)
+    },
+    onError: (e) => {
+      if (!sheet.current) toast(`Couldn't save your score: ${e.message}`)
     },
   })
   const resetScore = set.reset
@@ -909,13 +1034,13 @@ function RateAction({ animeId, score }: { animeId: number; score: number }) {
         ref={trigger}
         icon={<StarIcon filled={shown > 0} />}
         label={shown > 0 ? `${scoreText(shown)}/10` : 'Rate'}
-        aria-label={shown > 0 ? `Your score: ${scoreText(shown)} out of 10` : 'Your score: not rated'}
+        aria-label={shown > 0 ? `Your score: ${scoreText(shown)} out of 10` : 'Rate, not rated yet'}
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen(true)}
       />
       <PopSheet open={open} onClose={() => setOpen(false)} title="Your score" anchor={trigger} width={340}>
-        <div className="sm:p-1">
+        <div ref={sheet} className="sm:p-1">
           <StarRating
             value={shown}
             onChange={(n) => set.mutate(n)}
@@ -931,9 +1056,10 @@ function RateAction({ animeId, score }: { animeId: number; score: number }) {
   )
 }
 
-function useSetBookmark(animeId: number) {
+function useSetBookmark(animeId: number, shown?: () => boolean) {
   const qc = useQueryClient()
   return useMutation({
+    meta: { inline: !!shown },
     mutationFn: (b: Partial<Bookmark>) => api.post('/api/bookmarks', { animeId, ...b }),
     onMutate: async (b) => {
       await qc.cancelQueries({ queryKey: ['anime', animeId] })
@@ -941,12 +1067,15 @@ function useSetBookmark(animeId: number) {
       if (before) qc.setQueryData(['anime', animeId], { ...before, bookmark: { ...before.bookmark, ...b } })
       return { before }
     },
-    onError: (_e, _b, context) => {
+    onError: (e, _b, context) => {
       if (context?.before) qc.setQueryData(['anime', animeId], context.before)
+      if (shown && !shown()) toast(`Couldn't save your note: ${e.message}`)
     },
-    onSettled: () => {
+    onSettled: (_r, _e, b) => {
       void qc.invalidateQueries({ queryKey: ['anime', animeId] })
       void qc.invalidateQueries({ queryKey: ['library'] })
+      void qc.invalidateQueries({ queryKey: ['hidden'] })
+      if ('favourite' in b) void qc.invalidateQueries({ queryKey: ['home'] })
     },
   })
 }
@@ -969,7 +1098,21 @@ function FavouriteAction({ animeId, bookmark }: { animeId: number; bookmark?: Bo
 const OPTION =
   'flex min-h-14 w-full items-center gap-3 rounded-lg px-3 py-2 text-left transition-colors hover:bg-base-700 disabled:opacity-50'
 
-function DownloadAction({ animeId, episodes }: { animeId: number; episodes: Episode[] }) {
+const lowerFirst = (words: string) => words.charAt(0).toLowerCase() + words.slice(1)
+
+function DownloadAction({
+  animeId,
+  episodes,
+  unreleased,
+  failed,
+  retry,
+}: {
+  animeId: number
+  episodes: Episode[]
+  unreleased: boolean
+  failed: boolean
+  retry: () => void
+}) {
   const qc = useQueryClient()
   const clock = useNow()
   const queue = useDownloadQueue()
@@ -977,16 +1120,34 @@ function DownloadAction({ animeId, episodes }: { animeId: number; episodes: Epis
   const room = useDriveRoom()
   const access = useAccess()
   const [open, setOpen] = useState(false)
-  const [step, setStep] = useState<'choose' | 'space' | 'stop'>('choose')
+  const [step, setStep] = useState<'choose' | 'space' | 'stop' | 'save'>('choose')
   const [note, setNote] = useState<string | null>(null)
   const trigger = useRef<HTMLButtonElement>(null)
 
   const waiting = queue.data?.waiting?.[String(animeId)] ?? 0
-  const aired = episodes.filter((e) => !isUnaired(e, clock))
+  const waitingFor = notOutNumbers(episodes, clock)
+  const aired = episodes.filter((e) => !waitingFor.has(e.number) && !notOutYet(e, clock, unreleased))
   const inLine = new Set(
     (queue.data?.items ?? []).filter((q) => q.animeId === animeId && q.state !== 'failed').map((q) => q.episode),
   )
-  const missing = aired.filter((e) => !e.onDisk && !e.local && !inLine.has(e.number))
+  const sections = useMemo(
+    () => sortDownloads(downloads.data?.items ?? [], queue.data?.items ?? []),
+    [downloads.data, queue.data],
+  )
+  const numbers = (rows: { animeId?: number; episodes: string[] }[]) =>
+    rows.filter((d) => d.animeId === animeId).flatMap((d) => d.episodes.map(Number))
+  const whole = new Set(numbers(sections.finished))
+  const going = new Set(numbers([...sections.active, ...sections.held]).filter((n) => !whole.has(n)))
+  const begun = new Set(
+    [
+      ...numbers(sections.ahead),
+      ...sections.failed.filter((q) => q.animeId === animeId && q.torrent).map((q) => q.episode),
+    ].filter((n) => !whole.has(n)),
+  )
+  const missing = aired.filter(
+    (e) => !e.local && !inLine.has(e.number) && !going.has(e.number) && (!e.onDisk || begun.has(e.number)),
+  )
+  const unfinished = aired.filter((e) => !e.local && !inLine.has(e.number) && going.has(e.number)).length
   const unwatched = missing.filter((e) => !e.watched)
   const toDownload = (unwatched.length ? unwatched : missing).map((e) => e.number)
   const what =
@@ -995,16 +1156,22 @@ function DownloadAction({ animeId, episodes }: { animeId: number; episodes: Epis
       : toDownload.length < missing.length
         ? `${toDownload.length} unwatched`
         : `all ${toDownload.length}`
-  const sized = (downloads.data?.items ?? []).filter((d) => d.animeId === animeId && d.episodes.length > 0 && d.totalBytes > 0)
+  const sized = byEpisode(downloads.data?.items ?? []).filter(
+    (d) => d.animeId === animeId && d.episodes.length > 0 && d.totalBytes > 0,
+  )
   const perEpisode = sized.length
     ? sized.reduce((n, d) => n + d.totalBytes / d.episodes.length, 0) / sized.length
     : EPISODE_BYTES_GUESS
   const need = toDownload.length * perEpisode
   const free = room.data?.freeBytes
   const wontFit = free != null && need > free
+  const asks = wontFit || toDownload.length > MANY_TO_DOWNLOAD
   const guest = !!access.data && !access.data.host
   const unseen = aired.filter((e) => !e.watched)
-  const toSave = (unseen.length ? unseen : aired).map((e) => e.number)
+  const { saved, jobs } = useSaved()
+  const device = useDeviceWord()
+  const here = new Set([...saved, ...jobs].map((e) => savedKey(e.animeId, e.episode)))
+  const toSave = (unseen.length ? unseen : aired).map((e) => e.number).filter((n) => !here.has(savedKey(animeId, n)))
   const why = guest ? cannotSave() : null
 
   const close = () => {
@@ -1029,40 +1196,54 @@ function DownloadAction({ animeId, episodes }: { animeId: number; episodes: Epis
         setOpen(true)
       },
     })
-  const start = () => (wontFit ? setStep('space') : queueAll())
+  const saveAll = () => {
+    saveEpisodes(toSave.map((episode) => ({ animeId, episode })))
+    setNote(`Saving ${toSave.length} to this ${device}: see Downloads, This ${device}`)
+    setStep('choose')
+  }
+  const start = () => (asks ? setStep('space') : queueAll())
   const back = () => (guest || waiting > 0 ? setStep('choose') : close())
   const press = () => {
     setNote(null)
     downloadAll.reset()
     if (!guest && waiting > 0) setStep('choose')
     else if (!guest && toDownload.length > 0) {
-      if (!wontFit) return queueAll()
+      if (!asks) return queueAll()
       setStep('space')
     } else setStep('choose')
     setOpen(true)
   }
 
   const idle = waiting === 0 && toDownload.length === 0
-  const done = idle && aired.length > 0
+  const partly = idle && unfinished > 0
+  const done = idle && aired.length > 0 && unfinished === 0
   const wideLabel = downloadAll.isPending
     ? 'Queuing…'
     : waiting > 0
       ? `${waiting} queued`
       : toDownload.length > 0
         ? `Download ${what}`
-        : done
-          ? 'All on the PC'
-          : episodes.length > 0
-            ? 'Nothing out yet'
-            : 'No episodes yet'
+        : partly
+          ? `${unfinished} unfinished`
+          : done
+            ? 'All on the PC'
+            : failed
+              ? "Couldn't load"
+              : episodes.length > 0
+                ? 'Nothing out yet'
+                : 'No episodes yet'
   const caption = downloadAll.isPending ? (
     'Queuing…'
   ) : waiting > 0 ? (
     `${waiting} queued`
   ) : toDownload.length > 0 ? (
     what.charAt(0).toUpperCase() + what.slice(1)
+  ) : partly ? (
+    `${unfinished} unfinished`
   ) : done ? (
     <span className="text-emerald-300">All on PC</span>
+  ) : failed ? (
+    "Couldn't load"
   ) : episodes.length > 0 ? (
     'Not out yet'
   ) : (
@@ -1074,20 +1255,20 @@ function DownloadAction({ animeId, episodes }: { animeId: number; episodes: Epis
       <Tile
         ref={trigger}
         icon={done ? <CheckIcon className="size-6 shrink-0 text-emerald-300 sm:size-4" /> : <DownloadIcon />}
-        label={<span className={cx(idle && !done && 'text-base-600')}>Download</span>}
+        label={<span className={cx(idle && !done && 'text-base-400')}>Download</span>}
         caption={caption}
         wide={
           idle && !done ? (
             <>
-              <span className="text-base-600">Download</span>
+              <span className="text-base-400">Download</span>
               <span className="font-normal text-base-400">{wideLabel}</span>
             </>
           ) : (
             wideLabel
           )
         }
-        aria-label={wideLabel}
-        aria-haspopup={guest || waiting > 0 || wontFit || idle ? 'dialog' : undefined}
+        aria-label={wideLabel.startsWith('Download') ? wideLabel : `Download, ${lowerFirst(wideLabel)}`}
+        aria-haspopup={guest || waiting > 0 || asks || idle ? 'dialog' : undefined}
         disabled={downloadAll.isPending}
         onClick={press}
       />
@@ -1096,11 +1277,21 @@ function DownloadAction({ animeId, episodes }: { animeId: number; episodes: Epis
           <div className="flex flex-wrap items-center gap-2 sm:p-1.5">
             <ConfirmInline
               tone="accent"
-              label={downloadAll.isPending ? 'Queuing…' : 'Download anyway'}
-              note={`${toDownload.length === 1 ? 'It needs' : `These ${toDownload.length} need`} about ${bytes(need)}, and ${room.data?.drive || 'the drive'} has ${bytes(free ?? 0)} free.`}
+              label={downloadAll.isPending ? 'Queuing…' : wontFit ? 'Download anyway' : `Download ${toDownload.length}`}
+              note={`${toDownload.length === 1 ? 'It needs' : `These ${toDownload.length} need`} about ${bytes(need)}${free == null ? '' : `, and ${room.data?.drive || 'the drive'} has ${bytes(free)} free`}.`}
               pending={downloadAll.isPending}
               onConfirm={queueAll}
               onCancel={back}
+            />
+          </div>
+        ) : step === 'save' ? (
+          <div className="flex flex-wrap items-center gap-2 sm:p-1.5">
+            <ConfirmInline
+              tone="accent"
+              label={`Save ${toSave.length}`}
+              note={`About ${bytes(toSave.length * perEpisode)} at full quality. The PC downloads the ones it doesn't have.`}
+              onConfirm={saveAll}
+              onCancel={() => setStep('choose')}
             />
           </div>
         ) : step === 'stop' ? (
@@ -1116,18 +1307,22 @@ function DownloadAction({ animeId, episodes }: { animeId: number; episodes: Epis
         ) : (
           <div className="space-y-1">
             {waiting > 0 ? (
-              <div className="flex min-h-14 items-center gap-3 px-3 py-2">
-                <DownloadIcon className="size-5 shrink-0 text-base-300" />
-                <span className="min-w-0 flex-1">
-                  <span className="block text-sm font-medium text-base-100">{waiting} queued on the PC</span>
-                  <span className="block text-[13px] text-base-400">They download one at a time</span>
-                </span>
-                <LinkButton to="/downloads" size="sm">
-                  Open Downloads
-                </LinkButton>
-                <Button size="sm" onClick={() => setStep('stop')}>
-                  Stop
-                </Button>
+              <div className="space-y-2 px-3 py-2">
+                <div className="flex items-center gap-3">
+                  <DownloadIcon className="size-5 shrink-0 text-base-300" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-medium text-base-100">{waiting} queued on the PC</span>
+                    {queue.data?.paused && <span className="block text-[13px] text-amber-300">Downloads are paused</span>}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2 pl-8">
+                  <LinkButton to="/downloads" size="sm">
+                    Open Downloads
+                  </LinkButton>
+                  <Button size="sm" onClick={() => setStep('stop')}>
+                    Stop
+                  </Button>
+                </div>
               </div>
             ) : null}
             {waiting > 0 && toDownload.length === 0 ? null : toDownload.length > 0 ? (
@@ -1137,9 +1332,26 @@ function DownloadAction({ animeId, episodes }: { animeId: number; episodes: Epis
                   <span className="block text-sm font-medium text-base-100">
                     {downloadAll.isPending ? 'Queuing…' : `Download ${what} to the PC`}
                   </span>
-                  <span className="block text-[13px] text-base-400">About {bytes(need)}, one at a time</span>
+                  <span className="block text-[13px] text-base-400">About {bytes(need)}</span>
                 </span>
               </button>
+            ) : partly ? (
+              <Link to="/downloads" className={OPTION}>
+                <DownloadIcon className="size-5 shrink-0 text-base-300" />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-sm font-medium text-base-100">
+                    {unfinished === 1 ? '1 episode is' : `${unfinished} episodes are`} not finished yet
+                  </span>
+                  <span className="block text-[13px] text-base-400">Open Downloads</span>
+                </span>
+              </Link>
+            ) : failed ? (
+              <p className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm text-base-400">
+                Couldn't load the episodes.
+                <Button size="sm" onClick={retry}>
+                  Try again
+                </Button>
+              </p>
             ) : done ? (
               <Link to="/downloads" className={OPTION}>
                 <CheckIcon className="size-5 shrink-0 text-emerald-300" />
@@ -1160,20 +1372,25 @@ function DownloadAction({ animeId, episodes }: { animeId: number; episodes: Epis
               aired.length > 0 &&
               (why ? (
                 <Link to="/saved" className={OPTION}>
-                  <DeviceIcon className="size-5 shrink-0 text-base-600" />
+                  <DeviceIcon className="size-5 shrink-0 text-base-400" />
                   <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-medium text-base-600">Save to this device</span>
+                    <span className="block text-sm font-medium text-base-400">Save to this device</span>
                     <span className="block text-[13px] text-base-400">{why}</span>
+                  </span>
+                </Link>
+              ) : toSave.length === 0 ? (
+                <Link to="/saved" className={OPTION}>
+                  <DeviceIcon className="size-5 shrink-0 text-base-300" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-medium text-base-100">Saved or saving on this {device}</span>
+                    <span className="block text-[13px] text-base-400">Open Downloads</span>
                   </span>
                 </Link>
               ) : (
                 <button
                   type="button"
                   className={OPTION}
-                  onClick={() => {
-                    saveEpisodes(toSave.map((episode) => ({ animeId, episode })))
-                    setNote(`Saving ${toSave.length} to this device: see Downloads, On this device`)
-                  }}
+                  onClick={() => (toSave.length > MANY_TO_SAVE ? setStep('save') : saveAll())}
                 >
                   <DeviceIcon className="size-5 shrink-0 text-base-300" />
                   <span className="min-w-0 flex-1">
@@ -1188,7 +1405,7 @@ function DownloadAction({ animeId, episodes }: { animeId: number; episodes: Epis
             {note && <p className="px-3 py-2 text-sm text-base-300">{note}</p>}
             {downloadAll.isError && (
               <p className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm text-red-300">
-                {(downloadAll.error as Error).message}
+                {downloadAll.error.message}
                 <Button size="sm" onClick={start}>
                   Try again
                 </Button>
@@ -1247,24 +1464,34 @@ const BECAUSE: Record<string, string> = {
   auto: 'On with auto-download',
 }
 
+const autoDownloadOff = (notify?: FollowState, status?: string) =>
+  !!notify && !notify.tracked && (status === 'COMPLETED' || status === 'DROPPED')
+
+function autoDownloads(prefs?: Prefs, notify?: FollowState, status?: string) {
+  const key = 'autodownload.enabled'
+  if (prefs?.effective[key] !== 'true' || autoDownloadOff(notify, status)) return false
+  return !notify || !!notify.tracked || prefs.overrides?.[key] === 'true'
+}
+
 function ThisShowRow({
   animeId,
   notify,
+  status,
   bookmark,
   sync,
 }: {
   animeId: number
   notify?: FollowState
+  status?: string
   bookmark?: Bookmark
   sync?: AnimeDetail['sync']
 }) {
   const prefs = usePrefs(animeId)
   const [open, setOpen] = useState(false)
   const allOff = useAlertsOff()
-  const auto = prefs.data?.effective['autodownload.enabled'] === 'true'
   const words = [
     notify && (allOff ? 'Alerts off in Settings' : notify.on ? 'Alerts on' : 'Alerts off'),
-    prefs.data && (auto ? 'Auto-download on' : 'Auto-download off'),
+    prefs.data && (autoDownloads(prefs.data, notify, status) ? 'Auto-download on' : 'Auto-download off'),
     notify?.wanted ? `Ep ${notify.wanted} downloads when out` : null,
   ]
     .filter(Boolean)
@@ -1290,7 +1517,7 @@ function ThisShowRow({
         </span>
       </button>
       <Sheet open={open} onClose={() => setOpen(false)} title="This show">
-        <ShowSettings animeId={animeId} notify={notify} bookmark={bookmark} sync={sync} />
+        <ShowSettings animeId={animeId} notify={notify} status={status} bookmark={bookmark} sync={sync} />
       </Sheet>
     </>
   )
@@ -1299,11 +1526,13 @@ function ThisShowRow({
 function ShowSettings({
   animeId,
   notify,
+  status,
   bookmark,
   sync,
 }: {
   animeId: number
   notify?: FollowState
+  status?: string
   bookmark?: Bookmark
   sync?: AnimeDetail['sync']
 }) {
@@ -1312,7 +1541,7 @@ function ShowSettings({
     <>
       <div className="divide-y divide-line">
         {notify && <NotifyMe animeId={animeId} state={notify} />}
-        <AutoDownload animeId={animeId} />
+        <AutoDownload animeId={animeId} notify={notify} status={status} />
         <ShowGroups animeId={animeId} />
       </div>
       {prefs.isError && !prefs.data && (
@@ -1354,27 +1583,25 @@ function ShowSubRow({ children }: { children: ReactNode }) {
 
 function NotifyMe({ animeId, state }: { animeId: number; state: FollowState }) {
   const qc = useQueryClient()
-  const update = (next: FollowState) =>
-    qc.setQueryData<AnimeDetail>(['anime', animeId], (old) => (old ? { ...old, notify: next } : old))
   const set = useSetNotify(animeId)
   const unwant = useMutation({
     meta: { inline: true },
     mutationFn: () => api.post<FollowState>(`/api/anime/${animeId}/want`, { episode: 0 }),
-    onSuccess: update,
+    onSuccess: (next) => applyFollow(qc, animeId, next),
   })
   const allOff = useAlertsOff()
   const words = allOff
     ? 'Off for every show in Settings'
     : state.on
       ? (BECAUSE[state.because ?? ''] ?? 'On')
-      : 'Off'
-  const error = (set.error ?? unwant.error) as Error | null
+      : (whyNoAlerts('This show', state) ?? 'Off')
+  const error = set.error ?? unwant.error
 
   return (
     <ShowRow
       label="Alert me about new episodes"
       hint={words}
-      control={<Switch on={state.on} onChange={(on) => set.mutate(on)} disabled={set.isPending} />}
+      control={<Switch on={state.on} onChange={(on) => set.mutate(on)} busy={set.isPending} />}
     >
       {allOff && (
         <ShowSubRow>
@@ -1408,28 +1635,34 @@ function NotifyMe({ animeId, state }: { animeId: number; state: FollowState }) {
 }
 
 function ShowBetterCopy({ animeId }: { animeId: number }) {
-  const better = useBetterCopies(animeId)
-  const offer = better.data?.items[0]
+  const offer = useOffers(animeId)[0]
   if (!offer) return null
   return <BetterCopyOffer offer={offer} showTitle={false} className="surface mt-4 p-3 sm:max-w-xl" />
 }
 
-function AutoDownload({ animeId }: { animeId: number }) {
+function AutoDownload({ animeId, notify, status }: { animeId: number; notify?: FollowState; status?: string }) {
   const prefs = usePrefs(animeId)
+  const everywhere = usePrefs().data?.effective
   const setPref = useSetPref()
 
-  const on = prefs.data?.effective['autodownload.enabled'] === 'true'
-  if (!prefs.isSuccess) return null
+  const on = autoDownloads(prefs.data, notify, status)
+  const never = autoDownloadOff(notify, status)
+  if (!prefs.data) return null
 
   return (
     <ShowRow
       label="Auto-download new episodes"
-      hint="Each one is queued as soon as it's out."
+      hint={
+        never
+          ? `This show is marked ${statusLabel(status)}, so nothing is downloaded.`
+          : "Each one is queued as soon as it's out."
+      }
       control={
         <Switch
           on={on}
           onChange={(next) => setPref.mutate({ animeId, key: 'autodownload.enabled', value: String(next) })}
-          disabled={setPref.isPending}
+          disabled={never}
+          busy={setPref.isPending}
         />
       }
     >
@@ -1438,7 +1671,7 @@ function AutoDownload({ animeId }: { animeId: number }) {
           Wait for a better release
           <WaitSelect
             value={prefs.data.overrides?.['autodownload.wait_hours'] ?? ''}
-            inherit={prefs.data.defaults?.['autodownload.wait_hours'] ?? '0'}
+            inherit={everywhere?.['autodownload.wait_hours'] ?? '0'}
             onChange={(value) => setPref.mutate({ animeId, key: 'autodownload.wait_hours', value })}
           />
         </ShowSubRow>
@@ -1464,8 +1697,9 @@ const SHOW_LISTS = [
 
 function ShowGroups({ animeId }: { animeId: number }) {
   const prefs = usePrefs(animeId)
+  const everywhere = usePrefs().data?.effective
   const [open, setOpen] = useState(false)
-  if (!prefs.isSuccess) return null
+  if (!prefs.data) return null
 
   const set = SHOW_LISTS.map((l) => ({ ...l, own: parseGroups(prefs.data.overrides?.[l.key]) })).filter((l) => l.own.length > 0)
   const summary = set.length
@@ -1490,7 +1724,7 @@ function ShowGroups({ animeId }: { animeId: number }) {
               setting={l.key}
               label={l.label}
               own={parseGroups(prefs.data.overrides?.[l.key])}
-              inherited={parseGroups(prefs.data.defaults?.[l.key])}
+              inherited={parseGroups(everywhere?.[l.key])}
               fallback={l.fallback}
             />
           ))}
@@ -1519,25 +1753,36 @@ function ShowList({
   const saved = own.join(', ')
   const [text, setText] = useState(saved)
   const [shown, setShown] = useState(saved)
+  const [lost, setLost] = useState<string | null>(null)
   const [focused, setFocused] = useState(false)
   if (shown !== saved && !focused) {
     setShown(saved)
-    setText(saved)
+    setText(lost ?? saved)
   }
 
-  const sent = useRef(saved)
+  const sent = useRef<string | null>(null)
+  const forget = () => {
+    sent.current = null
+  }
   const save = () => {
     const items = text.split(',').map((g) => g.trim()).filter(Boolean)
     const value = items.join(',')
     if (value === own.join(',') || value === sent.current) return
     sent.current = value
-    setPref.mutate({ animeId, key: setting, value: items.length > 0 ? JSON.stringify(items) : '' }, { onError: () => { sent.current = saved } })
+    setLost(null)
+    setPref.mutate(
+      { animeId, key: setting, value: items.length > 0 ? JSON.stringify(items) : '' },
+      {
+        onSettled: forget,
+        onError: () => {
+          setLost(text)
+          setText((now) => (now === saved ? text : now))
+        },
+      },
+    )
   }
-  const latest = useRef(save)
-  useEffect(() => {
-    latest.current = save
-  })
-  useEffect(() => () => latest.current(), [])
+  const leave = useEffectEvent(save)
+  useEffect(() => () => leave(), [])
   const id = `${setting}-${animeId}`
 
   return (
@@ -1548,13 +1793,16 @@ function ShowList({
       <TextInput
         id={id}
         value={text}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => {
+          setText(e.target.value)
+          setLost(null)
+        }}
         onFocus={() => setFocused(true)}
         onBlur={() => {
           setFocused(false)
           save()
         }}
-        onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+        onKeyDown={saveOnEnter}
         placeholder={inherited.length > 0 ? inherited.join(', ') : fallback}
         className="min-w-40 flex-1"
       />
@@ -1564,49 +1812,65 @@ function ShowList({
           type="button"
           onClick={() => {
             setText('')
+            setLost(null)
             sent.current = ''
-            setPref.mutate({ animeId, key: setting, value: '' })
+            setPref.mutate({ animeId, key: setting, value: '' }, { onSettled: forget })
           }}
           className="tap relative text-base-400 transition-colors hover:text-base-100"
         >
           Clear
         </button>
       )}
+      {own.length > 0 && inherited.length > 0 && (
+        <p className="basis-full text-[13px] text-base-400">Replaces your general list: {inherited.join(', ')}</p>
+      )}
     </div>
   )
 }
 
 function Note({ animeId, bookmark }: { animeId: number; bookmark?: Bookmark }) {
-  const set = useSetBookmark(animeId)
+  const box = useRef<HTMLDivElement>(null)
+  const set = useSetBookmark(animeId, () => !!box.current)
   const saved = bookmark?.note ?? ''
   const [text, setText] = useState(saved)
   const [open, setOpen] = useState(!!saved)
   const [shown, setShown] = useState(saved)
+  const [lost, setLost] = useState<string | null>(null)
   const [focused, setFocused] = useState(false)
   if (shown !== saved && !focused) {
     setShown(saved)
-    setText(saved)
+    setText(lost ?? saved)
   }
 
-  const sent = useRef(saved)
+  const sent = useRef<string | null>(null)
   const save = () => {
     if (text === saved || text === sent.current || (!text.trim() && !saved)) return
     sent.current = text
-    set.mutate({ note: text }, { onError: () => { sent.current = saved } })
+    setLost(null)
+    set.mutate(
+      { note: text },
+      {
+        onSettled: () => {
+          sent.current = null
+        },
+        onError: () => {
+          setLost(text)
+          setText((now) => (now === saved ? text : now))
+        },
+      },
+    )
   }
-  const latest = useRef(save)
-  useEffect(() => {
-    latest.current = save
-  })
-  useEffect(() => () => latest.current(), [])
+  const leave = useEffectEvent(save)
+  useEffect(() => () => leave(), [])
   const id = `note-${animeId}`
   const empty = !text.trim() && !saved
   const close = () => {
     setText(saved)
+    setLost(null)
     if (!saved) setOpen(false)
   }
 
-  if (!open) {
+  if (!open && !saved) {
     return (
       <Button size="sm" className="mt-3" onClick={() => setOpen(true)}>
         <PencilIcon />
@@ -1615,7 +1879,7 @@ function Note({ animeId, bookmark }: { animeId: number; bookmark?: Bookmark }) {
     )
   }
   return (
-    <div className="mt-3 space-y-1">
+    <div ref={box} className="mt-3 space-y-1">
       <div className="flex items-center justify-between gap-2">
         <label htmlFor={id} className="block text-[13px] font-semibold text-base-400">
           Your note
@@ -1638,19 +1902,26 @@ function Note({ animeId, bookmark }: { animeId: number; bookmark?: Bookmark }) {
         id={id}
         autoFocus={!saved}
         value={text}
-        onChange={(e) => setText(e.target.value)}
-        onFocus={() => setFocused(true)}
-        onBlur={() => {
+        onChange={(e) => {
+          setText(e.target.value)
+          setLost(null)
+        }}
+        onFocus={() => {
+          setFocused(true)
+          setOpen(true)
+        }}
+        onBlur={(e) => {
           setFocused(false)
           save()
-          if (!text.trim() && !saved) setOpen(false)
+          if (!text.trim() && !saved && document.activeElement !== e.currentTarget) setOpen(false)
         }}
         onKeyDown={(e) => {
           if (e.key !== 'Escape') return
+          e.preventDefault()
           e.stopPropagation()
-          close()
+          e.currentTarget.blur()
         }}
-        placeholder="Your note (only you see it)"
+        placeholder="Your note (stays in Yoru)"
         rows={2}
         className={cx(inputClass, 'block h-auto w-full py-2 pointer-coarse:h-auto')}
       />
@@ -1696,7 +1967,7 @@ function RelatedRails({ entries }: { entries: RelatedEntry[] }) {
 
   const sorted = entries
     .map((e, i) => ({ e, i, kind: label(e) }))
-    .sort((a, b) => rank(a.kind) - rank(b.kind) || a.i - b.i)
+    .toSorted((a, b) => rank(a.kind) - rank(b.kind) || a.i - b.i)
   const kinds = [...new Set(sorted.map((s) => s.kind))]
   const chosen = only && kinds.includes(only) ? only : null
   const shown = chosen ? sorted.filter((s) => s.kind === chosen) : sorted
@@ -1742,7 +2013,7 @@ function n1(kind: string, n: number): string {
 
 function plural(kind: string): string {
   if (kind === 'Related') return 'Related'
-  return kind === 'Alternative' ? 'Alternatives' : `${kind}s`
+  return kind.endsWith('story') ? kind.replace(/y$/, 'ies') : `${kind}s`
 }
 
 function label(e: RelatedEntry): string {
@@ -1763,9 +2034,10 @@ function SeasonChip({
   current: boolean
   kind?: string
 }) {
+  const name = season.title || season.english || season.romaji
   const tag = statusLabel(season.listStatus)
   const finished = !!season.episodes && season.progress >= season.episodes
-  const watched = season.progress > 0 ? (finished ? 'Finished' : `${season.progress} watched`) : ''
+  const watched = season.progress > 0 ? (finished ? 'Watched' : `${season.progress} watched`) : ''
   const done = season.listStatus === 'COMPLETED' || (!tag && finished)
 
   return (
@@ -1784,12 +2056,12 @@ function SeasonChip({
       )}
       <div className="min-w-0">
         {kind && <p className="text-xs font-semibold text-base-400">{kind}</p>}
-        <p className="line-clamp-2 text-[13px] leading-snug text-base-100" title={season.english || season.romaji || undefined}>
-          {season.english || season.romaji || `Anime ${season.id}`}
+        <p className="line-clamp-2 text-[13px] leading-snug text-base-100" title={name || undefined}>
+          {name || `Anime ${season.id}`}
         </p>
         <p className="mt-0.5 text-xs text-base-500 tabular-nums">
           {season.year ?? 'TBA'}
-          {season.episodes ? ` · ${season.episodes} eps` : ''}
+          {season.episodes ? ` · ${season.episodes} ${season.episodes === 1 ? 'ep' : 'eps'}` : ''}
         </p>
         {(tag || watched) && (
           <p className={cx('text-xs', done ? 'text-emerald-300' : 'text-accent-300')}>{tag || watched}</p>
@@ -1800,13 +2072,16 @@ function SeasonChip({
 }
 
 function SyncNote({ sync }: { sync?: { anilist: boolean; mal: boolean } }) {
-  if (!sync) return null
-  const targets = [sync.anilist && 'AniList', sync.mal && 'MyAnimeList'].filter(Boolean)
+  const connected = useTrackerNames()
+  if (!sync || !connected) return null
+  const targets = connected.filter((name) => (name === 'AniList' ? sync.anilist : sync.mal))
   return (
     <p className="mt-3 text-[13px] text-base-400">
-      {targets.length === 0
-        ? 'Not on either tracker, so progress stays in Yoru.'
-        : `Syncs to ${targets.join(' and ')}${targets.length === 1 ? ' only' : ''}.`}
+      {connected.length === 0
+        ? 'No account connected, so progress stays in Yoru.'
+        : targets.length === 0
+          ? `Not on ${connected.join(' or ')}, so progress stays in Yoru.`
+          : `Syncs to ${targets.join(' and ')}${targets.length < connected.length ? ' only' : ''}.`}
     </p>
   )
 }

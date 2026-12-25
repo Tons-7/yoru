@@ -14,19 +14,19 @@ export function useSide<T extends string>({ store, base, alt, names, implied }: 
   const [params, setParams] = useSearchParams()
   const asked = names[params.get('view') ?? '']
   const side = asked ?? implied?.(params) ?? (readKey(store) === alt ? alt : base)
-  const unwritten = side === alt && params.get('view') !== alt
+  const unwritten = side === alt ? params.get('view') !== alt : !asked && names[base] === base && readKey(store) === alt
 
   useEffect(() => {
     if (!unwritten) return
     setParams(
       (prev) => {
         const next = new URLSearchParams(prev)
-        next.set('view', alt)
+        next.set('view', side)
         return next
       },
       { replace: true },
     )
-  }, [unwritten, alt, setParams])
+  }, [unwritten, side, setParams])
 
   const choose = (next: T) => {
     writeKey(store, next)

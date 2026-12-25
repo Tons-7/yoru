@@ -237,6 +237,21 @@ func TestIndexSkipsEmptyMedia(t *testing.T) {
 	}
 }
 
+func TestIndexKeepsNoSecondCopyOfTheTitles(t *testing.T) {
+	ix := NewIndex()
+	m := Media{ID: 1, Titles: []string{"Sousou no Frieren", "Frieren: Beyond Journey's End"}}
+	ix.Add(m)
+	if ix.media[0].media.Titles != nil {
+		t.Error("the index holds the titles twice")
+	}
+	if len(m.Titles) != 2 {
+		t.Error("the caller's titles were cleared")
+	}
+	if got, ok := ix.Match(Query{Title: "Frieren Beyond Journeys End"}); !ok || got.MediaID != 1 {
+		t.Errorf("matched %+v (%v)", got, ok)
+	}
+}
+
 func TestDice(t *testing.T) {
 	tests := []struct {
 		a, b string

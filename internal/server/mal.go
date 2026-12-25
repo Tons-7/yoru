@@ -44,14 +44,14 @@ func (s *Server) malCallback(w http.ResponseWriter, r *http.Request) {
 
 	want, _ := s.store.Setting(ctx, "mal.state")
 	if got := r.URL.Query().Get("state"); want == "" || got != want {
-		http.Error(w, "state mismatch", http.StatusBadRequest)
+		s.connectFailed(w, r, "mal", connectExpired)
 		return
 	}
 
 	verifier, _ := s.store.Setting(ctx, "mal.verifier.token")
 	code := r.URL.Query().Get("code")
 	if code == "" || verifier == "" {
-		http.Error(w, "no code returned", http.StatusBadRequest)
+		s.connectFailed(w, r, "mal", connectDeclined)
 		return
 	}
 	if err := s.store.SetSettings(ctx, map[string]string{"mal.state": "", "mal.verifier.token": ""}); err != nil {
@@ -62,7 +62,7 @@ func (s *Server) malCallback(w http.ResponseWriter, r *http.Request) {
 	token, err := s.mal.Exchange(ctx, code, verifier, s.cfg.MALRedirectURI())
 	if err != nil {
 		s.log.Error("mal token exchange", "err", err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		s.connectFailed(w, r, "mal", connectRefused)
 		return
 	}
 
@@ -75,7 +75,7 @@ func (s *Server) malCallback(w http.ResponseWriter, r *http.Request) {
 			"mal.refresh.token": prev.Refresh,
 			"mal.expires_at":    strconv.FormatInt(prev.Expires.Unix(), 10),
 		})
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		s.connectFailed(w, r, "mal", connectRefused)
 		return
 	}
 
@@ -98,8 +98,12 @@ func (s *Server) malCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		if _, err := s.malSync.Pull(ctx); err != nil {
+		rep, err := s.malSync.Pull(ctx)
+		if err != nil {
 			s.log.Warn("mal import", "err", err)
+		}
+		if rep.Applied > 0 && s.jobs != nil {
+			s.jobs.Trigger("airing-refresh")
 		}
 	}()
 
@@ -150,53 +154,4 @@ func (s *Server) malLogout(w http.ResponseWriter, r *http.Request) {
 
 	s.log.Info("myanimelist disconnected")
 	send(w, http.StatusOK, map[string]any{"connected": false})
-}
-
-func (s *Server) malStatus(w http.ResponseWriter, r *http.Request) {
-	if s.mal == nil {
-		send(w, http.StatusOK, map[string]any{"configured": false, "connected": false})
-		return
-	}
-
-	name, _ := s.store.Setting(r.Context(), "mal.user_name")
-	token := s.mal.Token()
-
-	body := map[string]any{
-		"configured": s.mal.Configured(),
-		"connected":  s.mal.Authenticated(),
-		"user":       name,
-		"redirect":   s.cfg.MALRedirectURI(),
-	}
-	if !token.Expires.IsZero() {
-		body["expiresAt"] = token.Expires.Unix()
-	}
-	send(w, http.StatusOK, body)
-}
-
-func (s *Server) malImport(w http.ResponseWriter, r *http.Request) {
-	if s.malSync == nil || s.mal == nil || !s.mal.Authenticated() {
-		send(w, http.StatusPreconditionFailed, map[string]any{"error": "not connected to myanimelist"})
-		return
-	}
-
-	report, err := s.malSync.Pull(r.Context())
-	if err != nil {
-		s.fail(w, "mal import", err)
-		return
-	}
-	send(w, http.StatusOK, report)
-}
-
-func (s *Server) malPush(w http.ResponseWriter, r *http.Request) {
-	if s.malSync == nil || s.mal == nil || !s.mal.Authenticated() {
-		send(w, http.StatusPreconditionFailed, map[string]any{"error": "not connected to myanimelist"})
-		return
-	}
-
-	report, err := s.malSync.Run(r.Context())
-	if err != nil {
-		s.fail(w, "mal sync", err)
-		return
-	}
-	send(w, http.StatusOK, report)
 }

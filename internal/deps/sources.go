@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -46,10 +47,35 @@ func (m *Manager) getJSON(ctx context.Context, url string, out any) error {
 		return err
 	}
 	defer res.Body.Close()
+	if err := limitOf(res); err != nil {
+		return err
+	}
 	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: HTTP %d", url, res.StatusCode)
+		return fmt.Errorf("HTTP %d from %s", res.StatusCode, url)
 	}
 	return json.NewDecoder(res.Body).Decode(out)
+}
+
+type limited struct{ words string }
+
+func (l limited) Error() string { return l.words }
+
+func limitOf(res *http.Response) error {
+	if res.StatusCode != http.StatusForbidden && res.StatusCode != http.StatusTooManyRequests {
+		return nil
+	}
+	var wait time.Duration
+	if secs, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil {
+		wait = time.Duration(secs) * time.Second
+	} else if res.Header.Get("X-RateLimit-Remaining") != "0" {
+		return nil
+	} else if at, err := strconv.ParseInt(res.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+		wait = time.Until(time.Unix(at, 0))
+	}
+	if wait <= 0 {
+		return limited{"GitHub is limiting downloads from this network. Try again later."}
+	}
+	return limited{fmt.Sprintf("GitHub is limiting downloads from this network. Try again in about %d min.", max(1, int(wait.Round(time.Minute).Minutes())))}
 }
 
 func resolveFfmpeg(ctx context.Context, m *Manager) (Release, error) {
@@ -191,20 +217,20 @@ func resolveFlyHigh(context.Context, *Manager) (Release, error) {
 	}, nil
 }
 
-const CloudflaredVersion = "2026.10.7"
+const CloudflaredVersion = "2026.12.2"
 
 type pinnedAsset struct{ name, digest string }
 
 var cloudflaredAssets = map[string]pinnedAsset{
-	"windows/amd64": {"cloudflared-windows-amd64.exe", "2493dbc168923bb3e59e5e7716f71deced92992eea9acd6e9d74f84ac7751343"},
-	"windows/arm64": {"cloudflared-windows-amd64.exe", "2493dbc168923bb3e59e5e7716f71deced92992eea9acd6e9d74f84ac7751343"},
-	"windows/386":   {"cloudflared-windows-386.exe", "88c6b972b410db0e26745f593510d772c825a13c5a2374819e3f13a05b333082"},
-	"darwin/arm64":  {"cloudflared-darwin-arm64.tgz", "3586ccf397e98e5f437e60e7c307ca6ac463e110580503af8bb8e6f9ebf831bd"},
-	"darwin/amd64":  {"cloudflared-darwin-amd64.tgz", "02f3edfd87684dd5b705607688e4eb4b323f6e777b81e7b3a85af556aa356848"},
-	"linux/amd64":   {"cloudflared-linux-amd64", "1f99fb518b83dec2ba8d870a7cc991d82a77e6196295a3d2754ba17ab9f91872"},
-	"linux/arm64":   {"cloudflared-linux-arm64", "3df43aedc9ff291d1735b5cb576cb97e0b157488796db2e32b28aecabb445775"},
-	"linux/arm":     {"cloudflared-linux-arm", "74f690f6707182839b63e0465726c7776dd63f0a174390b911d5d71f35cab94e"},
-	"linux/386":     {"cloudflared-linux-386", "4823d2f038395617e04e4070601ab45c0c43f31f15ee7586be299e19ef49d46e"},
+	"windows/amd64": {"cloudflared-windows-amd64.exe", "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264"},
+	"windows/arm64": {"cloudflared-windows-amd64.exe", "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264"},
+	"windows/386":   {"cloudflared-windows-386.exe", "017709a6d7e6bebb1e6691a0e856002a78ba1431531a31495ce85a04c69305b1"},
+	"darwin/arm64":  {"cloudflared-darwin-arm64.tgz", "9a01239dc2fbdb1af4b7ea7230db612069ae2e6a2ca4466ee70e18b04b7156e3"},
+	"darwin/amd64":  {"cloudflared-darwin-amd64.tgz", "f64432dc7b116f78f70853900cc2bb2fd8bc2d9b38acd704b23dcdce2cacfa97"},
+	"linux/amd64":   {"cloudflared-linux-amd64", "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"},
+	"linux/arm64":   {"cloudflared-linux-arm64", "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947"},
+	"linux/arm":     {"cloudflared-linux-arm", "e175a36a85d351d0eb2078bd1f7b7b1ce65330644ab85ce30849244f4eb60010"},
+	"linux/386":     {"cloudflared-linux-386", "ebd67ce26bd6853563b4c1d54ab08f9a48dae125a5de07fd3274c9e1dccc85a2"},
 }
 
 func resolveCloudflared(context.Context, *Manager) (Release, error) {

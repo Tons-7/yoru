@@ -46,17 +46,22 @@ func ffmpegLinuxURLFor(goarch string) (string, error) {
 	return "", fmt.Errorf("no static ffmpeg build for linux/%s", goarch)
 }
 
-func ManualCommand(name string) string {
-	if runtime.GOOS == "windows" || name == "anime4k" || name == "flyhigh" || name == "cloudflared" {
+func ManualCommand(name string) string { return manualCommandFor(name, runtime.GOOS) }
+
+func manualCommandFor(name, goos string) string {
+	if goos == "windows" || name == "anime4k" || name == "flyhigh" || name == "cloudflared" {
 		return ""
 	}
-	if name == "ffmpeg" && runtime.GOOS == "linux" {
+	if name == "ffmpeg" && goos == "linux" {
 		if _, err := ffmpegLinuxURL(); err == nil {
 			return ""
 		}
 	}
-	switch runtime.GOOS {
+	switch goos {
 	case "darwin":
+		if name == "ffmpeg" {
+			return "brew install ffmpeg-full"
+		}
 		return "brew install " + name
 	case "linux":
 		return "sudo apt install " + name

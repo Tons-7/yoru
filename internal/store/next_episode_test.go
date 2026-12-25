@@ -19,9 +19,8 @@ func seedFillerShow(t *testing.T, s *Store) {
 		eps = append(eps, metadata.Episode{Number: n})
 	}
 	s.SaveEpisodes(ctx, 1, eps)
-	s.SaveFillers(ctx, []metadata.Filler{{MalID: 900, Episode: 2, Kind: "filler"}, {MalID: 900, Episode: 4, Kind: "mixed"}, {MalID: 900, Episode: 5, Kind: "filler"}})
+	s.SaveFillers(ctx, []metadata.Filler{{MalID: 900, Episode: 2, Kind: "filler"}, {MalID: 900, Episode: 4, Kind: "mixed"}, {MalID: 900, Episode: 5, Kind: "manga-canon"}})
 	s.SaveFlags(ctx, 900, []metadata.EpisodeFlags{{Episode: 3, Recap: true}})
-	s.w.ExecContext(ctx, `UPDATE filler SET user_kind = 'manga-canon' WHERE mal_id = 900 AND number = 5`)
 }
 
 func TestNextEpisodeCountsUpWithoutTheFillerRule(t *testing.T) {

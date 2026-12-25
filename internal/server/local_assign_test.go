@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"testing"
 
 	"yoru/internal/config"
@@ -81,6 +83,51 @@ func TestAssignAndForgetLocalFiles(t *testing.T) {
 	}
 	if f, _ := h.store.LocalFile(ctx, mystery); f.ID == 0 {
 		t.Fatal("present file was forgotten")
+	}
+}
+
+func TestAssignAWholeFolder(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	ctx := context.Background()
+	seedShow(t, h, 1, 12)
+	folder := filepath.Join(t.TempDir(), "My Show")
+	stamp, _ := h.store.NextScanStamp(ctx)
+	if _, err := h.store.SaveLocalFiles(ctx, stamp, []store.LocalFile{
+		{Path: filepath.Join(folder, "Odd Name - 01.mkv"), Size: 1, Modified: 1, Title: "Odd Name", Episode: 1},
+		{Path: filepath.Join(folder, "Odd Name - 02.mkv"), Size: 1, Modified: 1, Title: "Odd Name", Episode: 2},
+		{Path: filepath.Join(folder, "Odd Name - Extra.mkv"), Size: 1, Modified: 1, Title: "Odd Name"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := h.store.LocalFiles(ctx, 0, true, store.Paging{Page: 1, PerPage: 10})
+	var first int
+	for _, f := range files.Items {
+		if f.Episode == 1 {
+			first = f.ID
+		}
+	}
+
+	path := fmt.Sprintf("/api/local/%d/folder", first)
+	res, found := h.do(t, "GET", path+"?anime=1&episode=1")
+	if res.StatusCode != 200 || found["folder"] != "My Show" || found["files"] != float64(2) || found["left"] != float64(1) {
+		t.Fatalf("HTTP %d %v", res.StatusCode, found)
+	}
+	if f, _ := h.store.LocalEpisode(ctx, 1, 1); f.ID != 0 {
+		t.Fatal("looking at the folder matched it")
+	}
+	if res, body := h.postJSON(t, path, map[string]any{"animeId": 1, "episode": 1}); res.StatusCode != 200 {
+		t.Fatalf("HTTP %d %v", res.StatusCode, body)
+	}
+	for episode := 1; episode <= 2; episode++ {
+		if f, _ := h.store.LocalEpisode(ctx, 1, episode); f.ID == 0 || f.Confidence != 1 {
+			t.Fatalf("episode %d = %+v", episode, f)
+		}
+	}
+	if res, _ := h.postJSON(t, path, map[string]any{"animeId": 0, "episode": 1}); res.StatusCode != 400 {
+		t.Fatalf("without a show: HTTP %d", res.StatusCode)
+	}
+	if res, _ := h.postJSON(t, "/api/local/99999/folder", map[string]any{"animeId": 1, "episode": 1}); res.StatusCode != 404 {
+		t.Fatalf("unknown file: HTTP %d", res.StatusCode)
 	}
 }
 

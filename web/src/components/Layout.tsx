@@ -1,6 +1,7 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
 import {
   Link,
+  NavigationType,
   NavLink,
   Outlet,
   useLocation,
@@ -8,7 +9,7 @@ import {
   useNavigate,
   useNavigationType,
 } from 'react-router-dom'
-import { LIST_STATUSES } from '../lib/api'
+import { catalogueSource, LIST_STATUSES } from '../lib/api'
 import { cx } from '../lib/format'
 import { useAccess, useLibraryCounts, useSetup } from '../lib/queries'
 import { BottomTabs } from './BottomTabs'
@@ -25,25 +26,30 @@ import { NotificationPanel } from './NotificationPanel'
 import {
   historyIndex,
   isTabPage,
+  keepTrail,
   pageName,
   parentOf,
   placeOf,
   roomyPage,
   settingsCategory,
   studioName,
+  topIfHere,
+  trail,
   type Parent,
   type Place,
 } from './places'
 import { SearchBox } from './SearchBox'
 import { Shortcuts } from './Shortcuts'
 import { SavedCopyNotice } from './SavedCopyNotice'
+import { UnreachableNotice } from './UnreachableNotice'
 import { CatalogueStatus } from './CatalogueStatus'
 import { UpdateButton, UpdateRestarting } from './UpdateButton'
 import { useUpdateOffered } from '../lib/update'
-import { menuItems, useDismiss, useMediaQuery, walkMenu } from '../lib/hooks'
+import { menuItems, useDismiss, useMediaQuery, useSidewaysPhone, walkMenu } from '../lib/hooks'
 import { useNewSettings } from '../lib/whatsNew'
 import { WhatsNew } from './WhatsNew'
-import { playingNow } from '../lib/miniplayer'
+import { playingNow, unminimize, useFloating, usePlayingNow } from '../lib/miniplayer'
+import { reach } from '../lib/reach'
 import { RoomProvider } from './RoomProvider'
 import { RoomBubble } from './RoomBubble'
 import { useFocus } from '../lib/focus'
@@ -64,39 +70,73 @@ export function Layout() {
 function Shell() {
   const fullBleed = useMatch('/watch/:animeId/:episode') !== null
   const wide = useMediaQuery('(min-width: 40rem)')
+  const sideways = useSidewaysPhone()
   const focus = useFocus()
   const { pathname, search } = useLocation()
   const guide = pathname === '/setup'
   const backBar = !wide && !fullBleed && !guide && !isTabPage(pathname, search)
 
-  const pageKey = fullBleed ? 'watch' : pathname
+  const onSaved = pathname.startsWith('/saved/')
+  const pageKey = fullBleed ? 'watch' : onSaved ? 'saved-episode' : pathname
 
   const navigation = useNavigationType()
-  useEffect(() => {
-    if (navigation !== 'POP') window.scrollTo(0, 0)
-  }, [pathname, navigation])
+  const arrive = useEffectEvent(() => {
+    if (navigation !== NavigationType.Pop) window.scrollTo(0, 0)
+  })
+  useEffect(() => arrive(), [pathname])
 
   useTrail()
 
   const main = useRef<HTMLElement>(null)
+  const player = useRef<HTMLDivElement>(null)
   const [arrived, setArrived] = useState('')
-  const firstPage = useRef(true)
+  const category = settingsCategory(pathname, search)
+  const page = `${pageKey} ${(!wide && category) || ''}`
+  const episode = fullBleed || onSaved ? pathname : ''
+  const landed = useRef('')
   useEffect(() => {
-    if (firstPage.current) {
-      firstPage.current = false
-      return
-    }
+    const first = !landed.current
+    const nextEpisode = landed.current === page
+    landed.current = page
+    if (first) return
+    let watcher: MutationObserver | undefined
+    let giveUp = 0
     const timer = window.setTimeout(() => {
-      if (document.activeElement?.closest('input, textarea, select, [contenteditable], [role=dialog]')) return
-      const h1 = main.current?.querySelector<HTMLElement>('h1')
-      const heading = h1 ?? main.current
-      if (!heading) return
-      if (h1) h1.tabIndex = -1
-      heading.focus({ preventScroll: true })
-      setArrived(h1?.textContent?.trim() || document.title)
+      const root = fullBleed ? player.current : main.current
+      const busy = document.activeElement?.closest('input, textarea, select, [contenteditable], [role=dialog], [role=menu], [aria-haspopup][aria-expanded=true]')
+      if (!root || (busy && !nextEpisode)) return
+      const heading = () => {
+        const h1 = root.querySelector<HTMLElement>('h1')
+        const text = h1?.textContent?.trim()
+        return h1 && text ? { h1, text } : null
+      }
+      const land = (el: HTMLElement) => {
+        el.tabIndex = -1
+        el.focus({ preventScroll: true })
+      }
+      const found = heading()
+      if (!nextEpisode || document.activeElement === document.body) land(fullBleed || !found ? root : found.h1)
+      if (found) {
+        setArrived(found.text)
+        return
+      }
+      if (document.title !== 'Yoru') setArrived(document.title)
+      watcher = new MutationObserver(() => {
+        const late = heading()
+        if (!late) return
+        watcher?.disconnect()
+        setArrived(late.text)
+        if (!fullBleed && (document.activeElement === root || document.activeElement === document.body)) land(late.h1)
+      })
+      watcher.observe(root, { childList: true, subtree: true, characterData: true })
+      giveUp = window.setTimeout(() => watcher?.disconnect(), 10_000)
     }, 150)
-    return () => window.clearTimeout(timer)
-  }, [pageKey])
+    return () => {
+      window.clearTimeout(timer)
+      window.clearTimeout(giveUp)
+      watcher?.disconnect()
+    }
+  }, [page, fullBleed, episode])
 
   const setup = useSetup()
   const navigate = useNavigate()
@@ -105,13 +145,12 @@ function Shell() {
   useEffect(() => {
     if (pathname === '/setup') nudged.current = true
     if (nudged.current || !setup.data || !hostHere) return
-    if (setup.data.ready && setup.data.indexers > 0) return
     nudged.current = true
+    if (setup.data.ready && (setup.data.indexers > 0 || setup.data.libraryPaths.length > 0)) return
     navigate('/setup', { replace: true })
   }, [setup.data, hostHere, pathname, navigate])
 
   const heading = usePageHeading(main, pageKey, backBar)
-  const category = settingsCategory(pathname, search)
   const studio = studioName(pathname, search)
   const title = studio ?? (heading.text || category || pageName(pathname, search) || '')
   const titleShown = !!studio || !!category || !heading.text || heading.hidden || heading.away
@@ -129,7 +168,7 @@ function Shell() {
         href="#main"
         onClick={(e) => {
           e.preventDefault()
-          main.current?.focus()
+          ;(fullBleed ? player : main).current?.focus()
         }}
         className="sr-only z-60 rounded-lg bg-accent-500 px-3 py-2 text-sm font-medium text-on-accent focus:not-sr-only focus:fixed focus:top-2 focus:left-2"
       >
@@ -141,14 +180,22 @@ function Shell() {
       {!focus && !guide && (
         <Header
           wide={wide}
-          bare={fullBleed && !wide}
+          bare={fullBleed && (!wide || sideways)}
           back={backBar ? { parent: parentOf(pathname, search), title, shown: titleShown, tall: !!studio } : null}
         />
       )}
+      {focus && (
+        <div hidden>
+          <NotificationPanel />
+        </div>
+      )}
       <Unpaired />
       <AccessRequests />
-      <WhatsNew hold={fullBleed || guide} />
-      <DockedWatch />
+      {!guide && <Shortcuts />}
+      <WhatsNewWhenIdle hold={fullBleed || guide || onSaved} />
+      <div ref={player} tabIndex={fullBleed ? -1 : undefined} className="outline-none">
+        <DockedWatch />
+      </div>
       <main
         ref={main}
         key={pageKey}
@@ -156,7 +203,7 @@ function Shell() {
         tabIndex={-1}
         className={cx(
           'mx-auto w-full animate-enter outline-none',
-          guide ? '' : fullBleed ? 'pb-8' : 'max-w-[1600px] px-4 pt-4 pb-16 sm:px-6',
+          guide ? '' : fullBleed ? 'pb-8' : 'max-w-[1600px] px-4 pt-4 pb-16 sm:pr-[max(1.5rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))]',
           !fullBleed && !guide && roomyPage(pathname, search) && 'min-[1800px]:max-w-[2400px] min-[1800px]:px-12',
           !fullBleed && !guide && 'max-sm:pb-[calc(5rem+env(safe-area-inset-bottom))]',
           backBar && '[&_h1.page-title]:sr-only',
@@ -174,13 +221,15 @@ function Shell() {
   )
 }
 
-const trail = new Map<number, string>()
+function WhatsNewWhenIdle({ hold }: { hold: boolean }) {
+  const playing = usePlayingNow()
+  const floating = useFloating()
+  return <WhatsNew hold={hold || playing || floating} />
+}
 
 function useTrail() {
   const { pathname, search } = useLocation()
-  useEffect(() => {
-    trail.set(historyIndex(), pathname + search)
-  }, [pathname, search])
+  useEffect(() => keepTrail(pathname + search), [pathname, search])
 }
 
 function isParent(entry: string | undefined, to: string) {
@@ -248,16 +297,31 @@ const watchPath = /^\/watch\/(-?\d+)\/(\d+)/
 function DockedWatch() {
   const match = useMatch('/watch/:animeId/:episode')
   const page = match ? { animeId: match.params.animeId!, episode: match.params.episode! } : null
+  const onSaved = useMatch('/saved/:key') !== null
   const [shown, setShown] = useState<WatchTarget | null>(null)
   const [docked, setDocked] = useState<WatchTarget | null>(null)
-  if (page && (page.animeId !== shown?.animeId || page.episode !== shown?.episode)) {
+  const back = useNavigationType() === NavigationType.Pop
+  const navigate = useNavigate()
+  const movedOn =
+    page && !shown && back && docked && docked.animeId === page.animeId && docked.episode !== page.episode
+      ? `/watch/${docked.animeId}/${docked.episode}`
+      : null
+  useEffect(() => {
+    if (movedOn) void navigate(movedOn, { replace: true })
+  }, [movedOn, navigate])
+  if (!movedOn && page && (page.animeId !== shown?.animeId || page.episode !== shown?.episode)) {
     setShown(page)
     if (docked) setDocked(null)
   } else if (!page && shown) {
     setShown(null)
     setDocked(playingNow() ? shown : null)
+  } else if (onSaved && docked) {
+    setDocked(null)
   }
-  const target = page ?? docked
+  useEffect(() => {
+    if (onSaved) unminimize()
+  }, [onSaved])
+  const target = movedOn ? docked : (page ?? docked)
   if (!target) return null
   return (
     <ErrorBoundary resetKey={`${target.animeId}-${target.episode}`}>
@@ -270,7 +334,10 @@ function DockedWatch() {
             const m = watchPath.exec(path)
             if (m) setDocked({ animeId: m[1], episode: m[2] })
           }}
-          onClose={() => setDocked(null)}
+          onClose={() => {
+            unminimize()
+            setDocked(null)
+          }}
         />
       </Suspense>
     </ErrorBoundary>
@@ -287,7 +354,11 @@ interface Back {
 function Header({ wide, back, bare }: { wide: boolean; back: Back | null; bare: boolean }) {
   const [scrolled, setScrolled] = useState(false)
   const [tucked, setTucked] = useState(false)
+  const gone = useSyncExternalStore(reach.subscribe, reach.gone)
+  const savedCopy = useSyncExternalStore(catalogueSource.subscribe, catalogueSource.savedAt) != null
   const hides = !wide && !back && !bare
+  const hidden = tucked && !gone
+  const header = useRef<HTMLElement>(null)
 
   useEffect(() => {
     let last = window.scrollY
@@ -305,37 +376,52 @@ function Header({ wide, back, bare }: { wide: boolean; back: Back | null; bare: 
   }, [hides])
 
   useEffect(() => {
-    document.documentElement.style.setProperty('--bar', tucked || bare ? '0px' : '4rem')
-  }, [tucked, bare])
+    const setBar = (height: string) => document.documentElement.style.setProperty('--bar', height)
+    const el = header.current
+    if (hidden || bare || !el) return setBar('calc(0rem + env(safe-area-inset-top, 0px))')
+    const measure = () => setBar(`${Math.floor(el.getBoundingClientRect().height)}px`)
+    measure()
+    const watcher = new ResizeObserver(measure)
+    watcher.observe(el, { box: 'border-box' })
+    return () => watcher.disconnect()
+  }, [hidden, bare])
 
   return (
-    <header
-      data-stuck="always"
-      className={cx(
-        'sticky top-0 z-40 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] transition-[background-color,transform] duration-200',
-        tucked && '-translate-y-full',
-        !scrolled
-          ? 'bg-transparent'
-          : wide
-            ? 'bg-base-950/75 shadow-[0_1px_0_rgb(255_255_255/0.05)] backdrop-blur-xl backdrop-saturate-150'
-            : 'bg-base-950 shadow-[0_1px_0_rgb(255_255_255/0.06)]',
-      )}
-    >
-      {wide ? <DesktopBar /> : bare ? null : back ? <BackBar {...back} /> : <LogoBar />}
-      {!wide && (
-        <div hidden>
-          <NotificationPanel />
-        </div>
-      )}
-      <Shortcuts />
-      <SavedCopyNotice />
-    </header>
+    <>
+      <header
+        ref={header}
+        data-stuck="always"
+        onFocus={() => setTucked(false)}
+        className={cx(
+          'z-40 pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] transition-[background-color,transform] duration-200',
+          !bare && 'sticky top-0',
+          (!bare || gone || savedCopy) && 'pt-[env(safe-area-inset-top)]',
+          hidden && '-translate-y-full',
+          !scrolled
+            ? 'bg-transparent'
+            : wide
+              ? 'bg-base-950/75 shadow-[0_1px_0_rgb(255_255_255/0.05)] backdrop-blur-xl backdrop-saturate-150'
+              : 'bg-base-950 shadow-[0_1px_0_rgb(255_255_255/0.06)]',
+        )}
+      >
+        {bare ? null : wide ? <DesktopBar /> : back ? <BackBar {...back} /> : <LogoBar />}
+        {(!wide || bare) && (
+          <div hidden>
+            <NotificationPanel />
+          </div>
+        )}
+        <UnreachableNotice />
+        {!bare && <SavedCopyNotice />}
+        {hidden && <div aria-hidden className="absolute inset-x-0 top-full h-[env(safe-area-inset-top)] bg-base-950" />}
+      </header>
+      {bare && <SavedCopyNotice />}
+    </>
   )
 }
 
 function Logo() {
   return (
-    <Link to="/" className="group flex shrink-0 items-baseline gap-1">
+    <Link to="/" onClick={(e) => topIfHere(e, '/')} className="group flex shrink-0 items-baseline gap-1">
       <span className="font-display text-2xl font-bold tracking-tight text-white">Yoru</span>
       <span className="size-1.5 rounded-full bg-accent-500 transition-colors group-hover:bg-accent-400" />
     </Link>
@@ -414,7 +500,7 @@ function DesktopBar() {
       <SearchBox />
       <UpdateButton />
       <CatalogueStatus quiet={updating} />
-      <TitleLanguage />
+      <TitleLanguage className={updating ? 'max-md:hidden' : undefined} />
       <DownloadsPanel />
       <NotificationPanel />
       <ProfileMenu />
@@ -435,14 +521,15 @@ function BackButton() {
   const navigate = useNavigate()
   useLocation()
   const idx = historyIndex()
-  const furthest = useNavigationType() === 'PUSH' ? idx : Math.max(readFurthest(), idx)
+  const furthest = useNavigationType() === NavigationType.Push ? idx : Math.max(readFurthest(), idx)
   useEffect(() => {
     try {
       sessionStorage.setItem(FURTHEST_KEY, String(furthest))
-    } catch {
-      return
-    }
+    } catch {}
   }, [furthest])
+  const known = 'navigation' in window ? window.navigation : null
+  const canBack = known ? known.canGoBack : idx > 0
+  const canForward = known ? known.canGoForward : idx < furthest
   const arrow = (d: string) => (
     <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
       <path d={d} />
@@ -452,13 +539,13 @@ function BackButton() {
     'tap relative grid size-9 shrink-0 place-items-center rounded-full text-base-300 transition-colors hover:bg-base-800 hover:text-white disabled:opacity-25 disabled:hover:bg-transparent'
   return (
     <div className="flex shrink-0 items-center max-md:hidden">
-      <button type="button" onClick={() => navigate(-1)} disabled={idx === 0} aria-label="Back" title="Back" className={cls}>
+      <button type="button" onClick={() => navigate(-1)} disabled={!canBack} aria-label="Back" title="Back" className={cls}>
         {arrow('M15 5l-7 7 7 7')}
       </button>
       <button
         type="button"
         onClick={() => navigate(1)}
-        disabled={idx >= furthest}
+        disabled={!canForward}
         aria-label="Forward"
         title="Forward"
         className={cls}
@@ -486,6 +573,7 @@ function Tabs() {
           <Link
             key={tab.to}
             to={tab.to}
+            onClick={(e) => topIfHere(e, tab.to)}
             aria-current={active ? 'page' : undefined}
             className={cx(
               'relative flex shrink-0 items-center self-stretch px-2.5 text-sm font-medium transition-colors lg:px-3',
@@ -501,16 +589,19 @@ function Tabs() {
   )
 }
 
-function TitleLanguage() {
+function TitleLanguage({ className }: { className?: string }) {
   const { japanese, settling, choose } = useTitleLanguage()
   return (
     <button
       type="button"
       onClick={() => choose(!japanese)}
       disabled={settling}
-      aria-label={japanese ? 'Titles: JP. Switch to EN' : 'Titles: EN. Switch to JP'}
-      title={japanese ? 'Japanese (romaji) titles; click for English' : 'English titles; click for Japanese (romaji)'}
-      className="tap group/titles relative flex shrink-0 items-center gap-0.5 rounded-lg p-0.5 text-xs font-semibold ring-1 ring-white/10 transition-colors hover:ring-white/20"
+      aria-label={japanese ? 'Show names in: Romaji (JP). Switch to English (EN)' : 'Show names in: English (EN). Switch to Romaji (JP)'}
+      title={japanese ? 'Show names in: Romaji. Click for English' : 'Show names in: English. Click for Romaji'}
+      className={cx(
+        'tap group/titles relative flex shrink-0 items-center gap-0.5 rounded-lg p-0.5 text-xs font-semibold ring-1 ring-white/10 transition-colors hover:ring-white/20',
+        className,
+      )}
     >
       {['EN', 'JP'].map((label) => (
         <span
@@ -528,6 +619,7 @@ function TitleLanguage() {
 }
 
 const MENU_ITEMS = [
+  { to: '/stats', label: 'Statistics', icon: <StatsIcon /> },
   { to: '/local', label: 'Local files', icon: <FolderIcon /> },
   { to: '/settings', label: 'Settings', icon: <GearIcon /> },
 ]
@@ -545,7 +637,7 @@ function ProfileMenu() {
   }, [])
   const ref = useDismiss<HTMLDivElement>(dismiss, open)
 
-  const { user, signedIn, attention } = useAccount()
+  const { user, title, line, attention } = useAccount()
   const fresh = useNewSettings().unseen
   const access = useAccess()
   const youHere = placeOf(useLocation().pathname) === 'you'
@@ -555,13 +647,21 @@ function ProfileMenu() {
   }, [open])
 
   return (
-    <div className="relative shrink-0" ref={ref}>
+    <div
+      className="relative shrink-0"
+      ref={ref}
+      onBlur={(e) => {
+        if (open && e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) close()
+      }}
+    >
       <button
         ref={trigger}
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label="Profile and settings"
+        aria-label={['Profile and settings', attention && 'reconnect to resume syncing', fresh && 'new settings since your update']
+          .filter(Boolean)
+          .join(', ')}
         onClick={(e) => {
           byKey.current = e.detail === 0
           setOpen((v) => !v)
@@ -595,33 +695,29 @@ function ProfileMenu() {
           role="menu"
           aria-label="Profile"
           onKeyDown={walkMenu}
-          className="absolute right-0 z-50 mt-2.5 w-80 max-w-[calc(100vw-1rem)] origin-top-right animate-rise overflow-hidden rounded-sheet bg-base-750 p-2 shadow-lift backdrop-blur-xl"
+          className="absolute right-0 z-50 mt-2.5 scrollbar-thin max-h-[calc(100dvh-4.5rem)] w-80 max-w-[calc(100vw-1rem)] origin-top-right animate-rise overflow-y-auto rounded-sheet bg-base-750 p-2 shadow-lift backdrop-blur-xl"
         >
           <Link
             role="menuitem"
             to="/settings?tab=Accounts"
             onClick={close}
-            className="group flex items-center gap-3 rounded-xl p-2 transition-colors hover:bg-base-800 focus-visible:bg-base-800 focus-visible:outline-hidden"
+            className="group flex items-center gap-3 rounded-xl p-2 transition-colors hover:bg-base-800 focus:outline-hidden focus-visible:bg-base-800 focus-visible:ring-2 focus-visible:ring-accent-400 focus-visible:ring-inset"
           >
             <Avatar name={user} className="size-10 ring-1 ring-white/10" letter="text-lg" />
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm font-semibold text-white">
-                {user ?? (signedIn.length > 0 ? 'Signed in' : 'Not signed in')}
-              </span>
+              <span className="block truncate text-sm font-semibold text-white">{title}</span>
               {attention ? (
                 <span className="block truncate text-xs text-amber-300">Reconnect to resume syncing</span>
               ) : (
-                <span className="block truncate text-xs text-base-400">
-                  {signedIn.length > 0 ? signedIn.map((t) => t.name).join(' · ') : 'Connect AniList to sync your list'}
-                </span>
+                <span className="block truncate text-xs text-base-400">{line}</span>
               )}
             </span>
             <Chevron className="transition-colors group-hover:text-base-300" />
           </Link>
 
-          <div className="my-2 h-px bg-base-750" />
+          <div className="my-2 h-px bg-base-700" />
           <ListShortcuts close={close} />
-          <div className="my-2 h-px bg-base-750" />
+          <div className="my-2 h-px bg-base-700" />
 
           {access.data?.host ? (
             <DownloadsItem key="pc" close={close} useLine={usePcLine} />
@@ -650,7 +746,7 @@ function ProfileMenu() {
             type="button"
             role="menuitem"
             onClick={() => {
-              close()
+              dismiss()
               window.dispatchEvent(new Event(SHOW_SHORTCUTS))
             }}
             className={cx(menuRow, 'w-full text-left text-base-200')}
@@ -667,6 +763,7 @@ function ProfileMenu() {
           {access.data?.host && (
             <ExitItem
               onAsk={(stops) => {
+                trigger.current?.focus()
                 close()
                 setExitAsk(stops)
               }}
@@ -724,10 +821,11 @@ function InstallItem({ close }: { close: () => void }) {
 }
 
 function ExitItem({ onAsk }: { onAsk: (stops: ExitStops) => void }) {
-  const { summary, choose, exiting, checking, failed } = useExitCheck(onAsk)
+  const { summary, choose, exiting, done, checking, failed } = useExitCheck(onAsk)
+  const sub = done ? 'Open it again to carry on.' : exiting ? '' : summary
   return (
     <>
-      <div className="my-2 h-px bg-base-750" />
+      <div className="my-2 h-px bg-base-700" />
       <button
         type="button"
         role="menuitem"
@@ -739,8 +837,8 @@ function ExitItem({ onAsk }: { onAsk: (stops: ExitStops) => void }) {
           <PowerIcon />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="block">{exiting ? 'Yoru is exiting…' : 'Exit Yoru'}</span>
-          {summary && !exiting && <span className="block truncate text-xs text-base-400">{summary}</span>}
+          <span className="block">{done ? 'Yoru is closed' : exiting ? 'Yoru is exiting…' : 'Exit Yoru'}</span>
+          {sub && <span className="block truncate text-xs text-base-400">{sub}</span>}
         </span>
       </button>
       {failed && <p className="px-2 pt-1 text-xs text-red-300">{failed}</p>}
@@ -749,7 +847,7 @@ function ExitItem({ onAsk }: { onAsk: (stops: ExitStops) => void }) {
 }
 
 const menuRow =
-  'group flex items-center gap-3 rounded-lg px-2 py-1.5 text-sm transition-colors hover:bg-base-800 hover:text-white focus-visible:bg-base-800 focus-visible:text-white focus-visible:outline-hidden pointer-coarse:py-2'
+  'group flex items-center gap-3 rounded-lg px-2 py-1.5 text-sm transition-colors hover:bg-base-800 hover:text-white focus:outline-hidden focus-visible:bg-base-800 focus-visible:text-white focus-visible:ring-2 focus-visible:ring-accent-400 focus-visible:ring-inset pointer-coarse:py-2'
 const iconChip =
   'grid size-7 shrink-0 place-items-center rounded-md bg-base-800 text-base-400 ring-1 ring-white/5 transition-colors group-hover:bg-base-750 group-hover:text-base-100 group-focus-visible:text-base-100'
 
@@ -763,7 +861,7 @@ function ListShortcuts({ close }: { close: () => void }) {
           role="menuitem"
           to="/library"
           onClick={close}
-          className="tap relative rounded text-xs font-medium text-accent-300 transition-colors hover:text-accent-300 focus-visible:text-accent-300 focus-visible:outline-hidden"
+          className="tap relative rounded text-xs font-medium text-accent-300 transition-colors hover:text-accent-300 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-accent-400"
         >
           {counts?.total ? `All ${counts.total}` : 'All'}
         </Link>
@@ -777,7 +875,7 @@ function ListShortcuts({ close }: { close: () => void }) {
               role="menuitem"
               to={`/library?status=${status.value}`}
               onClick={close}
-              className="flex min-h-10 items-center justify-between gap-2 rounded-lg bg-base-800 px-3 text-sm text-base-200 transition-colors hover:bg-base-750 hover:text-white focus-visible:bg-base-750 focus-visible:text-white focus-visible:outline-hidden pointer-coarse:min-h-11"
+              className="flex min-h-10 items-center justify-between gap-2 rounded-lg bg-base-800 px-3 text-sm text-base-200 transition-colors hover:bg-base-750 hover:text-white focus:outline-hidden focus-visible:bg-base-750 focus-visible:text-white focus-visible:ring-2 focus-visible:ring-accent-400 focus-visible:ring-inset pointer-coarse:min-h-11"
             >
               <span className="truncate">{status.label}</span>
               {counts && (
@@ -823,6 +921,14 @@ function DownloadIcon() {
     <svg viewBox="0 0 24 24" className="size-4" aria-hidden>
       <path d="M12 4v10m0 0 4-4m-4 4-4-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
       <path d="M5 18h14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+function StatsIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="size-4" aria-hidden>
+      <path d="M5 19v-6m7 6V5m7 14v-9" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
     </svg>
   )
 }

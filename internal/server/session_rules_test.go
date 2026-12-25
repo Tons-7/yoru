@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -14,10 +15,13 @@ import (
 
 	"yoru/internal/certs"
 	"yoru/internal/config"
+	"yoru/internal/db"
 	"yoru/internal/jimaku"
 	"yoru/internal/library"
 	"yoru/internal/player"
+	"yoru/internal/skipfind"
 	"yoru/internal/store"
+	"yoru/internal/torrent"
 	"yoru/internal/transcode"
 )
 
@@ -39,10 +43,53 @@ func TestSnappingNeverShrinksASpanAway(t *testing.T) {
 	}
 }
 
+func TestAFullBackupRestores(t *testing.T) {
+	cfg := config.Config{}.WithDataDir(t.TempDir())
+	relaunched := make(chan struct{}, 4)
+	h := newHarness(t, cfg, nil, func(d *Deps) { d.Relaunch = func() { relaunched <- struct{}{} } })
+	if err := h.store.SetSetting(t.Context(), "display.speed", "mbs"); err != nil {
+		t.Fatal(err)
+	}
+	send := func(method string, body io.Reader) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/backup/full", body)
+		req.RemoteAddr, req.Host = "127.0.0.1:5555", "127.0.0.1:4321"
+		rec := httptest.NewRecorder()
+		h.handler.ServeHTTP(rec, req)
+		return rec
+	}
+	backup := send("GET", nil)
+	if backup.Code != http.StatusOK {
+		t.Fatalf("backup: %d %s", backup.Code, backup.Body)
+	}
+	if rec := send("POST", backup.Body); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"restart":true`) {
+		t.Fatalf("restore: %d %s", rec.Code, rec.Body)
+	}
+	pending := db.RestorePath(cfg.DatabasePath())
+	if err := db.CheckBackup(pending); err != nil {
+		t.Fatalf("the file waiting for the restart: %v", err)
+	}
+	restored, err := db.Open(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if got, err := store.New(restored).Setting(t.Context(), "display.speed"); err != nil || got != "mbs" {
+		t.Errorf("the restored setting is %q, %v", got, err)
+	}
+	select {
+	case <-relaunched:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Yoru was not restarted")
+	}
+	if len(relaunched) != 0 {
+		t.Error("restarted more than once")
+	}
+}
+
 func TestTheEndingIsTakenFromTheMostTrustedSource(t *testing.T) {
 	h := watchHarness(t)
 	ctx := t.Context()
-	at := func() float64 { return h.server.endingFor(ctx, 1, 1) }
+	at := func() float64 { return h.server.endingFor(ctx, 1, 1, 1440) }
 	save := func(source string, start float64) {
 		if err := h.store.SaveOwnSkip(ctx, 1, 1, player.SkipRange{Kind: "ed", Start: start, End: start + 90, Source: source}); err != nil {
 			t.Fatal(err)
@@ -149,24 +196,88 @@ func TestTheNextEpisodeIsReadiedOncePerHour(t *testing.T) {
 	}
 }
 
+type openWindow struct{ events chan player.Event }
+
+func (openWindow) Play(context.Context, player.Options) error { return nil }
+func (w openWindow) Events() <-chan player.Event              { return w.events }
+func (openWindow) Stop()                                      {}
+
+func TestAPhoneLeavingKeepsTheEpisodeTheWindowPlays(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "Show - 01.mkv")
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.ImportList(ctx, []store.Anime{{ID: 1, Romaji: "Show", Synonyms: "[]", Genres: "[]"}}, nil, store.ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.SaveLocalFiles(ctx, 1, []store.LocalFile{{Path: path, Size: 1, AnimeID: 1, Episode: 1, Confidence: 0.9}}); err != nil {
+		t.Fatal(err)
+	}
+	hash := strings.Repeat("b", 40)
+	if err := h.store.RecordTorrent(ctx, store.TorrentRecord{InfoHash: hash, Name: "Show - 01", AnimeID: 1, EpKey: "1", FilePath: "1.mkv"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.PinPlaying(ctx, 1, "1", hash, 0); err != nil {
+		t.Fatal(err)
+	}
+	marked := func() bool {
+		entries, err := h.store.CacheEntries(ctx)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("entries %+v, %v", entries, err)
+		}
+		return entries[0].Pinned
+	}
+
+	window := openWindow{events: make(chan player.Event)}
+	h.server.playback = library.NewPlayback(h.store, nil, torrent.NewClient("http://127.0.0.1:1"), window, t.TempDir(), quiet)
+	if _, err := h.server.playback.Start(ctx, library.PlayRequest{AnimeID: 1, Episode: 1, External: true}); err != nil {
+		t.Fatal(err)
+	}
+	h.server.leftEpisode(ctx, sessionID(1, 1), 1, 1)
+	if !marked() {
+		t.Error("a phone that left took the mark off the episode mpv plays")
+	}
+	close(window.events)
+	for end := time.Now().Add(5 * time.Second); h.server.playback.InWindow(1, 1) && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.server.leftEpisode(ctx, sessionID(1, 1), 1, 1)
+	if marked() {
+		t.Error("the episode stays marked though nobody watches it")
+	}
+}
+
 func TestASecondViewerKeepsTheFirstOnesAudio(t *testing.T) {
 	h, source := streamHarness(t)
-	open := func(audio string) float64 {
+	open := func(audio string) (string, float64) {
+		t.Helper()
 		code, out := h.call(t, "POST", "/api/stream/open?id=1&episode=1&audio="+audio+"&source="+source, "")
 		if code != http.StatusOK {
 			t.Fatalf("open: %d %v", code, out)
 		}
-		return out["audioTrack"].(float64)
+		t.Cleanup(func() { h.server.streams.Close(out["id"].(string)) })
+		return out["id"].(string), out["audioTrack"].(float64)
 	}
-	sub := open("sub")
-	if dub := open("dub"); dub != sub {
-		t.Fatalf("the second viewer moved the audio from track %v to %v", sub, dub)
+	first, sub := open("sub")
+	second, dub := open("dub")
+	if second == first || dub == sub {
+		t.Fatalf("the second viewer asked for the dub and got track %v of %s", dub, second)
+	}
+	shared, ok := h.server.streams.Get(first)
+	if !ok || float64(shared.AudioTrack()) != sub || shared.Holders() != 1 {
+		t.Fatalf("the first viewer's stream: open %v, track %d, %d viewers", ok, shared.AudioTrack(), shared.Holders())
+	}
+	if third, track := open("sub"); third != first || track != sub {
+		t.Errorf("a viewer who wants the same got %s with track %v", third, track)
 	}
 	for range 2 {
-		h.server.streams.Close(sessionID(1, 1))
+		h.server.streams.Close(first)
 	}
-	if dub := open("dub"); dub == sub {
-		t.Fatalf("alone again, dub still plays track %v", dub)
+	h.server.streams.Close(second)
+	if id, dub := open("dub"); id != first || dub == sub {
+		t.Fatalf("alone again, dub plays track %v of %s", dub, id)
 	}
 }
 
@@ -205,16 +316,41 @@ func TestSkipsFoundInSharedSound(t *testing.T) {
 		if err != nil || len(found) != 1 || found[0].Source != "found" || found[0].Kind != "op" {
 			t.Fatalf("episode %d: %+v, %v", ep, found, err)
 		}
-		if d := found[0].Start - want; d < -4 || d > 4 {
+		if d := found[0].Start - want; d < -2.5 || d > 2.5 {
 			t.Errorf("episode %d opens at %.1f, want about %v", ep, found[0].Start, want)
 		}
-		if span := found[0].End - found[0].Start; span < 80 || span > 98 {
-			t.Errorf("episode %d's opening lasts %.1f, want about 90", ep, span)
+		if d := found[0].End - (want + 90); d < -0.6 || d > 0.6 {
+			t.Errorf("episode %d's opening ends at %.1f, want about %v", ep, found[0].End, want+90)
 		}
+	}
+	marked, err := skipfind.Fingerprint(ctx, ffmpeg, filepath.Join(dir, "Show - 01.mkv"), 30, 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SaveSkipPrint(ctx, 1, "op", marked); err != nil {
+		t.Fatal(err)
+	}
+	h.server.findSkips(ctx, 1, 2, []string{"op"})
+	found, err := h.store.OwnSkips(ctx, 1, 2)
+	if err != nil || len(found) != 1 {
+		t.Fatalf("from a marked opening: %+v, %v", found, err)
+	}
+	if d := found[0].End - 145; d < -1.6 || d > 0.6 {
+		t.Errorf("from a marked opening episode 2's ends at %.1f, want about 145 and not later", found[0].End)
 	}
 	print, ok := h.store.SkipPrint(ctx, 1, "op")
 	if !ok || len(print) == 0 {
 		t.Fatal("the show's print was not kept")
+	}
+	if err := h.store.RejectFound(ctx, 1, 2, "op"); err != nil {
+		t.Fatal(err)
+	}
+	h.server.findSkips(ctx, 1, 2, []string{"op"})
+	if found, _ := h.store.OwnSkips(ctx, 1, 2); len(found) != 0 {
+		t.Errorf("an opening called wrong was found again: %+v", found)
+	}
+	if found, _ := h.store.OwnSkips(ctx, 1, 1); len(found) != 1 || found[0].Length < 300 {
+		t.Errorf("episode 1: %+v, want its opening with the length of its file", found)
 	}
 }
 
@@ -275,7 +411,11 @@ func TestHTTPSNameKeepsItsTokenAndTurnsOff(t *testing.T) {
 	if code, _ := h.call(t, "POST", "/api/access/https", `{"domain":"myyoru","token":"t"}`); code != http.StatusServiceUnavailable {
 		t.Errorf("with no certificates: %d", code)
 	}
-	h.server.SetCerts(certs.New(t.TempDir(), func() string { return "" }, quiet))
+	notAFolder := filepath.Join(t.TempDir(), "certs")
+	if err := os.WriteFile(notAFolder, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.server.SetCerts(certs.New(notAFolder, func() string { return "" }, quiet))
 	t.Cleanup(h.server.certs.StopDuckDNS)
 	if code, _ := h.call(t, "POST", "/api/access/https", `{"domain":"myyoru","token":""}`); code != http.StatusBadRequest {
 		t.Errorf("no token anywhere: %d", code)

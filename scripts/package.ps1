@@ -16,6 +16,11 @@ if ($Version -notmatch '^\d{4}\.\d{2}\.\d{2}(\.\d+)?$') { throw "version $Versio
 if ($Publish) {
     $latest = (gh release view --repo Tons-7/yoru --json tagName -q .tagName) -replace '^v', ''
     if ($latest -and [version]$Version -le [version]$latest) { throw "version $Version is not newer than the latest release $latest" }
+    if (git -C $root status --porcelain -- cmd internal web scripts go.mod go.sum LICENSE.md) { throw 'there are uncommitted changes; commit and push them before publishing' }
+    git -C $root fetch --quiet origin main
+    if ($LASTEXITCODE -ne 0) { throw 'git fetch origin main failed' }
+    $commit = git -C $root rev-parse HEAD
+    if ($commit -ne (git -C $root rev-parse origin/main)) { throw 'HEAD is not origin/main; push or pull before publishing' }
 }
 if (-not $OutDir) { $OutDir = Join-Path $root 'dist' }
 if (-not $SigningKey) {
@@ -47,11 +52,11 @@ $readme = @"
 Yoru $Version
 
 Extract this zip to a folder of its own first. Run yoru.exe from there, never
-from inside the zip: Windows would put it in a temporary folder and throw your
-settings away every time it closes.
+from inside the zip: Windows would put it in a temporary folder and throw away
+the programs and episodes it downloads.
 
-yoru.exe opens its own window and, on first run, asks to download ffmpeg, about
-420 MB (the torrent engine is built in; an ffmpeg already on PATH is used as is).
+yoru.exe opens its own window and, on first run, asks to download ffmpeg: 72 MB,
+440 MB unpacked (the torrent engine is built in; an ffmpeg already on PATH is used).
 Programs and episodes live beside yoru.exe.
 
 Yoru ships with no torrent sites. Add yours on the setup screen, or later
@@ -69,6 +74,10 @@ it by itself, and installs it when you press Restart to update. Only yoru.exe
 is replaced; the downloaded programs, the episode cache and your settings stay.
 To update by hand, replace yoru.exe, never the whole folder.
 
+To remove Yoru, turn off starting at sign-in in Settings, and the Start menu entry
+in the setup guide, choose Exit Yoru, then delete this folder, %LOCALAPPDATA%\yoru
+and the inbound rules whose names start with Yoru in Windows Defender Firewall.
+
 Connecting AniList is one step, in the setup guide or Settings -> Accounts.
 "@
 
@@ -85,10 +94,17 @@ Otherwise extract this zip to a folder of its own and run yoru from there:
     ./yoru
 
 Yoru opens in its own window when Chrome, Edge, Brave or Chromium is installed,
-otherwise in your default browser.
+otherwise in your default browser. Closing its own window on Linux, or quitting it
+on a Mac, stops Yoru, unless Settings -> This computer keeps it running; closing a
+browser tab doesn't. To get back to it, run yoru again or go to
+http://localhost:4321. Exit Yoru in the profile menu also stops it.
+
+To remove Yoru, turn off starting at sign-in in Settings, choose Exit Yoru, then
+delete this folder and ~/.yoru.
 
 ffmpeg: on Linux Yoru offers to download it on first run. On macOS install it
-first with Homebrew: brew install ffmpeg. An ffmpeg already on PATH is used as
+first with Homebrew: brew install ffmpeg-full (the plain ffmpeg there can't draw
+subtitles into the picture or convert HDR). An ffmpeg already on PATH is used as
 is. mpv, for playing outside the browser, comes from your package manager too.
 
 macOS blocks programs from unidentified developers. Run this once in the folder:
@@ -109,6 +125,10 @@ settings stay. To update by hand, replace the yoru file, never the whole folder.
 Connecting AniList is one step, in the setup guide or Settings -> Accounts.
 "@
 
+$pinned = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'internal\deps\sources.go')), 'CloudflaredVersion = "([^"]+)"').Groups[1].Value
+$newest = gh release view --repo cloudflare/cloudflared --json tagName --jq .tagName
+if ($newest -and $newest -ne $pinned) { Write-Warning "cloudflared is pinned to $pinned and $newest is out; scripts/update-cloudflared.ps1 moves it" }
+
 try {
     Write-Step "build $Version"
     & (Join-Path $PSScriptRoot 'build.ps1') -Version $Version -Target 'windows/amd64' -Out $exe
@@ -120,10 +140,13 @@ try {
     $unixReadmeFile = Join-Path $staging 'README-unix.txt'
     [IO.File]::WriteAllText($unixReadmeFile, ($unixReadme -replace "`r`n", "`n") + "`n")
     $license = Join-Path $root 'LICENSE.md'
+    $thirdParty = Join-Path $staging 'THIRD-PARTY.txt'
+    $notices = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'THIRD-PARTY.txt')) + [IO.File]::ReadAllText((Join-Path $root 'internal\bt\LICENSE'))
+    [IO.File]::WriteAllText($thirdParty, ($notices -replace "`r`n", "`n"))
 
     Write-Step 'full'
     $fullZip = Join-Path $OutDir "yoru-$Version.zip"
-    New-Zip $fullZip @{ 'yoru.exe' = $exe; 'README.txt' = $readmeFile; 'LICENSE.md' = $license }
+    New-Zip $fullZip @{ 'yoru.exe' = $exe; 'README.txt' = $readmeFile; 'LICENSE.md' = $license; 'THIRD-PARTY.txt' = $thirdParty }
 
     Write-Step 'update'
     $updateZip = Join-Path $OutDir "yoru-$Version-update.zip"
@@ -142,13 +165,13 @@ try {
         & (Join-Path $PSScriptRoot 'build.ps1') -SkipWeb -Target $platform -Version $Version -Out $bin
         if ($LASTEXITCODE -ne 0) { throw "build for $platform failed" }
         $zip = Join-Path $OutDir "yoru-$Version-$goos-$goarch.zip"
-        & $unixzip -out $zip -exec yoru "yoru=$bin" "README.txt=$unixReadmeFile" "LICENSE.md=$license"
+        & $unixzip -out $zip -exec yoru "yoru=$bin" "README.txt=$unixReadmeFile" "LICENSE.md=$license" "THIRD-PARTY.txt=$thirdParty"
         if ($LASTEXITCODE -ne 0) { throw "zip for $platform failed" }
         Write-Note ("{0} ({1:N1} MB)" -f (Split-Path $zip -Leaf), ((Get-Item $zip).Length / 1MB))
         $platformZips += $zip
         if ($goos -eq 'darwin') {
             $appZip = Join-Path $OutDir "Yoru-$Version-mac-$goarch.zip"
-            & $unixzip -app -out $appZip -icon (Join-Path $root 'web\public\icon-512.png') "yoru=$bin" "LICENSE.md=$license"
+            & $unixzip -app -out $appZip -icon (Join-Path $root 'web\public\icon-512.png') "yoru=$bin" "LICENSE.md=$license" "THIRD-PARTY.txt=$thirdParty"
             if ($LASTEXITCODE -ne 0) { throw "app zip for $platform failed" }
             Write-Note ("{0} ({1:N1} MB)" -f (Split-Path $appZip -Leaf), ((Get-Item $appZip).Length / 1MB))
             $appZips += $appZip
@@ -182,7 +205,7 @@ try {
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Write-Host ''
-$allowed = @('yoru.exe', 'yoru', 'README.txt', 'LICENSE.md',
+$allowed = @('yoru.exe', 'yoru', 'README.txt', 'LICENSE.md', 'THIRD-PARTY.txt', 'Yoru.app/Contents/Resources/THIRD-PARTY.txt',
     'Yoru.app/Contents/MacOS/yoru', 'Yoru.app/Contents/Info.plist', 'Yoru.app/Contents/Resources/yoru.icns',
     'Yoru.app/Contents/Resources/LICENSE.md')
 foreach ($zip in @($fullZip, $updateZip) + $platformZips + $appZips) {
@@ -206,7 +229,7 @@ if ($Publish) {
     if (-not $Notes) { $Notes = "Yoru $Version" }
     $notesArgs = if ($NotesFile) { @('--notes-file', (Resolve-Path $NotesFile).Path) } else { @('--notes', $Notes) }
     gh release create "v$Version" $fullZip $updateZip @platformZips @appZips $installer $sums $sig `
-        --repo Tons-7/yoru --title "Yoru $Version" @notesArgs
+        --repo Tons-7/yoru --target $commit --title "Yoru $Version" @notesArgs
     if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
     Write-Host "published https://github.com/Tons-7/yoru/releases/tag/v$Version" -ForegroundColor Green
 }

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -108,14 +109,51 @@ func exists(path string) bool {
 
 func (c Config) ResolveDataDir(dir string) string { return c.resolve(dir, dataDir()) }
 
-func (c Config) InDownloads(dir string) bool { return within(c.CacheDir, dir) }
+func (c Config) InDownloads(dir string) bool {
+	return within(c.CacheDir, dir) || within(resolved(c.CacheDir), resolved(dir))
+}
+
+func resolved(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path
+	}
+	return filepath.Join(resolved(parent), filepath.Base(path))
+}
 
 func within(parent, dir string) bool {
 	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(dir))
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+func (c Config) Synced() bool {
+	for _, key := range []string{"OneDrive", "OneDriveConsumer", "OneDriveCommercial"} {
+		if dir := os.Getenv(key); dir != "" && within(strings.ToLower(dir), strings.ToLower(c.CacheDir)) {
+			return true
+		}
+	}
+	return false
+}
+
+func ExpandHome(dir string) string { return expandHome(runtime.GOOS, dir) }
+
+func expandHome(goos, dir string) string {
+	rest, ok := strings.CutPrefix(dir, "~")
+	if !ok || goos == "windows" || rest != "" && !strings.HasPrefix(rest, "/") {
+		return dir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return dir
+	}
+	return filepath.Join(home, rest)
+}
+
 func (c Config) resolve(dir, fallback string) string {
+	dir = ExpandHome(dir)
 	switch {
 	case dir == "":
 		return fallback
@@ -126,6 +164,11 @@ func (c Config) resolve(dir, fallback string) string {
 }
 
 func (c Config) SetDataDir(dir string) error {
+	if filepath.IsAbs(dir) && c.root != "" && within(c.root, dir) {
+		if rel, err := filepath.Rel(c.root, dir); err == nil {
+			dir = rel
+		}
+	}
 	raw, err := os.ReadFile(c.ConfigPath())
 	if err != nil {
 		return err
@@ -134,6 +177,9 @@ func (c Config) SetDataDir(dir string) error {
 	lines := strings.Split(string(raw), "\n")
 	placed := false
 	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), "[") {
+			break
+		}
 		if key, _, ok := strings.Cut(l, "="); ok && strings.TrimSpace(key) == "data_dir" {
 			lines[i], placed = line, true
 			break
@@ -266,8 +312,19 @@ func Load() (Config, error) {
 	if cfg.Data != "" {
 		cfg.dataDir = cfg.ResolveDataDir(cfg.Data)
 	}
-	cfg.CacheDir = cfg.resolve(cfg.CacheDir, filepath.Join(folders, "cache"))
-	cfg.BinDir = cfg.resolve(cfg.BinDir, filepath.Join(folders, "bin"))
+	cache, bin := filepath.Join(folders, "cache"), filepath.Join(folders, "bin")
+	if folders == root && cfg.CacheDir == "" {
+		if err := refused(cache, root); err != nil {
+			cfg.unwritten, cache = err, filepath.Join(cfg.dataDir, "cache")
+		}
+	}
+	if folders == root && cfg.BinDir == "" && !exists(filepath.Join(bin, ExeName("ffmpeg"))) {
+		if err := refused(bin, root); err != nil {
+			cfg.unwritten, bin = err, filepath.Join(cfg.dataDir, "bin")
+		}
+	}
+	cfg.CacheDir = cfg.resolve(cfg.CacheDir, cache)
+	cfg.BinDir = cfg.resolve(cfg.BinDir, bin)
 	real := func(path string) string {
 		if resolved, err := filepath.EvalSymlinks(path); err == nil {
 			return resolved
@@ -279,12 +336,47 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("cache_dir %s holds %s; downloads need a folder of their own", cfg.CacheDir, dir)
 		}
 	}
-	for _, dir := range []string{cfg.dataDir, cfg.CacheDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return Config{}, err
-		}
+	mode := fs.FileMode(0o755)
+	if cfg.dataDir == dataDir() {
+		mode = 0o700
+	}
+	if err := os.MkdirAll(cfg.dataDir, mode); err != nil {
+		return Config{}, fmt.Errorf("The folder for history and settings, %s, can't be reached. Connect its drive, or change data_dir in %s, "+
+			"then start Yoru again. (%w)", cfg.dataDir, cfg.ConfigPath(), err)
+	}
+	if mode == 0o700 && runtime.GOOS != "windows" {
+		os.Chmod(cfg.dataDir, mode)
+	}
+	if err := os.MkdirAll(cfg.CacheDir, 0o755); err != nil {
+		return Config{}, fmt.Errorf("The episodes folder %s can't be reached. Connect its drive, or change cache_dir in %s, "+
+			"then start Yoru again. (%w)", cfg.CacheDir, cfg.ConfigPath(), err)
 	}
 	return cfg, nil
+}
+
+var writeProbe = func(dir string) error {
+	f, err := os.CreateTemp(dir, ".yoru-*")
+	if err != nil {
+		return err
+	}
+	f.Close()
+	return os.Remove(f.Name())
+}
+
+func refused(dir, parent string) error {
+	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+		dir = parent
+	}
+	var err error
+	for try := range 3 {
+		if try > 0 {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if err = writeProbe(dir); !errors.Is(err, fs.ErrPermission) {
+			return nil
+		}
+	}
+	return err
 }
 
 func rootDir() (string, error) {
@@ -322,7 +414,12 @@ func FinderPath() {
 }
 
 func withPackageDirs(path string) string {
-	dirs := filepath.SplitList(path)
+	dirs := []string{"/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin"}
+	for _, dir := range filepath.SplitList(path) {
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
 	for _, dir := range []string{"/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"} {
 		if !slices.Contains(dirs, dir) {
 			dirs = append(dirs, dir)
@@ -357,6 +454,7 @@ const template = `# AniList connects in one step from the setup guide or Setting
 # Your own AniList app is optional: its redirect URL is http://localhost:4321/callback
 
 # Use 0.0.0.0:4321 to reach Yoru from a phone or TV on the same network.
+# Turning off Allow other devices in Settings -> Devices wins over this.
 # Off the host machine a token is required; GET /api/access prints the URL and
 # /api/access/qr.svg renders it as a QR code.
 addr = "127.0.0.1:4321"
@@ -370,7 +468,8 @@ addr = "127.0.0.1:4321"
 # cache_dir = "cache"
 # bin_dir = "bin"
 
-# VLC, when it is not on PATH or in Program Files: its folder or its binary.
+# VLC, when it is not on PATH, in Program Files or in the Mac's Applications
+# folder: its folder or its binary.
 # vlc_path = 'E:\VideoLAN\VLC'
 
 # HTTPS, which a phone needs to install Yoru as an app: a certificate and its key
@@ -382,8 +481,10 @@ addr = "127.0.0.1:4321"
 client_id = ""
 client_secret = ""
 
-# Optional second tracker. Register at https://myanimelist.net/apiconfig
-# with redirect URL exactly: http://localhost:4321/mal/callback
+# MyAnimeList, an optional second list, connects in one step from
+# Settings > Accounts. Your own app, from https://myanimelist.net/apiconfig, is
+# needed only when you change the port in addr. Its redirect URL is then
+# http://localhost:<port>/mal/callback
 [mal]
 client_id = ""
 client_secret = ""

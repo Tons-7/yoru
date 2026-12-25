@@ -1,5 +1,6 @@
 import { useEffect, type ReactNode } from 'react'
 import { bytes, cx } from '../lib/format'
+import { useFocusBack } from '../lib/hooks'
 import { SORTS, episodeCount, type Sort } from '../lib/shelf'
 import { Button, Select } from './ui'
 
@@ -167,11 +168,13 @@ export function EpisodeArt({
 
 export function CheckBox({
   checked,
+  mixed = false,
   onChange,
   label,
   disabled,
 }: {
   checked: boolean
+  mixed?: boolean
   onChange: (checked: boolean) => void
   label: string
   disabled?: boolean
@@ -180,7 +183,7 @@ export function CheckBox({
     <button
       type="button"
       role="checkbox"
-      aria-checked={checked}
+      aria-checked={checked || (mixed && 'mixed')}
       aria-label={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}
@@ -189,10 +192,10 @@ export function CheckBox({
       <span
         className={cx(
           'grid size-6 place-items-center rounded-md text-on-accent ring-2 transition-colors ring-inset',
-          checked ? 'bg-accent-500 ring-accent-500' : 'ring-base-600',
+          checked || mixed ? 'bg-accent-500 ring-accent-500' : 'ring-base-600',
         )}
       >
-        {checked && <CheckGlyph />}
+        {checked ? <CheckGlyph /> : mixed && <span className="h-0.5 w-3 rounded-full bg-current" />}
       </span>
     </button>
   )
@@ -232,14 +235,18 @@ export function ShelfTools({
 
 export function SelectBar({
   count,
+  notShown = 0,
   size,
+  from,
   confirming,
   onRemove,
   onConfirm,
   onKeep,
   onCancel,
 }: {
+  from: string
   count: number
+  notShown?: number
   size: number
   confirming: boolean
   onRemove: () => void
@@ -258,18 +265,26 @@ export function SelectBar({
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [count, confirming, onRemove])
+  const opener = useFocusBack(confirming)
 
   return (
     <div className="sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-30 sm:bottom-4">
       <div
         role="toolbar"
         aria-label="Selected episodes"
-        className="flex flex-wrap items-center gap-2 rounded-card bg-base-750 p-2 pl-4 shadow-panel"
+        onKeyDown={(e) => {
+          if (e.key !== 'Escape' || !confirming) return
+          e.preventDefault()
+          e.stopPropagation()
+          onKeep()
+        }}
+        className="flex flex-wrap items-center justify-end gap-2 rounded-card bg-base-750 p-2 pl-4 shadow-panel"
       >
-        {confirming ? (
+        {confirming && count > 0 ? (
           <>
-            <p className="min-w-0 flex-1 text-sm text-base-100">
-              Remove {episodeCount(count)} for good?
+            <p className="min-w-0 flex-1 text-sm text-base-100 max-sm:basis-full max-sm:pt-1">
+              Remove {episodeCount(count)} from {from}
+              {notShown > 0 && `, ${notShown.toLocaleString()} of them not shown`}?
             </p>
             <Button variant="danger" onClick={onConfirm}>
               Remove {episodeCount(count)}
@@ -280,10 +295,12 @@ export function SelectBar({
           </>
         ) : (
           <>
-            <p className="min-w-0 flex-1 text-sm text-base-400">
+            <p aria-live="polite" className="min-w-0 flex-1 text-sm text-base-400 max-sm:basis-full max-sm:pt-1">
               {count === 0 ? 'Tick the episodes to remove' : `${episodeCount(count)} selected`}
+              {notShown > 0 && ` · ${notShown.toLocaleString()} not shown`}
             </p>
             <Button
+              ref={opener}
               variant="ghost"
               onClick={onRemove}
               disabled={count === 0}

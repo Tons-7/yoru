@@ -75,10 +75,10 @@ const state = (page) =>
   })
 
 function measure(log, label) {
-  const ev = log.filter((e) => e.event === label).at(-1)
+  const ev = log.findLast((e) => e.event === label)
   if (!ev) return { event: label, missing: true }
   const after = log.filter((e) => !e.event && e.t >= ev.t && e.t < ev.t + 4000)
-  const before = log.filter((e) => !e.event && e.t < ev.t).at(-1)
+  const before = log.findLast((e) => !e.event && e.t < ev.t)
   let hiddenFrom = null
   let plain = 0
   for (const e of after) {

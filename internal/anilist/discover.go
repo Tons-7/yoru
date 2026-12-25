@@ -106,7 +106,7 @@ func (c *Client) Discover(ctx context.Context, sort string, page, perPage int) (
 		filters = fmt.Sprintf(", season: %s, seasonYear: %d", season, year)
 	case SortUpcoming:
 		season, year := NextSeason(time.Now())
-		filters = fmt.Sprintf(", season: %s, seasonYear: %d", season, year)
+		filters = fmt.Sprintf(", season: %s, seasonYear: %d, status: NOT_YET_RELEASED", season, year)
 	case SortTopRated:
 		filters = ", popularity_greater: 5000"
 	}

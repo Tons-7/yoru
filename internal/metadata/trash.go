@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 const TrashURL = "https://raw.githubusercontent.com/TRaSH-Guides/Guides/master/docs/json/sonarr/cf/"
@@ -37,16 +38,18 @@ type trashFormat struct {
 
 func (c *Client) GroupTiers(ctx context.Context) ([]GroupTier, error) {
 	var out []GroupTier
+	var bodies [][]byte
 	for _, list := range trashLists {
 		for level := range max(list.levels, 1) {
 			name := list.prefix
 			if list.levels > 0 {
 				name = fmt.Sprintf(list.prefix, level+1)
 			}
-			body, err := c.getStrict(ctx, c.url("trash", TrashURL)+name+".json")
+			body, _, err := c.getStrict(ctx, c.url("trash", TrashURL)+name+".json")
 			if err != nil {
 				return nil, fmt.Errorf("trash %s: %w", name, err)
 			}
+			bodies = append(bodies, body)
 			var f trashFormat
 			if err := json.Unmarshal(body, &f); err != nil {
 				return nil, fmt.Errorf("trash %s: %w", name, err)
@@ -63,5 +66,6 @@ func (c *Client) GroupTiers(ctx context.Context) ([]GroupTier, error) {
 	if len(out) == 0 {
 		return nil, fmt.Errorf("trash lists named no groups")
 	}
+	c.note("trash", time.Time{}, bodies...)
 	return out, nil
 }

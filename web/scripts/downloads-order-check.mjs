@@ -99,7 +99,7 @@ await six.getByRole('button', { name: /More for Princess Principal episode 6/ })
 check((await page.getByRole('menuitem', { name: 'Download now' }).count()) === 0, 'on a wide screen download now is not repeated in the menu')
 await page.keyboard.press('Escape')
 calls.length = 0
-await six.getByRole('button', { name: 'Download now', exact: true }).click()
+await six.getByRole('button', { name: /^Download now: / }).click()
 await page.waitForTimeout(200)
 check(calls.some((c) => c.startsWith('now') && c.includes('"epKey":"6"')), 'a started, paused episode can be downloaded now from its row', calls.join(' | '))
 
@@ -130,10 +130,58 @@ check(settled.indexOf('Episode 11') < settled.indexOf('Episode 9'), 'and stays t
 
 await page.setViewportSize({ width: 390, height: 844 })
 await page.waitForTimeout(400)
-check((await rowOf(6).getByRole('button', { name: 'Download now', exact: true }).count()) === 0, 'on a phone a paused episode has no download now button')
+check((await rowOf(6).getByRole('button', { name: /^Download now: / }).count()) === 0, 'on a phone a paused episode has no download now button')
 await rowOf(6).getByRole('button', { name: /More for Princess Principal episode 6/ }).click()
 check((await page.getByRole('menuitem', { name: 'Download now' }).count()) === 1, 'its menu has it instead')
 await page.keyboard.press('Escape')
+
+{
+  const until = async (fn, ms = 20_000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+      if (await Promise.resolve().then(fn).catch(() => false)) return true
+    }
+    return false
+  }
+  const many = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+  many.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
+  await many.addInitScript(() => {
+    const own = Object.getOwnPropertyDescriptor(MediaQueryList.prototype, 'matches').get
+    window.__drawn = 0
+    Object.defineProperty(MediaQueryList.prototype, 'matches', {
+      configurable: true,
+      get() {
+        window.__drawn++
+        return own.call(this)
+      },
+    })
+  })
+  let percent = 40
+  let line = Array.from({ length: 60 }, (_, i) => ({ animeId: 100 + i, epKey: '1', episode: 1, state: 'pending', title: `Waiting Show ${i + 1}` }))
+  const moving = () => ({
+    infoHash: 'dddd', animeId: 99, title: 'Moving Show', name: '[Grp] Moving Show - 01 [1080p]', episodes: ['1'], episode: '1',
+    totalBytes: 1000 * MB, bytesOnDisk: percent * 10 * MB, percent, pinned: false, kept: false, state: 'live', mbps: 8, peers: 4,
+  })
+  await many.route('**/api/download/queue', (route) => route.fulfill({ json: { items: line, waiting: {}, paused: false } }))
+  await many.route('**/api/downloads', (route) => route.fulfill({ json: { items: [moving()], count: 1 } }))
+  await many.route('**/api/episodes/downloads', (route) => route.fulfill({ json: { shows: {} } }))
+  await many.goto(`${BASE}/downloads`, { waitUntil: 'domcontentloaded' })
+  const list = many.locator('main')
+  const says = (text) => list.innerText().then((t) => text.test(t))
+  check(await until(() => says(/Waiting Show 60/)), 'sixty shows wait in line')
+  await many.waitForTimeout(1500)
+  percent = 57
+  await many.evaluate(() => (window.__drawn = 0))
+  check(await until(() => says(/Downloading · 57%/)), 'the one downloading moves on by itself')
+  const drawn = await many.evaluate(() => window.__drawn)
+  check(drawn < 60, 'without drawing the sixty waiting rows again', `${drawn} media queries read`)
+  line = line.slice(1)
+  const second = list.locator('li', { hasText: /Waiting Show 2(?!\d)/ }).first()
+  check(await until(async () => /Next up/.test(await second.innerText())), 'when the first in line leaves, the second says Next up')
+  check(/1st in line/.test(await second.getByRole('button', { name: /^Drag to reorder/ }).getAttribute('aria-label')), 'and its grip knows its new place')
+  await second.getByRole('button', { name: /^More for Waiting Show 2 / }).click()
+  check(await many.getByRole('menuitem', { name: 'Move up' }).isDisabled(), 'and it can no longer move up')
+  await many.close()
+}
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

@@ -2,7 +2,6 @@ package indexed
 
 import (
 	g "github.com/anacrolix/generics"
-	"github.com/anacrolix/generics/option"
 	"github.com/anacrolix/missinggo/v2/panicif"
 )
 
@@ -27,6 +26,13 @@ func pairMapRight[K, V any](me Pair[K, V]) V {
 	return me.Right
 }
 
+func mapOption[T, U any](f func(T) U, in g.Option[T]) (out g.Option[U]) {
+	if in.Ok {
+		out = g.Some(f(in.Value))
+	}
+	return
+}
+
 func NewFullIndex[R comparable](from tableInterface[R], cmpFunc CompareFunc[R], minRecord R) (index Index[R]) {
 	return NewFullMappedIndex(
 		from,
@@ -49,7 +55,7 @@ func NewFullMappedIndex[F, T comparable](
 	from.addIndex(
 		index,
 		func(old, new g.Option[F]) {
-			index.Change(option.Map(mapFunc, old), option.Map(mapFunc, new))
+			index.Change(mapOption(mapFunc, old), mapOption(mapFunc, new))
 			panicif.NotEq(from.Len(), index.Len())
 		},
 	)

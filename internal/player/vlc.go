@@ -1,6 +1,7 @@
 package player
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -21,15 +22,17 @@ import (
 )
 
 type VLC struct {
-	binary string
+	binary func() string
 	log    *slog.Logger
 	http   *http.Client
 
 	playMu sync.Mutex
 	mu     sync.Mutex
 	cmd    *exec.Cmd
-	ctl    control
 	events chan Event
+	skips  []SkipRange
+	window []string
+	desk   desk
 }
 
 type control struct {
@@ -37,7 +40,7 @@ type control struct {
 	password string
 }
 
-func NewVLC(binary string, log *slog.Logger) *VLC {
+func NewVLC(binary func() string, log *slog.Logger) *VLC {
 	return &VLC{
 		binary: binary,
 		log:    log,
@@ -93,14 +96,23 @@ func FindVLC() string {
 	return ""
 }
 
+var hostOS = runtime.GOOS
+
+const vlcNoTrack = 999
+
 func (v *VLC) args(opts Options, ctl control) []string {
 	args := []string{
-		"--no-one-instance",
+		"--no-loop",
+		"--no-repeat",
+		"--no-play-and-exit",
 		"--extraintf=http",
 		"--http-host=127.0.0.1",
 		fmt.Sprintf("--http-port=%d", ctl.port),
 		"--http-password=" + ctl.password,
-		"--meta-title=" + orDefault(opts.Title, "Yoru"),
+		"--meta-title=" + cmp.Or(opts.Title, "Yoru"),
+	}
+	if hostOS != "darwin" {
+		args = append([]string{"--no-one-instance"}, args...)
 	}
 	if opts.StartAt > 0 {
 		args = append(args, fmt.Sprintf("--start-time=%.3f", opts.StartAt))
@@ -111,8 +123,15 @@ func (v *VLC) args(opts Options, ctl control) []string {
 	if slang := SubtitleLanguages(opts.SubLanguages); slang != "" {
 		args = append(args, "--sub-language="+slang)
 	}
+	switch {
+	case opts.SubTrack == NoSubtitles:
+		args = append(args, fmt.Sprintf("--sub-track=%d", vlcNoTrack))
+	case opts.SubTrack > 0:
+		args = append(args, fmt.Sprintf("--sub-track=%d", opts.SubTrack-1))
+	}
 	args = append(args, sound.VLCArgs(opts.Sound)...)
 	args = append(args, v.driverArgs(opts)...)
+	args = append(args, opts.Extra...)
 	return append(args, opts.URL)
 }
 
@@ -122,19 +141,24 @@ var (
 	vlcVersion      = fileVersion
 )
 
+func VLCDriverVideo(path string) (upscale, hdr bool) {
+	if !driverVideo || path == "" {
+		return false, false
+	}
+	have, ok := vlcVersion(path)
+	return ok && atLeast(have, vlcUpscaleSince), ok && atLeast(have, vlcHDRSince)
+}
+
 func (v *VLC) driverArgs(opts Options) []string {
-	if !driverVideo || !opts.GPUUpscale && !opts.GPUHDR {
+	if !opts.GPUUpscale && !opts.GPUHDR {
 		return nil
 	}
-	have, ok := vlcVersion(v.binary)
-	if !ok {
-		return nil
-	}
+	upscale, hdr := VLCDriverVideo(v.binary())
 	var out []string
-	if opts.GPUUpscale && atLeast(have, vlcUpscaleSince) {
+	if opts.GPUUpscale && upscale {
 		out = append(out, "--d3d11-upscale-mode=super")
 	}
-	if opts.GPUHDR && atLeast(have, vlcHDRSince) && slices.ContainsFunc(graphicsCards(), isRTX) && displayHDR() {
+	if opts.GPUHDR && hdr && slices.ContainsFunc(graphicsCards(), isRTX) && displayHDR() {
 		out = append(out, "--d3d11-hdr-mode=generate")
 	}
 	return out
@@ -159,24 +183,34 @@ func (v *VLC) Play(_ context.Context, opts Options) error {
 	v.playMu.Lock()
 	defer v.playMu.Unlock()
 	v.stop()
-	if v.binary == "" {
-		return fmt.Errorf("VLC is not installed")
+	binary := v.binary()
+	if binary == "" {
+		return errNotInstalled("VLC")
 	}
-	if _, err := os.Stat(v.binary); err != nil {
-		return fmt.Errorf("VLC not found at %s", v.binary)
+	if _, err := os.Stat(binary); err != nil {
+		v.log.Warn("VLC is missing", "path", binary, "err", err)
+		return errNotInstalled("VLC")
 	}
 	ctl, err := newControl()
 	if err != nil {
 		return err
 	}
 
-	cmd := exec.Command(v.binary, v.args(opts, ctl)...)
+	v.mu.Lock()
+	if opts.Follows {
+		opts.Extra = append(slices.Clone(opts.Extra), v.window...)
+	}
+	v.mu.Unlock()
+	cmd := exec.Command(binary, v.args(opts, ctl)...)
+	cmd.Stderr, cmd.WaitDelay = &tail{}, 2*time.Second
+	raise := v.desk.raiser(opts.Follows, time.Now())
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start VLC: %w", err)
 	}
+	raise(cmd.Process.Pid)
 	events := make(chan Event, 8)
 	v.mu.Lock()
-	v.cmd, v.ctl, v.events = cmd, ctl, events
+	v.cmd, v.events, v.skips, v.window = cmd, events, nil, nil
 	v.mu.Unlock()
 	v.log.Info("playing in VLC", "title", opts.Title, "port", ctl.port)
 
@@ -185,10 +219,63 @@ func (v *VLC) Play(_ context.Context, opts Options) error {
 }
 
 type vlcStatus struct {
-	State    string  `json:"state"`
-	Time     float64 `json:"time"`
-	Length   float64 `json:"length"`
-	Position float64 `json:"position"`
+	State       string          `json:"state"`
+	Time        float64         `json:"time"`
+	Length      float64         `json:"length"`
+	Position    float64         `json:"position"`
+	Rate        float64         `json:"rate"`
+	Fullscreen  json.RawMessage `json:"fullscreen,omitempty"`
+	Information json.RawMessage `json:"information,omitempty"`
+}
+
+func (st vlcStatus) file() string {
+	var info struct {
+		Category struct {
+			Meta struct{ Filename string }
+		}
+	}
+	json.Unmarshal(st.Information, &info)
+	return info.Category.Meta.Filename
+}
+
+var vlcOpens = 15
+
+func (v *VLC) SetSkipRanges(ranges []SkipRange) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.skips = ranges
+}
+
+func (v *VLC) skipsFor(cmd *exec.Cmd, opts Options) []SkipRange {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.cmd == cmd && v.skips != nil {
+		return v.skips
+	}
+	if !opts.AutoSkip {
+		return nil
+	}
+	return opts.SkipRanges
+}
+
+func (v *VLC) keepWindow(cmd *exec.Cmd, st vlcStatus) {
+	var out []string
+	if string(st.Fullscreen) == "true" {
+		out = append(out, "--fullscreen")
+	}
+	if st.Rate > 0 && st.Rate != 1 {
+		out = append(out, fmt.Sprintf("--rate=%.3f", st.Rate))
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.cmd == cmd {
+		v.window = out
+	}
+}
+
+func (v *VLC) WithDesktop(d Desktop) *VLC {
+	v.desk.Desktop = d
+	return v
 }
 
 func (v *VLC) watch(cmd *exec.Cmd, ctl control, opts Options, events chan Event) {
@@ -202,11 +289,13 @@ func (v *VLC) watch(cmd *exec.Cmd, ctl control, opts Options, events chan Event)
 		default:
 		}
 	}
-	var started, paused, ended, reached bool
-	var failures int
+	var started, opened, paused, ended, reached bool
+	delayed := opts.SubDelay == 0
+	var failures, idle int
 	const unreachableAfter = 30
 	var lastPos, lastLen float64
 	lastSkip := -1.0
+	file := ""
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 
@@ -214,18 +303,31 @@ func (v *VLC) watch(cmd *exec.Cmd, ctl control, opts Options, events chan Event)
 		select {
 		case <-exited:
 			v.mu.Lock()
-			if v.cmd == cmd {
+			closed := v.cmd == cmd
+			if closed {
 				v.cmd = nil
 			}
 			v.mu.Unlock()
 			if !ended {
-				deliver(events, Event{Kind: EventExit, Position: lastPos, Duration: lastLen, Reason: "vlc"})
+				reason := "vlc"
+				if closed && !reached && cmd.ProcessState != nil && !cmd.ProcessState.Success() {
+					reason = "error"
+					said := ""
+					if t, ok := cmd.Stderr.(*tail); ok {
+						said = t.String()
+					}
+					v.log.Warn("VLC closed before it played", "exit", cmd.ProcessState.String(), "said", said)
+				}
+				deliver(events, Event{Kind: EventExit, Position: lastPos, Duration: lastLen, Reason: reason})
 			}
 			return
 		case <-tick.C:
 		}
 		if ended {
 			continue
+		}
+		if cmd.Process != nil {
+			v.desk.note(cmd.Process.Pid, time.Now())
 		}
 		st, err := v.status(ctl)
 		if err != nil {
@@ -238,7 +340,24 @@ func (v *VLC) watch(cmd *exec.Cmd, ctl control, opts Options, events chan Event)
 		reached = true
 		switch st.State {
 		case "playing", "paused":
+			if name := st.file(); name != "" && file != "" && name != file {
+				ended = true
+				v.log.Info("another video was opened in VLC", "title", opts.Title)
+				deliver(events, Event{Kind: EventEnd, Position: lastPos, Duration: lastLen, Reason: "stop"})
+				continue
+			} else if name != "" {
+				file = name
+			}
 			started = true
+			opened = opened || st.Length > 0 || st.Time > 0
+			v.keepWindow(cmd, st)
+			if opened && !delayed {
+				if err := v.command(ctl, fmt.Sprintf("subdelay&val=%.3f", opts.SubDelay)); err != nil {
+					v.log.Debug("VLC subtitle delay", "err", err)
+				} else {
+					delayed = true
+				}
+			}
 			pos := st.Time
 			if st.Length > 0 && st.Position > 0 {
 				pos = st.Position * st.Length
@@ -247,27 +366,34 @@ func (v *VLC) watch(cmd *exec.Cmd, ctl control, opts Options, events chan Event)
 				paused = p
 				emit(Event{Kind: EventPause, Paused: p, Duration: st.Length})
 			}
-			lastPos, lastLen = pos, st.Length
-			emit(Event{Kind: EventPosition, Position: pos, Duration: st.Length})
+			if pos <= 0 && lastPos == 0 {
+				continue
+			}
+			if pos != lastPos || st.Length != lastLen {
+				lastPos, lastLen = pos, st.Length
+				emit(Event{Kind: EventPosition, Position: pos, Duration: st.Length})
+			}
 
-			if opts.AutoSkip {
-				if r, ok := skipTarget(opts.SkipRanges, pos, lastSkip); ok {
-					lastSkip = r.End
-					v.log.Info("auto-skip", "kind", r.Kind, "to", r.End)
-					if err := v.seek(ctl, r.End); err != nil {
-						v.log.Warn("VLC seek", "err", err)
-					} else {
-						lastPos = r.End
-					}
+			if r, ok := skipTarget(v.skipsFor(cmd, opts), pos, lastSkip); ok {
+				lastSkip = r.End
+				v.log.Info("auto-skip", "kind", r.Kind, "to", r.End)
+				if err := v.seek(ctl, r.End); err != nil {
+					v.log.Warn("VLC seek", "err", err)
+				} else {
+					lastPos = r.End
 				}
 			}
 		case "stopped":
-			if !started {
+			if idle++; !started && idle < vlcOpens {
 				continue
 			}
 			ended = true
 			reason := "stop"
-			if lastLen > 0 && lastLen-lastPos <= 3 {
+			switch {
+			case !opened:
+				reason = "error"
+				v.log.Warn("VLC could not open the episode", "title", opts.Title)
+			case lastLen > 0 && lastLen-lastPos <= 3:
 				reason = "eof"
 			}
 			deliver(events, Event{Kind: EventEnd, Position: lastPos, Duration: lastLen, Reason: reason})
@@ -295,7 +421,11 @@ func (v *VLC) status(ctl control) (vlcStatus, error) {
 }
 
 func (v *VLC) seek(ctl control, seconds float64) error {
-	res, err := v.request(ctl, fmt.Sprintf("?command=seek&val=%d", int(math.Ceil(seconds))))
+	return v.command(ctl, fmt.Sprintf("seek&val=%d", int(math.Ceil(seconds))))
+}
+
+func (v *VLC) command(ctl control, what string) error {
+	res, err := v.request(ctl, "?command="+what)
 	if err != nil {
 		return err
 	}

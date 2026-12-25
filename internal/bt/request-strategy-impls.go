@@ -1,53 +1,23 @@
 package bt
 
 import (
-	g "github.com/anacrolix/generics"
-
 	requestStrategy "yoru/internal/bt/internal/request-strategy"
 	"yoru/internal/bt/metainfo"
-	"yoru/internal/bt/storage"
 )
 
-type requestStrategyInputCommon struct {
-	maxUnverifiedBytes int64
-}
-
-func (r requestStrategyInputCommon) MaxUnverifiedBytes() int64 {
-	return r.maxUnverifiedBytes
-}
-
-type requestStrategyInputMultiTorrent struct {
-	requestStrategyInputCommon
-	torrents map[metainfo.Hash]*Torrent
-	capFunc  storage.TorrentCapacity
-}
-
-func (r requestStrategyInputMultiTorrent) Torrent(ih metainfo.Hash) requestStrategy.Torrent {
-	return requestStrategyTorrent{g.MapMustGet(r.torrents, ih)}
-}
-
-func (r requestStrategyInputMultiTorrent) Capacity() (int64, bool) {
-	return (*r.capFunc)()
-}
-
-type requestStrategyInputSingleTorrent struct {
-	requestStrategyInputCommon
+type requestStrategyInput struct {
 	t *Torrent
 }
 
-func (r requestStrategyInputSingleTorrent) Torrent(_ metainfo.Hash) requestStrategy.Torrent {
+func (r requestStrategyInput) Torrent(_ metainfo.Hash) requestStrategy.Torrent {
 	return requestStrategyTorrent{r.t}
 }
 
-func (r requestStrategyInputSingleTorrent) Capacity() (cap int64, capped bool) {
-	return 0, false
+func (r requestStrategyInput) MaxUnverifiedBytes() int64 {
+	return r.t.cl.config.MaxUnverifiedBytes
 }
 
-var _ requestStrategy.Input = requestStrategyInputSingleTorrent{}
-
-func (cl *Client) getRequestStrategyInputCommon() requestStrategyInputCommon {
-	return requestStrategyInputCommon{cl.config.MaxUnverifiedBytes}
-}
+var _ requestStrategy.Input = requestStrategyInput{}
 
 type requestStrategyTorrent struct {
 	t *Torrent

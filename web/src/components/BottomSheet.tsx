@@ -68,7 +68,7 @@ export function BottomSheet({
             <h2
               id={heading}
               className={
-                panel ? 'font-display text-xl font-semibold text-white' : 'truncate text-base font-semibold text-base-100'
+                panel ? 'font-display text-xl font-semibold text-white' : 'line-clamp-3 text-base font-semibold text-base-100'
               }
             >
               {title}

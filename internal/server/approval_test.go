@@ -114,7 +114,8 @@ func TestDeviceWaitsUntilTheHostAccepts(t *testing.T) {
 
 	res := d.get("/?token=s3cret", true)
 	page, _ := io.ReadAll(res.Body)
-	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(page), "Waiting for the host") {
+	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(page), "Waiting for the host") ||
+		!strings.Contains(string(page), "if(r.status===401)return location.reload()") {
 		t.Fatalf("first visit: %d %.80s", res.StatusCode, page)
 	}
 	if res := d.get("/api/health", false); res.StatusCode != http.StatusForbidden {
@@ -188,6 +189,79 @@ func TestOnlyALostDeviceEndsTheLinks(t *testing.T) {
 	}
 }
 
+func TestLosingADeviceEndsOnlyItsOwnLinks(t *testing.T) {
+	for _, how := range []struct{ method, body string }{{"POST", `{"status":"denied"}`}, {"DELETE", ""}} {
+		h, file, _, _ := localHarness(t)
+		h.server.token = "s3cret"
+		source := fmt.Sprintf(`{"source":"/api/local/%d/stream"}`, file)
+		link := func(raw io.Reader) string {
+			var out struct{ URL string }
+			json.NewDecoder(raw).Decode(&out)
+			at := strings.Index(out.URL, "/x/")
+			if at < 0 {
+				t.Fatalf("no link in %+v", out)
+			}
+			return out.URL[at:]
+		}
+		opens := func(link string) bool {
+			return h.from(t, "192.168.1.60:5555", link, nil).StatusCode == http.StatusOK
+		}
+		before := newDevice(t, h)
+		before.get("/?token=s3cret", true)
+		unnamed := link(before.do("POST", "/api/stream/external", source, false).Body)
+
+		h.host(t, "POST", "/api/access/approval", `{"mode":"once"}`)
+		ids := map[*device]string{}
+		join := func(addr string) *device {
+			d := newDevice(t, h)
+			d.addr = addr
+			d.get("/?token=s3cret", true)
+			ids[d] = deviceID(d.cookies[deviceCookie])
+			h.host(t, "POST", "/api/access/devices/"+ids[d], `{"status":"approved"}`)
+			return d
+		}
+		lost, friend := join("192.168.1.51:5555"), join("192.168.1.52:5555")
+		lostLink := link(lost.do("POST", "/api/stream/external", source, false).Body)
+		friendLink := link(friend.do("POST", "/api/stream/external", source, false).Body)
+		hostLink := link(h.host(t, "POST", "/api/stream/external", source).Body)
+		reading := map[string]*cutWriter{}
+		for _, l := range []string{unnamed, lostLink, friendLink, hostLink} {
+			if !opens(l) {
+				t.Fatalf("a fresh link doesn't open: %s", l)
+			}
+			reading[l] = &cutWriter{ResponseWriter: httptest.NewRecorder()}
+			t.Cleanup(h.server.remote.track(reading[l], httptest.NewRequest("GET", l, nil)))
+		}
+
+		if rec := h.host(t, how.method, "/api/access/devices/"+ids[lost], how.body); rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", how.method, rec.Code, rec.Body)
+		}
+		for name, want := range map[string]struct {
+			link string
+			on   bool
+		}{
+			"the lost device's": {lostLink, false}, "one made before approval was on": {unnamed, false},
+			"a friend's": {friendLink, true}, "the host's": {hostLink, true},
+		} {
+			if got := opens(want.link); got != want.on {
+				t.Errorf("%s: %s link opens = %v, want %v", how.method, name, got, want.on)
+			}
+			if got := reading[want.link].cut; got == want.on {
+				t.Errorf("%s: %s link in use was cut = %v, want %v", how.method, name, got, !want.on)
+			}
+		}
+
+		lost.get("/?token=s3cret", true)
+		h.host(t, "POST", "/api/access/devices/"+deviceID(lost.cookies[deviceCookie]), `{"status":"approved"}`)
+		if opens(lostLink) {
+			t.Errorf("%s: accepting the device again brought its old link back", how.method)
+		}
+		if !opens(link(lost.do("POST", "/api/stream/external", source, false).Body)) {
+			t.Errorf("%s: a device accepted again can't make a working link", how.method)
+		}
+	}
+}
+
 func TestApprovalNeedsTheTokenFirst(t *testing.T) {
 	h := approvalHarness(t, approvalOnce)
 	if res := newDevice(t, h).get("/", true); res.StatusCode != http.StatusUnauthorized {
@@ -249,6 +323,28 @@ func TestAlwaysModeAsksAgainAfterTheDeviceGoesQuiet(t *testing.T) {
 	}
 	if list := h.devices(t); list[0]["status"] != "pending" {
 		t.Fatalf("status = %v, want pending again", list[0]["status"])
+	}
+}
+
+func TestDecliningADeviceThatHadToAskAgainEndsItsLinks(t *testing.T) {
+	for _, how := range []struct{ method, body string }{{"POST", `{"status":"denied"}`}, {"DELETE", ""}} {
+		h := approvalHarness(t, approvalAlways)
+		d := newDevice(t, h)
+		d.get("/?token=s3cret", true)
+		id := h.devices(t)[0]["id"].(string)
+		h.host(t, "POST", "/api/access/devices/"+id, `{"status":"approved"}`)
+		h.server.approvals.mu.Lock()
+		h.server.approvals.seen[id] = time.Now().Add(-approvalIdle - time.Minute)
+		h.server.approvals.mu.Unlock()
+		d.get("/api/health", false)
+		if list := h.devices(t); list[0]["status"] != "pending" {
+			t.Fatalf("status = %v, want pending again", list[0]["status"])
+		}
+		epoch := h.server.grantEpoch.Load()
+		h.host(t, how.method, "/api/access/devices/"+id, how.body)
+		if h.server.grantEpoch.Load() == epoch {
+			t.Errorf("%s left the links it got while accepted working", how.method)
+		}
 	}
 }
 

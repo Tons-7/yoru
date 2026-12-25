@@ -45,7 +45,19 @@ func malHarness(t *testing.T) *harness {
 	}, nil, store.ImportMerge); err != nil {
 		t.Fatal(err)
 	}
+	if err := h.store.MarkSource(t.Context(), "manami", 1); err != nil {
+		t.Fatal(err)
+	}
 	return h
+}
+
+func TestImportWaitsForTheCatalogue(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+
+	rec := postLibrary(t, h, "/api/library/import", malXML)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 before the catalogue is in: %s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestImportReadsAMyAnimeListExport(t *testing.T) {
@@ -64,6 +76,21 @@ func TestImportReadsAMyAnimeListExport(t *testing.T) {
 	e, _ := h.store.ListEntry(t.Context(), 100)
 	if e.Progress != 20 || e.Score != 90 || e.Status != "CURRENT" {
 		t.Fatalf("entry = %+v", e)
+	}
+}
+
+func TestAMyAnimeListExportKeepsAHalfScore(t *testing.T) {
+	h := malHarness(t)
+	for held, want := range map[int]int{85: 85, 70: 90} {
+		if err := h.store.SetScore(t.Context(), 100, held); err != nil {
+			t.Fatal(err)
+		}
+		if rec := postLibrary(t, h, "/api/library/import", malXML); rec.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+		}
+		if e, _ := h.store.ListEntry(t.Context(), 100); e.Score != want {
+			t.Errorf("a 9 from the file over %d gives %d, want %d", held, e.Score, want)
+		}
 	}
 }
 
@@ -86,6 +113,9 @@ func TestImportReadsAGzippedExport(t *testing.T) {
 
 func TestImportRefusesAnExportNothingMatches(t *testing.T) {
 	h := newHarness(t, config.Config{}, nil)
+	if err := h.store.MarkSource(t.Context(), "manami", 1); err != nil {
+		t.Fatal(err)
+	}
 
 	rec := postLibrary(t, h, "/api/library/import", malXML)
 	if rec.Code != http.StatusBadRequest {

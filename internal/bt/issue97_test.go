@@ -1,6 +1,7 @@
 package bt
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -59,6 +60,12 @@ func TestHashPieceAfterStorageClosed(t *testing.T) {
 	mi := testutil.GreetingMetaInfo()
 	tt := cl.newTorrent(mi.HashInfoBytes(), cs)
 	require.NoError(t, tt.SetInfoBytes(mi.InfoBytes))
-	go tt.piece(0).VerifyDataContext(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	during := make(chan error, 1)
+	go func() { during <- tt.piece(0).VerifyDataContext(ctx) }()
 	require.NoError(t, tt.storage.Close())
+	require.NoError(t, <-during)
+	require.NoError(t, tt.piece(0).VerifyDataContext(ctx))
+	require.False(t, tt.PieceState(0).Complete)
 }

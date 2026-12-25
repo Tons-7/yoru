@@ -2,15 +2,14 @@ package library
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
-func TestKeepNamesAnUnknownDownload(t *testing.T) {
+func TestKeepingAnUnknownDownloadSaysItIsGone(t *testing.T) {
 	c, _ := newCache(t)
-	err := c.Keep(context.Background(), "deadbeef", true)
-	if err == nil || !strings.Contains(err.Error(), "deadbeef") {
+	if err := c.Keep(context.Background(), "deadbeef", true); !errors.Is(err, ErrGone) {
 		t.Fatalf("keep of an unknown download: %v", err)
 	}
 }

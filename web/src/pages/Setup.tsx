@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '../lib/api'
 import { copyText } from '../lib/downloads'
 import { cx } from '../lib/format'
 import { useAccess } from '../lib/queries'
+import { useRestoreBackup } from '../lib/restore'
 import { SCREENS, STEPS, nextClass, screenOf, stepPath, type Guide, type Screen, type StepId, useGuide } from '../lib/setupGuide'
 import { buttonClass } from '../lib/ui'
+import { RestoreNote, RestorePicker } from '../components/RestoreBackup'
 import { Card, Footer, Frame, Tick } from '../components/SetupBits'
 import { ErrorState, Skeleton, Switch } from '../components/ui'
 import { Account, Computer, Essentials, Sources, Storage, Watching, type StepProps } from './SetupSteps'
@@ -69,10 +71,27 @@ function Logo() {
   )
 }
 
-function caption(screen: Screen) {
-  if (screen === 'welcome') return 'Six steps · about 2 minutes'
-  if (screen === 'done') return 'Setup finished'
-  return `Step ${SCREENS.indexOf(screen)} of ${STEPS.length}`
+const ENDINGS: Record<Guide['ending'], { title: string; lead: string; caption: string }> = {
+  ready: { title: "You're all set", lead: 'Everything here can be changed later in Settings.', caption: 'Setup finished' },
+  loading: {
+    title: 'Still downloading',
+    lead: 'Episodes play once the player engine is in. You can leave this page; the download carries on.',
+    caption: 'Still downloading',
+  },
+  missing: { title: 'Almost there', lead: "Nothing can play yet. Look at what's marked Fix below.", caption: 'Almost there' },
+}
+
+function Caption({ screen, guide }: { screen: Screen; guide: Guide }) {
+  const done = screen === 'done'
+  return (
+    <p className={cx('text-[13px] font-medium', !done ? 'text-base-400' : guide.ending === 'ready' ? 'text-emerald-300' : 'text-amber-300')}>
+      {done
+        ? ENDINGS[guide.ending].caption
+        : screen === 'welcome'
+          ? 'Six steps · about 2 minutes'
+          : `Step ${SCREENS.indexOf(screen)} of ${STEPS.length}`}
+    </p>
+  )
 }
 
 function Rail({ screen, guide }: { screen: Screen; guide: Guide }) {
@@ -80,7 +99,7 @@ function Rail({ screen, guide }: { screen: Screen; guide: Guide }) {
     <nav aria-label="Setup steps" className="sticky top-0 hidden h-dvh w-80 shrink-0 flex-col overflow-y-auto border-r border-base-850 bg-base-900/50 px-8 pt-9 pb-6 lg:flex">
       <Logo />
       <div className="my-auto flex flex-col gap-[22px] py-8">
-        <p className={cx('text-[13px] font-medium', screen === 'done' ? 'text-emerald-300' : 'text-base-400')}>{caption(screen)}</p>
+        <Caption screen={screen} guide={guide} />
         <ol className="flex flex-col">
           {STEPS.map((step, i) => {
             const note = guide.notes[step.id]
@@ -136,7 +155,7 @@ function TopSteps({ screen, guide }: { screen: Screen; guide: Guide }) {
     <nav aria-label="Setup steps" className="flex flex-col gap-3 border-b border-base-850 px-5 pt-[max(1.25rem,env(safe-area-inset-top))] pb-4 sm:px-8 lg:hidden">
       <div className="flex items-baseline justify-between gap-3">
         <Logo />
-        <p className={cx('text-[13px] font-medium', screen === 'done' ? 'text-emerald-300' : 'text-base-400')}>{caption(screen)}</p>
+        <Caption screen={screen} guide={guide} />
       </div>
       <ol className="flex items-center">
         {STEPS.map((step, i) => {
@@ -184,6 +203,7 @@ const POINTS: ReadonlyArray<{ icon: StepId | 'phone'; title: string; text: strin
 ]
 
 function Welcome() {
+  const backup = useRestoreBackup(() => window.location.assign('/'))
   return (
     <div className="my-auto flex flex-col gap-7 py-10 lg:pl-4">
       <div className="flex max-w-[620px] flex-col gap-3.5">
@@ -210,10 +230,17 @@ function Welcome() {
             <path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
         </Link>
+        <RestorePicker backup={backup} label="Restore a backup" size="lg" />
         <Link to="/" className="inline-flex h-11 items-center px-2 text-sm text-base-400 transition-colors hover:text-white">
           Skip for now
         </Link>
       </div>
+      {backup.picked && (
+        <p className="-mt-3 text-sm text-base-300">
+          Replaces everything here with this backup, then Yoru restarts. The current data is kept beside it.
+        </p>
+      )}
+      <RestoreNote backup={backup} />
     </div>
   )
 }
@@ -229,8 +256,17 @@ function PhoneCard() {
   const [copied, setCopied] = useState('')
   const copiedTimer = useRef(0)
   useEffect(() => () => window.clearTimeout(copiedTimer.current), [])
+  const firewall = useQuery({
+    queryKey: ['firewall'],
+    queryFn: ({ signal }) => api.get<{ status: { supported: boolean }; reachable: boolean }>('/api/access/firewall', signal),
+    enabled: !!access?.reachable,
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+    retry: false,
+  }).data
   if (!access) return null
   const url = access.reachable ? access.urls[0] : undefined
+  const shut = !!url && !!firewall?.status.supported && !firewall.reachable
   const copy = async (text: string) => {
     setCopied((await copyText(text)) ? 'Copied' : "Couldn't copy")
     window.clearTimeout(copiedTimer.current)
@@ -254,7 +290,15 @@ function PhoneCard() {
                 ? 'Off for now: only this computer can open Yoru. Turn it on and a code to scan appears here.'
                 : 'Only this computer can open Yoru right now.'}
         </p>
-        {allow.isError && <p className="mt-1 text-xs text-red-300">{(allow.error as Error).message}</p>}
+        {shut && (
+          <p role="status" className="mt-1 text-sm leading-snug text-amber-200">
+            Windows Firewall isn't letting phones in yet.{' '}
+            <Link to="/settings?tab=Devices" className="inline-flex items-center text-accent-300 hover:underline pointer-coarse:min-h-11">
+              Allow it in Settings
+            </Link>
+          </p>
+        )}
+        {allow.isError && <p role="alert" className="mt-1 text-xs text-red-300">{allow.error.message}</p>}
       </div>
       {url && (
         <button type="button" onClick={() => void copy(url)} className={buttonClass()}>
@@ -264,7 +308,7 @@ function PhoneCard() {
       {access.canSwitch && (
         <span className="flex items-center gap-3 text-sm font-medium text-base-200">
           Allow other devices
-          <Switch on={access.reachable} onChange={(v) => allow.mutate(v)} disabled={allow.isPending} aria-label="Allow other devices" />
+          <Switch on={access.reachable} onChange={(v) => allow.mutate(v)} busy={allow.isPending} aria-label="Allow other devices" />
         </span>
       )}
     </Card>
@@ -273,7 +317,7 @@ function PhoneCard() {
 
 function Done({ guide }: { guide: Guide }) {
   return (
-    <Frame title="You're all set" lead="Everything here can be changed later in Settings.">
+    <Frame title={ENDINGS[guide.ending].title} lead={ENDINGS[guide.ending].lead}>
       <ul aria-label="What you chose" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         {STEPS.map((step) => {
           const note = guide.notes[step.id]

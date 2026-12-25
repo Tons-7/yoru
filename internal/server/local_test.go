@@ -11,10 +11,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"yoru/internal/config"
 	"yoru/internal/library"
+	"yoru/internal/match"
 	"yoru/internal/store"
 )
 
@@ -119,6 +121,45 @@ func TestLibraryPathsAreCheckedBeforeTheyAreSaved(t *testing.T) {
 	}
 	if code, body := h.call(t, "GET", "/api/local", ""); code != http.StatusOK || len(body["roots"].([]any)) != 1 {
 		t.Errorf("the library summary answered %d %v", code, body)
+	}
+}
+
+func TestOtherDevicesSeeFolderNamesOnly(t *testing.T) {
+	h, _, _, dir := localHarness(t)
+	ctx := context.Background()
+	shows := filepath.Join(dir, "Shows")
+	if err := os.WriteFile(shows, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(dir, "Gone")
+	raw, _ := json.Marshal([]string{shows, gone})
+	if err := h.store.SetSetting(ctx, "library.paths", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := h.server.scanner.Scan(ctx, match.NewIndex())
+	if err != nil || len(rep.Errors) == 0 || !strings.Contains(strings.Join(rep.Errors, " "), dir) {
+		t.Fatalf("scan: %+v, %v; want an error that names a folder", rep, err)
+	}
+	h.server.token = "s3cret"
+	ask := func(host bool) string {
+		req := httptest.NewRequest("GET", "/api/local", nil)
+		req.Header.Set("Authorization", "Bearer s3cret")
+		req.RemoteAddr, req.Host = "192.168.1.50:40000", "192.168.1.10:4321"
+		if host {
+			req.RemoteAddr, req.Host = "127.0.0.1:40000", "127.0.0.1:4321"
+		}
+		rec := httptest.NewRecorder()
+		h.handler.ServeHTTP(rec, req)
+		return rec.Body.String()
+	}
+	hidden, _ := json.Marshal(dir)
+	inner := strings.Trim(string(hidden), `"`)
+	if phone := ask(false); strings.Contains(phone, inner) || !strings.Contains(phone, `"roots":["Shows","Gone"]`) ||
+		!strings.Contains(phone, `"Gone: `) {
+		t.Errorf("another device is told %s", phone)
+	}
+	if host := ask(true); strings.Count(host, inner) < 5 {
+		t.Errorf("the host is told %s", host)
 	}
 }
 

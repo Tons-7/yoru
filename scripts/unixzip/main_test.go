@@ -2,10 +2,47 @@ package main
 
 import (
 	"archive/zip"
+	"encoding/xml"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestTheAppSaysWhyItLooksAtTheNetwork(t *testing.T) {
+	dec := xml.NewDecoder(strings.NewReader(infoPlist))
+	keys := map[string]string{}
+	key, element := "", ""
+	for {
+		token, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch tok := token.(type) {
+		case xml.StartElement:
+			element = tok.Name.Local
+		case xml.EndElement:
+			element = ""
+		case xml.CharData:
+			switch element {
+			case "key":
+				key = string(tok)
+			case "string":
+				keys[key] = string(tok)
+			}
+		}
+	}
+	if keys["CFBundleExecutable"] != "yoru" || !strings.Contains(keys["NSLocalNetworkUsageDescription"], "router") {
+		t.Errorf("Info.plist says %v", keys)
+	}
+	if keys["LSMinimumSystemVersion"] != "13.0" {
+		t.Errorf("the app says macOS %s is enough; Go 1.27 needs 13.0", keys["LSMinimumSystemVersion"])
+	}
+}
 
 func TestZipKeepsModesAndBuildsTheApp(t *testing.T) {
 	dir := t.TempDir()

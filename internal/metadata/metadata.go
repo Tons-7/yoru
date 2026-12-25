@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,6 +31,7 @@ type Client struct {
 	http      *http.Client
 	urls      map[string]string
 	retryWait time.Duration
+	made      sync.Map
 }
 
 func New() *Client {
@@ -88,6 +90,9 @@ func (e anizipEpisode) overview() string {
 }
 
 func (e anizipEpisode) airTime() int64 {
+	if t, err := time.Parse(time.RFC3339, e.AirDateUTC); err == nil {
+		return t.Unix()
+	}
 	for _, s := range []string{e.AirDateUTC, e.AirDate, e.AniDBAirDate} {
 		if t := parseDate(s); t != 0 {
 			return t
@@ -160,7 +165,7 @@ func (c *Client) Episodes(ctx context.Context, anilistID int) (Mapping, error) {
 			TvdbNumber: tvdb,
 			Absolute:   ep.AbsoluteNumber,
 			Season:     ep.SeasonNumber,
-			TitleEN:    ep.Title["en"],
+			TitleEN:    strings.ReplaceAll(ep.Title["en"], "`", "'"),
 			TitleJA:    firstOf(ep.Title, "ja", "x-jat"),
 			Overview:   ep.overview(),
 			Image:      ep.Image,
@@ -197,6 +202,8 @@ func (c *Client) Skips(ctx context.Context, malID, episode, episodeLength int) (
 	}
 	url := c.url("aniskip", fmt.Sprintf(AniSkipURL, malID, episode, episodeLength))
 
+	ctx, cancel := context.WithTimeout(ctx, requestWait)
+	defer cancel()
 	body, err := c.get(ctx, url)
 	if err != nil {
 		return nil, err
@@ -246,10 +253,11 @@ type fillerShow struct {
 }
 
 func (c *Client) Fillers(ctx context.Context) ([]Filler, error) {
-	body, err := c.getStrict(ctx, c.url("filler", FillerURL))
+	body, made, err := c.getStrict(ctx, c.url("filler", FillerURL))
 	if err != nil {
 		return nil, err
 	}
+	c.note("filler", made, body)
 
 	var shows []fillerShow
 	if err := json.Unmarshal(body, &shows); err != nil {
@@ -280,7 +288,7 @@ func (c *Client) Fillers(ctx context.Context) ([]Filler, error) {
 }
 
 var (
-	fillerRow    = regexp.MustCompile(`(?i)<tr class="([a-z_ ]+)"[^>]*id="eps-(\d+)"`)
+	fillerRow    = regexp.MustCompile(`(?i)<tr class="([a-z_/ ]+)"[^>]*id="eps-(\d+)"`)
 	fillerShowRe = regexp.MustCompile(`(?i)<a href="/shows/([a-z0-9-]+)"[^>]*>([^<]+)</a>`)
 )
 
@@ -302,7 +310,7 @@ func (c *Client) FillerSiteShows(ctx context.Context) (map[string]string, error)
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("filler site listed no shows")
+		return nil, fmt.Errorf("filler site listed no shows: %w", ErrNotListed)
 	}
 	return out, nil
 }
@@ -319,7 +327,7 @@ func (c *Client) FillerSiteEpisodes(ctx context.Context, slug string) ([]Filler,
 
 	rows := fillerRow.FindAllStringSubmatch(string(body), -1)
 	if len(rows) == 0 {
-		return nil, fmt.Errorf("filler site: no episodes for %s", slug)
+		return nil, fmt.Errorf("filler site: no episodes for %s: %w", slug, ErrNotListed)
 	}
 
 	out := make([]Filler, 0, len(rows))
@@ -350,7 +358,7 @@ func normaliseKind(kind string) string {
 		return "manga-canon"
 	case "anime-canon", "anime canon", "anime":
 		return "anime-canon"
-	case "mixed-manga", "mixed canon/filler", "mixed-canon-filler", "mixed":
+	case "mixed-manga", "mixed canon/filler", "mixed-canon/filler", "mixed-canon-filler", "mixed":
 		return "mixed"
 	case "filler":
 		return "filler"
@@ -478,11 +486,6 @@ type malEpisodes struct {
 
 var ErrNotListed = errors.New("episode flags: episodes not listed yet")
 
-func (c *Client) Flags(ctx context.Context, malID int) ([]EpisodeFlags, error) {
-	listing, err := c.Listing(ctx, malID)
-	return listing.Flags, err
-}
-
 type Listing struct {
 	Episodes []Episode
 	Flags    []EpisodeFlags
@@ -578,23 +581,25 @@ func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(res.Body, 32<<20))
 }
 
-func (c *Client) getStrict(ctx context.Context, url string) ([]byte, error) {
+func (c *Client) getStrict(ctx context.Context, url string) (body []byte, made time.Time, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, made, err
 	}
 	req.Header.Set("User-Agent", "yoru/0.1")
 
 	res, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, made, err
 	}
 	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: HTTP %d", url, res.StatusCode)
+		return nil, made, fmt.Errorf("%s: HTTP %d", url, res.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(res.Body, 32<<20))
+	made, _ = http.ParseTime(res.Header.Get("Last-Modified"))
+	body, err = io.ReadAll(io.LimitReader(res.Body, 32<<20))
+	return body, made, err
 }
 
 func firstOf(m map[string]string, keys ...string) string {

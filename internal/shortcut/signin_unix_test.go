@@ -77,6 +77,8 @@ func launched(exec string) []string {
 	return out
 }
 
+var entryFor = signInEntry
+
 func TestSignInEntryIsWrittenAndRemoved(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -100,6 +102,9 @@ func TestSignInEntryIsWrittenAndRemoved(t *testing.T) {
 	}
 	if on, _ := AtSignIn(other); on {
 		t.Error("another copy's entry counts as this one's")
+	}
+	if got := OtherAtSignIn(other); got != exe {
+		t.Errorf("the other copy that starts is %q, want %q", got, exe)
 	}
 	if err := SetAtSignIn(other, false); err != nil {
 		t.Fatal(err)
@@ -130,5 +135,21 @@ func TestSignInEntryIsWrittenAndRemoved(t *testing.T) {
 		if _, err := os.Stat(path); err == nil {
 			t.Errorf("an entry for %s, which no longer exists, stayed behind", moved)
 		}
+	}
+
+	if did, err := FollowMove(exe); did || err != nil {
+		t.Errorf("made an entry nobody asked for: %v %v", did, err)
+	}
+	if err := SetAtSignIn("/gone/yoru", true); err != nil {
+		t.Fatal(err)
+	}
+	if did, err := FollowMove(exe); !did || err != nil {
+		t.Errorf("the entry of a moved Yoru was left alone: %v %v", did, err)
+	}
+	if on, _ := AtSignIn(exe); !on {
+		t.Error("the entry does not name the new place")
+	}
+	if did, err := FollowMove(other); did || err != nil {
+		t.Errorf("another copy took over an entry that still works: %v %v", did, err)
 	}
 }

@@ -1,4 +1,5 @@
 import { chromium } from 'playwright'
+import { canHide, hideTab } from './background-tab.mjs'
 
 const BASE = process.env.YORU_URL ?? 'http://127.0.0.1:4399'
 const LIB = process.env.YORU_LIB
@@ -67,6 +68,7 @@ const state = () =>
     err: v.error?.code ?? null, src: (v.currentSrc || '').slice(-40),
   })).catch(() => null)
 
+await canHide(page)
 await page.addInitScript(() => {
   window.__events = []
   const note = (what) => window.__events.push(`${(performance.now() / 1000).toFixed(1)}s ${what}`)
@@ -152,11 +154,9 @@ const pausedAt = await video.evaluate((v) => {
 await page.evaluate(() => (window.__events.length = 0))
 const closed = await api(`/api/stream/${ANIME}-${EP}`, { method: 'DELETE' })
 check(closed.body?.closed === true, 'session closed server-side, as the reaper would', JSON.stringify(closed.body))
-const other = await context.newPage()
-await other.goto('about:blank')
-await other.bringToFront()
+await hideTab(page, true)
 await sleep(5000)
-await page.bringToFront()
+await hideTab(page, false)
 await sleep(1500)
 const before = pausedAt
 t0 = Date.now()
@@ -190,9 +190,9 @@ for (let i = 0; i < 3; i++) {
   await page.mouse.move(640, 400)
   await page.keyboard.press('f')
   await sleep(1200)
-  await other.bringToFront()
+  await hideTab(page, true)
   await sleep(1500)
-  await page.bringToFront()
+  await hideTab(page, false)
   await sleep(800)
   await page.keyboard.press('f')
   await sleep(1200)
@@ -240,6 +240,8 @@ check(
 m = await measure('after a failed first load')
 check(m.worst !== null && m.worst < 1.6, 'and they are in sync', `${m.worst}`)
 check(m.canvases === 1, 'with one subtitle canvas', `${m.canvases}`)
+const crashes = errors.filter((e) => e.startsWith('uncaught:'))
+check(crashes.length === 0, 'no page errors to the end', crashes.join(' | '))
 
 await browser.close()
 console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)

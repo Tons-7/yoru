@@ -48,6 +48,9 @@ func setAnnounceParams(_url *url.URL, ar *AnnounceRequest, opts AnnounceOpt) {
 	}
 	q.Set("left", strconv.FormatInt(left, 10))
 
+	if ar.NumWant > 0 {
+		q.Set("numwant", strconv.FormatInt(int64(ar.NumWant), 10))
+	}
 	if ar.Event != shared.None {
 		q.Set("event", ar.Event.String())
 	}

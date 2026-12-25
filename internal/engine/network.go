@@ -7,6 +7,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"yoru/internal/bt"
@@ -15,9 +16,10 @@ import (
 )
 
 type bindAddrs struct {
-	v4, v6 net.IP
-	all    []net.IP
-	dns    []net.IP
+	v4, v6  net.IP
+	all     []net.IP
+	dns     []net.IP
+	adapter string
 }
 
 func (b bindAddrs) none() bool { return b.v4 == nil && b.v6 == nil }
@@ -26,7 +28,16 @@ func (now bindAddrs) keeps(b bindAddrs) bool {
 	has := func(ip net.IP) bool {
 		return ip == nil || slices.ContainsFunc(append([]net.IP{now.v4, now.v6}, now.all...), ip.Equal)
 	}
-	return has(b.v4) && has(b.v6)
+	return has(b.v4) && has(b.v6) && (b.v4 != nil || now.v4 == nil)
+}
+
+const maxV4Retries = 3
+
+func listensOnV4(cl *bt.Client) bool {
+	return slices.ContainsFunc(cl.ListenAddrs(), func(a net.Addr) bool {
+		ip := hostIP(a)
+		return ip != nil && ip.To4() != nil
+	})
 }
 
 func (b bindAddrs) String() string {
@@ -103,13 +114,75 @@ func (b bindAddrs) dialer(res *net.Resolver) func(ctx context.Context, network, 
 
 var dnsPort = "53"
 
+const dnsSilentFor = time.Minute
+
+type silentServers struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+func (s *silentServers) mark(server net.IP) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.until[server.String()] = time.Now().Add(dnsSilentFor)
+}
+
+func (s *silentServers) last(servers []net.IP) []net.IP {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var answering, silent []net.IP
+	for _, ip := range servers {
+		if time.Now().Before(s.until[ip.String()]) {
+			silent = append(silent, ip)
+		} else {
+			answering = append(answering, ip)
+		}
+	}
+	return append(answering, silent...)
+}
+
+type dnsConn struct {
+	*net.UDPConn
+	failed func()
+}
+
+func (c *dnsConn) Read(b []byte) (int, error) {
+	n, err := c.UDPConn.Read(b)
+	if err != nil {
+		c.failed()
+	}
+	return n, err
+}
+
+var serversOf = adapterDNS
+
+var dnsReadEvery = 5 * time.Second
+
+func (b bindAddrs) servers() func() []net.IP {
+	var mu sync.Mutex
+	last, at := b.dns, time.Now()
+	return func() []net.IP {
+		mu.Lock()
+		defer mu.Unlock()
+		if b.adapter != "" && time.Since(at) >= dnsReadEvery {
+			at = time.Now()
+			if now := serversOf(b.adapter); len(now) > 0 {
+				last = now
+			}
+		}
+		return last
+	}
+}
+
 func (b bindAddrs) resolver() *net.Resolver {
 	if len(b.dns) == 0 {
 		return nil
 	}
+	silent := &silentServers{until: map[string]time.Time{}}
+	servers := b.servers()
 	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		var errs []error
-		for _, server := range b.dns {
+		for _, server := range silent.last(servers()) {
 			local := b.local(server.String())
 			if local == nil {
 				continue
@@ -120,6 +193,9 @@ func (b bindAddrs) resolver() *net.Resolver {
 			}
 			d := net.Dialer{LocalAddr: from, Timeout: 5 * time.Second}
 			conn, err := d.DialContext(ctx, network, net.JoinHostPort(server.String(), dnsPort))
+			if udp, ok := conn.(*net.UDPConn); ok && err == nil {
+				return &dnsConn{UDPConn: udp, failed: func() { silent.mark(server) }}, nil
+			}
 			if err == nil {
 				return conn, nil
 			}
@@ -132,12 +208,11 @@ func (b bindAddrs) resolver() *net.Resolver {
 	}}
 }
 
-func bootstrapVia(network string, res *net.Resolver) dht.StartingNodesGetter {
+func bootstrapVia(res *net.Resolver) dht.StartingNodesGetter {
 	return func() ([]dht.Addr, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		addrs, err := dht.ResolveHostPortsVia(ctx, res, dht.DefaultGlobalBootstrapHostPorts)
-		return dht.AddrsForNetwork(network, addrs), err
+		return dht.ResolveHostPortsVia(ctx, res, dht.DefaultGlobalBootstrapHostPorts)
 	}
 }
 
@@ -169,7 +244,7 @@ func applyBinding(cfg *bt.ClientConfig, b bindAddrs) {
 	cfg.TrackerListenPacket = b.listenPacket
 	if res != nil {
 		cfg.TrackerResolver = res
-		cfg.DhtStartingNodes = func(network string) dht.StartingNodesGetter { return bootstrapVia(network, res) }
+		cfg.DhtStartingNodes = bootstrapVia(res)
 	}
 	cfg.NoDefaultPortForwarding = true
 }
@@ -185,7 +260,7 @@ func (e *Engine) binding() (bindAddrs, error) {
 	if err != nil {
 		return bindAddrs{}, fmt.Errorf("waiting for %s to connect; torrents use only that network", adapter)
 	}
-	b.dns = adapterDNS(adapter)
+	b.dns, b.adapter = serversOf(adapter), adapter
 	return b, nil
 }
 
@@ -212,6 +287,9 @@ func (e *Engine) watchNetwork() {
 		now, err := e.resolve(adapter)
 		switch {
 		case err != nil && up:
+			e.mu.Lock()
+			e.noV4 = 0
+			e.mu.Unlock()
 			e.rebind("the chosen network dropped")
 		case err == nil && offline:
 			if e.Ensure(context.Background()) == nil {
@@ -219,6 +297,8 @@ func (e *Engine) watchNetwork() {
 			}
 		case err == nil && up && (bound.none() || !now.keeps(bound)):
 			e.rebind("the chosen network's address changed")
+		case err == nil && up && len(bound.dns) == 0 && len(serversOf(adapter)) > 0:
+			e.rebind("the chosen network has its own DNS servers now")
 		}
 	}
 }
@@ -413,6 +493,9 @@ func (e *Engine) Network() torrent.Network {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	n := torrent.Network{Adapter: e.limits.Adapter}
+	if e.cl != nil {
+		n.Port = e.cl.LocalPort()
+	}
 	if n.Adapter != "" {
 		n.Waiting = e.offline
 		if e.cl != nil {

@@ -13,8 +13,11 @@ import (
 )
 
 func TestVLCArgs(t *testing.T) {
-	v := NewVLC("", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	v := NewVLC(at(""), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	ctl := control{port: 8089, password: "pw"}
+	was := hostOS
+	t.Cleanup(func() { hostOS = was })
+	hostOS = "windows"
 	args := v.args(Options{URL: "http://127.0.0.1:3030/s", Title: "Ep 3", StartAt: 61.5, Audio: "dub", SubLanguages: []string{"en"}}, ctl)
 	if !slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "--sub-language=") && strings.Contains(a, "en") }) {
 		t.Errorf("no subtitle language in %v", args)
@@ -31,6 +34,16 @@ func TestVLCArgs(t *testing.T) {
 			t.Errorf("missing %q in %v", want, args)
 		}
 	}
+	for _, want := range []string{"--no-loop", "--no-repeat", "--no-play-and-exit"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("a choice VLC remembered can stop Auto next: %q missing in %v", want, args)
+		}
+	}
+	hostOS = "darwin"
+	if slices.Contains(v.args(Options{URL: "x"}, ctl), "--no-one-instance") {
+		t.Error("VLC on a Mac quits at once when given --no-one-instance")
+	}
+	hostOS = "windows"
 	if slices.Contains(args, "--play-and-exit") {
 		t.Error("the end is read from the interface; VLC must not quit on its own")
 	}
@@ -42,9 +55,16 @@ func TestVLCArgs(t *testing.T) {
 }
 
 func TestVLCRefusesToStartWhenMissing(t *testing.T) {
-	v := NewVLC("", slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if err := v.Play(context.Background(), Options{URL: "x"}); err == nil || !strings.Contains(err.Error(), "not installed") {
-		t.Errorf("err = %v", err)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	gone := filepath.Join(t.TempDir(), "gone")
+	v := NewVLC(at(""), log)
+	for name, p := range map[string]interface {
+		Play(context.Context, Options) error
+	}{"VLC": v, "VLC moved": NewVLC(at(gone), log), "mpv": New(at(gone), "", log)} {
+		err := p.Play(context.Background(), Options{URL: "x"})
+		if err == nil || !strings.Contains(err.Error(), "isn't installed. Install it in Settings") || strings.Contains(err.Error(), gone) {
+			t.Errorf("%s: err = %v", name, err)
+		}
 	}
 	if v.Running() {
 		t.Error("nothing should be running")

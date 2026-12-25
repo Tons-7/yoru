@@ -32,7 +32,7 @@ func (s *Store) Stats(ctx context.Context, now time.Time) (Stats, error) {
 	err := s.r.QueryRowContext(ctx, `
 		SELECT coalesce((SELECT sum(seconds) FROM watch_time), 0),
 		       (SELECT count(*) FROM list_entry WHERE status = 'COMPLETED'),
-		       (SELECT count(DISTINCT anime_id) FROM playback WHERE played_s > 0)`).
+		       (SELECT count(*) FROM show_time WHERE seconds > 0)`).
 		Scan(&out.TotalSeconds, &out.Completed, &out.Shows)
 	if err != nil {
 		return out, err
@@ -41,21 +41,21 @@ func (s *Store) Stats(ctx context.Context, now time.Time) (Stats, error) {
 		return out, err
 	}
 	if out.Genres, err = s.taste(ctx, `
-		SELECT g.value, sum(p.played_s), count(DISTINCT p.anime_id)
-		FROM playback p JOIN anime a ON a.id = p.anime_id, json_each(a.genres) g
-		WHERE p.played_s > 0 GROUP BY g.value ORDER BY 2 DESC LIMIT 8`); err != nil {
+		SELECT g.value, sum(p.seconds), count(DISTINCT p.anime_id)
+		FROM show_time p JOIN anime a ON a.id = p.anime_id, json_each(a.genres) g
+		WHERE p.seconds > 0 GROUP BY g.value ORDER BY 2 DESC LIMIT 8`); err != nil {
 		return out, err
 	}
 	if out.Studios, err = s.taste(ctx, `
-		SELECT st.value, sum(p.played_s), count(DISTINCT p.anime_id)
-		FROM playback p JOIN anime a ON a.id = p.anime_id, json_each(a.studios) st
-		WHERE p.played_s > 0 GROUP BY st.value ORDER BY 2 DESC LIMIT 6`); err != nil {
+		SELECT st.value, sum(p.seconds), count(DISTINCT p.anime_id)
+		FROM show_time p JOIN anime a ON a.id = p.anime_id, json_each(a.studios) st
+		WHERE p.seconds > 0 GROUP BY st.value ORDER BY 2 DESC LIMIT 6`); err != nil {
 		return out, err
 	}
 	if out.Seasons, err = s.taste(ctx, `
-		SELECT a.season || ' ' || a.season_year, sum(p.played_s), count(DISTINCT p.anime_id)
-		FROM playback p JOIN anime a ON a.id = p.anime_id
-		WHERE p.played_s > 0 AND a.season IS NOT NULL AND a.season_year IS NOT NULL
+		SELECT a.season || ' ' || a.season_year, sum(p.seconds), count(DISTINCT p.anime_id)
+		FROM show_time p JOIN anime a ON a.id = p.anime_id
+		WHERE p.seconds > 0 AND a.season IS NOT NULL AND a.season_year IS NOT NULL
 		GROUP BY a.season, a.season_year ORDER BY 2 DESC LIMIT 6`); err != nil {
 		return out, err
 	}

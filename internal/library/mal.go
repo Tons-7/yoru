@@ -16,6 +16,8 @@ const MALAuthErrorSetting = "mal.auth_error"
 
 var ErrMALReconnect = errors.New("myanimelist rejected the token; reconnect MyAnimeList in Settings")
 
+var errMoving = errors.New("the entry changed while it was being read")
+
 type MALSync struct {
 	store *store.Store
 	mal   *mal.Client
@@ -38,12 +40,24 @@ func (m *MALSync) Run(ctx context.Context) (MALReport, error) {
 	if m.mal == nil || !m.mal.Authenticated() {
 		return rep, nil
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	pending, err := m.store.PendingMALPushes(ctx, malTracker, 200)
 	if err != nil {
 		return rep, err
+	}
+
+	onList := map[int]mal.Entry{}
+	if len(pending) > 0 {
+		entries, err := m.mal.List(ctx)
+		if mal.Unauthorized(err) {
+			return rep, m.refused(ctx)
+		}
+		if err != nil {
+			return rep, err
+		}
+		for _, e := range entries {
+			onList[e.AnimeID] = e
+		}
 	}
 
 	for _, e := range pending {
@@ -52,24 +66,27 @@ func (m *MALSync) Run(ctx context.Context) (MALReport, error) {
 			continue
 		}
 
-		if err := m.mal.SetProgress(ctx, e.RemoteID, e.Progress, e.Status, e.Repeat, e.Score, clears(e)); err != nil {
+		sent, answer, err := m.pushListed(ctx, e, onList)
+		if err != nil {
+			return rep, err
+		}
+		if answer != nil {
 			rep.Failed++
-			m.log.Warn("mal push", "anime", e.AnimeID, "mal", e.RemoteID, "err", err)
-			if mal.Unauthorized(err) {
+			m.log.Warn("mal push", "anime", e.AnimeID, "mal", e.RemoteID, "err", answer)
+			if mal.Unauthorized(answer) {
 				return rep, m.refused(ctx)
 			}
 			if err := m.store.PushFailed(ctx, malTracker, e.AnimeID); err != nil {
 				return rep, err
 			}
-			if mal.Unreachable(err) {
+			if mal.Unreachable(answer) {
 				break
 			}
 			continue
 		}
-		if err := m.store.MarkPushed(ctx, malTracker, e.AnimeID, e.Progress, e.Status, e.Score); err != nil {
-			return rep, err
+		if sent {
+			rep.Pushed++
 		}
-		rep.Pushed++
 	}
 
 	if rep.Pushed > 0 {
@@ -77,6 +94,41 @@ func (m *MALSync) Run(ctx context.Context) (MALReport, error) {
 		m.accepted(ctx)
 	}
 	return rep, nil
+}
+
+func (m *MALSync) pushListed(ctx context.Context, listed store.TrackerEntry, onList map[int]mal.Entry) (sent bool, answer, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, err := m.store.PendingMALPush(ctx, malTracker, listed.AnimeID)
+	if err != nil || e.AnimeID == 0 {
+		return false, nil, err
+	}
+	var held *mal.Entry
+	if there, ok := onList[e.RemoteID]; ok {
+		held = &there
+	}
+	if e != listed {
+		if held, answer = m.mal.Held(ctx, e.RemoteID); answer != nil {
+			return false, answer, nil
+		}
+	}
+	if e, err = m.latest(ctx, e, held); err != nil || e.AnimeID == 0 {
+		return false, nil, err
+	}
+	holds, answer := m.send(ctx, e, held)
+	if answer != nil {
+		return false, answer, nil
+	}
+	return true, nil, m.store.MarkPushed(ctx, malTracker, e.AnimeID, e.Progress, e.Status, e.Score, holds)
+}
+
+func (m *MALSync) send(ctx context.Context, e store.TrackerEntry, held *mal.Entry) (holds int, err error) {
+	there := 0
+	if held != nil {
+		there = held.Rewatched
+	}
+	count, lower, holds := countToSend(e.Repeat, there, e.Undone)
+	return holds, m.mal.SetProgress(ctx, e.RemoteID, e.Progress, e.Status, count, e.Score, clears(e), lower)
 }
 
 func (m *MALSync) PushOne(ctx context.Context, animeID int) error {
@@ -90,14 +142,39 @@ func (m *MALSync) PushOne(ctx context.Context, animeID int) error {
 	if err != nil || e.AnimeID == 0 {
 		return err
 	}
-	if err := m.mal.SetProgress(ctx, e.RemoteID, e.Progress, e.Status, e.Repeat, e.Score, clears(e)); err != nil {
+	held, err := m.mal.Held(ctx, e.RemoteID)
+	if mal.Unauthorized(err) {
+		return m.refused(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	if e, err = m.latest(ctx, e, held); err != nil || e.AnimeID == 0 {
+		return err
+	}
+	holds, err := m.send(ctx, e, held)
+	if err != nil {
 		if mal.Unauthorized(err) {
 			return m.refused(ctx)
 		}
 		return err
 	}
 	m.accepted(ctx)
-	return m.store.MarkPushed(ctx, malTracker, e.AnimeID, e.Progress, e.Status, e.Score)
+	return m.store.MarkPushed(ctx, malTracker, e.AnimeID, e.Progress, e.Status, e.Score, holds)
+}
+
+func (m *MALSync) latest(ctx context.Context, e store.TrackerEntry, held *mal.Entry) (store.TrackerEntry, error) {
+	if held == nil {
+		return e, nil
+	}
+	mark, _, err := m.take(ctx, e.AnimeID, *held)
+	if err != nil || mark == nil {
+		return e, err
+	}
+	if _, err := m.store.SeedPushed(ctx, malTracker, []store.TrackerEntry{*mark}); err != nil {
+		return e, err
+	}
+	return m.store.PendingMALPush(ctx, malTracker, e.AnimeID)
 }
 
 func (m *MALSync) refused(ctx context.Context) error {
@@ -156,41 +233,16 @@ func (m *MALSync) Pull(ctx context.Context) (MALImport, error) {
 		}
 		rep.Matched++
 
-		remote := store.TrackerEntry{
-			AnimeID: animeID, RemoteID: e.AnimeID,
-			Progress: e.Watched, Status: e.ListStatus(), Score: e.LocalScore(), Repeat: e.Rewatched,
-		}
-		last, seen, err := m.store.Pushed(ctx, malTracker, animeID)
+		mark, applied, err := m.take(ctx, animeID, e)
 		if err != nil {
 			return rep, err
 		}
-		if seen && mal.MALScore(last.Score) == e.Score {
-			remote.Score = last.Score
-		}
-
-		local, err := m.store.ListEntry(ctx, animeID)
-		if err != nil {
-			return rep, err
-		}
-		apply, ok := pulled(remote, local, last, seen, e)
-		if !ok {
-			continue
-		}
-		if apply != nil {
-			apply.Since = local.Changed
-			changed, err := m.store.ApplyRemote(ctx, *apply)
-			if err != nil {
-				return rep, err
-			}
-			if !changed {
-				continue
-			}
+		if applied {
 			rep.Applied++
 		}
-		if seen && last.Progress == remote.Progress && last.Status == remote.Status && last.Score == remote.Score {
-			continue
+		if mark != nil {
+			marks = append(marks, *mark)
 		}
-		marks = append(marks, remote)
 	}
 	if _, err := m.store.SeedPushed(ctx, malTracker, marks); err != nil {
 		return rep, err
@@ -205,46 +257,105 @@ func (m *MALSync) Pull(ctx context.Context) (MALImport, error) {
 	return rep, nil
 }
 
-func pulled(remote store.TrackerEntry, local store.DirtyEntry, last store.TrackerEntry, seen bool, e mal.Entry) (*store.RemoteEntry, bool) {
-	site := store.RemoteEntry{AnimeID: remote.AnimeID, Status: remote.Status, Progress: remote.Progress, Score: remote.Score, Repeat: remote.Repeat}
-	switch {
-	case seen && agrees(last, remote.Progress, remote.Status, remote.Score):
-		return nil, true
-	case local.AnimeID == 0:
-		return &site, true
-	case seen && !agrees(last, local.Progress, local.Status, local.Score):
-		return nil, false
-	case seen:
-		return &site, true
+func (m *MALSync) take(ctx context.Context, animeID int, e mal.Entry) (mark *store.TrackerEntry, applied bool, err error) {
+	remote := store.TrackerEntry{
+		AnimeID: animeID, RemoteID: e.AnimeID,
+		Progress: e.Watched, Status: e.ListStatus(), Score: e.LocalScore(), Repeat: e.Rewatched,
 	}
-
-	merged := store.RemoteEntry{AnimeID: local.AnimeID, Status: local.Status, Progress: local.Progress,
-		Score: local.Score, Repeat: max(local.Repeat, remote.Repeat)}
-	if !e.Updated.IsZero() && e.Updated.Unix() > local.Changed {
-		merged.Status, merged.Progress = remote.Status, remote.Progress
+	last, seen, err := m.store.Pushed(ctx, malTracker, animeID)
+	if err != nil {
+		return nil, false, err
 	}
-	if merged.Score == 0 {
-		merged.Score = remote.Score
+	here := 0
+	for tries := 0; ; tries++ {
+		local, err := m.store.ListEntry(ctx, animeID)
+		if err != nil {
+			return nil, false, err
+		}
+		here = local.Repeat
+		switch {
+		case seen && (mal.MALScore(last.Score) == e.Score || e.Score == 0 && last.Score < 5):
+			remote.Score = last.Score
+		case !seen && mal.MALScore(local.Score) == e.Score:
+			remote.Score = local.Score
+		}
+		apply := pulled(remote, local, last, seen, e)
+		if apply == nil {
+			break
+		}
+		apply.Since = local.Changed
+		if applied, err = m.store.ApplyRemote(ctx, *apply); err != nil {
+			return nil, false, err
+		}
+		if applied {
+			break
+		}
+		if tries == 3 {
+			return nil, false, errMoving
+		}
 	}
-	if merged.Status == local.Status && merged.Progress == local.Progress && merged.Score == local.Score && merged.Repeat == local.Repeat {
-		return nil, true
+	if seen && agrees(last, remote, here) {
+		return nil, applied, nil
 	}
-	return &merged, true
+	return &remote, applied, nil
 }
 
-func agrees(told store.TrackerEntry, progress int, status string, score int) bool {
-	return told.Progress == progress && told.Status == status && told.Score == score
+func pulled(remote store.TrackerEntry, local store.DirtyEntry, last store.TrackerEntry, seen bool, e mal.Entry) *store.RemoteEntry {
+	site := store.RemoteEntry{AnimeID: remote.AnimeID, Status: remote.Status, Progress: remote.Progress, Score: remote.Score, Repeat: remote.Repeat,
+		Finished: e.Finished, Updated: e.Updated}
+	if seen && agrees(last, remote, local.Repeat) {
+		return nil
+	}
+	if local.AnimeID == 0 {
+		return &site
+	}
+	mine, theirs := standingOf(local), standing{Status: remote.Status, Progress: remote.Progress, Score: remote.Score, Repeat: remote.Repeat}
+	if !e.Updated.IsZero() {
+		theirs.Updated = e.Updated.Unix()
+	}
+	merged := settle(mine, toldOf(last), seen, theirs)
+	if merged.same(mine) {
+		return nil
+	}
+	site.Status, site.Progress, site.Score, site.Repeat = merged.Status, merged.Progress, merged.Score, merged.Repeat
+	return &site
+}
+
+func agrees(told, site store.TrackerEntry, here int) bool {
+	sameCount := told.Repeat == site.Repeat || told.Repeat < 0 && site.Repeat != here
+	return told.Progress == site.Progress && told.Status == site.Status && told.Score == site.Score && sameCount
 }
 
 func (m *MALSync) Remove(ctx context.Context, animeID int) error {
 	if m.mal == nil || !m.mal.Authenticated() {
 		return nil
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	malID, err := m.store.MalID(ctx, animeID)
 	if err != nil || malID == 0 {
 		return err
 	}
-	return m.mal.DeleteEntry(ctx, malID)
+	shared, err := m.store.HandOverMAL(ctx, malTracker, animeID)
+	if err != nil || shared {
+		return err
+	}
+	err = m.mal.DeleteEntry(ctx, malID)
+	if mal.Unauthorized(err) {
+		return m.refused(ctx)
+	}
+	return err
+}
+
+func (m *MALSync) Removable(ctx context.Context, animeID int) error {
+	if m.mal == nil || !m.mal.Authenticated() {
+		return nil
+	}
+	malID, err := m.store.MalID(ctx, animeID)
+	if err != nil || malID == 0 {
+		return err
+	}
+	_, err = m.mal.Held(ctx, malID)
+	if mal.Unauthorized(err) {
+		return m.refused(ctx)
+	}
+	return err
 }

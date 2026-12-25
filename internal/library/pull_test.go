@@ -20,11 +20,7 @@ import (
 )
 
 func TestMALPullAppliesASiteEditAndFlagsItForAniList(t *testing.T) {
-	up := &malServer{list: `{"data":[
-	  {"node":{"id":52991,"title":"Frieren","num_episodes":28},
-	   "list_status":{"status":"watching","num_episodes_watched":10,"score":8,
-	                  "updated_at":"2026-08-01T00:00:00+00:00"}}],
-	  "paging":{}}`}
+	up := &malServer{list: `{"data":[],"paging":{}}`}
 	sync, st := newMALSync(t, up)
 	ctx := context.Background()
 
@@ -33,6 +29,11 @@ func TestMALPullAppliesASiteEditAndFlagsItForAniList(t *testing.T) {
 	if _, err := sync.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
+	up.setList(`{"data":[
+	  {"node":{"id":52991,"title":"Frieren","num_episodes":28},
+	   "list_status":{"status":"watching","num_episodes_watched":10,"score":8,
+	                  "updated_at":"2026-08-01T00:00:00+00:00"}}],
+	  "paging":{}}`)
 	st.ClearDirtyAt(ctx, 154587, 1, 1, math.MaxInt64)
 
 	imp, err := sync.Pull(ctx)
@@ -275,7 +276,7 @@ func newAniSync(t *testing.T, up *aniServer) (*Sync, *store.Store) {
 	return NewSync(st, al, discard()).WithImporter(NewImporter(st, al, discard())), st
 }
 
-func TestAniListRunPushesThenPullsSiteEdits(t *testing.T) {
+func TestAniListRunReadsTheSiteBeforePushing(t *testing.T) {
 	up := &aniServer{list: `{"data":{"MediaListCollection":{"lists":[
       {"name":"Watching","entries":[
         {"id":77,"mediaId":100,"progress":9,"status":"CURRENT","score":80,"updatedAt":2000,
@@ -296,12 +297,12 @@ func TestAniListRunPushesThenPullsSiteEdits(t *testing.T) {
 	if rep.Pushed != 1 || rep.Pulled != 2 {
 		t.Fatalf("report = %+v", rep)
 	}
-	if v := up.saves[0]; v["progress"] != float64(3) || v["scoreRaw"] != float64(85) {
-		t.Fatalf("pushed variables = %v", v)
+	if v := up.saves[0]; v["progress"] != float64(9) || v["scoreRaw"] != float64(85) {
+		t.Fatalf("pushed variables = %v, want the site's 9 with the score given here", v)
 	}
 
 	e, _ := st.ListEntry(ctx, 100)
-	if e.Progress != 9 || e.Score != 80 || e.ID != 77 {
+	if e.Progress != 9 || e.Score != 85 || e.ID != 77 {
 		t.Fatalf("entry = %+v", e)
 	}
 	if e, _ := st.ListEntry(ctx, 200); e.AnimeID != 200 || e.Status != "PLANNING" {
@@ -320,7 +321,7 @@ func TestAniListPullSkipsAnUnpushedEdit(t *testing.T) {
 	sync, st := newAniSync(t, up)
 	ctx := context.Background()
 	st.ImportList(ctx, []store.Anime{{ID: 100, Romaji: "Frieren"}}, nil, store.ImportMerge)
-	st.MarkWatched(ctx, 100, 3)
+	st.MarkWatched(ctx, 100, 12)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct{ Query string }
@@ -343,7 +344,7 @@ func TestAniListPullSkipsAnUnpushedEdit(t *testing.T) {
 	if rep.Failed != 1 {
 		t.Fatalf("report = %+v", rep)
 	}
-	if e, _ := st.ListEntry(ctx, 100); e.Progress != 3 {
+	if e, _ := st.ListEntry(ctx, 100); e.Progress != 12 {
 		t.Fatalf("local edit reverted by pull: %+v", e)
 	}
 }

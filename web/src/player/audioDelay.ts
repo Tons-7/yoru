@@ -2,6 +2,7 @@ const MAX_SECONDS = 0.5
 const FADE_SECONDS = 0.06
 const GLIDE_LIMIT = 0.05
 const GLIDE_RATE = 0.002
+const LATENCY_MOVED = 0.015
 
 interface Line {
   delay: DelayNode
@@ -12,6 +13,7 @@ interface Route {
   active: 0 | 1
   fadeUntil: number
   pending: number
+  latency: number
 }
 
 const contexts = new WeakMap<HTMLMediaElement, AudioContext>()
@@ -70,7 +72,7 @@ async function route(video: HTMLMediaElement): Promise<Route | null> {
     source.connect(delay).connect(gain).connect(out)
     return { delay, gain }
   }
-  const made: Route = { lines: [line(true), line(false)], active: 0, fadeUntil: 0, pending: 0 }
+  const made: Route = { lines: [line(true), line(false)], active: 0, fadeUntil: 0, pending: 0, latency: 0 }
   routes.set(video, made)
   return made
 }
@@ -87,8 +89,18 @@ function routed(video: HTMLMediaElement): Promise<Route | null> {
   return pending
 }
 
+function outputLatency(context: BaseAudioContext): number {
+  const { outputLatency: seconds } = context as AudioContext
+  return Number.isFinite(seconds) ? Math.max(0, seconds) : 0
+}
+
+export function followOutput(video: HTMLMediaElement) {
+  const path = routes.get(video)
+  if (path && Math.abs(outputLatency(path.lines[0].delay.context) - path.latency) > LATENCY_MOVED) apply(video, path)
+}
+
 function apply(video: HTMLMediaElement, path: Route) {
-  const seconds = wanted.get(video) ?? 0
+  const whole = wanted.get(video) ?? 0
   const outgoing = path.lines[path.active]
   const context = outgoing.delay.context
   const now = context.currentTime
@@ -102,10 +114,12 @@ function apply(video: HTMLMediaElement, path: Route) {
     }
     return
   }
+  path.latency = outputLatency(context)
+  const seconds = Math.max(0, whole - path.latency)
   const held = outgoing.delay.delayTime
   const change = Math.abs(held.value - seconds)
   if (change < 0.001) {
-    tell(video, seconds * 1000)
+    tell(video, whole * 1000)
     return
   }
   if (running && change <= GLIDE_LIMIT) {
@@ -115,7 +129,7 @@ function apply(video: HTMLMediaElement, path: Route) {
       param.setValueAtTime(param.value, now)
       param.linearRampToValueAtTime(seconds, now + change / GLIDE_RATE)
     }
-    tell(video, seconds * 1000)
+    tell(video, whole * 1000)
     return
   }
   const next = path.active === 0 ? 1 : 0
@@ -135,7 +149,7 @@ function apply(video: HTMLMediaElement, path: Route) {
   outgoing.delay.delayTime.setValueAtTime(seconds, end + 0.01)
   path.active = next
   path.fadeUntil = end + 0.01
-  tell(video, seconds * 1000)
+  tell(video, whole * 1000)
 }
 
 export async function delayAudio(video: HTMLMediaElement, ms: number): Promise<boolean> {
@@ -170,8 +184,7 @@ export function releaseAudio(video: HTMLMediaElement) {
 }
 
 export function audioDelayed(video: HTMLMediaElement): number {
-  const path = routes.get(video)
-  return path ? path.lines[path.active].delay.delayTime.value * 1000 : 0
+  return routes.has(video) ? (wanted.get(video) ?? 0) * 1000 : 0
 }
 
 function tell(video: HTMLMediaElement, ms: number) {

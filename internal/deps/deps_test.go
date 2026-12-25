@@ -3,6 +3,7 @@ package deps
 import (
 	"archive/zip"
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
 	"log/slog"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"yoru/internal/fetch"
 )
 
 func TestInstallReplacesWholeOrNotAtAll(t *testing.T) {
@@ -199,6 +202,10 @@ func TestRecordKeepsOtherVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if got := m.LatestKnown("ffmpeg"); got != "9.0" {
+		t.Errorf("newest ffmpeg known = %q, want the one just installed", got)
+	}
+
 	raw, err := os.ReadFile(filepath.Join(dir, "versions.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -284,8 +291,45 @@ func TestDownloadEndsOnlyOnSilence(t *testing.T) {
 	if err := m.download(context.Background(), "ffmpeg", srv.URL+"/slow", dest, ""); err != nil {
 		t.Fatalf("a slow but steady download failed: %v", err)
 	}
-	if err := m.download(context.Background(), "ffmpeg", srv.URL+"/silent", dest, ""); !errors.Is(err, errStalled) {
+	if err := m.download(context.Background(), "ffmpeg", srv.URL+"/silent", dest, ""); !errors.Is(err, fetch.ErrStalled) {
 		t.Fatalf("a silent download: %v, want the stall named", err)
+	}
+}
+
+func TestALookupThatNeverAnswersCanBeTriedAgain(t *testing.T) {
+	if lookupTimeout > 2*time.Minute {
+		t.Errorf("a lookup may take %v", lookupTimeout)
+	}
+	old := lookupTimeout
+	lookupTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { lookupTimeout = old })
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	t.Cleanup(srv.Close)
+
+	m := New(t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	m.github = srv.URL
+	if err := m.Install("anime4k"); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if st := m.Status(); len(st) == 1 && st[0].Stage == StageFailed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still %+v", m.Status())
+		}
+	}
+}
+
+func TestASmallDownloadShowsItsProgress(t *testing.T) {
+	const size = 3700 << 10
+	var seen []int64
+	c := &counter{reader: io.LimitReader(rand.Reader, size), report: func(n int64) { seen = append(seen, n) }}
+	if _, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, c, make([]byte, 32<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) < 10 || seen[0] > 512<<10 || seen[len(seen)-1] != size {
+		t.Errorf("shown at %v", seen)
 	}
 }
 

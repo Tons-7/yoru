@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"yoru/internal/indexer"
 	"yoru/internal/score"
@@ -56,6 +55,7 @@ func TestDownloadAheadStaysInTheShowUnlessToldToCarryOn(t *testing.T) {
 			finder := NewFinder(st, idx, discard())
 			client := torrent.NewClient(srv.URL)
 			pref := NewPrefetcher(st, finder, client, discard())
+			t.Cleanup(func() { prefetchIdle(t, pref) })
 			play := NewPlayback(st, finder, client, nil, t.TempDir(), discard()).WithPrefetcher(pref)
 
 			if _, err := play.Start(ctx, PlayRequest{AnimeID: season1, Episode: 2, Season: 1, Prefs: score.DefaultPreferences()}); err != nil {
@@ -70,7 +70,7 @@ func TestDownloadAheadStaysInTheShowUnlessToldToCarryOn(t *testing.T) {
 				eventually(t, "season 2's first episode to be downloaded ahead", ahead)
 				return
 			}
-			time.Sleep(2 * time.Second)
+			prefetchIdle(t, pref)
 			if ahead() {
 				t.Error("season 2's first episode was downloaded ahead with the switch off")
 			}

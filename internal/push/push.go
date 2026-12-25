@@ -67,6 +67,7 @@ type Alert struct {
 	Badge                  int
 	Actions                []string
 	AnimeID, Episode       int
+	NewDate                int64
 }
 
 type Sender struct {
@@ -108,9 +109,23 @@ func (s *Sender) Send(ctx context.Context, a Alert) {
 	slots := make(chan struct{}, 4)
 	for _, sub := range subs {
 		wg.Go(func() {
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			err := s.sendOne(ctx, sub, a)
+			attempt := func() error {
+				slots <- struct{}{}
+				defer func() { <-slots }()
+				return s.sendOne(ctx, sub, a)
+			}
+			err := attempt()
+			for _, wait := range retryWaits {
+				again, ok := errors.AsType[retryable](err)
+				if !ok {
+					break
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(max(wait, min(again.after, longestWait))):
+					err = attempt()
+				}
+			}
 			switch {
 			case errors.Is(err, errGone):
 				s.forget(ctx, sub.Endpoint)
@@ -123,9 +138,24 @@ func (s *Sender) Send(ctx context.Context, a Alert) {
 }
 
 var (
-	errGone    = errors.New("push: subscription gone")
+	ErrGone    = errors.New("push: subscription gone")
+	errGone    = ErrGone
 	errTooLong = errors.New("push: alert too long for one record")
 )
+
+const (
+	SendTime    = 20 * time.Minute
+	longestWait = 5 * time.Minute
+)
+
+var retryWaits = []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute}
+
+type retryable struct {
+	error
+	after time.Duration
+}
+
+func (r retryable) Unwrap() error { return r.error }
 
 func message(origin string, a Alert) map[string]any {
 	note := map[string]any{
@@ -136,8 +166,9 @@ func message(origin string, a Alert) map[string]any {
 		note["app_badge"] = strconv.Itoa(a.Badge)
 	}
 	msg := map[string]any{"web_push": 8030, "notification": note}
-	if a.Image != "" || len(a.Actions) > 0 {
-		msg["yoru"] = map[string]any{"image": a.Image, "actions": a.Actions, "animeId": a.AnimeID, "episode": a.Episode}
+	if a.Image != "" || len(a.Actions) > 0 || a.NewDate > 0 {
+		msg["yoru"] = map[string]any{"image": a.Image, "actions": a.Actions, "animeId": a.AnimeID, "episode": a.Episode,
+			"newDate": a.NewDate}
 	}
 	return msg
 }
@@ -191,8 +222,11 @@ func (s *Sender) sendOne(ctx context.Context, sub store.PushSubscription, a Aler
 	req.Header.Set("Urgency", "normal")
 	req.Header.Set("Authorization", fmt.Sprintf("vapid t=%s, k=%s", token, s.keys.Public()))
 	res, err := s.http.Do(req)
+	if withURL, ok := errors.AsType[*url.Error](err); ok {
+		err = withURL.Err
+	}
 	if err != nil {
-		return err
+		return retryable{error: err}
 	}
 	defer res.Body.Close()
 	switch {
@@ -200,7 +234,12 @@ func (s *Sender) sendOne(ctx context.Context, sub store.PushSubscription, a Aler
 		return errGone
 	case res.StatusCode >= 300:
 		msg, _ := io.ReadAll(io.LimitReader(res.Body, 512))
-		return fmt.Errorf("HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(msg)))
+		err := fmt.Errorf("HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(msg)))
+		if res.StatusCode != http.StatusTooManyRequests && res.StatusCode < 500 {
+			return err
+		}
+		secs, _ := strconv.Atoi(res.Header.Get("Retry-After"))
+		return retryable{error: err, after: time.Duration(secs) * time.Second}
 	}
 	return nil
 }

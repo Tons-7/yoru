@@ -7,7 +7,10 @@ func TestCleanQueryStripsWhatNoFilenameContains(t *testing.T) {
 		"My Classmate's a Sexy Actress, and Now We Live Together?!": "My Classmate s a Sexy Actress and Now We Live Together",
 		"Onaji Zemi no Someya-san ga Sexy Joyuu Datta Hanashi.":     "Onaji Zemi no Someya-san ga Sexy Joyuu Datta Hanashi",
 		"BLEACH: Thousand-Year Blood War":                           "BLEACH Thousand-Year Blood War",
-		"Re:ZERO -Starting Life in Another World-":                  "Re ZERO -Starting Life in Another World",
+		"Re:ZERO -Starting Life in Another World-":                  "Re ZERO Starting Life in Another World",
+		"Re:ZERO -Starting Life in Another World- Season 4":         "Re ZERO Starting Life in Another World Season 4",
+		"Kaguya-sama: Love is War -Ultra Romantic-":                 "Kaguya-sama Love is War Ultra Romantic",
+		"Fate - Zero": "Fate - Zero",
 	}
 
 	for in, want := range cases {

@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process'
-import { createWriteStream, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createWriteStream, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
+import { keepTools } from './harness-lib.mjs'
 
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(scriptDir, '..')
@@ -53,6 +54,8 @@ const CHECKS = [
   ['decode-check.mjs', { YORU_HEVC: '1' }],
   ['network-check.mjs'],
   ['list-state-check.mjs', {}, ALONE],
+  ['library-edit-check.mjs'],
+  ['live-refresh-check.mjs', {}, ALONE],
   ['lossless-audio-check.mjs'],
   ['no-transcoder-check.mjs', { BIN_ONLY: 'none' }],
   ['notices-check.mjs', {}, ALONE],
@@ -82,7 +85,7 @@ const CHECKS = [
   ['show-groups-check.mjs'],
   ['starting-note-check.mjs'],
   ['studio-check.mjs', {}, ALONE],
-  ['subs-recovery-check.mjs', {}, ALONE],
+  ['subs-recovery-check.mjs', { HEADLESS: '1' }, ALONE],
   ['subtitle-look-check.mjs'],
   ['themes-check.mjs'],
   ['tour-check.mjs', {}, ALONE],
@@ -104,9 +107,19 @@ const CHECKS = [
   ['subs-skip-check.mjs', { YORU_EXTRA_CONFIG: '' }, ALONE],
 ]
 
+const STANDALONE = new Set(['folders-config-check.mjs', 'setup-check.mjs', 'sources-check.mjs', 'update-check.mjs',
+  'format-check.mjs', 'notes-check.mjs', 'library-text-check.mjs'])
+
+const WINDOWS_ONLY = new Map([['subs-start-check.mjs', 'needs the Windows fonts'], ['vlc-check.mjs', 'watches VLC through tasklist']])
+
 const only = process.argv.slice(2)
-const checks = only.length ? only.map((name) => CHECKS.find(([c]) => c === name) ?? [name]) : CHECKS
-const LANES = Math.min(Number(process.env.LANES ?? 4), 5)
+const checks = only.length
+  ? only.filter((name) => !STANDALONE.has(name)).map((name) => CHECKS.find(([c]) => c === name) ?? [name])
+  : CHECKS.filter(([name]) => process.platform === 'win32' || !WINDOWS_ONLY.has(name))
+const binDir = resolve(process.env.YORU_BIN_DIR ?? join(tmpdir(), 'yoru-e2e-bin'))
+const exe = join(binDir, process.platform === 'win32' ? 'yoru.exe' : 'yoru')
+const asked = Math.trunc(Number(process.env.LANES || 4))
+const LANES = Number.isNaN(asked) ? 4 : Math.max(1, Math.min(asked, 5))
 const failed = []
 
 const step = (name, cmd, cwd, env = {}) =>
@@ -137,11 +150,14 @@ function runCheck([name, env = {}], port) {
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     const log = createWriteStream(join(logs, name.replace(/\.mjs$/, '.log')))
+    let said = ''
+    child.stdout.on('data', (chunk) => (said += chunk))
     child.stdout.pipe(log)
     child.stderr.pipe(log)
     child.on('close', (code) => {
       const secs = Math.round((Date.now() - started) / 1000)
       console.log(`  ${code === 0 ? '✓' : '✗'} ${name} (${secs}s)`)
+      for (const line of said.split('\n').filter((l) => /^\s*skip\b/i.test(l))) console.log(`      ${line.trim()}`)
       if (code !== 0) failed.push(name)
       done()
     })
@@ -150,18 +166,27 @@ function runCheck([name, env = {}], port) {
 
 rmSync(logs, { recursive: true, force: true })
 mkdirSync(logs, { recursive: true })
+if (!only.length && process.env.YORU_COVER) {
+  for (const [folder, recorded] of [['go', /^cov(meta|counters)\./], ['web', /^\d+-\d+\.json$/]]) {
+    const dir = join(resolve(process.env.YORU_COVER), folder)
+    for (const f of existsSync(dir) ? readdirSync(dir) : []) if (recorded.test(f)) rmSync(join(dir, f))
+  }
+}
 
 if (!only.length && process.env.SKIP_GO !== '1' && (await step('go vet', 'go vet ./...', repo))) await step('go test', 'go test ./...', repo)
+if (!only.length && process.env.SKIP_GO !== '1') {
+  for (const os of ['windows', 'linux', 'darwin']) await step(`go vet ${os}`, 'go vet ./...', repo, { GOOS: os, CGO_ENABLED: '0' })
+}
+if (!only.length) await step('lint', 'pnpm lint', webDir)
 if (!only.length) await step('format helpers', 'node scripts/format-check.mjs', webDir)
 if (!only.length) await step('release notes', 'node scripts/notes-check.mjs', webDir)
 if (!only.length) await step('library text', 'node scripts/library-text-check.mjs', webDir)
 
 let built = process.env.SKIP_BUILD === '1'
 if (!built) {
-  const exe = join(tmpdir(), 'yoru-e2e-bin', process.platform === 'win32' ? 'yoru.exe' : 'yoru')
   const gui = process.platform === 'win32' ? '-ldflags "-H windowsgui" ' : ''
   const cover = process.env.YORU_COVER ? '-cover -covermode=atomic -coverpkg=yoru/... -tags yorucover ' : ''
-  const exeMark = join(tmpdir(), 'yoru-e2e-bin', 'cover.mark')
+  const exeMark = join(binDir, 'cover.mark')
   rmSync(exeMark, { force: true })
   built = (await step('web build', 'pnpm run build', webDir)) && (await step('server build', `go build ${gui}${cover}-o "${exe}" ./cmd/yoru`, repo))
   if (built && cover) {
@@ -171,14 +196,23 @@ if (!built) {
 }
 
 if (built && !only.length && process.platform === 'win32') await step('self-update', 'node scripts/update-check.mjs', webDir)
-if (built && !only.length && process.platform !== 'win32') console.log('\n▶ self-update: skipped, its check builds Windows programs')
+if (built && !only.length && process.platform !== 'win32') {
+  console.log('\n▶ self-update: skipped, its check builds Windows programs')
+  for (const [name, why] of WINDOWS_ONLY) console.log(`▶ ${name}: skipped, it ${why}`)
+}
 if (built && !only.length) await step('setup guide', 'node scripts/setup-check.mjs', webDir, { SKIP_BUILD: '1' })
+if (built) keepTools(join(repo, 'bin'))
 if (built && !only.length) {
-  const exe = join(tmpdir(), 'yoru-e2e-bin', process.platform === 'win32' ? 'yoru.exe' : 'yoru')
-  await step('custom folders', `node scripts/folders-config-check.mjs`, webDir, { YORU_EXE: exe })
+  await step('custom folders', 'node scripts/folders-config-check.mjs', webDir, { YORU_EXE: exe })
+  await step('no release sites', 'node scripts/sources-check.mjs', webDir, { SKIP_BUILD: '1' })
+}
+if (built) {
+  for (const name of only.filter((n) => STANDALONE.has(n))) {
+    await step(name.replace(/\.mjs$/, ''), `node scripts/${name}`, webDir, { YORU_EXE: exe, SKIP_BUILD: '1' })
+  }
 }
 
-if (built) {
+if (built && checks.length) {
   console.log(`\n▶ ${checks.length} checks (logs: ${logs})`)
   const alone = checks.filter(([, , a]) => a)
   const rest = checks.filter(([, , a]) => !a)
@@ -188,6 +222,9 @@ if (built) {
   await Promise.all([lane(alone, 4400), ...Array.from({ length: LANES }, (_, i) => lane(rest, 4410 + 10 * i))])
 }
 
-if (!only.length) console.log('\nnot gated here: smooth-check.mjs and subs-sync-check.mjs (need a real window; run them headed by hand)')
+if (!only.length) {
+  console.log('\nnot gated here: smooth-check.mjs and subs-sync-check.mjs (need a real window; run them headed by hand),')
+  console.log('gpu-video-check.mjs (opens mpv and VLC) and subs-live-check.mjs (needs a live release)')
+}
 console.log(failed.length ? `\n✗ failed: ${failed.join(', ')}` : '\n✓ all passed')
 process.exitCode = failed.length ? 1 : 0

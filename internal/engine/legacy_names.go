@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"yoru/internal/bt"
@@ -17,14 +18,19 @@ func (e *Engine) migrateLegacyNames(t *bt.Torrent) {
 		return
 	}
 	top := e.names.top(info.BestName(), t.InfoHash())
+	own := make([]string, 0, len(t.Files()))
 	for _, f := range t.Files() {
-		now := e.names.filePath(t, f)
+		own = append(own, e.names.filePath(t, f))
+	}
+	for i, f := range t.Files() {
+		now := own[i]
 		fi := f.FileInfo()
 		if !legacySafe(info.BestName(), info.IsDir(), fi.BestPath()) || !e.names.owns(t, now) {
 			continue
 		}
 		old := legacyPath(e.opts.CacheDir, top, info.BestName(), info.IsDir(), fi.BestPath())
 		if !torrent.Within(e.opts.CacheDir, old) || old == now || exists(now) || !exists(old) ||
+			slices.ContainsFunc(own, func(p string) bool { return p != now && samePath(p, old) }) ||
 			e.names.shared(old, t.InfoHash(), e.held()) {
 			continue
 		}

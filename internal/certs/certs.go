@@ -57,6 +57,9 @@ func (s *Source) Names() []string {
 	if s.duck != nil && s.duck.ready() {
 		out = append(out, s.duck.domain)
 	}
+	if s.files == nil || s.files.expired() {
+		return out
+	}
 	out = append(out, s.fileNames...)
 	for _, ip := range s.fileIPs {
 		if hasAddr(ip) {
@@ -116,7 +119,21 @@ type certFiles struct {
 	loaded *tls.Certificate
 	stamp  time.Time
 	badAt  time.Time
+	badKey time.Time
 	badErr error
+}
+
+func (c *certFiles) expired() bool {
+	pair, err := c.get()
+	return err != nil || pair.Leaf != nil && time.Now().After(pair.Leaf.NotAfter)
+}
+
+func (c *certFiles) keyTime() time.Time {
+	info, err := os.Stat(c.key)
+	if err != nil {
+		return time.Time{}
+	}
+	return info.ModTime()
 }
 
 func (c *certFiles) get() (*tls.Certificate, error) {
@@ -126,7 +143,8 @@ func (c *certFiles) get() (*tls.Certificate, error) {
 	if err == nil && c.loaded != nil && info.ModTime().Equal(c.stamp) {
 		return c.loaded, nil
 	}
-	if err == nil && c.badErr != nil && info.ModTime().Equal(c.badAt) {
+	keyAt := c.keyTime()
+	if err == nil && c.badErr != nil && info.ModTime().Equal(c.badAt) && keyAt.Equal(c.badKey) {
 		if c.loaded != nil {
 			return c.loaded, nil
 		}
@@ -135,7 +153,7 @@ func (c *certFiles) get() (*tls.Certificate, error) {
 	pair, err := tls.LoadX509KeyPair(c.cert, c.key)
 	if err != nil {
 		if info != nil {
-			c.badAt, c.badErr = info.ModTime(), err
+			c.badAt, c.badKey, c.badErr = info.ModTime(), keyAt, err
 		}
 		if c.loaded != nil {
 			return c.loaded, nil

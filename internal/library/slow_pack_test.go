@@ -3,12 +3,14 @@ package library
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"yoru/internal/store"
 	"yoru/internal/torrent"
@@ -105,6 +107,36 @@ func TestASlowSingleEpisodeStillLetsTheNextOneStart(t *testing.T) {
 	d.markSlow(1, 1)
 	if ep, _ := runningFrom(t, d, 1); ep != 2 {
 		t.Errorf("started %d beside a slow one-episode release with subtitles and extras, want episode 2", ep)
+	}
+}
+
+func TestWaitingForAPackPutsItsEpisodeFirst(t *testing.T) {
+	d, _, engine := slowPackQueue(t, twoEpisodes...)
+	poll := torrent.AwaitPoll
+	torrent.AwaitPoll = 5 * time.Millisecond
+	t.Cleanup(func() { torrent.AwaitPoll = poll })
+	asked := func() []string {
+		engine.mu.Lock()
+		defer engine.mu.Unlock()
+		return slices.Clone(engine.posts)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- d.prefetch.awaitPaced(ctx, 50, time.Minute, 1, true,
+			store.TorrentRecord{InfoHash: otherHash, AnimeID: 1, EpKey: "2", FileIndex: 1, TotalSize: 1 << 30})
+	}()
+	eventually(t, "the wanted file to be put first", func() bool { return len(asked()) > 0 })
+	if got := asked(); got[0] != "POST /torrents/50/files/1/first" || slices.Contains(got, "DELETE /torrents/50/first") {
+		t.Errorf("while the episode downloads the engine was asked %q", got)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("awaitPaced = %v", err)
+	}
+	if got := asked(); got[len(got)-1] != "DELETE /torrents/50/first" {
+		t.Errorf("after the download ended the engine was asked %q; want the pack back in its own order", got)
 	}
 }
 

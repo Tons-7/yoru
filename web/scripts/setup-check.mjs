@@ -36,6 +36,7 @@ const reuse = process.env.SKIP_BUILD === '1' && existsSync(exe)
 const gui = process.platform === 'win32' ? ['-ldflags', '-H windowsgui'] : []
 const web = reuse ? { status: 0 } : spawnSync('pnpm run build', [], { cwd: join(REPO, 'web'), shell: true, stdio: 'inherit' })
 check(web.status === 0, reuse ? 'reused the built page' : 'built the page')
+if (!reuse) rmSync(join(binDir, 'cover.mark'), { force: true })
 const built = reuse
   ? { status: 0 }
   : spawnSync('go', ['build', ...gui, '-o', exe, './cmd/yoru'], { cwd: REPO, stdio: 'inherit', env: { ...process.env, CGO_ENABLED: '0' } })
@@ -48,7 +49,7 @@ const bare = (process.env[pathKey] ?? '').split(delimiter).filter((d) => !tools.
 writeFileSync(join(root, 'config.toml'), `addr = "127.0.0.1:${PORT}"\n\n[torrent]\nlisten_port = 4336\nupnp = false\n`)
 const server = spawn(exe, [], {
   cwd: root,
-  env: { ...process.env, [pathKey]: bare, YORU_ROOT: root, LOCALAPPDATA: data, APPDATA: data, YORU_NO_WINDOW: '1', YORU_UPDATE_API: 'http://127.0.0.1:9' },
+  env: { ...process.env, [pathKey]: bare, YORU_ROOT: root, LOCALAPPDATA: data, APPDATA: data, YORU_NO_WINDOW: '1', YORU_UPDATE_API: 'http://127.0.0.1:9', YORU_ANILIST_API: 'http://127.0.0.1:9' },
 })
 process.on('exit', () => {
   if (server.exitCode !== null) return
@@ -76,8 +77,14 @@ await page.route('**/api/setup/install/*', (route) => {
   return route.fulfill({ status: 202, contentType: 'application/json', body: '{}' })
 })
 await page.route('**/api/app/startup', (route) =>
-  route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ on: route.request().method() === 'POST', tray: true }) }),
+  route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ on: route.request().method() === 'POST', tray: true, startMenu: { on: false, other: '' } }) }),
 )
+const menuAsks = []
+await page.route('**/api/app/start-menu', (route) => {
+  const { on } = route.request().postDataJSON()
+  menuAsks.push(on)
+  return route.fulfill({ json: { on: false, tray: true, startMenu: { on, other: '' } } })
+})
 const shot = async (name) => SHOTS && page.screenshot({ path: join(SHOTS, `setup-${name}.png`) })
 const heading = (name) => page.getByRole('heading', { level: 1, name })
 const rail = page.getByRole('navigation', { name: 'Setup steps' }).first()
@@ -88,6 +95,26 @@ check(await seen(heading('Welcome to Yoru')), 'with a welcome')
 check((await rail.getByRole('link').count()) === 6, 'six steps on the left', String(await rail.getByRole('link').count()))
 check((await page.getByRole('navigation', { name: 'Main' }).count()) === 0, "without the app's own bar")
 await shot('0-welcome')
+
+const restores = []
+await page.route('**/api/backup/full', (route) => {
+  restores.push(route.request().method())
+  return route.fulfill({ status: 400, json: { error: "That file isn't a Yoru backup." } })
+})
+const choosing = page.waitForEvent('filechooser')
+await page.getByRole('button', { name: 'Restore a backup' }).click()
+await (await choosing).setFiles({ name: 'yoru-backup-2026-12-20.db', mimeType: 'application/octet-stream', buffer: Buffer.from('x') })
+check(await seen(page.getByText('Replaces everything here with this backup')) && restores.length === 0, 'Restore a backup says what it replaces and waits for a yes')
+await shot('0-restore')
+await page.getByRole('button', { name: 'Cancel' }).click()
+check(await seen(page.getByRole('button', { name: 'Restore a backup' })) && restores.length === 0, 'Cancel leaves everything as it is')
+const choosingWrong = page.waitForEvent('filechooser')
+await page.getByRole('button', { name: 'Restore a backup' }).click()
+await (await choosingWrong).setFiles({ name: 'holiday.db', mimeType: 'application/octet-stream', buffer: Buffer.from('x') })
+await page.getByRole('button', { name: 'Replace everything' }).click()
+check(await seen(page.getByRole('alert').filter({ hasText: "That file isn't a Yoru backup." })) && restores.join() === 'POST', 'a wrong file is refused in words', restores.join())
+await page.unroute('**/api/backup/full')
+await page.goto(`${BASE}/setup`, { waitUntil: 'domcontentloaded' })
 
 await page.getByRole('link', { name: 'Start setup' }).click()
 check(await seen(heading('Get the essentials')), 'Start setup opens the essentials')
@@ -138,7 +165,7 @@ await page.getByRole('button', { name: 'Continue' }).click()
 
 check(await seen(heading('How you like to watch')), 'then watching')
 await rail.getByRole('link', { name: 'Skip the rest of setup' }).click()
-check(await seen(heading("You're all set")), 'Skip the rest of setup goes straight to the end')
+check(await seen(heading('Almost there')), 'Skip the rest of setup goes straight to the end, which says the engine is missing')
 await rail.getByRole('link', { name: /Watching/ }).click()
 check(await seen(heading('How you like to watch')), 'from where a step can still be opened')
 await page.getByRole('radio', { name: /English dub/ }).check()
@@ -149,6 +176,12 @@ for (let i = 0; i < 20 && dub !== 'dub'; i++) {
   dub = await pref('audio.prefer')
 }
 check(dub === 'dub', 'a sound choice is saved at once', dub)
+let alertsFor = ''
+for (let i = 0; i < 20 && alertsFor !== 'dub'; i++) {
+  await sleep(250)
+  alertsFor = await pref('notify.releases')
+}
+check(alertsFor === 'dub', 'and new episodes alert for the dub too', alertsFor)
 let skipsBoth = false
 for (let i = 0; i < 20 && !skipsBoth; i++) {
   skipsBoth = (await pref('playback.autoskip_op')) === 'auto' && (await pref('playback.autoskip_ed')) === 'auto'
@@ -178,16 +211,20 @@ await shot('5-storage')
 await page.getByRole('button', { name: 'Continue' }).click()
 
 check(await seen(heading('Yoru on this computer')), 'then this computer')
-check((await page.getByRole('switch').count()) === 3 && (await page.getByRole('radiogroup', { name: 'When I close the window' }).count()) === 1, 'switches and a two-way choice, no drop-downs',
+const startMenu = page.getByRole('switch', { name: 'Yoru in the Start menu' })
+check(await seen(startMenu), 'the Start menu switch is offered')
+check((await page.getByRole('switch').count()) === 4 && (await page.getByRole('radiogroup', { name: 'When I close the window' }).count()) === 1, 'switches and a two-way choice, no drop-downs',
   `${await page.getByRole('switch').count()} switches, ${await page.locator('select').count()} selects`)
 const autoSwitch = page.getByRole('switch', { name: 'Update automatically' })
 check(await autoSwitch.isDisabled() && (await page.getByText("A copy built from source doesn't update.").isVisible()),
   'in a copy built from source the update switch is shown greyed out, with why')
+await startMenu.click()
+check(await seen(page.getByText('Open the Start menu and type Yoru.')) && menuAsks.join() === 'true', 'turning it on adds Yoru there and says how to find it', menuAsks.join())
 await page.getByRole('radio', { name: 'Keep in the tray' }).click()
 await shot('6-computer')
 await page.getByRole('button', { name: 'Finish' }).click()
 
-check(await seen(heading("You're all set")), 'Finish ends on the summary')
+check(await seen(heading('Almost there')), 'Finish ends on the summary')
 const tiles = page.getByRole('list', { name: 'What you chose' }).getByRole('link')
 check((await tiles.count()) === 6, 'six tiles, one per step', String(await tiles.count()))
 check((await tiles.nth(0).innerText()).includes("The player engine isn't installed") && (await tiles.nth(0).innerText()).includes('Fix'), 'a tile says what still needs a look', (await tiles.nth(0).innerText()).replace(/\n/g, ' | '))

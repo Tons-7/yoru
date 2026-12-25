@@ -1,7 +1,6 @@
 package library
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -141,21 +140,6 @@ func TestReadyNextLeavesAHandPausedDownloadAlone(t *testing.T) {
 	}
 }
 
-func TestASlowDownloadStoodDownIsStopped(t *testing.T) {
-	engine := newFakeEngine()
-	srv := httptest.NewServer(engine.handler())
-	t.Cleanup(srv.Close)
-	engine.ids[50] = otherHash
-	st := prefetchStore(t)
-	p := NewPrefetcher(st, nil, torrent.NewClient(srv.URL), discard())
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	p.stop(context.WithoutCancel(ctx), 50, -1, false, "was stood down while slow", ctx.Err())
-	if !engine.isPaused(50) {
-		t.Fatal("the download was left running")
-	}
-}
-
 func TestASupersededReleaseOutsideTheCacheIsKept(t *testing.T) {
 	engine := newFakeEngine()
 	srv := httptest.NewServer(engine.handler())
@@ -177,12 +161,12 @@ func TestASupersededReleaseOutsideTheCacheIsKept(t *testing.T) {
 		t.Fatalf("superseded %v, want one release", old)
 	}
 	engine.folder = filepath.Join(t.TempDir(), "mine")
-	dropSuperseded(ctx, st, tc, discard(), 1, "2")
+	dropSuperseded(ctx, st, tc, discard(), 1, "2", nil)
 	if len(engine.deleted) != 0 {
 		t.Fatalf("deleted %v from a folder that isn't Yoru's", engine.deleted)
 	}
 	engine.folder = filepath.Join(cacheDir, "held")
-	dropSuperseded(ctx, st, tc, discard(), 1, "2")
+	dropSuperseded(ctx, st, tc, discard(), 1, "2", nil)
 	if len(engine.deleted) != 1 || !strings.EqualFold(engine.deleted[0], old[0]) {
 		t.Fatalf("deleted %v, want %v", engine.deleted, old)
 	}
@@ -247,6 +231,49 @@ func TestAutoNextStaysOffAndCrossesShowsWithoutTheirSeason(t *testing.T) {
 	anime, episode, failed := p.External()
 	if anime != 10 || episode != 1 || failed != "" {
 		t.Fatalf("now playing %d:%d %q", anime, episode, failed)
+	}
+}
+
+func TestAutoNextSearchesTheRightSeason(t *testing.T) {
+	for name, c := range map[string]struct {
+		follows bool
+		release string
+	}{
+		"another show": {true, "[Group] Next S1 - 01 [1080p].mkv"},
+		"the same one": {false, "[Group] Show S3 - 02 [1080p].mkv"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			engine := newFakeEngine()
+			srv := httptest.NewServer(engine.handler())
+			t.Cleanup(srv.Close)
+			st := prefetchStore(t)
+			episodes := 12
+			if c.follows {
+				episodes = 1
+			}
+			twelve := 12
+			if _, err := st.ImportList(ctx, []store.Anime{{ID: 9, Romaji: "Show", Synonyms: "[]", Genres: "[]", Episodes: &episodes},
+				{ID: 10, Romaji: "Next", Synonyms: "[]", Genres: "[]", Episodes: &twelve}}, nil, store.ImportMerge); err != nil {
+				t.Fatal(err)
+			}
+			if c.follows {
+				if ok, err := st.AddUpNext(ctx, 10, 1); !ok || err != nil {
+					t.Fatal(ok, err)
+				}
+			}
+			if err := st.SetSetting(ctx, "playback.autonext", "true"); err != nil {
+				t.Fatal(err)
+			}
+			mpv := &recordingPlayer{fakePlayer: fakePlayer{events: make(chan player.Event)}}
+			finder := NewFinder(st, fixedIndexer{results: []indexer.Torrent{release(goodHash, c.release, 50)}}, discard())
+			p := NewPlayback(st, finder, torrent.NewClient(srv.URL), mpv, t.TempDir(), discard()).WithSync(NewSync(st, anilist.New(discard()), discard()))
+			p.advance(9, 1, 3)
+			if n := len(mpv.played()); n != 1 {
+				_, _, failed := p.External()
+				t.Errorf("%d plays of %q, want one: %q", n, c.release, failed)
+			}
+		})
 	}
 }
 

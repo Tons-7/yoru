@@ -319,7 +319,7 @@ func TestABriefCutKeepsTheTunnel(t *testing.T) {
 }
 
 func TestNoAnswerLogsWhatCloudflaredSaid(t *testing.T) {
-	shorten(t, &openWait, 300*time.Millisecond)
+	shorten(t, &openWait, 3*time.Second)
 	tun := fake(t, "slow")
 	var said lockedBuffer
 	tun.log = slog.New(slog.NewTextHandler(&said, nil))

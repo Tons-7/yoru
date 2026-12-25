@@ -1,6 +1,7 @@
 package bt
 
 import (
+	"cmp"
 	"container/heap"
 	"fmt"
 	"sync"
@@ -70,8 +71,8 @@ func (l *worseConnInput) Less(r *worseConnInput) bool {
 			same = l.peerPriority == r.peerPriority
 			less = l.peerPriority < r.peerPriority
 			return
-		}).Uintptr(
-		l.Pointer, r.Pointer,
+		}).Then(
+		cmp.Compare(l.Pointer, r.Pointer),
 	).LessOk()
 	if !ok {
 		panic(fmt.Sprintf("cannot differentiate %#v and %#v", l, r))

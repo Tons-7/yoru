@@ -87,6 +87,42 @@ check(calls.includes('POST aaaa/files/13/unkeep'), 'keep on one episode changes 
 const notKept = page.locator('li', { hasText: /^Not kept/ }).filter({ has: page.getByRole('button', { name: 'Clear' }) }).first()
 check(/1 episode · 400\.0 MB/.test(await notKept.innerText()), 'an episode not kept can be cleared on its own, whatever its pack holds', await notKept.innerText())
 
+calls.length = 0
+await notKept.getByRole('button', { name: 'Clear' }).click()
+const removeOne = page.getByRole('button', { name: 'Remove 1 episode', exact: true })
+await removeOne.waitFor({ timeout: 5000 })
+check(gone().length === 0, 'Clear asks first')
+await removeOne.click()
+for (let i = 0; i < 75 && gone().length === 0; i++) await page.waitForTimeout(200)
+await page.waitForTimeout(500)
+check(gone().join(' | ') === 'DELETE aaaa/files/15', 'confirmed, only the episode not kept goes', calls.join(' | '))
+
+await notKept.getByText(/1 episode · 400\.0 MB/).waitFor({ timeout: 8000 })
+calls.length = 0
+await page.getByRole('button', { name: 'Remove Princess Principal from the PC' }).click()
+await page.getByRole('button', { name: 'Remove 2 episodes', exact: true }).click()
+for (let i = 0; i < 75 && gone().length < 2; i++) await page.waitForTimeout(200)
+await page.waitForTimeout(500)
+check(gone().toSorted().join(' | ') === 'DELETE aaaa/files/13 | DELETE aaaa/files/15',
+  'Remove beside a show takes its finished episodes, not the unfinished', calls.join(' | '))
+
+const cleared = []
+await page.route(/\/api\/downloads\/clear\?/, (route) => {
+  cleared.push(`${route.request().method()} ${new URL(route.request().url()).search}`)
+  return route.fulfill({ json: { removed: 2, freedBytes: 410 * MB } })
+})
+items.push(pack('cccc', '[Group] Other Show - 09 [1080p]', [part('9', 2, 10 * MB, { kept: false })],
+  { animeId: 2, title: 'Other Show', kept: false }))
+await page.reload({ waitUntil: 'domcontentloaded' })
+const unfinished = page.locator('li', { hasText: /^Not kept, unfinished too/ })
+await unfinished.getByRole('button', { name: 'Clear', exact: true }).click()
+const clearAll = page.getByRole('button', { name: 'Clear all, unfinished too', exact: true })
+await clearAll.waitFor({ timeout: 5000 })
+check(cleared.length === 0, 'clearing unfinished ones too asks first')
+await clearAll.click()
+for (let i = 0; i < 25 && cleared.length === 0; i++) await page.waitForTimeout(200)
+check(cleared.join(' | ') === 'POST ?scope=all', 'and then clears the unfinished as well', cleared.join(' | '))
+
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()
 console.log(failures === 0 ? 'all passed' : `${failures} failed`)

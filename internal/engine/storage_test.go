@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"yoru/internal/bt/metainfo"
@@ -109,5 +110,61 @@ func TestWriteAfterCloseCreatesNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "Pack")); !os.IsNotExist(err) {
 		t.Errorf("the pack folder came back: %v", err)
+	}
+}
+
+func TestAFinishedFileReachesTheDiskBeforeItsLastPieceCounts(t *testing.T) {
+	dir := t.TempDir()
+	info := &metainfo.Info{PieceLength: 4, Name: "Pack", Pieces: make([]byte, 60), Files: []metainfo.FileInfo{
+		{Path: []string{"a.mkv"}, Length: 6}, {Path: []string{"b.mkv"}, Length: 6},
+	}}
+	pieces := storage.NewMapPieceCompletion()
+	impl, err := files{base: dir, pieces: pieces, names: newLayout(dir)}.OpenTorrent(t.Context(), info, metainfo.Hash{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := syncFile
+	t.Cleanup(func() { syncFile = was })
+	var synced []string
+	last := 0
+	syncFile = func(path string) error {
+		if c, _ := pieces.Get(metainfo.PieceKey{InfoHash: metainfo.Hash{1}, Index: last}); c.Complete {
+			t.Errorf("piece %d counted before %s was on the disk", last, filepath.Base(path))
+		}
+		synced = append(synced, filepath.Base(path))
+		return was(path)
+	}
+	for _, step := range []struct {
+		piece int
+		want  []string
+	}{{2, nil}, {0, nil}, {1, []string{"a.mkv", "b.mkv"}}} {
+		last, synced = step.piece, nil
+		p := impl.Piece(info.Piece(step.piece))
+		if _, err := p.WriteAt([]byte("abcd"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.MarkComplete(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(synced, step.want) {
+			t.Errorf("piece %d wrote out %v, want %v", step.piece, synced, step.want)
+		}
+	}
+}
+
+func TestAWriteToAMissingDriveMakesNoFolder(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "drive", "Episodes")
+	info := &metainfo.Info{PieceLength: 4, Name: "Pack", Pieces: make([]byte, 20), Files: []metainfo.FileInfo{
+		{Path: []string{"a.mkv"}, Length: 4},
+	}}
+	impl, err := files{base: dir, pieces: storage.NewMapPieceCompletion(), names: newLayout(dir)}.OpenTorrent(t.Context(), info, metainfo.Hash{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := impl.Piece(info.Piece(0)).WriteAt([]byte("abcd"), 0); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("writing with the drive away: %v", err)
+	}
+	if exists(filepath.Dir(dir)) {
+		t.Error("a second episodes folder was made where the drive belongs")
 	}
 }

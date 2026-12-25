@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"yoru/internal/anilist"
 	"yoru/internal/library"
@@ -46,14 +48,14 @@ func (s *Server) authCallback(w http.ResponseWriter, r *http.Request) {
 
 	want, _ := s.store.Setting(ctx, "anilist.state")
 	if got := r.URL.Query().Get("state"); want == "" || got != want {
-		http.Error(w, "state mismatch", http.StatusBadRequest)
+		s.connectFailed(w, r, "anilist", connectExpired)
 		return
 	}
 	s.store.SetSetting(ctx, "anilist.state", "")
 
 	code := r.URL.Query().Get("code")
 	if code == "" {
-		http.Error(w, "no code returned", http.StatusBadRequest)
+		s.connectFailed(w, r, "anilist", connectDeclined)
 		return
 	}
 
@@ -61,15 +63,31 @@ func (s *Server) authCallback(w http.ResponseWriter, r *http.Request) {
 	token, err := s.anilist.Exchange(ctx, clientID, clientSecret, s.cfg.RedirectURI(), code)
 	if err != nil {
 		s.log.Error("token exchange", "err", err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		s.connectFailed(w, r, "anilist", connectRefused)
 		return
 	}
 	if _, err := s.connectAniList(ctx, token); err != nil {
 		s.log.Error("anilist connect", "err", err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		s.connectFailed(w, r, "anilist", connectRefused)
 		return
 	}
 	http.Redirect(w, r, s.afterConnect(ctx, "anilist"), http.StatusFound)
+}
+
+const (
+	connectDeclined = "declined"
+	connectExpired  = "expired"
+	connectRefused  = "refused"
+)
+
+func (s *Server) connectFailed(w http.ResponseWriter, r *http.Request, provider, why string) {
+	s.log.Warn("sign-in failed", "provider", provider, "why", why)
+	back := "/settings?tab=Accounts"
+	if from, _ := s.store.Setting(r.Context(), "auth.back"); from == "setup" {
+		back = "/setup?step=account"
+	}
+	s.store.SetSetting(r.Context(), "auth.back", "")
+	http.Redirect(w, r, back+"&failed="+provider+"&why="+why, http.StatusFound)
 }
 
 func (s *Server) rememberBack(r *http.Request) {
@@ -104,6 +122,10 @@ func (s *Server) authToken(w http.ResponseWriter, r *http.Request) {
 	viewer, err := s.connectAniList(r.Context(), token)
 	if err != nil {
 		s.log.Warn("anilist token", "err", err)
+		if refused, ok := errors.AsType[anilist.Errors](err); !ok || !refused.Unauthorized() {
+			send(w, http.StatusBadGateway, map[string]any{"error": "AniList isn't answering right now. Try the same code again in a minute."})
+			return
+		}
 		send(w, http.StatusBadRequest, map[string]any{"error": "AniList didn't accept that code. Ask for a new one and paste it again."})
 		return
 	}
@@ -115,7 +137,17 @@ func (s *Server) connectAniList(ctx context.Context, token anilist.Token) (anili
 	if err != nil {
 		return viewer, err
 	}
+	last := s.lastAniListUser(ctx)
+	if last != "" && last != strconv.Itoa(viewer.ID) {
+		if err := s.store.KeepFavourites(ctx); err != nil {
+			return viewer, err
+		}
+		if err := s.store.ForgetPushed(ctx, store.AniListTracker); err != nil {
+			return viewer, err
+		}
+	}
 	err = s.store.SetSettings(ctx, map[string]string{
+		"anilist.last_user":      strconv.Itoa(viewer.ID),
 		"anilist.token":          token.AccessToken,
 		"anilist.expires_at":     strconv.FormatInt(token.ExpiresAt().Unix(), 10),
 		"anilist.user_id":        strconv.Itoa(viewer.ID),
@@ -129,11 +161,30 @@ func (s *Server) connectAniList(ctx context.Context, token anilist.Token) (anili
 	}
 	s.anilist.SetToken(token.AccessToken)
 	s.log.Info("anilist connected", "user", viewer.Name, "id", viewer.ID)
+
+	if s.importer != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(anilist.Background(context.Background()), 5*time.Minute)
+			defer cancel()
+			if _, err := s.importer.Run(ctx, viewer.ID, store.ImportMerge); err != nil {
+				s.log.Warn("anilist import", "err", err)
+			}
+		}()
+	}
 	return viewer, nil
+}
+
+func (s *Server) lastAniListUser(ctx context.Context) string {
+	if id, _ := s.store.Setting(ctx, "anilist.user_id"); id != "" {
+		return id
+	}
+	id, _ := s.store.Setting(ctx, "anilist.last_user")
+	return id
 }
 
 func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	err := s.store.SetSettings(r.Context(), map[string]string{
+		"anilist.last_user":      s.lastAniListUser(r.Context()),
 		"anilist.token":          "",
 		"anilist.expires_at":     "",
 		"anilist.user_id":        "",

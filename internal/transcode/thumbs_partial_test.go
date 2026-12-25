@@ -42,9 +42,9 @@ func TestPartialSheetFromThePartsOnDisk(t *testing.T) {
 	const duration, aspect = 120.0, 16.0 / 9.0
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	partDir, wholeDir := filepath.Join(dir, "partial"), filepath.Join(dir, "whole")
-	th := NewThumbnails(ffmpeg, quiet)
+	th := NewThumbnails(t.Context(), ffmpeg, quiet)
 	plan, h := PlanSheet(duration), tileHeight(aspect)
-	made, err := th.fill(context.Background(), &partial{failed: map[int]time.Time{}}, downloading, partDir, plan, h, have)
+	made, _, err := th.fill(context.Background(), &partial{failed: map[int]time.Time{}}, downloading, partDir, plan, h, have)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestPartialSheetFromThePartsOnDisk(t *testing.T) {
 		}
 	}
 
-	th.Generate(clip, wholeDir, duration, aspect, false)
+	th.Generate(clip, wholeDir, duration, aspect, false, false)
 	if err := os.MkdirAll(wholeDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestCovered(t *testing.T) {
 
 func TestDroppingThePartialSheetKeepsTheWholeOne(t *testing.T) {
 	dir := t.TempDir()
-	th := NewThumbnails("", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	th := NewThumbnails(t.Context(), "", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	th.partials[dir] = &partial{failed: map[int]time.Time{}}
 	os.MkdirAll(filepath.Join(dir, "tiles"), 0o755)
 	for _, p := range []string{tilePath(dir, 0), partialSheet(dir), partialIndex(dir), sheetPath(dir)} {

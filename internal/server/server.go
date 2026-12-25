@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -23,7 +24,6 @@ import (
 	"yoru/internal/jobs"
 	"yoru/internal/library"
 	"yoru/internal/mal"
-	"yoru/internal/parse"
 	"yoru/internal/power"
 	"yoru/internal/push"
 	"yoru/internal/store"
@@ -42,7 +42,6 @@ type Server struct {
 	store            *store.Store
 	anilist          *anilist.Client
 	importer         *library.Importer
-	ingester         *library.Ingester
 	finder           *library.Finder
 	playback         *library.Playback
 	watcher          *library.Watcher
@@ -59,7 +58,6 @@ type Server struct {
 	syncer           *library.Sync
 	prefetch         *library.Prefetcher
 	player           library.Player
-	indexer          indexer.Source
 	sites            *indexer.Sites
 	push             *push.Sender
 	deps             *deps.Manager
@@ -79,10 +77,17 @@ type Server struct {
 	castSubs         map[string][]byte
 	linkReads        atomic.Int32
 	linkReadAt       atomic.Int64
+	linkSentAt       atomic.Int64
+	linkMu           sync.Mutex
+	links            map[string]*linkRead
+	leaving          map[string]bool
 
 	fontsMu  sync.Mutex
 	fonts    map[string][]transcode.FontFile
 	fontJobs map[string]struct{}
+
+	wholeMu    sync.Mutex
+	wholeReads map[string]*wholeRead
 
 	readyMu  sync.Mutex
 	readying map[string]time.Time
@@ -90,6 +95,7 @@ type Server struct {
 	findMu    sync.Mutex
 	finding   map[int]bool
 	findTried map[string]time.Time
+	markedAt  map[string]time.Time
 
 	jimaku      *jimaku.Client
 	jimakuMu    sync.Mutex
@@ -115,6 +121,7 @@ type Server struct {
 
 	pairMu sync.Mutex
 	pairs  map[string]*pairing
+	paired map[string]*pairing
 
 	togetherMu    sync.Mutex
 	rooms         map[string]*togetherRoom
@@ -122,6 +129,7 @@ type Server struct {
 	roomMu        sync.Mutex
 	roomLn        net.Listener
 	roomSrv       *http.Server
+	reopenMu      sync.Mutex
 	tunnelWatched bool
 	roomsOpening  int
 	avatars       trackerAvatars
@@ -131,6 +139,7 @@ type Server struct {
 	tvOpens      map[string]*tvOpen
 	tvSeen       map[string]*tvWatch
 	pageReported map[string]time.Time
+	pageOn       map[string]time.Time
 
 	tokenMu     sync.RWMutex
 	token       string
@@ -138,17 +147,21 @@ type Server struct {
 	proxy       proxySeen
 	grantSecret []byte
 	grantEpoch  atomic.Int64
+	grantCuts   sync.Map
 	rebind      func(addr string) error
+	lanFailed   atomic.Bool
 	certs       *certs.Source
+	tlsProblem  string
 	approvals   approvals
 	remote      remoteRequests
 	awake       atomic.Pointer[power.Keeper]
 	vocab       vocabulary
 	index       indexHolder
 	rising      risingCache
-	refreshing  atomic.Bool
 	scanning    atomic.Bool
 	rescan      atomic.Bool
+
+	notInstalled atomic.Value
 }
 
 type Deps struct {
@@ -156,7 +169,6 @@ type Deps struct {
 	Store      *store.Store
 	AniList    *anilist.Client
 	Importer   *library.Importer
-	Ingester   *library.Ingester
 	Playback   *library.Playback
 	Watcher    *library.Watcher
 	Enricher   *library.Enricher
@@ -172,7 +184,6 @@ type Deps struct {
 	Sync       *library.Sync
 	Prefetch   *library.Prefetcher
 	Player     library.Player
-	Indexer    indexer.Source
 	Sites      *indexer.Sites
 	Push       *push.Sender
 	Finder     *library.Finder
@@ -191,8 +202,8 @@ type Deps struct {
 func New(d Deps) *Server {
 	s := &Server{
 		cfg: d.Config, store: d.Store, anilist: d.AniList,
-		importer: d.Importer, ingester: d.Ingester,
-		indexer: d.Indexer, sites: d.Sites, push: d.Push, log: d.Log,
+		importer: d.Importer,
+		sites:    d.Sites, push: d.Push, log: d.Log,
 		finder:       d.Finder,
 		playback:     d.Playback,
 		watcher:      d.Watcher,
@@ -221,24 +232,42 @@ func New(d Deps) *Server {
 		grantSecret:  randomBytes(32),
 		fonts:        map[string][]transcode.FontFile{},
 		fontJobs:     map[string]struct{}{},
+		wholeReads:   map[string]*wholeRead{},
 		readying:     map[string]time.Time{},
 		finding:      map[int]bool{},
 		findTried:    map[string]time.Time{},
+		markedAt:     map[string]time.Time{},
 		deriving:     map[int]struct{}{},
 		pairs:        map[string]*pairing{},
+		paired:       map[string]*pairing{},
 		rooms:        map[string]*togetherRoom{},
 		tvOpens:      map[string]*tvOpen{},
 		tvSeen:       map[string]*tvWatch{},
 		pageReported: map[string]time.Time{},
+		pageOn:       map[string]time.Time{},
 		jimaku:       jimaku.New(),
 		jimakuFiles:  map[string]jimakuListing{},
 	}
 	s.downloader.WhenArrived(s.watchedArrived)
+	s.store.SkipInUpNext(s.onAPage)
+	if s.playback != nil {
+		s.playback.WithSkipFinder(s.findSkipsSoon).WithStreams(s.streaming)
+	}
 	s.refreshPinned()
+	if s.jobs != nil && s.deps != nil {
+		s.jobs.Add(jobs.Job{Name: "pinned-tools", Every: 15 * time.Minute, Run: func(context.Context) error {
+			s.refreshPinned()
+			return nil
+		}})
+	}
+	s.dropHalfBackups()
 	return s
 }
 
 func (s *Server) watchedArrived(ctx context.Context, id string) bool {
+	if s.playback.OutsideArriving(ctx, id) {
+		return false
+	}
 	if s.streams == nil {
 		return true
 	}
@@ -261,17 +290,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/library/counts", s.libraryCounts)
 	mux.HandleFunc("GET /api/library/export", s.exportLibrary)
 	mux.HandleFunc("POST /api/library/import", s.importLibrary)
-	mux.HandleFunc("GET /api/episodes/next", s.nextEpisode)
 	mux.HandleFunc("GET /api/episodes/downloads", s.downloadEpisodeFacts)
 	mux.HandleFunc("GET /api/continue", s.continueWatching)
-	mux.HandleFunc("GET /api/torrents", s.torrents)
-	mux.HandleFunc("GET /api/match", s.match)
 	mux.HandleFunc("GET /api/franchise", s.franchise)
+	mux.HandleFunc("GET /api/seasons", s.seasonCount)
+	mux.HandleFunc("POST /api/open-link", hostOnly(s.openOutside))
 	mux.HandleFunc("GET /api/episodes", s.episodes)
 	mux.HandleFunc("GET /api/episode/sources", s.episodeSources)
 	mux.HandleFunc("POST /api/episode/sources", s.episodeSources)
-	mux.HandleFunc("POST /api/fillers/refresh", s.refreshFillers)
-	mux.HandleFunc("POST /api/seadex/refresh", s.refreshSeaDex)
 	mux.HandleFunc("GET /api/schedule", s.schedule)
 	mux.HandleFunc("GET /api/discover", s.discover)
 	mux.HandleFunc("GET /api/home/sequels", s.homeSequels)
@@ -279,6 +305,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/random", s.random)
 	mux.HandleFunc("GET /api/anime/{id}", s.anime)
 	mux.HandleFunc("GET /api/anime/from-mal", s.animeFromMal)
+	mux.HandleFunc("GET /api/anime/{id}/card", s.savedCard)
 	mux.HandleFunc("GET /api/anime/{id}/characters", s.characters)
 	mux.HandleFunc("POST /api/together", hostOnly(s.createTogether))
 	s.roomRoutes(mux)
@@ -296,18 +323,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/local/scan", s.localScan)
 	mux.HandleFunc("POST /api/local/paths", hostOnly(s.setLibraryPaths))
 	mux.HandleFunc("POST /api/local/assign", s.assignLocalFile)
+	mux.HandleFunc("GET /api/local/{id}/folder", s.localFolder)
+	mux.HandleFunc("POST /api/local/{id}/folder", s.assignLocalFolder)
 	mux.HandleFunc("POST /api/local/forget", s.forgetMissing)
 	mux.HandleFunc("GET /api/local/{id}/stream", s.localStream)
 	mux.HandleFunc("GET /api/network", hostOnly(s.network))
 	mux.HandleFunc("POST /api/stream/external", s.externalLink)
 	mux.HandleFunc("POST /api/stream/{id}/cast", s.castLink)
+	mux.HandleFunc("POST /api/stream/{id}/tv", s.tvWaits)
 	mux.HandleFunc("GET /c/{grant}/{file}", s.castFile)
 	mux.HandleFunc("OPTIONS /c/{grant}/{file}", s.castFile)
 	mux.HandleFunc("GET /x/{grant}/{name}", s.externalStream)
 	mux.HandleFunc("GET /api/jobs", s.jobStatus)
 	mux.HandleFunc("POST /api/jobs/{name}", s.runJob)
 	mux.HandleFunc("GET /api/corpus", s.corpusStats)
-	mux.HandleFunc("POST /api/corpus/refresh", s.corpusRefresh)
 	mux.HandleFunc("GET /api/settings", hostOnly(s.settings))
 	mux.HandleFunc("GET /api/trackers", s.trackers)
 	mux.HandleFunc("GET /api/profile", s.profile)
@@ -338,12 +367,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /callback", hostOnly(s.authCallback))
 	mux.HandleFunc("POST /api/sync", s.sync)
 	mux.HandleFunc("POST /api/play", s.play)
+	mux.HandleFunc("POST /api/play/automatic", s.playAutomatic)
 	mux.HandleFunc("GET /api/play/stage", s.playStage)
+	mux.HandleFunc("GET /api/play/again", s.lookAgain)
 	mux.HandleFunc("POST /api/stop", s.stopPlayback)
 	mux.HandleFunc("GET /api/player/external", s.externalPlayer)
 	mux.HandleFunc("POST /api/progress", s.progress)
 	mux.HandleFunc("POST /api/saved/progress", s.savedProgress)
 	mux.HandleFunc("GET /api/saved/ready", s.savedReady)
+	mux.HandleFunc("GET /api/saved/place", s.savedPlace)
 	mux.HandleFunc("GET /api/app/files", s.appFiles)
 	mux.HandleFunc("POST /api/playback/note", s.playerNote)
 	mux.HandleFunc("POST /api/app/exit", hostOnly(s.appExit))
@@ -351,6 +383,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/app/activity", hostOnly(s.appActivity))
 	mux.HandleFunc("GET /api/app/startup", hostOnly(s.appStartup))
 	mux.HandleFunc("POST /api/app/startup", hostOnly(s.appStartup))
+	mux.HandleFunc("POST /api/app/start-menu", hostOnly(s.appStartMenu))
 	mux.HandleFunc("GET /api/log", hostOnly(s.logText))
 	mux.HandleFunc("POST /api/client-error", s.clientError)
 	mux.HandleFunc("POST /api/log/folder", hostOnly(s.logFolder))
@@ -374,7 +407,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/upnext/fill", s.fillUpNext)
 	mux.HandleFunc("GET /api/upnext/after", s.upNextAfter)
 	mux.HandleFunc("POST /api/download", s.download)
-	mux.HandleFunc("POST /api/download/all", s.downloadAll)
 	mux.HandleFunc("POST /api/download/episodes", s.downloadEpisodes)
 	mux.HandleFunc("POST /api/download/release", s.downloadRelease)
 	mux.HandleFunc("GET /api/download/queue", s.downloadQueue)
@@ -404,6 +436,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/cache", s.cacheStatus)
 	mux.HandleFunc("GET /api/cache/orphans", s.cleanOrphans)
 	mux.HandleFunc("POST /api/cache/orphans", s.cleanOrphans)
+	mux.HandleFunc("GET /api/cache/full", s.cacheFull)
+	mux.HandleFunc("POST /api/cache/room", s.cacheMakeRoom)
+	mux.HandleFunc("GET /api/cache/over", s.cacheOver)
 	mux.HandleFunc("GET /api/cache/watched", s.watchedToGo)
 	mux.HandleFunc("POST /api/cache/watched/keep", s.keepWatched)
 
@@ -422,17 +457,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/stream/{id}/thumbs.jpg", s.streamThumbSheet)
 	mux.HandleFunc("GET /api/stream/{id}/health", s.streamHealth)
 	mux.HandleFunc("GET /api/stream/{id}/loaded", s.streamLoaded)
-	mux.HandleFunc("GET /api/stream/{id}/font/{font}", s.streamFont)
+	mux.HandleFunc("GET /api/font/{hash}/{font}", s.streamFont)
+	mux.HandleFunc("GET /api/fonts/japanese", s.japaneseFont)
 	mux.HandleFunc("POST /api/stream/{id}/audio", s.streamAudio)
 	mux.HandleFunc("POST /api/stream/{id}/sound", s.streamSound)
 	mux.HandleFunc("DELETE /api/stream/{id}", s.streamClose)
 
 	mux.HandleFunc("GET /api/prefs", s.getPrefs)
 	mux.HandleFunc("POST /api/prefs", s.setPref)
-	mux.HandleFunc("GET /api/bookmarks", s.bookmarks)
 	mux.HandleFunc("POST /api/bookmarks", s.setBookmark)
 	mux.HandleFunc("GET /api/hidden", s.hiddenShows)
-	mux.HandleFunc("GET /api/recent", s.recent)
 	mux.HandleFunc("GET /api/history", s.history)
 	mux.HandleFunc("GET /api/history/stats", s.watchStats)
 	mux.HandleFunc("GET /api/stats", s.stats)
@@ -450,21 +484,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/notifications/read", s.markRead)
 	mux.HandleFunc("DELETE /api/notifications", s.deleteNotification)
 	mux.HandleFunc("GET /api/alerts", s.alertShows)
-	mux.HandleFunc("POST /api/follow", s.setFollow)
 	mux.HandleFunc("POST /api/anime/{id}/notify", s.setNotify)
 	mux.HandleFunc("POST /api/anime/{id}/want", s.wantEpisode)
-	mux.HandleFunc("POST /api/releases/check", s.checkReleases)
 	mux.HandleFunc("GET /api/releases/waiting", s.releaseWaits)
 	mux.HandleFunc("POST /api/releases/preview", s.previewReleases)
 	mux.HandleFunc("POST /api/releases/waiting/{anime}/{episode}", s.takeWaitingNow)
 
-	mux.HandleFunc("GET /api/mal", s.malStatus)
 	mux.HandleFunc("GET /api/mal/auth/login", hostOnly(s.malLogin))
 	mux.HandleFunc("POST /api/mal/auth/logout", hostOnly(s.malLogout))
 	mux.HandleFunc("GET /mal/callback", hostOnly(s.malCallback))
-	mux.HandleFunc("POST /api/mal/import", s.malImport)
 	mux.HandleFunc("POST /api/mal/favourites/import", s.malFavouritesImport)
-	mux.HandleFunc("POST /api/mal/sync", s.malPush)
 
 	mux.HandleFunc("GET /api/access", s.access)
 	mux.HandleFunc("GET /api/access/qr.svg", s.accessQR)
@@ -530,8 +559,8 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) search(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query().Get("q")
-	if len(q) < 3 {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if len(q) < 2 {
 		send(w, http.StatusOK, map[string]any{"results": []any{}})
 		return
 	}
@@ -589,61 +618,6 @@ func (s *Server) searchLocal(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, map[string]any{"results": results})
 }
 
-func (s *Server) nextEpisode(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.Atoi(r.URL.Query().Get("id"))
-	after, _ := strconv.Atoi(r.URL.Query().Get("after"))
-	if id == 0 || after < 0 {
-		send(w, http.StatusBadRequest, map[string]any{"error": "id and after are required"})
-		return
-	}
-	next, err := s.store.NextEpisode(r.Context(), id, after)
-	if err != nil {
-		s.fail(w, "next episode", err)
-		return
-	}
-	send(w, http.StatusOK, map[string]any{"next": next})
-}
-
-func (s *Server) torrents(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	if q.Get("q") == "" {
-		send(w, http.StatusBadRequest, map[string]any{"error": "q is required"})
-		return
-	}
-
-	filter := indexer.FilterNone
-	if v, err := strconv.Atoi(q.Get("filter")); err == nil {
-		filter = indexer.Filter(v)
-	}
-	limit, _ := strconv.Atoi(q.Get("limit"))
-
-	if !indexer.Configured(s.indexer) {
-		send(w, http.StatusServiceUnavailable, map[string]any{"error": library.ErrNoIndexers.Error()})
-		return
-	}
-	results, err := s.indexer.Search(r.Context(), indexer.Query{
-		Text:     q.Get("q"),
-		Category: q.Get("category"),
-		Filter:   filter,
-		Limit:    limit,
-	})
-	if err != nil {
-		s.fail(w, "torrents", err)
-		return
-	}
-
-	type item struct {
-		indexer.Torrent
-		Magnet string        `json:"magnet"`
-		Parsed parse.Release `json:"parsed"`
-	}
-	out := make([]item, 0, len(results))
-	for _, t := range results {
-		out = append(out, item{Torrent: t, Magnet: t.Magnet(), Parsed: parse.Parse(t.Title)})
-	}
-	send(w, http.StatusOK, map[string]any{"results": out, "count": len(out)})
-}
-
 func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	values, err := s.store.Settings(r.Context())
 	if err != nil {
@@ -655,7 +629,17 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) fail(w http.ResponseWriter, op string, err error) {
 	s.log.Error(op, "err", err)
-	send(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+	if anilist.Down(err) {
+		send(w, http.StatusServiceUnavailable, map[string]any{"error": "Couldn't reach AniList. Try again in a minute.", "anilistDown": true})
+		return
+	}
+	if full := s.fullDrive(err); full != "" {
+		send(w, http.StatusInsufficientStorage, map[string]any{
+			"error": full + ", so Yoru couldn't save this. Free some space on it, then try again.", "fullDrive": full,
+		})
+		return
+	}
+	send(w, http.StatusBadGateway, map[string]any{"error": engineWords(err)})
 }
 
 func (s *Server) logging(next http.Handler) http.Handler {
@@ -667,33 +651,26 @@ func (s *Server) logging(next http.Handler) http.Handler {
 }
 
 func send(w http.ResponseWriter, status int, body any) {
+	var out bytes.Buffer
+	if err := json.NewEncoder(&out).Encode(body); err != nil {
+		status = http.StatusInternalServerError
+		out.Reset()
+		out.WriteString(`{"error":"Yoru couldn't put the answer together."}` + "\n")
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if sw, ok := w.(*servedWriter); ok && sw.gzip && jsonSize(body) >= gzipFrom {
+	if sw, ok := w.(*servedWriter); ok && sw.gzip && out.Len() >= gzipFrom {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Add("Vary", "Accept-Encoding")
 		w.WriteHeader(status)
 		zw := gzipWriters.Get().(*gzip.Writer)
 		zw.Reset(w)
-		json.NewEncoder(zw).Encode(body)
+		zw.Write(out.Bytes())
 		zw.Close()
 		gzipWriters.Put(zw)
 		return
 	}
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(body)
-}
-
-type byteCount int
-
-func (c *byteCount) Write(p []byte) (int, error) {
-	*c += byteCount(len(p))
-	return len(p), nil
-}
-
-func jsonSize(v any) int {
-	var n byteCount
-	json.NewEncoder(&n).Encode(v)
-	return int(n)
+	w.Write(out.Bytes())
 }

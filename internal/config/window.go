@@ -1,15 +1,20 @@
 package config
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
+
+	"yoru/internal/proc"
 )
 
 type Window struct {
@@ -29,10 +34,16 @@ type Window struct {
 }
 
 func (w *Window) profile() string {
-	if w.Profile != "" {
-		return w.Profile
+	home, _ := os.UserHomeDir()
+	return snapProfile(findChromium(), cmp.Or(w.Profile, appProfileDir()), home)
+}
+
+func snapProfile(browser, profile, home string) string {
+	bin, name := path.Split(browser)
+	if home == "" || bin != "/snap/bin/" && bin != "/var/lib/snapd/snap/bin/" || !strings.HasPrefix(profile, path.Clean(home)+"/.") {
+		return profile
 	}
-	return appProfileDir()
+	return path.Join(home, "snap", name, "common", "yoru-window")
 }
 
 type launched struct {
@@ -52,10 +63,14 @@ func (w *Window) Open(ctx context.Context, url string) {
 	}
 	w.opening = true
 	w.mu.Unlock()
+	var up *launched
 	defer func() {
 		w.mu.Lock()
 		w.opening = false
 		w.mu.Unlock()
+		if up != nil {
+			go w.watch(up)
+		}
 	}()
 
 	select {
@@ -86,24 +101,40 @@ func (w *Window) Open(ctx context.Context, url string) {
 			}
 			w.mu.Unlock()
 			if l.cmd != nil {
-				go w.watch(l)
+				up = l
 			}
 			return
 		}
 	}
-	w.log("app window didn't stay open; opened the default browser instead")
-	showTab(url)
+	err := showTab(url)
+	if err == nil {
+		w.log("app window didn't stay open; opened the default browser instead")
+		return
+	}
+	w.log("app window didn't stay open, and no browser could be opened", "err", err)
+	tell := func() {
+		alert("Yoru is running", "Yoru couldn't open a browser. Open this address in one yourself: "+url)
+	}
+	if w.handoff {
+		tell()
+		return
+	}
+	go tell()
 }
 
 func (w *Window) watch(l *launched) {
 	<-l.exited
 	w.mu.Lock()
-	mine := w.run == l
+	mine, opening := w.run == l, w.opening
 	if mine {
 		w.run = nil
 	}
 	w.mu.Unlock()
 	if !mine {
+		return
+	}
+	if opening {
+		w.log("the old app window closed while a new one opens")
 		return
 	}
 	if st := l.cmd.ProcessState; st != nil && !st.Success() {
@@ -160,7 +191,9 @@ var closeGently = 3 * time.Second
 
 var (
 	showWindow = appWindow
-	showTab    = openBrowser
+	showTab    = OpenLink
+	alert      = proc.Alert
+	hasWindow  = windowShown
 )
 
 func appWindow(ctx context.Context, url, profile string, maximized, handoff bool) (*launched, string) {
@@ -173,6 +206,10 @@ func appWindow(ctx context.Context, url, profile string, maximized, handoff bool
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Sprintf("%s didn't start: %v", browser, err)
 	}
+	return firstSeconds(ctx, cmd, browser, handoff)
+}
+
+func firstSeconds(ctx context.Context, cmd *exec.Cmd, browser string, handoff bool) (*launched, string) {
 	started := time.Now()
 
 	exited := make(chan struct{})
@@ -181,18 +218,29 @@ func appWindow(ctx context.Context, url, profile string, maximized, handoff bool
 		close(exited)
 	}()
 
-	select {
-	case <-exited:
-		how := fmt.Sprintf("%s exited after %d ms with %s", browser, time.Since(started).Milliseconds(), cmd.ProcessState)
-		if (runtime.GOOS != "windows" || handoff) && cmd.ProcessState.Success() {
-			return &launched{}, how + ", handing the window to the one running"
+	up := time.After(3 * time.Second)
+	look := time.NewTicker(100 * time.Millisecond)
+	defer look.Stop()
+	shown := false
+	for {
+		select {
+		case <-exited:
+			how := fmt.Sprintf("%s exited after %d ms with %s", browser, time.Since(started).Milliseconds(), cmd.ProcessState)
+			if shown && cmd.ProcessState.Success() {
+				return &launched{cmd: cmd, exited: exited}, how + ", its window closed"
+			}
+			if (runtime.GOOS != "windows" || handoff) && cmd.ProcessState.Success() {
+				return &launched{}, how + ", handing the window to the one running"
+			}
+			return nil, how
+		case <-ctx.Done():
+			cmd.Process.Kill()
+			return &launched{}, browser + " closed: Yoru is stopping"
+		case <-look.C:
+			shown = shown || hasWindow(cmd.Process.Pid)
+		case <-up:
+			return &launched{cmd: cmd, exited: exited}, browser + " up"
 		}
-		return nil, how
-	case <-ctx.Done():
-		cmd.Process.Kill()
-		return &launched{}, browser + " closed: Yoru is stopping"
-	case <-time.After(3 * time.Second):
-		return &launched{cmd: cmd, exited: exited}, browser + " up"
 	}
 }
 
@@ -202,12 +250,13 @@ func windowArgs(url, profile string, maximized bool) []string {
 		start = "--start-maximized"
 	}
 	return []string{
-		"--app=" + url,
+		"--app=" + url + "/?window=1",
 		"--user-data-dir=" + profile,
 		start,
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--force-high-performance-gpu",
+		"--disk-cache-size=157286400",
 	}
 }
 
@@ -232,7 +281,8 @@ func findChromium() string {
 			}
 		}
 	default:
-		for _, name := range []string{"google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"} {
+		for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+			"microsoft-edge", "microsoft-edge-stable", "brave-browser", "brave-browser-stable", "brave"} {
 			if path, err := exec.LookPath(name); err == nil {
 				return path
 			}
@@ -246,18 +296,4 @@ func findChromium() string {
 		}
 	}
 	return ""
-}
-
-func openBrowser(url string) {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
-	case "darwin":
-		cmd = exec.Command("open", url)
-	default:
-		cmd = exec.Command("xdg-open", url)
-	}
-	detach(cmd)
-	_ = cmd.Start()
 }

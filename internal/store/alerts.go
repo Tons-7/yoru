@@ -13,6 +13,7 @@ type AlertShow struct {
 	Status       string  `json:"status,omitempty"`
 	NextEpisode  int     `json:"nextEpisode,omitempty"`
 	NextAiringAt int64   `json:"nextAiringAt,omitempty"`
+	StartDate    string  `json:"startDate,omitempty"`
 	Because      string  `json:"because"`
 }
 
@@ -20,7 +21,7 @@ func (s *Store) AlertShows(ctx context.Context) ([]AlertShow, error) {
 	mode := s.TitleMode(ctx, 0)
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT c.id, coalesce(a.title_romaji, ''), a.title_english, a.cover_url, coalesce(a.status, ''),
-		       coalesce(a.next_episode, 0), coalesce(a.next_airing_at, 0), `+followColumns("c.id")+`
+		       coalesce(a.next_episode, 0), coalesce(a.next_airing_at, 0), coalesce(a.start_date, ''), `+followColumns("c.id")+`
 		FROM (
 			SELECT anime_id AS id FROM follow
 			UNION SELECT anime_id FROM list_entry WHERE status IN ('CURRENT', 'REPEATING')
@@ -42,7 +43,7 @@ func (s *Store) AlertShows(ctx context.Context) ([]AlertShow, error) {
 			status, mute, auto, want string
 		)
 		if err := rows.Scan(&show.AnimeID, &romaji, &english, &show.Cover, &show.Status, &show.NextEpisode,
-			&show.NextAiringAt, &followed, &status, &mute, &auto, &want); err != nil {
+			&show.NextAiringAt, &show.StartDate, &followed, &status, &mute, &auto, &want); err != nil {
 			return nil, err
 		}
 		state := followState(followed == 1, status, mute, auto, want)
@@ -58,6 +59,7 @@ func (s *Store) AlertShows(ctx context.Context) ([]AlertShow, error) {
 type ShowCard struct {
 	Title string
 	Cover *string
+	Film  bool
 }
 
 func (s *Store) ShowCards(ctx context.Context, ids []int) (map[int]ShowCard, error) {
@@ -71,7 +73,8 @@ func (s *Store) ShowCards(ctx context.Context, ids []int) (map[int]ShowCard, err
 	}
 	mode := s.TitleMode(ctx, 0)
 	rows, err := s.r.QueryContext(ctx, `
-		SELECT a.id, a.title_romaji, a.title_english, a.cover_url
+		SELECT a.id, a.title_romaji, a.title_english, a.cover_url,
+		       coalesce(a.format, '') = 'MOVIE' AND coalesce(a.episode_count, 1) = 1
 		FROM anime a WHERE a.id IN (SELECT value FROM json_each(?))`, string(list))
 	if err != nil {
 		return nil, err
@@ -84,7 +87,7 @@ func (s *Store) ShowCards(ctx context.Context, ids []int) (map[int]ShowCard, err
 			english *string
 			card    ShowCard
 		)
-		if err := rows.Scan(&id, &romaji, &english, &card.Cover); err != nil {
+		if err := rows.Scan(&id, &romaji, &english, &card.Cover, &card.Film); err != nil {
 			return nil, err
 		}
 		card.Title = PickTitle(mode, romaji, english)
@@ -99,8 +102,8 @@ type WatchRow struct {
 	First              int
 }
 
-const watchQuery = `WITH f(anime_id, episodes, progress, next_episode, next_airing_at, end_date) AS (` + followQuery + `)
-	SELECT f.anime_id, f.episodes, f.progress, f.next_episode, f.next_airing_at, f.end_date,
+const watchQuery = `WITH f(anime_id, episodes, progress, next_episode, next_airing_at, end_date, followed_at) AS (` + followQuery + `)
+	SELECT f.anime_id, f.episodes, f.progress, f.next_episode, f.next_airing_at, f.end_date, f.followed_at,
 	       coalesce((SELECT value FROM anime_pref WHERE anime_id = f.anime_id AND key = 'notify.enabled'), ''),
 	       coalesce((SELECT value FROM anime_pref WHERE anime_id = f.anime_id AND key = 'autodownload.enabled'), ''),
 	       coalesce((SELECT value FROM anime_pref WHERE anime_id = f.anime_id AND key = 'autodownload.want'), ''),
@@ -116,7 +119,7 @@ func (s *Store) WatchRows(ctx context.Context) ([]WatchRow, error) {
 	var out []WatchRow
 	for rows.Next() {
 		var r WatchRow
-		if err := rows.Scan(&r.AnimeID, &r.Episodes, &r.Progress, &r.NextEpisode, &r.NextAiringAt, &r.EndDate,
+		if err := rows.Scan(&r.AnimeID, &r.Episodes, &r.Progress, &r.NextEpisode, &r.NextAiringAt, &r.EndDate, &r.FollowedAt,
 			&r.Notify, &r.Auto, &r.Want, &r.First); err != nil {
 			return nil, err
 		}

@@ -1,7 +1,9 @@
 import { useCallback } from 'react'
 import { cx } from '../lib/format'
-import type { DeviceUpscale } from '../player/anime4k'
+import { useUpscaleRunning, webgpuAvailable, type DeviceUpscale } from '../player/anime4k'
+import { noWebGPU } from '../player/smooth'
 import { ANIME4K_MODES } from '../lib/anime4k'
+import { arrowFocus } from '../lib/arrowFocus'
 import { CloseButton, Segmented, SwitchTrack } from './ui'
 import { useDismiss, useModalFocus } from '../lib/hooks'
 
@@ -16,7 +18,7 @@ const DEVICE_CHOICES: ReadonlyArray<{ value: DeviceUpscale; label: string }> = [
 const DEVICE_HINTS: Record<DeviceUpscale, string> = {
   auto: 'Follows Settings on a computer and steps down if it falls behind; off on phones and tablets.',
   off: 'Never on this device.',
-  light: 'A sharpen filter only. Cheapest; for phones and weak graphics.',
+  light: 'Sharpens, and enlarges on screens bigger than the video. Cheapest; for phones and weak graphics.',
   balanced: 'The medium networks: about a quarter of the work of Full.',
   full: 'The very large networks. For a dedicated graphics card.',
 }
@@ -25,6 +27,7 @@ export function Anime4KDialog({
   open,
   enabled,
   mode,
+  light,
   onClose,
   onChange,
   device,
@@ -33,6 +36,7 @@ export function Anime4KDialog({
   open: boolean
   enabled: boolean
   mode: string
+  light: boolean
   onClose: () => void
   onChange: (next: { enabled: boolean; mode: string }) => void
   device: DeviceUpscale
@@ -41,8 +45,12 @@ export function Anime4KDialog({
   const close = useCallback(() => onClose(), [onClose])
   const panel = useDismiss<HTMLDivElement>(close, open)
   useModalFocus(panel, open)
+  const running = useUpscaleRunning()
 
   if (!open) return null
+
+  const known = ANIME4K_MODES.some((option) => option.id === mode)
+  const problem = !enabled ? '' : !webgpuAvailable() ? noWebGPU() : running === 'failed' ? "Couldn't run on this device." : ''
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -53,7 +61,7 @@ export function Anime4KDialog({
         role="dialog"
         aria-modal="true"
         aria-label="Sharper picture (Anime4K)"
-        className="animate-fade-in relative max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-xl border border-base-800 bg-base-900 p-4 shadow-2xl scrollbar-thin"
+        className="animate-fade-in relative max-h-[85dvh] w-full max-w-lg overflow-y-auto rounded-xl border border-base-800 bg-base-900 p-4 shadow-2xl scrollbar-thin"
       >
         <div className="mb-3 flex items-start justify-between gap-4">
           <div>
@@ -71,26 +79,32 @@ export function Anime4KDialog({
           aria-label="Anime4K upscaling"
           onClick={() => onChange({ enabled: !enabled, mode })}
           className={cx(
-            'mb-3 flex w-full items-center justify-between rounded-lg border px-3 py-2.5 text-sm transition-colors',
+            'mb-3 flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-sm transition-colors',
             enabled
               ? 'border-accent-500/50 bg-accent-500/10 text-white'
               : 'border-base-800 bg-base-950/40 text-base-300 hover:bg-base-850',
           )}
         >
-          <span className="font-medium">{enabled ? 'On' : 'Off'}</span>
+          <span className="min-w-0 text-left">
+            <span className="block font-medium">{enabled ? 'On' : 'Off'}</span>
+            {problem && <span className="mt-0.5 block text-xs leading-snug text-base-500">{problem}</span>}
+          </span>
           <SwitchTrack on={enabled} />
         </button>
 
+        {light && <p className="mb-1.5 text-xs text-base-400">Modes need Balanced or Full.</p>}
         <div
           role="radiogroup"
           aria-label="Upscaling mode"
-          className={cx('space-y-1.5 transition-opacity', !enabled && 'opacity-60')}
+          onKeyDown={arrowFocus}
+          className={cx('space-y-1.5 transition-opacity', (!enabled || light) && 'opacity-60')}
         >
-          {ANIME4K_MODES.map((option) => (
+          {ANIME4K_MODES.map((option, i) => (
             <button
               key={option.id}
               role="radio"
               aria-checked={mode === option.id}
+              tabIndex={mode === option.id || (i === 0 && !known) ? 0 : -1}
               onClick={() => onChange({ enabled: true, mode: option.id })}
               className={cx(
                 'block w-full rounded-lg border px-3 py-2 text-left transition-colors',
@@ -119,8 +133,6 @@ export function Anime4KDialog({
           </div>
           <Segmented size="sm" label="On this device" value={device} onChange={onDevice} options={DEVICE_CHOICES} />
         </div>
-
-        <p className="mt-3 text-xs text-base-500">In the browser, Light, Balanced and Full set the size.</p>
       </div>
     </div>
   )

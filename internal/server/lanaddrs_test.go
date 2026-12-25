@@ -5,6 +5,17 @@ import (
 	"testing"
 )
 
+func TestVPNAdaptersAreKnownByName(t *testing.T) {
+	for name, want := range map[string]bool{
+		"utun4": true, "tun0": true, "wg0": true, "ppp0": true, "ipsec0": true, "tap0": true, "ProtonVPN": true, "NordLynx": true,
+		"en0": false, "eth0": false, "Wi-Fi": false, "Ethernet 2": false, "bridge100": false, "wlan0": false,
+	} {
+		if got := vpnName.MatchString(name); got != want {
+			t.Errorf("%s counts as a VPN: %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestOrderAddrs(t *testing.T) {
 	for _, c := range []struct {
 		name          string

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -18,11 +20,11 @@ import (
 	"yoru/internal/torrent"
 )
 
-const (
-	prepareRetry = 10 * time.Minute
+const prepareRetry = 10 * time.Minute
 
-	prepareWait = 45 * time.Second
-)
+var prepareWait = 45 * time.Second
+
+const lookupWait = 5 * time.Second
 
 type Prefetcher struct {
 	store   *store.Store
@@ -37,6 +39,8 @@ type Prefetcher struct {
 	attempted map[string]time.Time
 
 	prepared map[string]preparedRelease
+	asked    uint64
+	ruledAt  time.Time
 
 	claimed map[string]int
 
@@ -48,12 +52,15 @@ type Prefetcher struct {
 	fetching map[string]*inFlightFetch
 
 	room func(ctx context.Context, need int64, animeID int) bool
+	full map[int]fullStop
 
 	slow       map[string]time.Time
 	switched   map[string][]time.Time
 	userPaused map[string]bool
 
 	onSlow func(animeID, episode int)
+
+	linePaused func() bool
 }
 
 func (p *Prefetcher) WhenSlow(f func(animeID, episode int)) {
@@ -230,6 +237,37 @@ func (p *Prefetcher) ruledOut(hash string) bool {
 	return ok && time.Now().Before(until)
 }
 
+func (p *Prefetcher) passOver(ctx context.Context, rec store.TorrentRecord) bool {
+	if p.chosenBeforeRules(ctx, rec) {
+		return true
+	}
+	if rec.InfoHash == "" || rec.Manual || !p.ruledOut(rec.InfoHash) ||
+		p.store.FileComplete(ctx, rec.InfoHash, rec.FileIndex) {
+		return false
+	}
+	live, err := p.torrent.Live(ctx)
+	if err != nil {
+		return true
+	}
+	id, ok := live[strings.ToLower(rec.InfoHash)]
+	if !ok {
+		return true
+	}
+	stats, err := p.torrent.Stats(ctx, id)
+	if err != nil {
+		return true
+	}
+	have, whole := stats.ProgressBytes, stats.TotalBytes
+	if rec.FileIndex >= 0 && rec.FileIndex < len(stats.FileProgress) {
+		have, whole = stats.FileProgress[rec.FileIndex], rec.TotalSize
+	} else if stats.Finished {
+		return false
+	}
+	return whole <= 0 || float64(have)/float64(whole)*100 < keepPercent
+}
+
+const keepPercent = 50
+
 func (p *Prefetcher) switches(animeID, episode int) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -395,6 +433,12 @@ func (p *Prefetcher) Claimed(hash string) bool {
 	return p.claims(hash) > 0
 }
 
+func (p *Prefetcher) claimedNow() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.claimed)
+}
+
 func (p *Prefetcher) claims(hash string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -521,6 +565,8 @@ var preparedFresh = 30 * time.Minute
 
 type preparedRelease struct {
 	result score.Result
+	next   []score.Result
+	held   map[string]bool
 	at     time.Time
 }
 
@@ -568,7 +614,7 @@ func (p *Prefetcher) Next(animeID, episode, season int, prefs score.Preferences)
 		return
 	}
 	count, sequels := p.ahead()
-	if count == 0 {
+	if count == 0 || (p.linePaused != nil && p.linePaused()) {
 		return
 	}
 
@@ -580,6 +626,7 @@ func (p *Prefetcher) Next(animeID, episode, season int, prefs score.Preferences)
 	}
 	done := make(chan struct{})
 	p.running[key] = done
+	delete(p.full, animeID)
 	p.mu.Unlock()
 
 	var freeOnce sync.Once
@@ -614,7 +661,15 @@ func (p *Prefetcher) Next(animeID, episode, season int, prefs score.Preferences)
 				if !errors.Is(err, errOvertaken) {
 					p.log.Info("next episode not downloaded ahead", "anime", next.AnimeID, "episode", next.Episode, "err", err)
 				}
+				var full noRoom
+				if errors.As(err, &full) {
+					p.stoppedFull(animeID, fullStop{animeID: next.AnimeID, episode: next.Episode, need: full.need,
+						again: func() { p.Next(animeID, episode, season, prefs) }})
+				}
 				return
+			}
+			if !started {
+				id, started = p.carryOn(ctx, next.AnimeID, next.Episode)
 			}
 			if !started {
 				continue
@@ -631,6 +686,21 @@ func (p *Prefetcher) Next(animeID, episode, season int, prefs score.Preferences)
 			}
 		}
 	}()
+}
+
+func (p *Prefetcher) carryOn(ctx context.Context, animeID, episode int) (int, bool) {
+	rec, ok := p.held(ctx, animeID, episode)
+	if !ok || p.pausedByUser(rec.InfoHash) || p.pausedByUser(FileKey(rec.InfoHash, rec.FileIndex)) {
+		return 0, false
+	}
+	if _, ok := localCopy(ctx, p.store, p.log, animeID, episode); ok {
+		return 0, false
+	}
+	if old, ok, err := p.store.FinishedForEpisode(ctx, animeID, epKey(episode)); err == nil && ok && old.Aside {
+		return 0, false
+	}
+	id, running, err := p.resume(ctx, rec)
+	return id, err == nil && running
 }
 
 func (p *Prefetcher) claimHeld(ctx context.Context, animeID, episode int) func() {
@@ -736,8 +806,11 @@ func (p *Prefetcher) AwaitPrepare(ctx context.Context, animeID, episode int) {
 	if p == nil {
 		return
 	}
-	deadline := time.After(prepareWait)
-	p.awaitResolve(ctx, animeID, episode, deadline)
+	ctx, cancel := context.WithTimeout(ctx, prepareWait)
+	defer cancel()
+	lookup, enough := context.WithTimeout(ctx, lookupWait)
+	defer enough()
+	p.awaitResolve(lookup, animeID, episode)
 
 	p.mu.Lock()
 	f := p.fetching[fetchKey(animeID, episode)]
@@ -749,11 +822,10 @@ func (p *Prefetcher) AwaitPrepare(ctx context.Context, animeID, episode int) {
 	select {
 	case <-f.added:
 	case <-ctx.Done():
-	case <-deadline:
 	}
 }
 
-func (p *Prefetcher) awaitResolve(ctx context.Context, animeID, episode int, deadline <-chan time.Time) {
+func (p *Prefetcher) awaitResolve(ctx context.Context, animeID, episode int) {
 	p.mu.Lock()
 	done := p.running[prepareKey(animeID, episode)]
 	p.mu.Unlock()
@@ -766,7 +838,6 @@ func (p *Prefetcher) awaitResolve(ctx context.Context, animeID, episode int, dea
 	select {
 	case <-done:
 	case <-ctx.Done():
-	case <-deadline:
 	}
 }
 
@@ -787,11 +858,14 @@ func (p *Prefetcher) prepare(ctx context.Context, animeID, episode, season int, 
 		return nil
 	}
 
-	total, _ := p.store.EpisodeCount(ctx, animeID)
-	if total > 0 && episode > total {
+	if total := p.store.LastEpisode(ctx, animeID); total > 0 && episode > total {
 		return nil
 	}
 
+	p.mu.Lock()
+	asked := p.asked
+	p.mu.Unlock()
+	held, _ := p.store.ShowTorrents(ctx, animeID)
 	found, err := p.finder.Find(ctx, Request{
 		AnimeID: animeID, Episode: episode, Season: season, Prefs: prefs,
 	})
@@ -801,13 +875,84 @@ func (p *Prefetcher) prepare(ctx context.Context, animeID, episode, season int, 
 	if found.Best == nil {
 		return fmt.Errorf("no release found")
 	}
+	p.mu.Lock()
+	outdated := p.asked != asked
+	p.mu.Unlock()
+	if outdated {
+		return nil
+	}
 
-	p.storePrepared(animeID, episode, *found.Best)
+	p.storePrepared(animeID, episode, found.toTry()...)
+	p.mu.Lock()
+	if got, ok := p.prepared[prepareKey(animeID, episode)]; ok {
+		got.held = held
+		p.prepared[prepareKey(animeID, episode)] = got
+	}
+	p.mu.Unlock()
 	p.log.Info("next episode resolved", "anime", animeID, "episode", episode, "group", found.Best.Release.Group)
 	return nil
 }
 
-func (p *Prefetcher) storePrepared(animeID, episode int, r score.Result) {
+func (p *Prefetcher) dropBeforePack(ctx context.Context, animeID, episode int) {
+	key := prepareKey(animeID, episode)
+	p.mu.Lock()
+	got, ok := p.prepared[key]
+	p.mu.Unlock()
+	if !ok || got.held == nil {
+		return
+	}
+	now, err := p.store.ShowTorrents(ctx, animeID)
+	if err != nil || now[strings.ToLower(got.result.Torrent.InfoHash)] {
+		return
+	}
+	live, err := p.torrent.Live(ctx)
+	if err != nil {
+		return
+	}
+	for hash := range now {
+		id, running := live[hash]
+		if got.held[hash] || !running {
+			continue
+		}
+		if d, err := p.torrent.Details(ctx, id); err != nil || torrent.EpisodeFiles(d.Files) < 2 {
+			continue
+		}
+		p.mu.Lock()
+		delete(p.prepared, key)
+		p.mu.Unlock()
+		p.log.Info("a pack of the show came in since this episode was looked up; looking again", "anime", animeID, "episode", episode)
+		return
+	}
+}
+
+func (p *Prefetcher) PrefsChanged() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.asked++
+	p.ruledAt = time.Now()
+	clear(p.prepared)
+	clear(p.attempted)
+	p.finder.forgetNone()
+}
+
+func (p *Prefetcher) chosenBeforeRules(ctx context.Context, rec store.TorrentRecord) bool {
+	if p == nil || rec.InfoHash == "" || rec.Manual {
+		return false
+	}
+	p.mu.Lock()
+	changed := p.ruledAt
+	p.mu.Unlock()
+	if changed.IsZero() {
+		return false
+	}
+	at := p.store.ReadiedAt(ctx, rec.InfoHash, rec.FileIndex)
+	return at > 0 && at <= changed.Unix() && !p.store.FileComplete(ctx, rec.InfoHash, rec.FileIndex)
+}
+
+func (p *Prefetcher) storePrepared(animeID, episode int, ranked ...score.Result) {
 	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -816,32 +961,33 @@ func (p *Prefetcher) storePrepared(animeID, episode int, r score.Result) {
 			delete(p.prepared, k)
 		}
 	}
-	p.prepared[prepareKey(animeID, episode)] = preparedRelease{result: r, at: now}
-}
-
-func (p *Prefetcher) takePreparedUnless(animeID, episode int, picked bool) (score.Result, bool) {
-	if picked {
-		return score.Result{}, false
-	}
-	return p.TakePrepared(animeID, episode)
+	p.prepared[prepareKey(animeID, episode)] = preparedRelease{result: ranked[0], next: ranked[1:], at: now}
 }
 
 func (p *Prefetcher) TakePrepared(animeID, episode int) (score.Result, bool) {
-	if p == nil {
+	ranked := p.takeRanked(animeID, episode)
+	if len(ranked) == 0 {
 		return score.Result{}, false
+	}
+	return ranked[0], true
+}
+
+func (p *Prefetcher) takeRanked(animeID, episode int) []score.Result {
+	if p == nil {
+		return nil
 	}
 	key := prepareKey(animeID, episode)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	got, ok := p.prepared[key]
 	if !ok {
-		return score.Result{}, false
+		return nil
 	}
 	delete(p.prepared, key)
 	if time.Since(got.at) > preparedFresh {
-		return score.Result{}, false
+		return nil
 	}
-	return got.result, true
+	return append([]score.Result{got.result}, got.next...)
 }
 
 func (p *Prefetcher) Download(ctx context.Context, animeID, episode, season int, prefs score.Preferences, stall time.Duration) error {
@@ -915,7 +1061,7 @@ func (p *Prefetcher) switchAway(ctx context.Context, animeID, episode, season in
 		rec.FileIndex >= 0 && rec.FileIndex < len(stats.FileProgress) {
 		percent = float64(stats.FileProgress[rec.FileIndex]) / float64(rec.TotalSize) * 100
 	}
-	if percent >= 50 {
+	if percent >= keepPercent {
 		return false
 	}
 	hash := strings.ToLower(d.InfoHash)
@@ -1005,7 +1151,10 @@ func (p *Prefetcher) pinned(ctx context.Context, hash string) (bool, error) {
 
 func (p *Prefetcher) downloadOnce(ctx context.Context, animeID, episode, season int, prefs score.Preferences, stall time.Duration, pick string, paced bool) error {
 	if rec, ok := p.held(ctx, animeID, episode); ok && (pick == "" || strings.EqualFold(rec.InfoHash, pick)) &&
-		(pick != "" || !p.ruledOut(rec.InfoHash)) {
+		(pick != "" || !p.passOver(ctx, rec)) {
+		if pick != "" {
+			p.Unpause(ctx, rec)
+		}
 		if pick == "" && p.pausedByUser(rec.InfoHash) {
 			return errReleasePaused
 		}
@@ -1029,7 +1178,7 @@ func (p *Prefetcher) downloadOnce(ctx context.Context, animeID, episode, season 
 		}
 	}
 
-	id, started, err := p.fetchRelease(ctx, animeID, episode, season, prefs, true, pick)
+	id, started, err := p.fetchRelease(ctx, animeID, episode, season, prefs, true, pick, wholeEpisode)
 	if err != nil || !started {
 		return err
 	}
@@ -1062,10 +1211,8 @@ func (p *Prefetcher) awaitPaced(ctx context.Context, id int, stall time.Duration
 			}
 			pace.MinRate = slowShare * float64(episodeBytes) / float64(runtime*60)
 		}
-		if global, err := p.store.Prefs(ctx, 0); err == nil {
-			if limit := global.Int64("downloads.limit_bytes"); limit > 0 && float64(limit) < 2*pace.MinRate {
-				pace.MinRate = 0
-			}
+		if p.limitIsWhy(ctx, pace.MinRate) {
+			pace.MinRate = 0
 		}
 		pace.Window, pace.FewPeers = slowWindow, fewPeers
 	}
@@ -1078,10 +1225,23 @@ func (p *Prefetcher) awaitPaced(ctx context.Context, id int, stall time.Duration
 	}
 	err := p.torrent.AwaitPaced(ctx, id, stall, pace)
 	var slow *torrent.SlowError
+	if errors.As(err, &slow) && p.limitIsWhy(ctx, pace.MinRate) {
+		pace.MinRate, slow = 0, nil
+		err = p.torrent.AwaitPaced(ctx, id, stall, pace)
+	}
 	if err != nil && !errors.Is(err, torrent.ErrPaused) && !errors.As(err, &slow) {
 		p.stop(context.WithoutCancel(ctx), id, rec.FileIndex, true, "did not finish", err)
 	}
 	return err
+}
+
+func (p *Prefetcher) limitIsWhy(ctx context.Context, need float64) bool {
+	global, err := p.store.Prefs(ctx, 0)
+	if err != nil {
+		return false
+	}
+	limit := global.Int64("downloads.limit_bytes")
+	return limit > 0 && float64(limit) < 2*need*float64(max(p.claimedNow(), 1))
 }
 
 func (p *Prefetcher) stop(ctx context.Context, id, fileIndex int, claimed bool, what string, reason error) {
@@ -1148,49 +1308,52 @@ func (p *Prefetcher) filePlaying(ctx context.Context, rec store.TorrentRecord) b
 	return false
 }
 
-func (p *Prefetcher) rest(ctx context.Context, id int, rec store.TorrentRecord, loaded bool, was readyBefore) bool {
-	shared := p.playing(ctx, id) || p.claims(rec.InfoHash) > 0
+func (p *Prefetcher) rest(ctx context.Context, id int, rec store.TorrentRecord, loaded bool, was readyBefore) (alone, rested bool) {
+	inUse := p.playing(ctx, id) || p.claims(rec.InfoHash) > 0
+	shared := inUse
 	if !shared && rec.FileIndex >= 0 {
 		d, derr := p.torrent.Details(ctx, id)
 		st, serr := p.torrent.Stats(ctx, id)
 		shared = derr == nil && serr == nil && otherWanted(st, d.Files, rec.FileIndex)
 	}
-	alone := false
 	switch {
 	case was.paused:
 		if !was.included && rec.FileIndex >= 0 {
 			if err := p.torrent.IncludeFile(ctx, id, rec.FileIndex, false); err != nil {
 				p.log.Debug("put the readied episode of a pack back", "torrent", id, "err", err)
-				return false
+				return false, false
 			}
+		}
+		if inUse {
+			break
 		}
 		if err := p.torrent.Pause(ctx, id); err != nil {
 			p.log.Debug("put the readied download back to paused", "torrent", id, "err", err)
-			return false
+			return false, false
 		}
 		alone = !shared
 	case !shared:
 		if err := p.torrent.Pause(ctx, id); err != nil {
 			p.log.Debug("rest the readied episode", "torrent", id, "err", err)
-			return false
+			return false, false
 		}
 		alone = true
 	case rec.FileIndex >= 0:
 		if err := p.torrent.IncludeFile(ctx, id, rec.FileIndex, false); err != nil {
 			p.log.Debug("rest the readied episode of a pack", "torrent", id, "err", err)
-			return false
+			return false, false
 		}
 	default:
-		return false
+		return false, false
 	}
 	if !loaded {
 		p.log.Info("next episode's start did not load in time; it waits until it plays",
 			"anime", rec.AnimeID, "episode", rec.EpKey, "torrent", id)
-		return alone
+		return alone, true
 	}
 	p.log.Info("next episode's start is loaded; the rest waits until it plays",
 		"anime", rec.AnimeID, "episode", rec.EpKey, "torrent", id)
-	return alone
+	return alone, true
 }
 
 func (p *Prefetcher) playing(ctx context.Context, id int) bool {
@@ -1203,19 +1366,25 @@ func (p *Prefetcher) playing(ctx context.Context, id int) bool {
 }
 
 func localCopy(ctx context.Context, st *store.Store, log *slog.Logger, animeID, episode int) (store.LocalFile, bool) {
-	for {
-		f, err := st.LocalEpisode(ctx, animeID, episode)
-		if err != nil || f.ID == 0 {
-			return store.LocalFile{}, false
-		}
-		if _, err := os.Stat(f.Path); err == nil {
+	files, err := st.LocalCopies(ctx, animeID, episode)
+	if err != nil {
+		return store.LocalFile{}, false
+	}
+	for _, f := range files {
+		_, err := os.Stat(f.Path)
+		if err == nil {
 			return f, true
+		}
+		if !errors.Is(err, fs.ErrNotExist) || rootAway(ctx, st) {
+			log.Warn("library file can't be reached now", "path", f.Path, "err", err)
+			continue
 		}
 		log.Warn("library file gone; marking it missing", "path", f.Path)
 		if err := st.MarkLocalMissing(ctx, f.ID); err != nil {
 			return store.LocalFile{}, false
 		}
 	}
+	return store.LocalFile{}, false
 }
 
 var errNotInEngine = errors.New("not held by the engine")
@@ -1272,10 +1441,35 @@ var prefetchWarmCap = 5 * time.Minute
 var ErrSeedersSilent = errors.New("the seeders never answered")
 
 func (p *Prefetcher) fetch(ctx context.Context, animeID, episode, season int, prefs score.Preferences, keep bool) (int, bool, error) {
-	return p.fetchRelease(ctx, animeID, episode, season, prefs, keep, "")
+	return p.fetchRelease(ctx, animeID, episode, season, prefs, keep, "", wholeEpisode)
 }
 
-func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season int, prefs score.Preferences, keep bool, pick string) (int, bool, error) {
+const (
+	readiedRoom  = 64 << 20
+	wholeEpisode = math.MaxInt64
+)
+
+func (f *Finder) byHash(ctx context.Context, animeID, episode, season int, hash string) score.Result {
+	req, scope := f.packRequest(ctx, animeID, episode, season)
+	total, _ := f.store.EpisodeCount(ctx, animeID)
+	return score.Result{Candidate: score.Candidate{
+		Torrent:       indexer.Torrent{InfoHash: strings.ToLower(hash), Indexer: "nyaa"},
+		Release:       parse.Release{Batch: true},
+		Film:          f.filmKey(ctx, animeID, episode),
+		OnePart:       req.Film,
+		Movie:         req.Movie,
+		Own:           req.Words,
+		TotalEpisodes: total,
+		Episode:       episode,
+		Numbers:       fileNumbers(ctx, f.store, animeID, episode),
+		Season:        scope.Season,
+		Counted:       scope.Counted,
+		Others:        scope.Others,
+		Named:         scope.Named,
+	}}
+}
+
+func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season int, prefs score.Preferences, keep bool, pick string, loads int64) (int, bool, error) {
 	flight, ok := p.beginFetch(animeID, episode)
 	if !ok {
 		return 0, false, errOvertaken
@@ -1283,7 +1477,7 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 	defer p.endFetch(animeID, episode, flight)
 
 	prior, _ := p.held(ctx, animeID, episode)
-	if pick == "" && p.inEngine(ctx, animeID, episode) && !p.ruledOut(prior.InfoHash) {
+	if pick == "" && p.inEngine(ctx, animeID, episode) && !p.passOver(ctx, prior) {
 		return 0, false, nil
 	}
 
@@ -1302,7 +1496,7 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 		}
 	}
 
-	if total, _ := p.store.EpisodeCount(ctx, animeID); !keep && total > 0 && episode > total {
+	if total := p.store.LastEpisode(ctx, animeID); !keep && total > 0 && episode > total {
 		return 0, false, nil
 	}
 
@@ -1310,9 +1504,10 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 	var inspected, added *torrent.Torrent
 	var file torrent.File
 	var index int
+	var putBack func(context.Context)
 	lastErr := fmt.Errorf("no release found")
 	var stale string
-	allowRuled, skippedRuled, skippedPaused := pick != "", false, false
+	allowRuled, skippedRuled, skippedPaused, attempted := pick != "", false, false, false
 	addFirst := func(results []score.Result) error {
 		tried := 0
 		for _, cand := range results {
@@ -1327,15 +1522,16 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 				skippedRuled = skippedRuled || ruled
 				continue
 			}
-			if !keep && usage.Budget > 0 && usage.Bytes+cand.EpisodeBytes() > usage.Budget {
-				if p.room == nil || !p.room(ctx, cand.EpisodeBytes(), animeID) {
-					return fmt.Errorf("would exceed cache budget")
+			if need := min(loads, cand.EpisodeBytes()); !keep && usage.Budget > 0 && usage.Bytes+need > usage.Budget {
+				if p.room == nil || !p.room(ctx, need, animeID) {
+					return noRoom{need: need}
 				}
 				if after, err := p.store.CacheUsage(ctx); err == nil {
 					usage = after
 				}
 			}
 			tried++
+			attempted = true
 
 			inspect := p.torrent.Inspect
 			if pick != "" {
@@ -1346,20 +1542,38 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 				lastErr = err
 				continue
 			}
-			f, i, ok := pickFile(ins.Details.Files, cand)
-			if !ok {
-				lastErr = fmt.Errorf("episode not in torrent")
+			f, i, err := automaticFile(ins.Details.Files, cand)
+			if errors.Is(err, errTooLarge) {
+				lastErr = &undelivered{message: tooLargeInPack(episode), cause: err}
 				continue
 			}
+			if err != nil {
+				lastErr = &undelivered{message: fmt.Sprintf("the release does not hold episode %d", episode), cause: err}
+				continue
+			}
+			if pick != "" {
+				p.Unpause(ctx, store.TorrentRecord{InfoHash: cand.Torrent.InfoHash, FileIndex: i, AnimeID: animeID, EpKey: epKey(episode)})
+			}
+			before := p.asItWas(ctx, cand.Torrent.InfoHash, i)
 			a, err := p.torrent.Add(ctx, cand.Torrent.Magnet(), f)
 			if err != nil {
 				lastErr = err
 				continue
 			}
-			best, inspected, file, index, added = cand, ins, f, i, a
+			best, inspected, file, index, added, putBack = cand, ins, f, i, a, before
 			return nil
 		}
 		return nil
+	}
+
+	letGo := func() {
+		clean := context.WithoutCancel(ctx)
+		p.setTorrent(flight, store.TorrentRecord{})
+		if putBack != nil {
+			putBack(clean)
+			return
+		}
+		p.discardIfAlone(clean, added.ID, best.Torrent.InfoHash)
 	}
 
 	torrentRecord := func() store.TorrentRecord {
@@ -1419,11 +1633,14 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 		if err != nil && p.takenOver(flight) {
 			return errOvertaken
 		}
+		if err != nil && errors.Is(context.Cause(ctx), errRemoved) {
+			letGo()
+			return err
+		}
 		if err != nil && (ctx.Err() != nil || keepDead) {
 			switch rerr := record(context.WithoutCancel(ctx)); {
 			case errors.Is(rerr, errOvertaken):
-				p.setTorrent(flight, store.TorrentRecord{})
-				p.discardIfAlone(context.WithoutCancel(ctx), added.ID, best.Torrent.InfoHash)
+				letGo()
 				return err
 			case rerr != nil:
 				p.log.Warn("record interrupted download", "err", rerr)
@@ -1435,12 +1652,18 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 		return err
 	}
 
+	var ranked []score.Result
 	if pick == "" {
-		p.awaitResolve(ctx, animeID, episode, time.After(prepareWait))
+		wait, cancel := context.WithTimeout(ctx, prepareWait)
+		p.awaitResolve(wait, animeID, episode)
+		cancel()
+		p.dropBeforePack(ctx, animeID, episode)
+		ranked = p.takeRanked(animeID, episode)
 	}
-	if rel, ok := p.takePreparedUnless(animeID, episode, pick != ""); ok && !p.ruledOut(rel.Torrent.InfoHash) {
+	if len(ranked) > 0 && !p.ruledOut(ranked[0].Torrent.InfoHash) {
+		rel := ranked[0]
 		if err := addFirst([]score.Result{rel}); err != nil {
-			p.storePrepared(animeID, episode, rel)
+			p.storePrepared(animeID, episode, ranked...)
 			return 0, false, err
 		}
 		if added != nil {
@@ -1450,8 +1673,7 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 			}
 			if err != nil {
 				p.log.Info("release resolved ahead did not start, searching", "anime", animeID, "episode", episode)
-				p.setTorrent(flight, store.TorrentRecord{})
-				p.discardIfAlone(context.WithoutCancel(ctx), added.ID, rel.Torrent.InfoHash)
+				letGo()
 				stale, added, lastErr = rel.Torrent.InfoHash, nil, err
 			}
 		}
@@ -1471,17 +1693,7 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 			})
 			if len(results) == 0 {
 				byHash = true
-				scope := p.finder.PackScope(ctx, animeID, episode, season)
-				results = []score.Result{{Candidate: score.Candidate{
-					Torrent: indexer.Torrent{InfoHash: strings.ToLower(pick), Indexer: "nyaa"},
-					Release: parse.Release{Batch: true},
-					Episode: episode,
-					Numbers: fileNumbers(ctx, p.store, animeID, episode),
-					Season:  scope.Season,
-					Counted: scope.Counted,
-					Others:  scope.Others,
-					Named:   scope.Named,
-				}}}
+				results = []score.Result{p.finder.byHash(ctx, animeID, episode, season, pick)}
 			}
 		}
 		if err := addFirst(results); err != nil {
@@ -1503,11 +1715,29 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 				lastErr = prior
 			}
 		}
+		if packs := score.SpecialPacks(results, prefs); added == nil && pick == "" && !skippedPaused && len(packs) > 0 {
+			if aired, _ := p.store.EpisodeAired(ctx, animeID, episode); aired {
+				allowRuled = false
+				before := attempted
+				if err := addFirst(packs); err != nil {
+					return 0, false, err
+				}
+				attempted = before || !errors.Is(lastErr, errNotInside)
+			}
+		}
 		if added == nil && byHash {
-			return 0, false, fmt.Errorf("release %s not found: no search lists it, and by its hash: %w", pick, lastErr)
+			return 0, false, fmt.Errorf("no site lists that release now, and it could not be fetched without one: %w", lastErr)
 		}
 		if added == nil && skippedPaused {
 			return 0, false, errReleasePaused
+		}
+		if added == nil && !attempted && pick == "" {
+			aired, airsAt := p.store.EpisodeAired(ctx, animeID, episode)
+			err := noRelease(found, PlayRequest{AnimeID: animeID, Episode: episode, Prefs: prefs}, aired, airsAt)
+			if aired && found.Problem != "" {
+				err = someSitesSilent{err}
+			}
+			return 0, false, err
 		}
 		if added == nil {
 			return 0, false, lastErr
@@ -1521,17 +1751,49 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 	case errors.Is(err, errOvertaken):
 		p.log.Info("another release was recorded for the episode meanwhile; this one goes",
 			"anime", animeID, "episode", episode)
-		p.setTorrent(flight, store.TorrentRecord{})
-		p.discardIfAlone(context.WithoutCancel(ctx), added.ID, best.Torrent.InfoHash)
+		letGo()
 		return 0, false, err
 	case err != nil:
 		return added.ID, true, err
 	}
-	dropSuperseded(ctx, p.store, p.torrent, p.log, animeID, epKey(episode))
+	dropSuperseded(ctx, p.store, p.torrent, p.log, animeID, epKey(episode), nil)
 
 	p.log.Info("fetched episode",
 		"anime", animeID, "episode", episode, "group", best.Release.Group, "kept", keep)
 	return added.ID, true, nil
+}
+
+func (p *Prefetcher) asItWas(ctx context.Context, hash string, fileIndex int) func(context.Context) {
+	live, err := p.torrent.Live(ctx)
+	if err != nil {
+		return nil
+	}
+	id, held := live[strings.ToLower(hash)]
+	if !held {
+		return nil
+	}
+	before, err := p.torrent.Stats(ctx, id)
+	if err != nil {
+		return func(context.Context) {}
+	}
+	included := fileIndex < 0 || fileIndex >= len(before.FileIncluded) || before.FileIncluded[fileIndex]
+	return func(ctx context.Context) {
+		if !included {
+			if err := p.torrent.IncludeFile(ctx, id, fileIndex, false); err != nil {
+				p.log.Debug("leave a download as it was", "torrent", id, "err", err)
+			}
+		}
+		if p.playing(ctx, id) || p.claims(hash) > 1 {
+			return
+		}
+		back := p.torrent.Start
+		if before.State == "paused" {
+			back = p.torrent.Pause
+		}
+		if err := back(ctx, id); err != nil {
+			p.log.Debug("leave a download as it was", "torrent", id, "err", err)
+		}
+	}
 }
 
 func otherWanted(st torrent.Stats, files []torrent.File, fileIndex int) bool {

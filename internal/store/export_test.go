@@ -176,6 +176,66 @@ func TestImportedRewatchStartsOver(t *testing.T) {
 	}
 }
 
+func TestAnOlderFileDoesNotRestartAFinishedRewatch(t *testing.T) {
+	st := exportStore(t)
+	ctx := context.Background()
+	if _, err := st.w.Exec(`INSERT INTO list_entry (id, anime_id, status, progress, repeat_count, remote_updated_at, local_updated_at)
+		VALUES (70, 100, 'COMPLETED', 28, 1, 0, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.w.Exec(`INSERT INTO playback (anime_id, ep_key, position_s, watched, last_played_at)
+		VALUES (100, '7', 1400, 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ImportEntries(ctx, []ExportEntry{{AnimeID: 100, Status: StatusRepeating, Progress: 5}}); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := st.ListEntry(ctx, 100); e.Status != "COMPLETED" || e.Progress != 28 || e.Repeat != 1 || e.Dirty {
+		t.Errorf("after an older file: %+v", e)
+	}
+	var watched int
+	st.r.QueryRow(`SELECT coalesce(sum(watched), 0) FROM playback WHERE anime_id = 100`).Scan(&watched)
+	if watched != 1 {
+		t.Error("the older file cleared the ticks")
+	}
+	st.ImportEntries(ctx, []ExportEntry{{AnimeID: 100, Status: StatusRepeating, Progress: 5, Repeat: 1}})
+	if e, _ := st.ListEntry(ctx, 100); e.Status != StatusRepeating || e.Progress != 5 {
+		t.Errorf("a second rewatch from the file: %+v", e)
+	}
+}
+
+func TestAnOlderFileKeepsAShowSetAside(t *testing.T) {
+	ctx := context.Background()
+	for _, aside := range []string{"DROPPED", "PAUSED"} {
+		st := exportStore(t)
+		if _, err := st.w.Exec(`INSERT INTO list_entry (id, anime_id, status, progress, remote_updated_at, local_updated_at)
+			VALUES (70, 100, ?, 6, 0, 1)`, aside); err != nil {
+			t.Fatal(err)
+		}
+		st.ImportEntries(ctx, []ExportEntry{{AnimeID: 100, Status: "CURRENT", Progress: 4}})
+		if e, _ := st.ListEntry(ctx, 100); e.Status != aside || e.Progress != 6 || e.Dirty {
+			t.Errorf("%s after an older file: %+v", aside, e)
+		}
+		st.ImportEntries(ctx, []ExportEntry{{AnimeID: 100, Status: "CURRENT", Progress: 9}})
+		if e, _ := st.ListEntry(ctx, 100); e.Status != "CURRENT" || e.Progress != 9 {
+			t.Errorf("%s after a file that is further on: %+v", aside, e)
+		}
+	}
+}
+
+func TestImportKeepsTheNoteYouHave(t *testing.T) {
+	st := exportStore(t)
+	ctx := context.Background()
+	st.SetBookmark(ctx, 100, Bookmark{Note: "new thoughts"})
+	st.ImportEntries(ctx, []ExportEntry{{AnimeID: 100, Note: "old thoughts"}, {AnimeID: 200, Note: "only in the file"}})
+	if b, _ := st.Bookmark(ctx, 100); b.Note != "new thoughts" {
+		t.Errorf("note = %q, want the one written in Yoru", b.Note)
+	}
+	if b, _ := st.Bookmark(ctx, 200); b.Note != "only in the file" {
+		t.Errorf("note = %q, want the one from the file", b.Note)
+	}
+}
+
 func TestImportSkipsUnusableRows(t *testing.T) {
 	st := exportStore(t)
 

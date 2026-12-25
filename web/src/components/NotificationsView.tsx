@@ -2,76 +2,71 @@ import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api, type AlertShow } from '../lib/api'
-import { cx, dayAndTime, whenLabel } from '../lib/format'
-import { notificationBody, useAlertsOff, useNotifications, useNow, useSetPref } from '../lib/queries'
-import { feedTitle, useAlertShows, useAlertSwitch, useDeviceAlerts, type DeviceAlerts, type FeedItem } from '../lib/alerts'
+import { cx, dayAndTime, starts, whenPast } from '../lib/format'
+import { notificationBody, useAccess, useAlertsOff, useNotifications, useNow, useSetPref } from '../lib/queries'
+import {
+  episodeToPlay,
+  feedTitle,
+  onlyThese,
+  rowsOf,
+  upToShown,
+  useAlertShows,
+  useAlertSwitch,
+  useDeviceAlerts,
+  useRemoveAlerts,
+  type DeviceAlerts,
+  type FeedItem,
+  type FeedRow,
+} from '../lib/alerts'
 import { notificationTarget } from '../lib/notifications'
-import { appleTouchDevice, runningInstalled } from '../lib/install'
+import { appleTouchDevice, runningInstalled, secureLink } from '../lib/install'
 import { testPush } from '../lib/push'
 import { useDeviceWord } from '../lib/shelf'
+import { buttonClass } from '../lib/ui'
 import { AlertPill, BellGlyph } from './AlertPill'
 import { MoreMenu, type MoreItem } from './MoreMenu'
-import { Button, ConfirmInline, Empty, ErrorState, LinkButton, PageHeader, Skeleton } from './ui'
-
-interface FeedRow {
-  key: string
-  lead: FeedItem
-  ids: number[]
-  unread: number[]
-  episodes: number[]
-}
-
-function rowsOf(items: FeedItem[]): FeedRow[] {
-  const rows: FeedRow[] = []
-  const shows = new Map<number, FeedRow>()
-  for (const n of items) {
-    const grouped = n.kind === 'release' && !!n.animeId
-    const row = grouped ? shows.get(n.animeId) : undefined
-    if (row) {
-      row.ids.push(n.id)
-      if (!n.read) row.unread.push(n.id)
-      if (n.episode) row.episodes.push(n.episode)
-      continue
-    }
-    const fresh = { key: `n-${n.id}`, lead: n, ids: [n.id], unread: n.read ? [] : [n.id], episodes: n.episode ? [n.episode] : [] }
-    if (grouped) shows.set(n.animeId, fresh)
-    rows.push(fresh)
-  }
-  return rows
-}
+import { Button, ConfirmInline, Empty, ErrorState, LinkButton, PageHeader, RefreshFailed, Skeleton } from './ui'
 
 export function NotificationsView() {
   const [limit, setLimit] = useState(100)
   const feed = useNotifications(limit)
   const alerts = useAlertShows()
+  const alertsOff = useAlertsOff()
   const qc = useQueryClient()
   const now = useNow() / 1000
   const [confirmClear, setConfirmClear] = useState(false)
   const refresh = () => qc.invalidateQueries({ queryKey: ['notifications'] })
   const read = useMutation({
-    mutationFn: (ids?: number[]) =>
-      ids ? Promise.allSettled(ids.map((id) => api.post(`/api/notifications/read?id=${id}`))) : api.post('/api/notifications/read'),
+    mutationFn: (ids?: number[]) => api.post(`/api/notifications/read${ids ? onlyThese(ids) : upToShown(feed.data?.last)}`),
     onSettled: refresh,
   })
-  const remove = useMutation({
-    mutationFn: (ids?: number[]) =>
-      ids ? Promise.allSettled(ids.map((id) => api.del(`/api/notifications?id=${id}`))) : api.del('/api/notifications'),
+  const clear = useMutation({
+    mutationFn: () => api.del(`/api/notifications${upToShown(feed.data?.last)}`),
     onSuccess: () => setConfirmClear(false),
     onSettled: refresh,
   })
+  const remove = useRemoveAlerts()
 
   const items = (feed.data?.items ?? []) as FeedItem[]
+  const loaded = feed.data?.all.length ?? 0
   const unread = feed.data?.unread ?? 0
   const midnight = new Date(now * 1000).setHours(0, 0, 0, 0) / 1000
   const today = rowsOf(items.filter((n) => n.createdAt >= midnight))
   const earlier = rowsOf(items.filter((n) => n.createdAt < midnight))
   const shows = alerts.data?.shows ?? []
-  const next = shows.find((s) => s.nextAiringAt && s.nextAiringAt > now)
+  const [silenced, setSilenced] = useState<{ at: number; ids: number[] }>({ at: 0, ids: [] })
+  const off = silenced.at === alerts.dataUpdatedAt ? silenced.ids : []
+  const next = shows.find((s) => s.nextAiringAt && s.nextAiringAt > now && !off.includes(s.animeId))
+  const onAlert = (id: number, on: boolean) =>
+    setSilenced((was) => {
+      const ids = was.at === alerts.dataUpdatedAt ? was.ids.filter((x) => x !== id) : []
+      return { at: alerts.dataUpdatedAt, ids: on ? ids : [...ids, id] }
+    })
 
   const rowProps = {
     now,
     onRead: (ids: number[]) => ids.length > 0 && read.mutate(ids),
-    onRemove: (ids: number[]) => remove.mutate(ids),
+    onRemove: remove,
   }
 
   return (
@@ -89,14 +84,14 @@ export function NotificationsView() {
               )}
               {confirmClear ? (
                 <ConfirmInline
-                  label="Delete all"
-                  onConfirm={() => remove.mutate(undefined)}
+                  label="Clear all"
+                  onConfirm={() => clear.mutate()}
                   onCancel={() => setConfirmClear(false)}
-                  pending={remove.isPending}
+                  pending={clear.isPending}
                 />
               ) : (
                 <Button variant="ghost" onClick={() => setConfirmClear(true)}>
-                  Clear all
+                  Clear
                 </Button>
               )}
             </>
@@ -107,11 +102,12 @@ export function NotificationsView() {
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_22rem] lg:gap-8 xl:grid-cols-[minmax(0,1fr)_28rem]">
         <div className="space-y-4 max-lg:order-2 lg:col-start-2 lg:row-start-1">
           <DeviceStatus />
-          {next && <NextAlert show={next} now={now} />}
-          <AlertShows result={alerts} now={now} />
+          {next && !alertsOff && <NextAlert show={next} now={now} />}
+          <AlertShows result={alerts} now={now} off={alertsOff} silenced={off} onAlert={onAlert} />
         </div>
 
         <div className="space-y-5 max-lg:order-1 lg:col-start-1 lg:row-start-1">
+          {feed.isError && feed.data && <RefreshFailed retry={() => void feed.refetch()} />}
           {feed.isError && !feed.data ? (
             <ErrorState error={feed.error} retry={() => feed.refetch()} />
           ) : feed.isPending ? (
@@ -122,7 +118,11 @@ export function NotificationsView() {
               icon={<BellGlyph filled={false} className="size-6" />}
               title="Nothing new yet"
               hint={
-                next ? 'New episodes of shows that alert you land here.' : 'Tap Alert on a show to hear when new episodes are out.'
+                alertsOff
+                  ? "Alerts are off for every show. New episodes land here once they're back on."
+                  : next
+                    ? 'New episodes of shows that alert you land here.'
+                    : 'Tap Alert on a show to hear when new episodes are out.'
               }
               action={
                 <LinkButton to="/schedule?view=coming" variant="primary">
@@ -134,10 +134,15 @@ export function NotificationsView() {
             <>
               <FeedSection title="Today" rows={today} {...rowProps} />
               <FeedSection title="Earlier" rows={earlier} {...rowProps} />
-              {items.length >= limit && limit < 500 && (
-                <Button onClick={() => setLimit((l) => Math.min(500, l + 100))} disabled={feed.isFetching}>
-                  {feed.isFetching ? 'Loading…' : 'Show older'}
+              {(feed.isPlaceholderData || (loaded >= limit && limit < 500)) && (
+                <Button onClick={() => setLimit((l) => Math.min(500, l + 100))} disabled={feed.isPlaceholderData}>
+                  {feed.isPlaceholderData ? 'Loading…' : 'Show older'}
                 </Button>
+              )}
+              {!feed.isPlaceholderData && loaded >= 500 && (
+                <p className="px-1 text-[13px] text-base-400">
+                  These are the newest 500. Mark all read and Clear reach the older ones too.
+                </p>
               )}
             </>
           )}
@@ -158,7 +163,7 @@ function FeedSection({
   rows: FeedRow[]
   now: number
   onRead: (ids: number[]) => void
-  onRemove: (ids: number[]) => void
+  onRemove: (row: FeedRow) => void
 }) {
   if (rows.length === 0) return null
   return (
@@ -182,18 +187,19 @@ function FeedRowItem({
   row: FeedRow
   now: number
   onRead: (ids: number[]) => void
-  onRemove: (ids: number[]) => void
+  onRemove: (row: FeedRow) => void
 }) {
   const n = row.lead
-  const title = feedTitle(n, row.episodes)
-  const when = whenLabel(n.createdAt, now * 1000)
+  const title = feedTitle(row)
+  const when = whenPast(n.createdAt, now * 1000)
   const release = n.kind === 'release' && !!n.animeId
-  const first = row.episodes.length > 0 ? Math.min(...row.episodes) : 1
+  const words = release && n.show ? title.slice(`${n.show} · `.length) : ''
+  const first = episodeToPlay(row)
   const play = release ? `/watch/${n.animeId}/${first}` : null
   const menu: MoreItem[] = [
     ...(row.unread.length > 0 ? [{ label: 'Mark read', run: () => onRead(row.unread) }] : []),
-    ...(n.animeId ? [{ label: 'Open show', to: `/anime/${n.animeId}` }] : []),
-    { label: 'Remove', run: () => onRemove(row.ids), danger: true },
+    ...(n.animeId ? [{ label: 'Go to show', to: `/anime/${n.animeId}` }] : []),
+    { label: 'Remove', run: () => onRemove(row), danger: true },
   ]
   return (
     <li className={cx('flex items-center gap-2 py-2 pr-2 pl-3', row.unread.length > 0 && 'bg-sky-400/5')}>
@@ -215,10 +221,12 @@ function FeedRowItem({
         )}
         <span className="min-w-0">
           <span className={cx('line-clamp-2 text-sm', row.unread.length > 0 ? 'font-semibold text-base-100' : 'text-base-200')}>
-            {title}
+            {words ? n.show : title}
           </span>
-          <span className="block truncate text-xs text-base-500">
-            {release || !n.body ? when : `${notificationBody(n)} · ${when}`}
+          {!release && n.body && <span className="line-clamp-2 text-xs text-base-400">{notificationBody(n)}</span>}
+          <span className="block text-xs text-base-500">
+            {words && <span className="text-base-300">{words} · </span>}
+            {when}
             {row.unread.length > 0 && <span className="sr-only">, unread</span>}
           </span>
         </span>
@@ -235,12 +243,18 @@ function FeedRowItem({
           </svg>
         </Link>
       )}
-      <MoreMenu label={`More for ${title}`} title={title} items={menu} className="size-11 rounded-full" />
+      <MoreMenu
+        label={`More for ${title}`}
+        title={words || title}
+        detail={words ? n.show : undefined}
+        items={menu}
+        className="size-11 rounded-full"
+      />
     </li>
   )
 }
 
-const STEPS: Record<'home-screen' | 'blocked' | 'blocked-app', string[]> = {
+const STEPS: Record<'home-screen' | 'blocked' | 'blocked-app' | 'blocked-installed', string[]> = {
   'home-screen': [
     'In Safari, tap Share.',
     'Tap Add to Home Screen, then Add.',
@@ -256,6 +270,17 @@ const STEPS: Record<'home-screen' | 'blocked' | 'blocked-app', string[]> = {
     'Find Yoru and turn Allow Notifications on.',
     'Come back here and tap Turn on.',
   ],
+  'blocked-installed': [
+    'Hold the Yoru icon on your home screen and tap App info.',
+    'Tap Notifications and allow them.',
+    'Come back here and tap Turn on.',
+  ],
+}
+
+function blockedSteps(): string[] {
+  if (!runningInstalled()) return STEPS.blocked
+  if (appleTouchDevice()) return STEPS['blocked-app']
+  return window.matchMedia('(pointer: coarse)').matches ? STEPS['blocked-installed'] : STEPS.blocked
 }
 
 const STATUS: Record<DeviceAlerts, { word: string; hint: string }> = {
@@ -276,6 +301,7 @@ function DeviceStatus() {
   const device = useDeviceWord()
   const alertsOff = useAlertsOff()
   const setPref = useSetPref()
+  const access = useAccess()
   const { state, push, busy, error, set } = useDeviceAlerts()
   const [help, setHelp] = useState(false)
   const test = useMutation({ meta: { inline: true }, mutationFn: testPush })
@@ -300,10 +326,40 @@ function DeviceStatus() {
   }
   if (!state) return <Skeleton className="h-24 w-full" />
 
-  const blockedSteps = appleTouchDevice() && runningInstalled() ? STEPS['blocked-app'] : STEPS.blocked
-  const steps = state === 'home-screen' ? STEPS['home-screen'] : state === 'blocked' ? blockedSteps : null
+  const steps = state === 'home-screen' ? STEPS['home-screen'] : state === 'blocked' ? blockedSteps() : null
   const { word, hint } = STATUS[state]
   const insecure = state === 'open-only' && push === 'insecure'
+  const unfinished = state === 'open-only' && push === 'off'
+  const allowed = typeof Notification !== 'undefined' && Notification.permission === 'granted'
+
+  if (push === 'insecure' && !allowed) {
+    const secure = secureLink(access.data?.urls)
+    const host = access.data?.host === true
+    return (
+      <StatusCard
+        label={`Alerts on this ${device}`}
+        word="Needs Yoru's secure address"
+        hint={
+          secure
+            ? 'This browser only allows alerts on the https address.'
+            : host
+              ? 'This browser only allows alerts on an https address. Turn it on in Settings › Devices.'
+              : "This browser only allows alerts on an https address. It's set up on the PC Yoru runs on, in Settings › Devices."
+        }
+        action={
+          secure ? (
+            <a href={secure} className={buttonClass('primary')}>
+              Open the secure address
+            </a>
+          ) : host ? (
+            <LinkButton to="/settings?tab=Devices" variant="primary">
+              Open Settings
+            </LinkButton>
+          ) : null
+        }
+      />
+    )
+  }
 
   return (
     <StatusCard
@@ -311,8 +367,10 @@ function DeviceStatus() {
       word={word}
       hint={
         insecure
-          ? 'With Yoru closed, alerts need its secure (https) address: Settings, Devices.'
-          : hint.replace('{device}', device)
+          ? "With Yoru closed, alerts need its secure (https) address. It's set up on the PC Yoru runs on, in Settings › Devices."
+          : unfinished
+            ? "Alerts with Yoru closed aren't set up yet. Tap Turn on to try again."
+            : hint.replace('{device}', device)
       }
       action={
         steps ? (
@@ -328,6 +386,11 @@ function DeviceStatus() {
             {state === 'on' && (
               <Button onClick={() => test.mutate(undefined, { onSuccess: () => window.setTimeout(() => test.reset(), 3000) })} disabled={test.isPending}>
                 {test.isPending ? 'Sending…' : test.isSuccess ? 'Sent' : 'Send a test'}
+              </Button>
+            )}
+            {unfinished && (
+              <Button variant="primary" onClick={() => void set(true)} disabled={busy}>
+                Turn on
               </Button>
             )}
             <Button variant="ghost" onClick={() => void set(false)} disabled={busy}>
@@ -367,7 +430,7 @@ function StatusCard({
       <p className="text-xs font-medium text-base-400">{label}</p>
       <p className="mt-0.5 font-semibold text-base-100">{word}</p>
       <p className="mt-0.5 text-sm text-base-400">{hint}</p>
-      <div className="mt-3 flex flex-wrap items-center gap-2">{action}</div>
+      {action && <div className="mt-3 flex flex-wrap items-center gap-2">{action}</div>}
       {children}
     </section>
   )
@@ -388,12 +451,26 @@ function NextAlert({ show, now }: { show: AlertShow; now: number }) {
   )
 }
 
-function AlertShows({ result, now }: { result: ReturnType<typeof useAlertShows>; now: number }) {
+function AlertShows({
+  result,
+  now,
+  off,
+  silenced,
+  onAlert,
+}: {
+  result: ReturnType<typeof useAlertShows>
+  now: number
+  off: boolean
+  silenced: number[]
+  onAlert: (id: number, on: boolean) => void
+}) {
   const shows = result.data?.shows ?? []
+  const count = shows.filter((s) => !silenced.includes(s.animeId) && s.status !== 'FINISHED' && s.status !== 'CANCELLED').length
   return (
     <section>
       <h2 className="mb-2 px-1 text-[13px] font-semibold text-base-400">
-        Shows that alert you{shows.length > 0 && <span className="font-normal text-base-500"> · {shows.length}</span>}
+        {off ? 'Shows that alert you once alerts are back on' : 'Shows that alert you'}
+        {count > 0 && <span className="font-normal text-base-500"> · {count}</span>}
       </h2>
       {result.isError && !result.data ? (
         <ErrorState error={result.error} retry={() => result.refetch()} />
@@ -404,7 +481,14 @@ function AlertShows({ result, now }: { result: ReturnType<typeof useAlertShows>;
       ) : (
         <ul className="surface divide-y divide-line overflow-hidden">
           {shows.map((show) => (
-            <AlertShowRow key={show.animeId} show={show} now={now} />
+            <AlertShowRow
+              key={show.animeId}
+              show={show}
+              now={now}
+              off={off}
+              on={!silenced.includes(show.animeId)}
+              onAlert={(on) => onAlert(show.animeId, on)}
+            />
           ))}
         </ul>
       )}
@@ -413,15 +497,28 @@ function AlertShows({ result, now }: { result: ReturnType<typeof useAlertShows>;
   )
 }
 
-function AlertShowRow({ show, now }: { show: AlertShow; now: number }) {
-  const [on, setOn] = useState(true)
-  const { change, pending } = useAlertSwitch(show.animeId, show.title, setOn)
-  const meta =
-    show.nextAiringAt && show.nextAiringAt > now
-      ? `Ep ${show.nextEpisode} · ${dayAndTime(show.nextAiringAt, now * 1000)}`
-      : show.status === 'FINISHED'
-        ? 'Finished airing'
-        : 'No date yet'
+function showMeta(show: AlertShow, now: number): string {
+  if (show.nextAiringAt && show.nextAiringAt > now) return `Ep ${show.nextEpisode} · ${dayAndTime(show.nextAiringAt, now * 1000)}`
+  if (show.status === 'FINISHED') return 'Finished airing'
+  if (show.status === 'CANCELLED') return 'Cancelled'
+  if (show.nextAiringAt && show.nextEpisode) return `Ep ${show.nextEpisode} aired ${dayAndTime(show.nextAiringAt, now * 1000)}`
+  return (show.status === 'NOT_YET_RELEASED' && starts(show.startDate)) || 'No date yet'
+}
+
+function AlertShowRow({
+  show,
+  now,
+  off,
+  on,
+  onAlert,
+}: {
+  show: AlertShow
+  now: number
+  off: boolean
+  on: boolean
+  onAlert: (on: boolean) => void
+}) {
+  const { change, pending } = useAlertSwitch(show.animeId, show.title, onAlert)
   return (
     <li className="flex items-center gap-3 py-2 pr-3 pl-3">
       <Link to={`/anime/${show.animeId}`} className="flex min-w-0 flex-1 items-center gap-3">
@@ -433,12 +530,12 @@ function AlertShowRow({ show, now }: { show: AlertShow; now: number }) {
         <span className="min-w-0">
           <span className="line-clamp-2 text-sm font-medium text-base-100">{show.title}</span>
           <span className="block text-xs text-base-500 tabular-nums">
-            {meta}
+            {showMeta(show, now)}
             {show.because === 'watching' && ' · Watching'}
           </span>
         </span>
       </Link>
-      <AlertPill on={on} title={show.title} onToggle={() => change(!on)} pending={pending} />
+      <AlertPill on={on} title={show.title} onToggle={() => change(!on)} pending={pending} disabled={off} />
     </li>
   )
 }

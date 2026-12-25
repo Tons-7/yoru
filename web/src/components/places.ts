@@ -1,6 +1,43 @@
+import type { MouseEvent } from 'react'
+import { motion } from '../lib/format'
+
 export type Place = 'home' | 'search' | 'schedule' | 'library' | 'you'
 
 export const historyIndex = () => (window.history.state as { idx?: number } | null)?.idx ?? 0
+
+const TRAIL_KEY = 'yoru.history.trail'
+const readTrail = (): Array<[number, string]> => {
+  try {
+    const kept: unknown = JSON.parse(sessionStorage.getItem(TRAIL_KEY) ?? '[]')
+    return Array.isArray(kept) ? kept.filter((e): e is [number, string] => Array.isArray(e)) : []
+  } catch {
+    return []
+  }
+}
+
+export const trail = new Map(readTrail())
+
+export function keepTrail(entry: string) {
+  trail.set(historyIndex(), entry)
+  try {
+    sessionStorage.setItem(TRAIL_KEY, JSON.stringify([...trail].slice(-50)))
+  } catch {}
+}
+
+export function stepsOutOfWatch(): number | null {
+  const here = historyIndex()
+  for (let i = here - 1; i >= 0; i--) {
+    const entry = trail.get(i)
+    if (!entry) return null
+    if (!/^\/(watch|saved)\/./.test(entry)) return i - here
+  }
+  return null
+}
+
+export function topIfHere(e: MouseEvent, to: string) {
+  if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || window.location.pathname !== to) return
+  window.scrollTo({ top: 0, behavior: motion() })
+}
 
 const ROOTS: Record<Exclude<Place, 'home'>, string[]> = {
   search: ['/browse', '/search'],

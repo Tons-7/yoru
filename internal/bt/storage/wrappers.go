@@ -7,8 +7,6 @@ import (
 	"io"
 	"os"
 
-	g "github.com/anacrolix/generics"
-
 	"yoru/internal/bt/metainfo"
 )
 
@@ -37,17 +35,7 @@ type Torrent struct {
 }
 
 func (t *Torrent) Piece(p metainfo.Piece) Piece {
-	return t.PieceWithHash(p, g.Some(p.V1Hash().Unwrap().Bytes()))
-}
-
-func (t *Torrent) PieceWithHash(p metainfo.Piece, pieceHash g.Option[[]byte]) Piece {
-	var pieceImpl PieceImpl
-	if t.TorrentImpl.PieceWithHash != nil {
-		pieceImpl = t.TorrentImpl.PieceWithHash(p, pieceHash)
-	} else {
-		pieceImpl = t.TorrentImpl.Piece(p)
-	}
-	return Piece{pieceImpl, p}
+	return Piece{t.TorrentImpl.Piece(p), p}
 }
 
 type Piece struct {

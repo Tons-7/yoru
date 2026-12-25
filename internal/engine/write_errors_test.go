@@ -3,12 +3,54 @@ package engine
 import (
 	"bytes"
 	"errors"
+	"io/fs"
 	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func TestRemovingTheBadlyNamedEpisodeFreesTheRest(t *testing.T) {
+	f := newFixture(t, slowSeed)
+	en := f.add(t, 0)
+	bad := &fs.PathError{Op: "open", Path: "Show: 01?.mkv", Err: syscall.EINVAL}
+	f.engine.writeFailed(en, bad)
+	c := ctx(t)
+	if s, _ := f.client.Stats(c, en.id); s.Error == "" {
+		t.Fatalf("a name the drive refuses is not an error: %+v", s)
+	}
+	f.engine.retryWrites(en, time.Now().Add(writeRetry))
+	if s, _ := f.client.Stats(c, en.id); s.Error == "" {
+		t.Fatal("a name the drive refuses is tried again by itself")
+	}
+	if err := f.client.DeleteFile(c, en.id, 0); err != nil {
+		t.Fatal(err)
+	}
+	if again := f.add(t, 2); again != en {
+		t.Fatal("the pack was added twice")
+	}
+	if err := f.client.Await(c, en.id, 20*time.Second); err != nil {
+		t.Fatalf("another episode of the pack still fails: %v", err)
+	}
+}
+
+func TestOnlyARefusedOpenIsABadName(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{&fs.PathError{Op: "open", Err: syscall.EINVAL}, true},
+		{&fs.PathError{Op: "mkdir", Err: syscall.EINVAL}, true},
+		{&fs.PathError{Op: "write", Err: syscall.EINVAL}, false},
+		{&fs.PathError{Op: "open", Err: syscall.EACCES}, false},
+		{syscall.EINVAL, false},
+	} {
+		if got := refusedName(c.err); got != c.want {
+			t.Errorf("%#v: %v, want %v", c.err, got, c.want)
+		}
+	}
+}
 
 func TestWriteErrorPausesThenRetries(t *testing.T) {
 	f := newFixture(t, slowSeed)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"yoru/internal/discord"
 	"yoru/internal/store"
@@ -17,12 +18,15 @@ type Presence struct {
 	mu         sync.Mutex
 	everywhere bool
 	showing    [2]int
+	shownAt    time.Time
+	shownPause bool
 	show       struct {
-		id    int
-		title string
-		a     store.Anime
+		id int
+		a  store.Anime
 	}
 }
+
+const cardHeld = 45 * time.Second
 
 type presenceCard interface {
 	SetEnabled(bool)
@@ -60,7 +64,8 @@ func (p *Presence) Report(ctx context.Context, animeID, episode int, position, d
 		return
 	}
 	a, title, ok := p.lookup(ctx, animeID)
-	if !ok || a.IsAdult {
+	private, err := p.store.IsPrivate(ctx, animeID)
+	if !ok || a.IsAdult || private || err != nil {
 		if showing {
 			p.forget()
 			p.card.Clear()
@@ -68,11 +73,18 @@ func (p *Presence) Report(ctx context.Context, animeID, episode int, position, d
 		return
 	}
 	p.mu.Lock()
-	p.showing = [2]int{animeID, episode}
+	if !local && p.showing != [2]int{} && p.showing != [2]int{animeID, episode} && !p.shownPause && time.Since(p.shownAt) < cardHeld {
+		p.mu.Unlock()
+		return
+	}
+	p.showing, p.shownAt, p.shownPause = [2]int{animeID, episode}, time.Now(), paused
 	p.mu.Unlock()
 	line := fmt.Sprintf("Episode %d", episode)
 	if a.Episodes != nil && *a.Episodes >= episode {
 		line += fmt.Sprintf(" of %d", *a.Episodes)
+	}
+	if a.Format != nil && *a.Format == "MOVIE" && a.Episodes != nil && *a.Episodes == 1 {
+		line = "Movie"
 	}
 	w := discord.Watching{Title: title, Episode: line, Position: position, Duration: duration, Paused: paused}
 	if a.Cover != nil {
@@ -109,9 +121,8 @@ func (p *Presence) lookup(ctx context.Context, animeID int) (store.Anime, string
 	if err != nil || !ok {
 		return store.Anime{}, "", false
 	}
-	title := store.PickTitle(p.store.TitleMode(ctx, animeID), a.Romaji, a.English)
 	p.mu.Lock()
-	p.show.id, p.show.title, p.show.a = animeID, title, a
+	p.show.id, p.show.a = animeID, a
 	p.mu.Unlock()
-	return a, title, true
+	return a, store.PickTitle(p.store.TitleMode(ctx, animeID), a.Romaji, a.English), true
 }

@@ -10,7 +10,7 @@ import (
 const (
 	minV2PieceLength = 16 << 10
 	maxPieceLength   = 256 << 20
-	maxPieces        = 1 << 22
+	maxPieces        = 1 << 19
 )
 
 func (info *Info) Validate() error {
@@ -35,8 +35,23 @@ func (info *Info) Validate() error {
 	if err != nil {
 		return err
 	}
-	if len(info.Pieces) != 0 && int64(len(info.Pieces)/20) != pieces {
+	if !info.HasV1() {
+		return nil
+	}
+	if int64(len(info.Pieces)/20) != pieces {
 		return fmt.Errorf("hybrid info has %d v1 pieces for %d v2 pieces", len(info.Pieces)/20, pieces)
+	}
+	var v1End, v2End int64
+	for fi := range info.UpvertedV1Files() {
+		v1End = fi.TorrentOffset + fi.Length
+	}
+	for fi := range info.FileTree.upvertedFiles(info.PieceLength) {
+		if fi.Length > 0 {
+			v2End = fi.TorrentOffset + fi.Length
+		}
+	}
+	if v1End < v2End || v1End > pieces*info.PieceLength {
+		return fmt.Errorf("hybrid info has %d v1 bytes for %d v2 bytes in %d pieces", v1End, v2End, pieces)
 	}
 	return nil
 }

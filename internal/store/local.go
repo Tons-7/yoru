@@ -3,10 +3,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"yoru/internal/parse"
 )
 
 type LocalFile struct {
@@ -23,6 +26,7 @@ type LocalFile struct {
 	Confidence float64 `json:"confidence"`
 	Missing    bool    `json:"missing,omitempty"`
 	ShowTitle  string  `json:"showTitle,omitempty"`
+	Outranked  bool    `json:"outranked,omitempty"`
 }
 
 func (s *Store) SaveLocalFiles(ctx context.Context, stamp int64, files []LocalFile) (int, error) {
@@ -44,7 +48,6 @@ func (s *Store) SaveLocalFiles(ctx context.Context, stamp int64, files []LocalFi
 		ON CONFLICT(path) DO UPDATE SET
 		    size = excluded.size,
 		    modified = excluded.modified,
-		    -- A hand assignment (confidence 1) outlives every rescan's guess.
 		    anime_id = CASE WHEN local_file.confidence >= 1 THEN local_file.anime_id ELSE excluded.anime_id END,
 		    episode = CASE WHEN local_file.confidence >= 1 THEN local_file.episode ELSE excluded.episode END,
 		    season = CASE WHEN local_file.confidence >= 1 THEN local_file.season ELSE excluded.season END,
@@ -91,9 +94,23 @@ func likePrefix(root string) string {
 	return r.Replace(root)
 }
 
-func (s *Store) SweepLocal(ctx context.Context, stamp int64, roots []string) (int, error) {
+func (s *Store) HoldsLocal(ctx context.Context, path string) bool {
+	var one int
+	return s.r.QueryRowContext(ctx, `SELECT 1 FROM local_file WHERE missing = 0 AND (path = ? OR path LIKE ? ESCAPE '\') LIMIT 1`,
+		path, likePrefix(path)+"%").Scan(&one) == nil
+}
+
+func (s *Store) SweepLocal(ctx context.Context, stamp int64, roots []string, except ...string) (int, error) {
 	if len(roots) == 0 {
 		return 0, nil
+	}
+	kept := make([]string, 0, 2*len(except))
+	for _, path := range except {
+		kept = append(kept, likePrefix(path)+"%", path)
+	}
+	keep, err := json.Marshal(kept)
+	if err != nil {
+		return 0, err
 	}
 
 	var query strings.Builder
@@ -106,20 +123,50 @@ func (s *Store) SweepLocal(ctx context.Context, stamp int64, roots []string) (in
 		query.WriteString("path LIKE ? ESCAPE '\\'")
 		args = append(args, likePrefix(root)+"%")
 	}
-	query.WriteString(")")
+	query.WriteString(") AND NOT EXISTS (SELECT 1 FROM json_each(?) k WHERE local_file.path = k.value OR local_file.path LIKE k.value ESCAPE '\\')")
+	args = append(args, string(keep))
 
 	res, err := s.w.ExecContext(ctx, query.String(), args...)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
-	return int(n), nil
+	return int(n), s.carryMatches(ctx)
+}
+
+func (s *Store) carryMatches(ctx context.Context) error {
+	_, err := s.w.ExecContext(ctx, `
+		UPDATE local_file SET anime_id = m.anime_id, episode = m.episode, season = m.season, confidence = m.confidence
+		FROM (SELECT size, modified, max(anime_id) AS anime_id, max(episode) AS episode, max(season) AS season,
+		             max(confidence) AS confidence
+		      FROM local_file
+		      WHERE missing = 1 AND confidence >= 1 AND size > 0
+		      GROUP BY size, modified
+		      HAVING count(DISTINCT coalesce(anime_id, 0) || '-' || coalesce(episode, 0)) = 1) m
+		WHERE local_file.missing = 0 AND local_file.confidence < 1
+		  AND local_file.size = m.size AND local_file.modified = m.modified`)
+	return err
 }
 
 func (s *Store) SweepOutside(ctx context.Context, roots []string) (int, error) {
+	return s.sweepOutside(ctx, "", nil, roots)
+}
+
+func (s *Store) SweepRemoved(ctx context.Context, gone, roots []string) (int, error) {
+	if len(gone) == 0 {
+		return 0, nil
+	}
+	args := make([]any, 0, len(gone)+len(roots))
+	for _, root := range gone {
+		args = append(args, likePrefix(root)+"%")
+	}
+	under := strings.Repeat(` OR path LIKE ? ESCAPE '\'`, len(gone))
+	return s.sweepOutside(ctx, " AND ("+strings.TrimPrefix(under, " OR ")+")", args, roots)
+}
+
+func (s *Store) sweepOutside(ctx context.Context, under string, args []any, roots []string) (int, error) {
 	var query strings.Builder
-	query.WriteString(`UPDATE local_file SET missing = 1 WHERE missing = 0`)
-	var args []any
+	query.WriteString(`UPDATE local_file SET missing = 1 WHERE missing = 0` + under)
 	for _, root := range roots {
 		query.WriteString(" AND path NOT LIKE ? ESCAPE '\\'")
 		args = append(args, likePrefix(root)+"%")
@@ -129,7 +176,10 @@ func (s *Store) SweepOutside(ctx context.Context, roots []string) (int, error) {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
-	return int(n), nil
+	if n == 0 {
+		return 0, nil
+	}
+	return int(n), s.carryMatches(ctx)
 }
 
 func (s *Store) MarkLocalMissing(ctx context.Context, id int) error {
@@ -147,31 +197,67 @@ func (s *Store) ForgetMissing(ctx context.Context) (int, error) {
 }
 
 func (s *Store) LocalEpisode(ctx context.Context, animeID, episode int) (LocalFile, error) {
-	var f LocalFile
-	var season, ep sql.NullInt64
-	var title, res, group sql.NullString
+	files, err := s.LocalCopies(ctx, animeID, episode)
+	if err != nil || len(files) == 0 {
+		return LocalFile{}, err
+	}
+	return files[0], nil
+}
 
-	err := s.r.QueryRowContext(ctx, `
+func (s *Store) LocalCopies(ctx context.Context, animeID, episode int) ([]LocalFile, error) {
+	rows, err := s.r.QueryContext(ctx, `
 		SELECT id, path, size, modified, episode, season,
 		       parsed_title, resolution, release_group, confidence
 		FROM local_file
 		WHERE missing = 0 AND anime_id = ? AND episode = ?
-		ORDER BY confidence >= 1 DESC, CAST(rtrim(coalesce(resolution, ''), 'pi') AS INTEGER) DESC, size DESC
-		LIMIT 1`, animeID, episode).
-		Scan(&f.ID, &f.Path, &f.Size, &f.Modified, &ep, &season,
-			&title, &res, &group, &f.Confidence)
-	if errors.Is(err, sql.ErrNoRows) {
-		return LocalFile{}, nil
-	}
+		ORDER BY confidence >= 1 DESC,
+		         CASE WHEN coalesce(resolution, '') = '' THEN 480 ELSE CAST(rtrim(resolution, 'pi') AS INTEGER) END DESC,
+		         size DESC`,
+		animeID, episode)
 	if err != nil {
-		return LocalFile{}, err
+		return nil, err
 	}
+	defer rows.Close()
 
-	f.AnimeID = animeID
-	f.Episode = int(ep.Int64)
-	f.Season = int(season.Int64)
-	f.Title, f.Resolution, f.Group = title.String, res.String, group.String
-	return f, nil
+	var out []LocalFile
+	for rows.Next() {
+		f := LocalFile{AnimeID: animeID}
+		var season, ep sql.NullInt64
+		var title, res, group sql.NullString
+		if err := rows.Scan(&f.ID, &f.Path, &f.Size, &f.Modified, &ep, &season,
+			&title, &res, &group, &f.Confidence); err != nil {
+			return nil, err
+		}
+		f.Episode, f.Season = int(ep.Int64), int(season.Int64)
+		f.Title, f.Resolution, f.Group = title.String, res.String, group.String
+		out = append(out, f)
+	}
+	fixedFirst(out)
+	return out, rows.Err()
+}
+
+func fixedFirst(files []LocalFile) {
+	if len(files) < 2 {
+		return
+	}
+	version := make(map[int]int, len(files))
+	for _, f := range files {
+		name := filepath.Base(f.Path)
+		version[f.ID] = parse.Parse(strings.TrimSuffix(name, filepath.Ext(name))).Version
+	}
+	for i := range files {
+		best := i
+		for j := i + 1; j < len(files); j++ {
+			same := strings.EqualFold(files[i].Group, files[j].Group) && files[i].Resolution == files[j].Resolution &&
+				files[i].Confidence >= 1 == (files[j].Confidence >= 1)
+			if same && version[files[j].ID] > version[files[best].ID] {
+				best = j
+			}
+		}
+		fixed := files[best]
+		copy(files[i+1:best+1], files[i:best])
+		files[i] = fixed
+	}
 }
 
 func (s *Store) LocalFile(ctx context.Context, id int) (LocalFile, error) {
@@ -219,7 +305,10 @@ func (s *Store) LocalFilesView(ctx context.Context, animeID int, unmatchedOnly, 
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT f.id, f.path, f.size, f.modified, f.anime_id, f.episode, f.season,
 		       f.parsed_title, f.resolution, f.release_group, f.confidence, f.missing,
-		       coalesce(a.title_romaji, ''), a.title_english
+		       coalesce(a.title_romaji, (SELECT text FROM title WHERE anime_id = f.anime_id
+		                                 ORDER BY (kind != 'primary'), id LIMIT 1), ''), a.title_english,
+		       f.missing = 0 AND EXISTS (SELECT 1 FROM local_file o
+		           WHERE o.missing = 0 AND o.anime_id = f.anime_id AND o.episode = f.episode AND o.id <> f.id)
 		FROM local_file f LEFT JOIN anime a ON a.id = f.anime_id `+where+`
 		ORDER BY coalesce(f.parsed_title, f.path), f.episode
 		LIMIT ?2 OFFSET ?3`, animeID, p.PerPage+1, p.Offset())
@@ -238,7 +327,7 @@ func (s *Store) LocalFilesView(ctx context.Context, animeID int, unmatchedOnly, 
 		var english *string
 
 		if err := rows.Scan(&f.ID, &f.Path, &f.Size, &f.Modified, &aid, &ep, &season,
-			&title, &res, &group, &f.Confidence, &missing, &romaji, &english); err != nil {
+			&title, &res, &group, &f.Confidence, &missing, &romaji, &english, &f.Outranked); err != nil {
 			return Page[LocalFile]{}, err
 		}
 		f.AnimeID, f.Episode, f.Season = int(aid.Int64), int(ep.Int64), int(season.Int64)
@@ -252,6 +341,12 @@ func (s *Store) LocalFilesView(ctx context.Context, animeID int, unmatchedOnly, 
 	if err := rows.Err(); err != nil {
 		return Page[LocalFile]{}, err
 	}
+	for i, f := range items {
+		if f.Outranked {
+			first, err := s.LocalEpisode(ctx, f.AnimeID, f.Episode)
+			items[i].Outranked = err == nil && first.ID != 0 && first.ID != f.ID
+		}
+	}
 	return NewPage(items, p, total), nil
 }
 
@@ -260,6 +355,47 @@ func (s *Store) AssignLocalFile(ctx context.Context, id, animeID, episode int) e
 		UPDATE local_file SET anime_id = ?, episode = ?, confidence = 1
 		WHERE id = ?`, zeroToNull(animeID), zeroToNull(episode), id)
 	return err
+}
+
+func (s *Store) LocalNeighbours(ctx context.Context, f LocalFile) ([]LocalFile, error) {
+	folder := filepath.Dir(f.Path)
+	rows, err := s.r.QueryContext(ctx, `
+		SELECT id, path, coalesce(episode, 0), coalesce(season, 0), coalesce(parsed_title, '')
+		FROM local_file
+		WHERE missing = 0 AND anime_id IS ? AND path LIKE ? ESCAPE '\'
+		ORDER BY path`, zeroToNull(f.AnimeID), likePrefix(folder)+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []LocalFile
+	for rows.Next() {
+		n := LocalFile{AnimeID: f.AnimeID}
+		if err := rows.Scan(&n.ID, &n.Path, &n.Episode, &n.Season, &n.Title); err != nil {
+			return nil, err
+		}
+		if filepath.Dir(n.Path) == folder {
+			out = append(out, n)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AssignLocalFiles(ctx context.Context, animeID int, episodes map[int]int) error {
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for id, episode := range episodes {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE local_file SET anime_id = ?, episode = ?, confidence = 1
+			WHERE id = ?`, zeroToNull(animeID), zeroToNull(episode), id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 type LocalStats struct {

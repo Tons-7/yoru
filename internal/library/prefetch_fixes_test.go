@@ -156,4 +156,16 @@ func TestStoppingADownloadSparesTheOnePlaying(t *testing.T) {
 	if engine.wasDeleted(ep2Hash) {
 		t.Fatal("the fetch deleted the torrent play is streaming")
 	}
+
+	pref.stop(ctx, 1, -1, false, "did not finish", errOvertaken)
+	if engine.isPausedHash(ep2Hash) {
+		t.Fatal("stopping the download paused the episode on screen")
+	}
+	if err := play.store.PinCache(ctx, ep2Hash, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	pref.stop(ctx, 1, -1, false, "did not finish", errOvertaken)
+	if !engine.isPausedHash(ep2Hash) {
+		t.Fatal("a download nobody watches kept running after it was stopped")
+	}
 }

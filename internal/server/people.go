@@ -71,11 +71,12 @@ func (s *Server) person(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.enricher.Person(r.Context(), id)
 	if errors.Is(err, metadata.ErrNoPerson) {
-		send(w, http.StatusNotFound, map[string]any{"error": "MyAnimeList has no one by that number."})
+		send(w, http.StatusNotFound, map[string]any{"error": "There is no page for this person yet."})
 		return
 	}
 	if err != nil {
-		s.fail(w, "person", err)
+		s.log.Warn("person", "id", id, "err", err)
+		send(w, http.StatusBadGateway, map[string]any{"error": "This person couldn't be loaded. Try again."})
 		return
 	}
 	var shown []metadata.Shown
@@ -157,11 +158,12 @@ func (s *Server) character(w http.ResponseWriter, r *http.Request) {
 	}
 	c, err := s.enricher.Character(r.Context(), id)
 	if errors.Is(err, metadata.ErrNoPerson) {
-		send(w, http.StatusNotFound, map[string]any{"error": "MyAnimeList has no character by that number."})
+		send(w, http.StatusNotFound, map[string]any{"error": "There is no page for this character yet."})
 		return
 	}
 	if err != nil {
-		s.fail(w, "character", err)
+		s.log.Warn("character", "id", id, "err", err)
+		send(w, http.StatusBadGateway, map[string]any{"error": "This character couldn't be loaded. Try again."})
 		return
 	}
 	shown := make([]metadata.Shown, 0, len(c.Appearances))

@@ -17,6 +17,8 @@ import (
 	"yoru/internal/bt/dht/types"
 )
 
+const maxQueried = 1000
+
 type QueryResult struct {
 	ResponseFrom *krpc.NodeInfo
 	ClosestData  any
@@ -59,7 +61,7 @@ func Start(input OperationInput) *Operation {
 		input:        herp,
 		queried:      make(map[addrString]struct{}),
 		closest:      k_nearest_nodes.New(targetInt160, herp.K),
-		unqueried:    containers.NewImmutableAddrMaybeIdsByDistance(targetInt160),
+		unqueried:    containers.NewAddrMaybeIdsByDistance(targetInt160),
 	}
 	go op.run()
 	return op
@@ -126,7 +128,7 @@ func (op *Operation) addNodeLocked(n types.AddrMaybeId) (err error) {
 		err = errors.New("failed filter")
 		return
 	}
-	op.unqueried = op.unqueried.Add(n)
+	op.unqueried.Add(n)
 	op.cond.Broadcast()
 	return nil
 }
@@ -157,12 +159,12 @@ func (op *Operation) closestUnqueried() (ret types.AddrMaybeId) {
 
 func (op *Operation) popClosestUnqueried() types.AddrMaybeId {
 	ret := op.closestUnqueried()
-	op.unqueried = op.unqueried.Delete(ret)
+	op.unqueried.Delete(ret)
 	return ret
 }
 
 func (op *Operation) haveQuery() bool {
-	if op.unqueried.Len() == 0 {
+	if op.unqueried.Len() == 0 || len(op.queried) >= maxQueried {
 		return false
 	}
 	if !op.closest.Full() {
@@ -224,6 +226,9 @@ func (op *Operation) Closest() *k_nearest_nodes.Type {
 
 func (op *Operation) startQuery() {
 	a := op.popClosestUnqueried()
+	if _, ok := op.queried[addrString(a.Addr.String())]; ok {
+		return
+	}
 	op.markQueried(a.Addr)
 	op.outstanding++
 	go func() {

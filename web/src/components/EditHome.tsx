@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { cx } from '../lib/format'
 import { buttonClass } from '../lib/ui'
 import { homeRowLabel, type HomeLayout, type HomeRowId } from './homeLayout'
@@ -8,6 +9,7 @@ import { Switch } from './ui'
 
 export function EditHomeSheet({ open, onClose, layout }: { open: boolean; onClose: () => void; layout: HomeLayout }) {
   const rows = useRef<HTMLUListElement>(null)
+  const [moved, setMoved] = useState('')
   const [drag, setDrag] = useState<{ id: HomeRowId; order: HomeRowId[] } | null>(null)
   const dragging = useRef<{ id: HomeRowId; order: HomeRowId[] } | null>(null)
   const cancelDrag = useRef<(() => void) | null>(null)
@@ -31,6 +33,7 @@ export function EditHomeSheet({ open, onClose, layout }: { open: boolean; onClos
     const from = layout.order.indexOf(id)
     if (from < 0 || to === from || to < 0 || to >= layout.order.length) return
     refocus.current = { id, control }
+    setMoved(`${homeRowLabel(id)}, ${to + 1} of ${layout.order.length}`)
     layout.move(id, to)
   }
 
@@ -71,9 +74,11 @@ export function EditHomeSheet({ open, onClose, layout }: { open: boolean; onClos
     window.addEventListener('pointerup', onEnd)
     window.addEventListener('pointercancel', onEnd)
   }
+  const qc = useQueryClient()
   useEffect(() => {
-    if (!open) cancelDrag.current?.()
-  }, [open])
+    if (open) void qc.invalidateQueries({ queryKey: ['prefs', 0] })
+    else cancelDrag.current?.()
+  }, [open, qc])
   useEffect(() => () => cancelDrag.current?.(), [])
 
   return (
@@ -101,6 +106,9 @@ export function EditHomeSheet({ open, onClose, layout }: { open: boolean; onClos
           </button>
         </p>
       )}
+      <p role="status" className="sr-only">
+        {moved}
+      </p>
       <ul ref={rows} className="space-y-1.5">
         {shown.map((id, i) => {
           const on = layout.shown(id)
@@ -117,7 +125,7 @@ export function EditHomeSheet({ open, onClose, layout }: { open: boolean; onClos
             >
               <button
                 type="button"
-                aria-label={`Reorder ${name}; arrow keys move it`}
+                aria-label={`Reorder ${name}, ${i + 1} of ${shown.length}; arrow keys move it`}
                 title="Drag to reorder"
                 data-focus="grip"
                 onPointerDown={(e) => startDrag(e, id)}

@@ -88,7 +88,7 @@ check((text.match(/Episode 9/g) ?? []).length === 1 && /Episode 9[ |]+87% on dis
 check(!/Show Two/.test(text) && /1 on disk/.test(text), 'finished ones are counted, not listed')
 check(/Show Four[ |]+Episodes 1–22[ |]+waiting/.test(text) && !/Episode 15\b/.test(text),
   'a season waiting its turn is one line, not twenty-two', text)
-check(/Waiting until the episode you're watching has downloaded/.test(text), 'it says the queue waits for the episode on screen')
+check(/Waiting until the episode being watched has downloaded/.test(text), 'it says the queue waits for the episode on screen')
 await panel.getByRole('button', { name: 'Download anyway' }).click()
 check(await until(() => proceeded > 0), 'Download anyway asks the queue to carry on')
 check(await until(() => panel.getByText(/Waiting until the episode/).isHidden()), 'and the note goes once it does')
@@ -113,6 +113,9 @@ await sleep(300)
 check((await panel.count()) === 0, 'D closes it again')
 await page.keyboard.press('d')
 check(await panel.waitFor({ timeout: 3000 }).then(() => true, () => false), 'D opens it again')
+await page.keyboard.press('Tab')
+await sleep(200)
+check(await panel.evaluate((el) => el.contains(document.activeElement)).catch(() => false), 'Tab goes into the panel')
 await page.keyboard.press('Escape')
 await sleep(300)
 check((await panel.count()) === 0, 'Escape closes it too')
@@ -211,9 +214,8 @@ await page.keyboard.press('Escape')
 await page.locator('body').click({ position: { x: 5, y: 400 } })
 await page.keyboard.press('f')
 const full = await page.waitForFunction(() => !!document.fullscreenElement, null, { timeout: 4000 }).then(() => true, () => false)
-if (!full) {
-  console.log('skip the fullscreen steps: this browser refused fullscreen')
-} else {
+check(full, 'F goes full screen after the keys are reset')
+if (full) {
   await page.keyboard.press('d')
   await panel.waitFor({ timeout: 3000 }).catch(() => {})
   const inside = await page.evaluate(() => !!document.fullscreenElement?.querySelector('[role=dialog][aria-label=Downloads]'))
@@ -245,8 +247,35 @@ await sleep(500)
 check(page.url().endsWith(`/watch/${ANIME}/1`), 'N typed in the search box stays a letter', page.url())
 await page.keyboard.press('Escape')
 await page.locator('body').click({ position: { x: 5, y: 400 } })
+
+await video.evaluate((v) => {
+  v.muted = false
+  v.volume = 0.5
+})
+const volume = () => video.evaluate((v) => Math.round(v.volume * 100))
+await page.keyboard.press('ArrowUp')
+check(await until(async () => (await volume()) === 60), 'arrow up turns the sound up', `${await volume()}%`)
+await page.keyboard.press('ArrowDown')
+await page.keyboard.press('ArrowDown')
+check(await until(async () => (await volume()) === 40), 'arrow down turns it down', `${await volume()}%`)
+const sizeNotice = (name) => until(() => page.getByText(`Subtitle size: ${name}`, { exact: true }).first().isVisible(), 5000)
+await page.keyboard.press('+')
+check(await sizeNotice('Large'), '+ makes the subtitles bigger')
+await page.keyboard.press('-')
+check(await sizeNotice('Medium'), '- makes them smaller again')
+
+const local = (await (await fetch(`${BASE}/api/local/files`)).json()).items ?? []
+const second = local.find((f) => String(f.path ?? '').includes('Yoru Test Show - 03'))
+const readied = !!second && (await fetch(`${BASE}/api/local/assign`, {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: second.id, animeId: ANIME, episode: 2 }),
+})).ok
+check(readied, 'episode 2 has a file')
 await page.keyboard.press('n')
 check(await until(() => page.url().endsWith(`/watch/${ANIME}/2`)), 'N goes to the next episode', page.url())
+await page.locator('button[aria-label^="Previous episode"]').first().waitFor({ state: 'attached', timeout: 30_000 }).catch(() => {})
+await until(() => video.evaluate((v) => v.readyState >= 1).catch(() => false), 30_000)
+await page.keyboard.press('Shift+P')
+check(await until(() => page.url().endsWith(`/watch/${ANIME}/1`)), 'Shift and P go back to the one before', page.url())
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

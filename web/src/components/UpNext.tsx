@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
-import { api, type UpNextItem } from '../lib/api'
-import { cx } from '../lib/format'
-import { useDismiss, useModalFocus } from '../lib/hooks'
-import { refreshListState, useUpNext, useUpNextEdit } from '../lib/queries'
-import { toast } from '../lib/toast'
+import type { UpNextItem } from '../lib/api'
+import { cx, episodeSpan } from '../lib/format'
+import { useDismiss, useMediaQuery, useModalFocus, useSwipeDown } from '../lib/hooks'
+import { useMarkWatched } from '../lib/library'
+import { useUpNext, useUpNextEdit } from '../lib/queries'
+import { useRevealed } from '../lib/spoilers'
 import { buttonClass } from '../lib/ui'
-import { upNextSummary } from '../lib/upnext'
+import { upNextSummary, useRemoveUpNext } from '../lib/upnext'
 import { MoreMenu } from './MoreMenu'
 import { Rail, RailItem } from './Rail'
 import { ResumeCard } from './ResumeCard'
@@ -41,14 +41,18 @@ function queuedShows(items: UpNextItem[]) {
   return [...shows.values()]
 }
 
+type ExtraCard = { key: string; node: ReactNode }
+
+const NO_EXTRAS: ExtraCard[] = []
+
 export function UpNextRail({
   onEdit,
-  after = [],
+  after = NO_EXTRAS,
   folded = false,
   onUnfold,
 }: {
   onEdit: () => void
-  after?: Array<{ key: string; node: ReactNode }>
+  after?: ExtraCard[]
   folded?: boolean
   onUnfold?: () => void
 }) {
@@ -89,25 +93,10 @@ export function UpNextRail({
 
 function UpNextCard({ item, more }: { item: UpNextItem; more: number }) {
   const navigate = useNavigate()
-  const qc = useQueryClient()
-  const { add, remove } = useUpNextEdit()
-  const drop = () => {
-    const v = { animeId: item.animeId, episode: item.episode }
-    remove.mutate(v, {
-      onSuccess: () =>
-        toast(`Removed episode ${item.episode} of ${item.title} from Up next`, 'info', {
-          label: 'Undo',
-          run: () => add.mutate(v),
-        }),
-    })
-  }
-  const watched = useMutation({
-    mutationFn: () => api.post('/api/watched', { animeId: item.animeId, episode: item.episode, watched: true }),
-    onSuccess: () => {
-      refreshListState(qc)
-      toast(`Marked episode ${item.episode} of ${item.title} watched`, 'info')
-    },
-  })
+  const remove = useRemoveUpNext()
+  const watched = useMarkWatched()
+  const revealed = useRevealed()
+  const titled = item.episodeTitle && (!item.spoiler || revealed(item.animeId, item.episode))
 
   return (
     <ResumeCard
@@ -118,8 +107,9 @@ function UpNextCard({ item, more }: { item: UpNextItem; more: number }) {
       position={item.position}
       duration={item.duration}
       minutes={item.minutes}
+      film={item.film}
       extra={
-        [item.downloaded && 'Downloaded', more > 0 ? `${more} more queued` : item.episodeTitle && !item.spoiler ? item.episodeTitle : null]
+        [item.downloaded && 'Downloaded', more > 0 ? `${more} more` : titled ? item.episodeTitle : null]
           .filter(Boolean)
           .join(' · ') || null
       }
@@ -130,8 +120,17 @@ function UpNextCard({ item, more }: { item: UpNextItem; more: number }) {
           className="size-11 rounded-full"
           items={[
             { label: 'Go to show', run: () => navigate(`/anime/${item.animeId}`) },
-            { label: 'Mark as watched', run: () => watched.mutate(), disabled: watched.isPending },
-            { label: 'Remove from Up next', run: drop, disabled: remove.isPending, danger: true },
+            {
+              label: 'Mark watched',
+              run: () => watched.mutate({ animeId: item.animeId, episode: item.episode, title: item.title }),
+              disabled: watched.isPending,
+            },
+            {
+              label: 'Remove from Up next',
+              run: () => remove.run(item.animeId, item.title, item.episode),
+              disabled: remove.isPending,
+              danger: true,
+            },
           ]}
         />
       }
@@ -147,6 +146,8 @@ export function UpNextSheet({ open, onClose }: { open: boolean; onClose: () => v
   }, [onClose])
   const panel = useDismiss<HTMLDivElement>(close, open)
   useModalFocus(panel, open)
+  const phone = !useMediaQuery('(min-width: 40rem)')
+  const swipe = useSwipeDown(close)
   const list = useUpNext()
   const edit = useUpNextEdit()
   const [clearing, setClearing] = useState(false)
@@ -154,6 +155,7 @@ export function UpNextSheet({ open, onClose }: { open: boolean; onClose: () => v
   const items = useMemo(() => list.data?.items ?? [], [list.data])
   const groups = useMemo(() => groupByShow(items), [items])
 
+  const [moved, setMoved] = useState('')
   const [drag, setDrag] = useState<{ id: number; order: number[] } | null>(null)
   const dragging = useRef<{ id: number; start: number[]; order: number[] } | null>(null)
   const [pending, setPending] = useState<number[] | null>(null)
@@ -175,10 +177,25 @@ export function UpNextSheet({ open, onClose }: { open: boolean; onClose: () => v
     rows.current?.querySelector<HTMLElement>(`[data-show="${want.id}"] [data-focus="${want.control}"]`)?.focus()
   }, [shownKey])
 
+  const removing = useRef<{ id: number; episode?: number; beside?: number } | null>(null)
+  useEffect(() => {
+    const gone = removing.current
+    if (!gone || items.some((it) => it.animeId === gone.id && (!gone.episode || it.episode === gone.episode))) return
+    removing.current = null
+    if (document.activeElement && document.activeElement !== document.body) return
+    const row = (id?: number) => rows.current?.querySelector<HTMLElement>(`[data-show="${id}"]`)
+    const here = row(gone.id)
+    const chips = [...(here?.querySelectorAll<HTMLElement>('[data-episode]') ?? [])]
+    const chip = chips.find((el) => Number(el.dataset.episode) > (gone.episode ?? 0)) ?? chips.at(-1)
+    const menu = (here ?? row(gone.beside))?.querySelector<HTMLElement>('[data-focus="menu"]')
+    ;(chip ?? menu ?? panel.current?.querySelector<HTMLElement>('[data-focus="close"]'))?.focus()
+  }, [items, panel])
+
   const moveTo = (ids: number[], animeId: number, to: number, control?: 'grip' | 'menu') => {
     const from = ids.indexOf(animeId)
     if (from < 0 || to === from || to < 0 || to >= ids.length) return
     if (control) refocus.current = { id: animeId, control }
+    setMoved(`${byId.get(animeId)?.title}, ${to + 1} of ${ids.length}`)
     const next = ids.filter((id) => id !== animeId)
     next.splice(to, 0, animeId)
     setPending(next)
@@ -238,18 +255,25 @@ export function UpNextSheet({ open, onClose }: { open: boolean; onClose: () => v
         role="dialog"
         aria-modal="true"
         aria-label="Edit Up next"
-        className="animate-sheet absolute inset-x-0 bottom-0 flex max-h-[85dvh] flex-col rounded-t-sheet bg-base-750 shadow-panel sm:animate-fade-in sm:inset-y-0 sm:right-0 sm:left-auto sm:max-h-none sm:w-[26rem] sm:rounded-none"
+        style={swipe.drop && phone ? { transform: `translateY(${swipe.drop}px)` } : undefined}
+        className={cx(
+          'animate-sheet absolute inset-x-0 bottom-0 flex max-h-[85dvh] flex-col rounded-t-sheet bg-base-750 shadow-panel sm:animate-fade-in sm:inset-y-0 sm:right-0 sm:left-auto sm:max-h-none sm:w-[26rem] sm:rounded-none',
+          !swipe.dragging && 'transition-transform duration-200',
+        )}
       >
-        <div aria-hidden className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-base-600 sm:hidden" />
-        <div className="flex items-start justify-between gap-3 px-4 pt-3 sm:px-5 sm:pt-5">
-          <div className="min-w-0">
+        <div aria-hidden onPointerDown={swipe.start} className="shrink-0 cursor-grab touch-none pt-2.5 pb-3 sm:hidden">
+          <div className="mx-auto h-1 w-10 rounded-full bg-base-600" />
+        </div>
+        <div className="flex items-start justify-between gap-3 px-4 sm:px-5 sm:pt-5">
+          <div onPointerDown={phone ? swipe.start : undefined} className="min-w-0 flex-1 max-sm:touch-none">
             <h2 className="font-display text-xl font-semibold text-white">Up next</h2>
-            <p className="mt-0.5 text-sm text-base-400 tabular-nums">{upNextSummary(items)}</p>
+            {list.data && <p className="mt-0.5 text-sm text-base-400 tabular-nums">{upNextSummary(items)}</p>}
           </div>
           <button
             type="button"
             onClick={close}
             aria-label="Close"
+            data-focus="close"
             className="grid size-11 shrink-0 place-items-center rounded-full bg-base-800 text-base-300 transition-colors hover:bg-base-700 hover:text-white"
           >
             <CrossGlyph />
@@ -259,16 +283,22 @@ export function UpNextSheet({ open, onClose }: { open: boolean; onClose: () => v
           Plays top to bottom after the episode you're on. Watched episodes leave the list by themselves.
         </p>
 
+        <p role="status" className="sr-only">
+          {moved}
+        </p>
         <ul ref={rows} className="min-h-0 flex-1 space-y-1.5 overflow-y-auto overscroll-contain px-3 pb-2 scrollbar-thin">
           {shown.map((g, i) => (
             <ShowRow
               key={g.animeId}
               group={g}
               place={i}
-              last={i === shown.length - 1}
+              count={shown.length}
               dragging={drag?.id === g.animeId}
               onGripDown={(e) => startDrag(e, g.animeId)}
               onMove={(to, control) => moveTo(shown.map((s) => s.animeId), g.animeId, to, control)}
+              onRemoving={(episode) => {
+                removing.current = { id: g.animeId, episode, beside: (shown[i + 1] ?? shown[i - 1])?.animeId }
+              }}
             />
           ))}
           {list.isSuccess && items.length === 0 && (
@@ -278,7 +308,7 @@ export function UpNextSheet({ open, onClose }: { open: boolean; onClose: () => v
           )}
           {list.isError && (
             <li className="flex items-center justify-between gap-3 rounded-xl bg-base-800 p-4 text-sm text-base-400">
-              Couldn't load the list.
+              {list.data ? "Couldn't refresh, showing what was loaded." : "Couldn't load the list."}
               <button type="button" onClick={() => list.refetch()} className={buttonClass('secondary', 'sm')}>
                 Try again
               </button>
@@ -290,7 +320,7 @@ export function UpNextSheet({ open, onClose }: { open: boolean; onClose: () => v
           {clearing ? (
             <ConfirmInline
               label="Clear list"
-              note={`All ${items.length} go.`}
+              note={items.length === 1 ? 'Removes 1 episode from Up next.' : `Removes all ${items.length} episodes from Up next.`}
               onConfirm={() => edit.clear.mutate(undefined, { onSettled: () => setClearing(false) })}
               onCancel={() => setClearing(false)}
               pending={edit.clear.isPending}
@@ -324,51 +354,26 @@ export function UpNextSheet({ open, onClose }: { open: boolean; onClose: () => v
 function ShowRow({
   group,
   place,
-  last,
+  count,
   dragging,
   onGripDown,
   onMove,
+  onRemoving,
 }: {
   group: ShowGroup
   place: number
-  last: boolean
+  count: number
   dragging: boolean
   onGripDown: (e: React.PointerEvent) => void
   onMove: (to: number, control: 'grip' | 'menu') => void
+  onRemoving: (episode?: number) => void
 }) {
-  const { remove, add } = useUpNextEdit()
-  const removeEpisode = (episode: number) =>
-    remove.mutate(
-      { animeId: group.animeId, episode },
-      {
-        onSuccess: () =>
-          toast(`Removed episode ${episode} of ${group.title} from Up next`, 'info', {
-            label: 'Undo',
-            run: () => add.mutate({ animeId: group.animeId, episode }),
-          }),
-      },
-    )
-  const removeShow = () => {
-    const gone = group.items.map((it) => it.episode)
-    remove.mutate(
-      { animeId: group.animeId },
-      {
-        onSuccess: () =>
-          toast(`Removed ${group.title} from Up next`, 'info', {
-            label: 'Undo',
-            run: () => {
-              for (const episode of gone) add.mutate({ animeId: group.animeId, episode })
-            },
-          }),
-      },
-    )
-  }
+  const remove = useRemoveUpNext()
   const minutes = group.items.reduce((sum, it) => sum + (it.minutes ?? 0), 0)
   const episodes = group.items.map((it) => it.episode)
   const ready = group.items.filter((it) => it.downloaded).length
   const readyText = ready === 0 ? '' : ready === group.items.length ? ' · downloaded' : ` · ${ready} downloaded`
-  const label =
-    episodes.length === 1 ? `Ep ${episodes[0]}` : `Episodes ${episodes.join(', ')}`
+  const label = episodeSpan(episodes)
 
   return (
     <li
@@ -380,7 +385,7 @@ function ShowRow({
     >
       <button
         type="button"
-        aria-label={`Reorder ${group.title}; arrow keys move it`}
+        aria-label={`Reorder ${group.title}, ${place + 1} of ${count}; arrow keys move it`}
         title="Drag to reorder"
         data-focus="grip"
         onPointerDown={onGripDown}
@@ -411,7 +416,11 @@ function ShowRow({
               <button
                 type="button"
                 key={it.episode}
-                onClick={() => removeEpisode(it.episode)}
+                data-episode={it.episode}
+                onClick={() => {
+                  onRemoving(it.episode)
+                  remove.run(group.animeId, group.title, it.episode)
+                }}
                 aria-label={`Remove episode ${it.episode} of ${group.title}`}
                 className="tap relative flex h-7 items-center gap-1 rounded-md bg-base-750 px-2 text-xs text-base-300 transition-colors hover:bg-base-700 hover:text-white"
               >
@@ -426,11 +435,14 @@ function ShowRow({
       <RowMenu
         title={group.title}
         first={place === 0}
-        last={last}
+        last={place === count - 1}
         onTop={() => onMove(0, 'menu')}
         onUp={() => onMove(place - 1, 'menu')}
         onDown={() => onMove(place + 1, 'menu')}
-        onRemove={removeShow}
+        onRemove={() => {
+          onRemoving()
+          remove.run(group.animeId, group.title)
+        }}
       />
     </li>
   )

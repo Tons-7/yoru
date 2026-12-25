@@ -3,14 +3,17 @@ import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { cx } from '../lib/format'
 import { useDismiss, useModalFocus } from '../lib/hooks'
+import { playingNow } from '../lib/miniplayer'
 import { useAccess } from '../lib/queries'
-import { buttonClass } from '../lib/ui'
+import { buttonClass, confirmPanel, confirmTitle } from '../lib/ui'
 import { updatePercent, useRestartToUpdate, useUpdateActions, useUpdateOffered, useUpdateStatus } from '../lib/update'
+import { midTask } from '../lib/version'
 
 const R = 10
 const CIRCLE = 2 * Math.PI * R
 const ABOUT = '/settings?tab=About'
 const GIVE_UP_S = 90
+const THREE_PULSES = { animationIterationCount: 3 }
 
 const pill =
   'press flex h-9 shrink-0 items-center gap-2 rounded-full px-2 text-xs font-semibold whitespace-nowrap transition-colors focus:outline-hidden focus-visible:ring-2 focus-visible:ring-white pointer-coarse:h-11 lg:pr-3'
@@ -93,6 +96,7 @@ function UpdatePill({ compact }: { compact: boolean }) {
           disabled={checking || restart.isPending || s.stage === 'restarting'}
           aria-label={`Restart Yoru to update to ${version}`}
           className={cx(pill, 'animate-update-ready bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 motion-reduce:animate-none')}
+          style={THREE_PULSES}
         >
           <span className="grid size-6 place-items-center rounded-full bg-emerald-400 text-base-950">
             <Arrow />
@@ -145,29 +149,29 @@ export function UpdateRestartDialog({ busy, version, onClose }: { busy: string[]
         aria-modal="true"
         aria-labelledby="update-title"
         aria-describedby="update-stops"
-        className="relative w-full max-w-md animate-rise rounded-2xl border border-base-800 bg-base-900 p-7 shadow-2xl"
+        className={confirmPanel}
       >
-        <h2 id="update-title" className="font-display text-2xl font-bold tracking-tight text-white">
+        <h2 id="update-title" className={confirmTitle}>
           Restart Yoru to update?
         </h2>
         <div id="update-stops">
-          <p className="mt-2 text-base text-base-300">Yoru {version} is ready and is back in a few seconds. Until then:</p>
-          <ul className="mt-3 list-disc space-y-1.5 pl-5 text-base text-base-100">
+          <p className="mt-1 text-sm text-base-400">Yoru {version} is ready and is back in a few seconds. Until then:</p>
+          <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-base-200">
             {busy.map((line) => (
               <li key={line}>{line}</li>
             ))}
           </ul>
         </div>
-        {restart.isError && <p className="mt-3 text-xs text-red-300">{(restart.error as Error).message}</p>}
-        <div className="mt-7 flex justify-end gap-3">
-          <button type="button" onClick={onClose} className={cx(buttonClass('secondary'), 'h-11 px-5 text-[15px]')}>
+        {restart.isError && <p className="mt-3 text-xs text-red-300">{restart.error.message}</p>}
+        <div className="mt-5 flex justify-end gap-2">
+          <button type="button" onClick={onClose} className={buttonClass('secondary')}>
             Not now
           </button>
           <button
             type="button"
             onClick={() => restart.mutate(undefined, { onSuccess: onClose })}
             disabled={restart.isPending}
-            className={cx(buttonClass('primary'), 'h-11 px-5 text-[15px]')}
+            className={buttonClass('primary')}
           >
             {restart.isPending ? 'Restarting…' : 'Restart now'}
           </button>
@@ -184,24 +188,32 @@ export function UpdateRestarting() {
   const restarting = host && s?.stage === 'restarting'
   const current = s?.current
   const loaded = useRef('')
+  const cover = useRef<HTMLDivElement>(null)
   const [stuck, setStuck] = useState(false)
   if (stuck && !restarting) setStuck(false)
 
   useEffect(() => {
     if (!current) return
     if (!loaded.current) loaded.current = current
-    else if (current !== loaded.current) window.location.reload()
+    if (current === loaded.current) return
+    const look = () => {
+      if (!playingNow() && !midTask()) window.location.reload()
+    }
+    look()
+    const id = window.setInterval(look, 1000)
+    return () => window.clearInterval(id)
   }, [current])
 
   useEffect(() => {
     if (!restarting) return
+    cover.current?.focus()
     const timer = window.setTimeout(() => setStuck(true), GIVE_UP_S * 1000)
     return () => window.clearTimeout(timer)
   }, [restarting])
 
   if (!restarting) return null
   return createPortal(
-    <div role="alertdialog" aria-modal="true" aria-labelledby="updating-title" className="fixed inset-0 z-70 flex animate-fade-in flex-col items-center justify-center gap-4 bg-base-950/90 p-6 text-center backdrop-blur-sm">
+    <div ref={cover} tabIndex={-1} role="alertdialog" aria-modal="true" aria-labelledby="updating-title" className="fixed inset-0 z-70 flex animate-fade-in outline-hidden flex-col items-center justify-center gap-4 bg-base-950/90 p-6 text-center backdrop-blur-sm">
       {!stuck && <span aria-hidden className="size-9 animate-spin rounded-full border-[3px] border-accent-400/25 border-t-accent-400 motion-reduce:animate-none" />}
       <h2 id="updating-title" className="font-display text-2xl font-bold text-white">
         {stuck ? "Yoru hasn't come back" : 'Updating Yoru'}
@@ -210,7 +222,7 @@ export function UpdateRestarting() {
         {stuck ? 'Start Yoru again. It falls back to the previous version if the new one fails.' : 'Back in a few seconds.'}
       </p>
       {stuck && (
-        <button type="button" onClick={() => window.location.reload()} className={buttonClass('primary')}>
+        <button type="button" autoFocus onClick={() => window.location.reload()} className={buttonClass('primary')}>
           Reload
         </button>
       )}

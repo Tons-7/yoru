@@ -3,6 +3,7 @@ package score
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -182,9 +183,20 @@ func Unwanted(c Candidate, prefs Preferences) bool {
 	return (!prefs.AllowRaw && IsRaw(c)) || audioMismatch(c.Release, prefs.Audio)
 }
 
+func Refused(c Candidate, prefs Preferences) bool {
+	return slices.ContainsFunc(specs, func(s spec) bool {
+		return (s.tier == tierHardware || s.tier == tierPolicy) && s.reject(c, prefs) != ""
+	})
+}
+
 func IsRaw(c Candidate) bool {
 	return c.Release.Extension == "ts" ||
 		strings.Contains(strings.ToLower(c.Torrent.Category), "raw")
+}
+
+func (r Result) BlockedAsRaw(prefs Preferences) []Rejection {
+	prefs.AllowRaw = true
+	return slices.DeleteFunc(evaluateSpecs(r.Candidate, prefs), func(left Rejection) bool { return left.Rule == "hi10p" })
 }
 
 func (r Result) RejectedOnlyAsRaw() bool {

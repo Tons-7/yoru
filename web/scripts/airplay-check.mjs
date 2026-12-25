@@ -38,7 +38,7 @@ try {
   const airplay = `${BASE}/c/signed/master.m3u8`
   await page.route('**/api/stream/open*', async (route) => {
     const res = await route.fetch()
-    route.fulfill({ response: res, json: { ...(await res.json()), airplay } })
+    await route.fulfill({ response: res, json: { ...(await res.json()), airplay } })
   })
   await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
   const video = page.locator('video').first()
@@ -79,7 +79,7 @@ try {
   })
   await safari.route('**/api/stream/open*', async (route) => {
     const res = await route.fetch()
-    route.fulfill({ response: res, json: { ...(await res.json()), airplay } })
+    await route.fulfill({ response: res, json: { ...(await res.json()), airplay } })
   })
   await safari.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
   const sources = () => safari.evaluate(() => {

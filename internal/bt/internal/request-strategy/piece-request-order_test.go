@@ -31,7 +31,7 @@ func benchmarkPieceRequestOrder[B Btree](
 		})
 		state.Availability++
 		doPieces(func(key PieceRequestOrderKey) bool {
-			pro.Update(key, state)
+			pro.Add(key, state)
 			return true
 		})
 		pro.tree.Scan(func(item PieceRequestOrderItem) bool {
@@ -39,7 +39,7 @@ func benchmarkPieceRequestOrder[B Btree](
 		})
 		doPieces(func(key PieceRequestOrderKey) bool {
 			state.Priority = piecePriority(key.Index / 4)
-			pro.Update(key, state)
+			pro.Add(key, state)
 			return true
 		})
 		pro.tree.Scan(func(item PieceRequestOrderItem) bool {
@@ -48,7 +48,7 @@ func benchmarkPieceRequestOrder[B Btree](
 		state.Priority = 0
 		state.Availability++
 		doPieces(func(key PieceRequestOrderKey) bool {
-			pro.Update(key, state)
+			pro.Add(key, state)
 			return true
 		})
 		pro.tree.Scan(func(item PieceRequestOrderItem) bool {
@@ -56,7 +56,7 @@ func benchmarkPieceRequestOrder[B Btree](
 		})
 		state.Availability--
 		doPieces(func(key PieceRequestOrderKey) bool {
-			pro.Update(key, state)
+			pro.Add(key, state)
 			return true
 		})
 		doPieces(pro.Delete)

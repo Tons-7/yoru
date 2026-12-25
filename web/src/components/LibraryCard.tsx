@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import type { LibraryItem } from '../lib/api'
 import { toCard } from '../lib/cards'
-import { cx, playLabel, posterSet, scoreText, tint } from '../lib/format'
+import { cx, isFilm, posterSet, scoreText, tint } from '../lib/format'
 import { statusWord, usePlusOne, useProgress } from '../lib/library'
 import { seasonOf, type LibraryProgress } from '../lib/libraryText'
 import { HoverInfo } from './HoverInfo'
@@ -19,14 +19,13 @@ export function LibraryCard({ item, showStatus = false }: { item: LibraryItem; s
   return (
     <div className="group/card relative">
       <HoverInfo
+        fill
         anime={{
           ...toCard(item),
           format: item.format,
           status: item.airing,
           listStatus: item.status,
-          play: p.next
-            ? { to: `/watch/${item.id}/${p.next}`, label: playLabel(p.next, p.watched > 0) }
-            : undefined,
+          play: p.next ? { episode: p.next, film: isFilm(item) } : undefined,
         }}
       >
         <Link
@@ -78,7 +77,7 @@ export function LibraryCard({ item, showStatus = false }: { item: LibraryItem; s
       </HoverInfo>
 
       <div className="absolute top-1.5 right-1.5">
-        <StatusMenu animeId={item.id} current={item.status} compact quiet />
+        <StatusMenu animeId={item.id} title={item.title} current={item.status} compact quiet />
       </div>
 
       <div className="mt-2 flex items-start gap-0.5">

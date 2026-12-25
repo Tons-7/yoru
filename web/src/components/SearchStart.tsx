@@ -50,7 +50,7 @@ export function RecentMenu({
               type="button"
               data-pick
               onClick={() => onPick(search)}
-              className="flex min-h-10 min-w-0 flex-1 items-center gap-3 rounded-l-lg px-2.5 text-left text-[15px] text-base-100 outline-none pointer-coarse:min-h-11"
+              className="flex min-h-10 min-w-0 flex-1 items-center gap-3 rounded-l-lg px-2.5 text-left text-[15px] text-base-100 outline-none focus-visible:ring-2 focus-visible:ring-accent-400 focus-visible:ring-inset pointer-coarse:min-h-11"
             >
               <ClockGlyph />
               <span className="truncate">{search}</span>
@@ -60,7 +60,7 @@ export function RecentMenu({
               onClick={() => onForget(search)}
               aria-label={`Forget ${search}`}
               title="Forget this search"
-              className="grid w-10 shrink-0 place-items-center rounded-r-lg text-base-500 transition-colors hover:text-white pointer-coarse:w-11"
+              className="grid w-10 shrink-0 place-items-center rounded-r-lg text-base-500 outline-none transition-colors hover:text-white focus-visible:text-white focus-visible:ring-2 focus-visible:ring-accent-400 focus-visible:ring-inset pointer-coarse:w-11"
             >
               <CrossGlyph />
             </button>

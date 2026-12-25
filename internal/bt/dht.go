@@ -7,7 +7,6 @@ import (
 
 	"yoru/internal/bt/dht"
 	"yoru/internal/bt/dht/krpc"
-	peer_store "yoru/internal/bt/dht/peer-store"
 )
 
 type DhtServer interface {
@@ -18,10 +17,6 @@ type DhtServer interface {
 	Ping(addr *net.UDPAddr)
 	Announce(hash [20]byte, port int, impliedPort bool) (DhtAnnounce, error)
 	WriteStatus(io.Writer)
-}
-
-type PeerStorer interface {
-	PeerStore() peer_store.Interface
 }
 
 type DhtAnnounce interface {

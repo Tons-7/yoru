@@ -13,7 +13,7 @@ const PORT = Number(new URL(BASE).port)
 const PEER_PORT = PORT === 4399 ? 4341 : PORT - 60
 const SEED_PORT = PEER_PORT + 1000
 const MOCK = `http://127.0.0.1:${PORT + 2000}`
-const EPISODES = 4
+const EPISODES = 5
 
 let failures = 0
 const check = (ok, label, detail = '') => {
@@ -149,9 +149,29 @@ check(await until(() => listed(4, hashes[4]), 90_000), 'episode 4 is downloaded 
 check(resolved(4) === 1 && fetched(4) === 1, 'resolved once and fetched once', `resolved ${resolved(4)} fetched ${fetched(4)}`)
 await sleep(3000)
 const final = await downloads()
-check(final.length === EPISODES && new Set(final.map((d) => d.infoHash)).size === EPISODES, 'every episode has exactly one download', final.map((d) => `${d.episode}:${d.infoHash.slice(0, 6)}`).join(' '))
+check(final.length === 4 && new Set(final.map((d) => d.infoHash)).size === 4, 'every episode has exactly one download',final.map((d) => `${d.episode}:${d.infoHash.slice(0, 6)}`).join(' '))
 check(searchedAgain() === 0 && fetched(1) === 0, 'nothing was searched for again or fetched beside what was held', String(searchedAgain()))
 await page.screenshot({ path: `${SHOTS}/prefetch-next.png` })
+
+await post('/api/prefs', { key: 'cache.prefetch_next', value: 'false' })
+const goNext = async () => {
+  await page.mouse.move(640, 400)
+  await page.mouse.move(645, 405)
+  if (!(await until(() => next.isVisible()))) return {}
+  session = played()
+  await next.click()
+  return (await session).json()
+}
+s = await goNext()
+check(s.infoHash === hashes[4] && (await until(playing, 90_000)), 'with Download ahead off, episode 4 plays', s.infoHash ?? s.error)
+check(await until(() => logged('next episode readied', 5) === 1, 60_000), 'near its end the start of episode 5 is loaded')
+let fifth
+check(await until(async () => {
+  fifth = (await downloads()).find((d) => d.episode === '5')
+  return fifth?.infoHash === hashes[5] && (fifth.paused || fifth.percent >= 100) && fifth.readiedUntil > Date.now()
+}), 'and the rest waits, to go if it is not played', JSON.stringify({ paused: fifth?.paused, percent: fifth?.percent, readiedUntil: fifth?.readiedUntil }))
+s = await goNext()
+check(s.infoHash === hashes[5] && (await until(playing, 90_000)), 'Next plays that same download', s.infoHash ?? s.error)
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

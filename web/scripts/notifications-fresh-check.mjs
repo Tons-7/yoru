@@ -34,7 +34,14 @@ let checking = false
 let feedCalls = 0
 let alertCalls = 0
 const feed = (limit) => ({ items: items.slice(0, limit), unread: items.filter((n) => !n.read).length, checking })
+const deleted = []
 await context.route(/\/api\/notifications(\?|$)/, (route) => {
+  if (route.request().method() === 'DELETE') {
+    const ids = (new URL(route.request().url()).searchParams.get('id') ?? '').split(',').map(Number)
+    deleted.push(...ids)
+    items = items.filter((n) => !ids.includes(n.id))
+    return route.fulfill({ json: { removed: ids.length } })
+  }
   feedCalls++
   return route.fulfill({ json: feed(Number(new URL(route.request().url()).searchParams.get('limit') ?? 50)) })
 })
@@ -58,8 +65,11 @@ await page.clock.runFor(61_000)
 check(await until(() => bell(2).isVisible()), 'a new one reaches the bell within a minute')
 
 checking = true
+const askedBefore = feedCalls
 await page.clock.runFor(61_000)
-await until(() => feedCalls > 0)
+check(await until(() => feedCalls > askedBefore), 'the minute refresh asks again')
+await sleep(300)
+check(await bell(2).isVisible(), 'with nothing new, the bell stays as it was')
 items = [note(3, 3), ...items]
 await sleep(200)
 await page.clock.runFor(3_100)
@@ -74,7 +84,7 @@ await page.clock.runFor(1_000)
 await bell(2).click()
 check(await until(() => bell(3).isVisible()), 'opening the bell checks at once')
 const panel = page.getByRole('dialog', { name: 'Notifications' })
-check(await until(() => panel.getByText('Test Show · Ep 3 is out').isVisible()), 'and lists it')
+check(await until(() => panel.getByText('Test Show · Ep 1 to 3 are out').isVisible()), 'and lists it')
 const before = await panel.locator('li').first().innerText()
 await page.clock.runFor(180_000)
 const after = await panel.locator('li').first().innerText()
@@ -93,6 +103,30 @@ await sleep(500)
 const quiet = feedCalls
 await sleep(2000)
 check(feedCalls === quiet, 'the two lists do not chase each other', `${feedCalls - quiet} more requests`)
+
+items = [{ ...note(6, 1), animeId: 12, show: 'Twin Show', title: 'Episodes 1 and 2 are available', payload: { through: 2 } }, ...items]
+await page.clock.runFor(61_000)
+const twin = page.getByRole('main').locator('li', { hasText: 'Twin Show' })
+check(await until(() => twin.getByText('Ep 1 and 2 are out').isVisible()), 'two episodes out together are one alert')
+check((await twin.getByRole('link', { name: 'Play episode 1 of Twin Show' }).getAttribute('href')) === '/watch/12/1', 'that opens the first')
+const removeTwin = async () => {
+  await twin.getByRole('button', { name: /^More for Twin Show/ }).click()
+  await page.getByRole('menuitem', { name: 'Remove', exact: true }).click()
+}
+await removeTwin()
+check(await until(async () => (await twin.count()) === 0), 'Remove takes an alert away at once')
+check(await until(() => bell(4).isVisible()), 'and off the bell')
+await page.getByRole('button', { name: 'Undo', exact: true }).click()
+check(await until(() => twin.isVisible()) && deleted.length === 0, 'Undo brings it back, nothing was deleted', deleted.join())
+check(await until(() => bell(5).isVisible()), 'and back on the bell')
+await removeTwin()
+await until(async () => (await twin.count()) === 0)
+await page.clock.runFor(11_000)
+check(await until(() => deleted.join() === '6'), 'left alone, it is deleted for good', deleted.join())
+await sleep(500)
+const settledAt = feedCalls
+await sleep(1500)
+check(feedCalls - settledAt < 5, 'and the two lists settle down afterwards', `${feedCalls - settledAt} more requests`)
 
 items = items.map((n) => ({ ...n, read: true }))
 await page.clock.runFor(61_000)

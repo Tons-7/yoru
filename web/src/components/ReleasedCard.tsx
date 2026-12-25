@@ -1,8 +1,9 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import { api, type ScheduleItem } from '../lib/api'
-import { cx, playLabel, posterSet, whenLabel } from '../lib/format'
-import { minutesLeft, releaseState, TONE_TEXT } from '../lib/aired'
+import { cx, isFilm, playLabel, posterSet, whenLabel } from '../lib/format'
+import { leftWords, releaseState, TONE_TEXT } from '../lib/aired'
+import { useMarkWatched } from '../lib/library'
 import { refreshListState, useNow, useUpNextEdit } from '../lib/queries'
 import { toast } from '../lib/toast'
 import { useInUpNext } from '../lib/upnext'
@@ -23,43 +24,43 @@ export function ReleasedCard({ item, episodes }: { item: ScheduleItem; episodes?
   const play = all.find((it) => !it.watched) ?? item
   const now = useNow() / 1000
   const watch = `/watch/${play.animeId}/${play.episode}`
-  const left = minutesLeft(play)
+  const left = leftWords(play)
+  const film = isFilm({ format: play.format, episodes: play.show?.episodes })
   const state = releaseState(all.every((it) => it.watched) ? newest : play, now)
   const several = all.length > 1
+  const unwatched = all.filter((it) => !it.watched)
+  const fresh = several && unwatched.length > 0 ? `${unwatched.length} new` : null
   const line = several
-    ? `${span(all.map((it) => it.episode))} · ${all.length} new`
-    : left
-      ? `Ep ${play.episode} · ${left} min left`
-      : `Ep ${play.episode} · ${whenLabel(play.airingAt, now * 1000)}`
-  const badge = several ? `${all.length} new` : play.behind > 0 && !play.watched ? `${play.behind} behind` : null
+    ? [span(all.map((it) => it.episode)), fresh].filter(Boolean).join(' · ')
+    : [!film && `Ep ${play.episode}`, left ?? whenLabel(play.airingAt, now * 1000)].filter(Boolean).join(' · ')
+  const badge = several ? fresh : play.behind > 0 && !play.watched ? `${play.behind} behind` : null
   const done = state?.tone === 'done'
 
   const qc = useQueryClient()
   const queued = useInUpNext(play.animeId)
   const inUpNext = all.filter((it) => queued.has(it.episode))
-  const unwatched = all.filter((it) => !it.watched)
   const { add, remove } = useUpNextEdit()
-  const mark = useMutation({
+  const lineUp = (list: ScheduleItem[], on: boolean) => {
+    const what = list.length === 1 ? `episode ${list[0].episode}` : `${list.length} episodes`
+    const change = (it: ScheduleItem) => {
+      const { animeId, episode } = it
+      return on ? add.mutateAsync({ animeId, episode, title: play.title, cover: play.cover }) : remove.mutateAsync({ animeId, episode })
+    }
+    void Promise.all(list.map(change)).then(
+      () => toast(`${on ? 'Added' : 'Removed'} ${what} of ${play.title} ${on ? 'to' : 'from'} Up next`, 'info'),
+      () => {},
+    )
+  }
+  const unmark = useMutation({
     meta: { inline: true },
-    mutationFn: (v: { episode: number; watched: boolean }) =>
-      api.post('/api/watched', { animeId: play.animeId, episode: v.episode, watched: v.watched, ...(v.watched && { undoable: true }) }),
+    mutationFn: (episode: number) => api.post('/api/watched', { animeId: play.animeId, episode, watched: false }),
     onSettled: () => refreshListState(qc),
     onError: (e) => toast(`Couldn't change ${play.title}: ${e.message}`, 'error'),
   })
 
-  const markWatched = () => {
-    const from = play.episode
-    mark.mutate(
-      { episode: newest.episode, watched: true },
-      {
-        onSuccess: () =>
-          toast(`Marked ${several ? `up to episode ${newest.episode}` : `episode ${newest.episode}`} of ${play.title} watched`, 'info', {
-            label: 'Undo',
-            run: () => mark.mutate({ episode: from, watched: false }),
-          }),
-      },
-    )
-  }
+  const markWatched = useMarkWatched()
+  const from = (play.progress ?? 0) + 1
+  const last = Math.max(newest.episode, play.progress ?? 0)
 
   const rest = unwatched.filter((it) => !queued.has(it.episode))
   const items: MoreItem[] = [
@@ -69,39 +70,33 @@ export function ReleasedCard({ item, episodes }: { item: ScheduleItem; episodes?
           {
             label: 'Add the rest to Up next',
             note: rest.length > 1 ? span(rest.map((it) => it.episode)) : `Episode ${rest[0].episode}`,
-            run: () => {
-              for (const it of rest) add.mutate({ animeId: it.animeId, episode: it.episode })
-            },
+            run: () => lineUp(rest, true),
           },
         ]
       : []),
     inUpNext.length > 0
       ? {
           label: 'Remove from Up next',
-          run: () => {
-            for (const it of inUpNext) remove.mutate({ animeId: it.animeId, episode: it.episode })
-          },
+          run: () => lineUp(inUpNext, false),
         }
       : {
           label: 'Add to Up next',
           note: unwatched.length > 1 ? span(unwatched.map((it) => it.episode)) : undefined,
-          run: () => {
-            for (const it of unwatched.length > 0 ? unwatched : [play]) add.mutate({ animeId: it.animeId, episode: it.episode })
-          },
+          run: () => lineUp(unwatched.length > 0 ? unwatched : [play], true),
         },
-    { label: 'Open show', to: `/anime/${play.animeId}` },
+    { label: 'Go to show', to: `/anime/${play.animeId}` },
     done
       ? {
           label: 'Mark not watched',
-          note: `Episode ${newest.episode}`,
-          run: () => mark.mutate({ episode: newest.episode, watched: false }),
-          disabled: mark.isPending,
+          note: last > newest.episode ? `Episodes ${newest.episode} to ${last}` : `Episode ${newest.episode}`,
+          run: () => unmark.mutate(newest.episode),
+          disabled: unmark.isPending,
         }
       : {
           label: 'Mark watched',
-          note: several ? `Up to episode ${newest.episode}` : undefined,
-          run: markWatched,
-          disabled: mark.isPending,
+          note: from < newest.episode ? `Episodes ${from} to ${newest.episode}` : undefined,
+          run: () => markWatched.mutate({ animeId: play.animeId, episode: newest.episode, title: play.title }),
+          disabled: markWatched.isPending,
         },
   ]
 
@@ -120,12 +115,12 @@ export function ReleasedCard({ item, episodes }: { item: ScheduleItem; episodes?
           color: play.colour,
           cover: play.cover,
           progress: play.progress,
-          play: { to: watch, label: playLabel(play.episode, false) },
+          play: { episode: play.episode, film, started: !!left },
         }}
       >
         <Link
           to={watch}
-          aria-label={`${playLabel(play.episode, false)}: ${play.title}`}
+          aria-label={`${playLabel(play.episode, !!left, film)}: ${play.title}`}
           className="block rounded-card focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-400"
         >
           <div className="relative aspect-video overflow-hidden rounded-card bg-base-850 shadow-card ring-1 ring-white/6 transition-[transform,box-shadow] duration-300 ease-enter group-hover/released:-translate-y-0.5 group-hover/released:shadow-lift">
@@ -136,7 +131,7 @@ export function ReleasedCard({ item, episodes }: { item: ScheduleItem; episodes?
                 alt=""
                 loading="lazy"
                 className={cx(
-                  'size-full object-cover object-center transition-transform duration-300 group-hover/released:scale-105',
+                  'size-full object-cover object-[center_20%] transition-transform duration-300 group-hover/released:scale-105',
                   done && 'opacity-60',
                 )}
               />
@@ -158,7 +153,7 @@ export function ReleasedCard({ item, episodes }: { item: ScheduleItem; episodes?
         </Link>
         <Link
           to={`/anime/${play.animeId}`}
-          className="mt-2 line-clamp-2 block rounded text-[15px] leading-5 font-semibold text-base-100 transition-colors group-hover/released:text-white hover:underline focus-visible:outline-2 focus-visible:outline-accent-400"
+          className="mt-2 line-clamp-2 rounded text-[15px] leading-5 font-semibold text-base-100 transition-colors group-hover/released:text-white hover:underline focus-visible:outline-2 focus-visible:outline-accent-400"
         >
           {play.title}
         </Link>

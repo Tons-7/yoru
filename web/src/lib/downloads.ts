@@ -1,5 +1,6 @@
 import { bytes, speed, type SpeedUnit } from './format'
-import type { Download, Queued } from './queries'
+import { savedKey, type Job, type SaveStatus } from './offline'
+import type { Download, EngineWait, Queued } from './queries'
 
 export const PACES = [
   { value: '1', label: 'One at a time' },
@@ -20,6 +21,7 @@ export interface DownloadPart {
   kept: boolean
   pinned: boolean
   paused: boolean
+  readiedUntil?: number
 }
 
 export interface EpisodeRow extends Download {
@@ -27,7 +29,6 @@ export interface EpisodeRow extends Download {
   bitDepth?: number
   files?: number
   part?: DownloadPart
-  whole?: Download
   after?: string
 }
 
@@ -35,6 +36,7 @@ export interface DownloadSections {
   active: EpisodeRow[]
   held: EpisodeRow[]
   ahead: EpisodeRow[]
+  loose: EpisodeRow[]
   finished: EpisodeRow[]
   searching: Queued[]
   waitingQueue: Queued[]
@@ -48,25 +50,28 @@ const partGrew = new Map<string, { done: number; at: number }>()
 function receiving(key: string, done: number, now: number) {
   const seen = partGrew.get(key)
   if (!seen) partGrew.set(key, { done, at: done > 0 ? now : 0 })
-  else if (done > seen.done) partGrew.set(key, { done, at: now })
+  else if (done !== seen.done) partGrew.set(key, { done, at: done > seen.done ? now : seen.at })
   return now - (partGrew.get(key)?.at ?? 0) < STILL_MS
 }
 
-function byEpisode(items: Download[]): EpisodeRow[] {
+export function byEpisode(items: Download[]): EpisodeRow[] {
   const now = Date.now()
   return items.flatMap((d): EpisodeRow[] => {
-    const parts = (d as Download & { parts?: DownloadPart[] }).parts ?? []
+    const { parts: inside, ...one } = d as Download & { parts?: DownloadPart[] }
+    const parts = inside ?? []
     const own = (p?: DownloadPart) =>
       p?.animeId ? { animeId: p.animeId, title: p.title ?? d.title, cover: p.cover ?? d.cover } : {}
     const pack = parts.length > 1 || (parts.length === 1 && ((d as EpisodeRow).files ?? 0) > 1)
-    if (!pack) return [{ ...d, ...own(parts[0]), key: d.infoHash }]
-    const going = parts.filter((p) => !p.complete && !p.paused).sort((a, b) => a.fileIndex - b.fileIndex)
+    if (!pack) return [{ ...one, ...own(parts[0]), key: d.infoHash }]
+    const going = parts.filter((p) => !p.complete && !p.paused).toSorted((a, b) => a.fileIndex - b.fileIndex)
+    const lead = going.find((p) => p.fileIndex === d.lead)
+    const order = lead ? [lead, ...going.filter((p) => p !== lead)] : going
     return parts.map((p) => {
       const key = `${d.infoHash}:${p.fileIndex}`
-      const waiting = !d.paused && !p.complete && !p.paused && !receiving(key, p.done, now)
-      const ahead = waiting ? going.findLast((g) => g.fileIndex < p.fileIndex) : undefined
+      const still = !receiving(key, p.done, now)
+      const ahead = !d.paused && still ? order[order.indexOf(p) - 1] : undefined
       return {
-        ...d,
+        ...one,
         ...own(p),
         key,
         episodes: [p.epKey],
@@ -77,8 +82,10 @@ function byEpisode(items: Download[]): EpisodeRow[] {
         kept: p.kept,
         pinned: p.pinned,
         paused: !!d.paused || p.paused,
+        readiedUntil: p.readiedUntil ?? d.readiedUntil,
         part: p,
-        whole: d,
+        ...(lead && p !== lead && { mbps: 0 }),
+        ...((p.paused || p.complete) && { mbps: 0, peers: 0 }),
         ...(ahead && { after: ahead.epKey, mbps: 0, peers: 0 }),
       }
     })
@@ -90,9 +97,13 @@ export const rowKey = (d: EpisodeRow) => `pc:${d.key}`
 export function sortDownloads(items: Download[], allQueued: Queued[], hidden?: ReadonlySet<string>): DownloadSections {
   const all = byEpisode(items)
   const going = new Set(
-    all.filter((d) => hidden?.has(rowKey(d))).flatMap((d) => d.episodes.map((e) => `${d.animeId}-${e}`)),
+    all
+      .filter((d) => hidden?.has(rowKey(d)))
+      .flatMap((d) => d.episodes.flatMap((e) => ['', d.infoHash.toLowerCase()].map((hash) => `${d.animeId}-${e}-${hash}`))),
   )
-  const queued = going.size ? allQueued.filter((q) => !going.has(`${q.animeId}-${q.epKey}`)) : allQueued
+  const queued = going.size
+    ? allQueued.filter((q) => !going.has(`${q.animeId}-${q.epKey}-${q.infoHash?.toLowerCase() ?? ''}`))
+    : allQueued
   const entries = new Map(queued.map((q) => [`${q.animeId}-${q.epKey}`, q]))
   const rows = all.filter((d) => !hidden?.has(rowKey(d)))
   const paired = rows.map((d) => {
@@ -100,44 +111,62 @@ export function sortDownloads(items: Download[], allQueued: Queued[], hidden?: R
     return q ? { ...d, queued: q } : d
   })
   const absorbed = (d: Download) => d.percent < 100 && !!d.paused && d.queued?.state === 'failed'
-  const superseded = (d: Download) =>
-    d.percent < 100 &&
-    d.queued?.state === 'active' &&
-    !!d.queued.infoHash &&
-    d.queued.infoHash.toLowerCase() !== d.infoHash.toLowerCase()
+  const otherRelease = (d: Download, q?: Queued) => !!q?.infoHash && q.infoHash.toLowerCase() !== d.infoHash.toLowerCase()
+  const superseded = (d: Download) => d.percent < 100 && d.queued?.state === 'active' && otherRelease(d, d.queued)
   const current = paired.filter((d) => !superseded(d))
-  const started = new Set(current.filter((d) => !absorbed(d)).flatMap((d) => d.episodes.map((e) => `${d.animeId}-${e}`)))
+  const covered = (ds: EpisodeRow[]) =>
+    new Set(
+      ds.flatMap((d) =>
+        d.episodes.map((e) => `${d.animeId}-${e}`).filter((key) => d.percent < 100 || !otherRelease(d, entries.get(key))),
+      ),
+    )
+  const started = covered(current.filter((d) => !absorbed(d)))
+  const onDisk = covered(paired.filter((d) => d.percent >= 100))
   const unstarted = (q: Queued) => !started.has(`${q.animeId}-${q.epKey}`)
   const loadedAhead = (d: EpisodeRow) => !!d.readiedUntil && !d.queued && d.percent < 100 && !!d.paused
-  const held = current.filter((d) => d.percent < 100 && d.paused && !absorbed(d) && !loadedAhead(d))
+  const loose = (d: EpisodeRow) => !d.animeId && d.episodes.length === 0 && d.percent < 100 && !!d.paused && !loadedAhead(d)
+  const held = current.filter((d) => d.percent < 100 && d.paused && !absorbed(d) && !loadedAhead(d) && !loose(d))
   const waitingQueue = queued.filter((q) => (q.state === 'pending' || q.state === 'paused') && unstarted(q))
-  const placed = new Set<EpisodeRow>()
-  const line: DownloadSections['line'] = []
+  const interrupted = held.filter((d) => d.waiting && d.queued?.state === 'active')
+  const placed = new Set<EpisodeRow>(interrupted)
+  const line: DownloadSections['line'] = interrupted.map((d) => ({ d }))
+  const heldBy = new Map<string, EpisodeRow[]>()
+  for (const d of held) {
+    for (const e of d.episodes) {
+      const key = `${d.animeId}-${e}`
+      const same = heldBy.get(key)
+      if (same) same.push(d)
+      else heldBy.set(key, [d])
+    }
+  }
   for (const q of queued) {
     if (q.state !== 'pending' && q.state !== 'paused') continue
-    const d = held.find((h) => !placed.has(h) && h.animeId === q.animeId && h.episodes.includes(q.epKey))
+    const d = heldBy.get(`${q.animeId}-${q.epKey}`)?.find((h) => !placed.has(h))
     if (d) {
       placed.add(d)
       line.push({ d, q })
-    } else if (waitingQueue.includes(q)) {
+    } else if (unstarted(q)) {
       line.push({ q })
     }
   }
   for (const d of held) if (!placed.has(d)) line.push({ d })
+  const stopped = new Map(paired.filter(absorbed).toReversed().map((d) => [d.queued, d]))
   return {
     line,
     active: current.filter((d) => d.percent < 100 && !d.paused),
     held,
     ahead: current.filter(loadedAhead),
+    loose: current.filter(loose),
     finished: paired.filter((d) => d.percent >= 100),
     searching: queued.filter((q) => q.state === 'active' && unstarted(q)),
     waitingQueue,
     failed: queued
       .filter((q) => q.state === 'failed')
       .map((q) => {
-        const torrent = paired.find((d) => absorbed(d) && d.queued === q)
+        const torrent = stopped.get(q)
         return torrent ? { ...q, torrent } : q
-      }),
+      })
+      .filter((q) => q.torrent || !onDisk.has(`${q.animeId}-${q.epKey}`)),
   }
 }
 
@@ -147,15 +176,45 @@ export function totalSpeed(rows: Download[]): number {
   return [...seen.values()].reduce((n, v) => n + v, 0)
 }
 
-export function retryNote(q: Queued | undefined, now = Date.now()): string {
+export function retryNote(q: Queued | undefined, stopped = false, now = Date.now()): string {
   if (!q?.retryAt || q.state !== 'pending') return ''
+  if (stopped) return 'tries again once downloads carry on'
   if (q.retryAt <= now) return 'tries again when a download slot frees up'
   return `tries again at ${new Date(q.retryAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
 }
 
-export function readiedNote(until: number): string {
-  return `starts at once · removed at ${new Date(until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} if not watched`
+export function savingPlaces(jobs: Job[], status: Map<string, SaveStatus>): Map<string, number> {
+  let place = 0
+  return new Map(
+    jobs.map((j) => {
+      const key = savedKey(j.animeId, j.episode)
+      const s = status.get(key)
+      const counted = !j.paused && !j.failed && (!s || s.phase === 'queued')
+      return [key, counted ? ++place : 0]
+    }),
+  )
 }
+
+export const unanswered = (d: EpisodeRow | Download) =>
+  d.percent < 100 && !d.paused && !d.checking && !d.warning && !('after' in d && d.after) && !d.mbps && !d.peers
+
+export const NETWORK_SETTING = `/settings?q=${encodeURIComponent('network for torrents')}`
+
+export const waitsForEngine = (d: Download) => !!d.waiting && d.percent < 100 && d.queued?.state !== 'paused'
+
+export function engineWords({ adapter }: EngineWait, paused: boolean): string {
+  const [what, then] = adapter
+    ? [`Waiting for ${adapter} to connect.`, 'Downloads carry on by themselves.']
+    : ['The download engine is starting or not answering.', "Downloads carry on once it's ready."]
+  return paused ? what : `${what} ${then}`
+}
+
+export function readiedNote(until: number, loaded: number, now = Date.now()): string {
+  const when = until <= now ? 'soon' : `at ${new Date(until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+  return `${loaded >= 4 * 1024 * 1024 ? 'starts at once' : 'its start has not loaded yet'} · removed ${when} if not watched`
+}
+
+export const wholePercent = (percent: number) => (percent >= 100 ? 100 : Math.min(99, Math.round(percent)))
 
 export function downloadLabel(d: Download): string {
   if (!d.title) return d.name
@@ -164,28 +223,32 @@ export function downloadLabel(d: Download): string {
 
 export function downloadProgress(d: EpisodeRow | Download, unit?: SpeedUnit): string {
   const after = 'after' in d ? d.after : undefined
+  const waits = waitsForEngine(d)
+  const readied = d.queued || waits ? undefined : d.readiedUntil
   return [
     after ? `next in this pack, after episode ${after}` : '',
-    `${Math.round(d.percent)}%`,
+    `${wholePercent(d.percent)}%`,
     `${bytes(d.bytesOnDisk)} of ${bytes(d.totalBytes)}`,
     !d.paused && d.mbps ? speed(d.mbps, unit) : '',
     !d.paused && d.peers ? `${d.peers} ${d.peers === 1 ? 'peer' : 'peers'}` : '',
-    d.paused && !d.readiedUntil ? 'paused' : '',
-    d.readiedUntil ? readiedNote(d.readiedUntil) : '',
+    unanswered(d) ? 'no one is sending right now' : '',
+    d.paused && !readied ? (waits || d.queued?.state === 'pending' ? 'waiting' : 'paused') : '',
+    readied ? readiedNote(readied, d.bytesOnDisk) : '',
     d.checking ? 'checking file' : '',
   ]
     .filter(Boolean)
     .join(' · ')
 }
 
-export function downloadsReport(s: DownloadSections, unit?: SpeedUnit): string {
+export function downloadsReport(s: DownloadSections, unit?: SpeedUnit, stopped = false): string {
   const waiting = (q: Queued | undefined) => {
-    const note = retryNote(q)
+    const note = retryNote(q, stopped)
     return note ? ` · ${note}: ${q?.error}` : ''
   }
   const queuedLine = (q: Queued) =>
     `- ${q.title ?? `Anime ${q.animeId}`} episode ${q.episode}` +
-    `${q.torrent ? ` · ${Math.round(q.torrent.percent)}% on disk` : ''}${q.error ? ` · ${q.error}` : ''}${waiting(q)}`
+    `${q.torrent ? ` · ${wholePercent(q.torrent.percent)}% on disk` : ''}${q.state === 'paused' ? ' · paused' : ''}` +
+    (waiting(q) || (q.error ? ` · ${q.error}` : ''))
   const downloadLine = (d: Download) =>
     `- ${downloadLabel(d)} · ${downloadProgress(d, unit)}${d.pinned ? ' · playing' : ''}${d.kept ? ' · kept' : ''}${waiting(d.queued)}` +
     (d.title ? `\n  ${d.name}` : '')
@@ -194,10 +257,11 @@ export function downloadsReport(s: DownloadSections, unit?: SpeedUnit): string {
   return [
     `Yoru downloads at ${new Date().toLocaleTimeString()}`,
     '',
-    ...section('Downloading', [...s.searching.map((q) => `${queuedLine(q)} · finding a release`), ...s.active.map(downloadLine)]),
+    ...section('Downloading', [...s.searching.map((q) => `${queuedLine(q)} · ${q.found ? `waiting for people sharing ${q.found}` : 'finding a release'}`), ...s.active.map(downloadLine)]),
     ...section('Waiting', [...s.held.map(downloadLine), ...s.waitingQueue.map(queuedLine)]),
     ...section('Loaded ahead', s.ahead.map(downloadLine)),
     ...section('Failed', s.failed.map(queuedLine)),
+    ...section('Half downloads', s.loose.map(downloadLine)),
     ...section('On disk', s.finished.map((d) => `- ${downloadLabel(d)} · ${bytes(d.bytesOnDisk)}${d.kept ? ' · kept' : ''}`)),
   ]
     .join('\n')

@@ -143,12 +143,17 @@ function setSent(next: Sent | null) {
   }
 }
 
+let onTV = { key: '', time: 0 }
+
+export const castPlace = (key: string) => (onTV.key === key && onTV.time > 0 ? onTV.time : undefined)
+
 export function useCast() {
   const [phase, setPhase] = useState<CastPhase>('none')
   const [sdkState, setSdkState] = useState<CastSdk>(() => (castSupported() ? 'loading' : 'off'))
   const [device, setDevice] = useState('')
   const [remote, setRemote] = useState({ time: 0, duration: 0, paused: true, key: '' })
   const [playing, setPlaying] = useState('')
+  const [taken, setTaken] = useState(false)
   const player = useRef<RemotePlayer | null>(null)
   const controller = useRef<RemotePlayerController | null>(null)
 
@@ -177,12 +182,19 @@ export function useCast() {
         }
         return sent.seen ? '' : sent.items[0].key
       }
+      let joined = false
       const onState = () => {
         const state = ctx.getCastState()
-        if (state === 'NOT_CONNECTED' || state === 'NO_DEVICES_AVAILABLE') setSent(null)
+        if (state === 'CONNECTED') joined = true
+        else onTV = { key: '', time: 0 }
+        if (joined && (state === 'NOT_CONNECTED' || state === 'NO_DEVICES_AVAILABLE')) {
+          joined = false
+          setSent(null)
+        }
         setPhase(state === 'CONNECTED' ? 'connected' : state === 'CONNECTING' ? 'connecting' : state === 'NOT_CONNECTED' ? 'idle' : 'none')
         setDevice(ctx.getCurrentSession()?.getCastDevice().friendlyName ?? '')
         setPlaying(ours())
+        setTaken(!ours() && !!p.mediaInfo?.contentId)
       }
       const lengths = new Map<string, number>()
       const onChange = () => {
@@ -191,8 +203,10 @@ export function useCast() {
         if (on && p.duration > 0 && !lengths.has(url)) lengths.set(url, p.duration)
         const length = lengths.get(url) ?? 0
         const moved = length > 0 && p.duration > 0 && Math.abs(p.duration - length) >= 0.5
+        onTV = { key: moved ? '' : on, time: p.currentTime }
         setRemote({ time: p.currentTime, duration: p.duration, paused: p.isPaused, key: moved ? '' : on })
         setPlaying(ours())
+        setTaken(!ours() && !!p.mediaInfo?.contentId)
       }
       ctx.addEventListener(fw.CastContextEventType.CAST_STATE_CHANGED, onState)
       c.addEventListener(fw.RemotePlayerEventType.ANY_CHANGE, onChange)
@@ -295,5 +309,5 @@ export function useCast() {
     controller.current.seek()
   }, [])
 
-  return { phase, sdkState, device, remote, playing, connect, start, stop, playPause, seek }
+  return { phase, sdkState, device, remote, playing, taken, connect, start, stop, playPause, seek }
 }

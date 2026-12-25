@@ -20,6 +20,7 @@ import (
 
 	qrcode "github.com/yeqown/go-qrcode/v2"
 
+	"yoru/internal/certs"
 	"yoru/internal/firewall"
 )
 
@@ -31,12 +32,26 @@ const (
 
 func (s *Server) OnRebind(rebind func(addr string) error) { s.rebind = rebind }
 
+func (s *Server) NetworkFailed() { s.lanFailed.Store(true) }
+
 func LANAddr(configured string) string {
 	_, port, err := net.SplitHostPort(configured)
 	if err != nil {
 		return "0.0.0.0:4321"
 	}
 	return net.JoinHostPort("0.0.0.0", port)
+}
+
+func ListenAddr(configured, allowed string) string {
+	switch allowed {
+	case "true":
+		return LANAddr(configured)
+	case "false":
+		if _, port, err := net.SplitHostPort(configured); err == nil && !loopbackHost(configured) {
+			return net.JoinHostPort("127.0.0.1", port)
+		}
+	}
+	return configured
 }
 
 func NewAccessToken() string {
@@ -226,6 +241,11 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		if pageLoad(r) && !relayed(r) && s.secureNameOverHTTP(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+			return
+		}
 		token := s.accessToken()
 		if token == "" {
 			send(w, http.StatusServiceUnavailable, map[string]any{
@@ -235,7 +255,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		}
 
 		if !presented(r, token) {
-			if r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/html") {
+			if pageLoad(r) {
 				s.pairPage(w, r)
 				return
 			}
@@ -253,9 +273,40 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		if !s.admit(w, r) {
 			return
 		}
+		if pageLoad(r) {
+			renewCookies(w, r, token)
+		}
 		defer s.remote.track(w, r)()
 		next.ServeHTTP(w, r)
 	})
+}
+
+func renewCookies(w http.ResponseWriter, r *http.Request, token string) {
+	if c, err := r.Cookie(accessCookie); err == nil && c.Value == token {
+		keepCookie(w, r, accessCookie, token)
+	}
+	if c, err := r.Cookie(deviceCookie); err == nil && c.Value != "" {
+		keepCookie(w, r, deviceCookie, c.Value)
+	}
+}
+
+func pageLoad(r *http.Request) bool {
+	return r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/html")
+}
+
+var secureName = func(s *Server) string {
+	if s.certs == nil {
+		return ""
+	}
+	if st := s.certs.Status(); st.State == certs.StateReady {
+		return st.Domain
+	}
+	return ""
+}
+
+func (s *Server) secureNameOverHTTP(r *http.Request) bool {
+	host, port, err := net.SplitHostPort(r.Host)
+	return err == nil && host != "" && r.TLS == nil && port == s.port() && strings.EqualFold(host, secureName(s))
 }
 
 func dotSegments(p string) bool {
@@ -438,7 +489,11 @@ func (s *Server) access(w http.ResponseWriter, r *http.Request) {
 		"urls":      s.accessURLs(),
 		"canSwitch": s.rebind != nil && host,
 		"host":      host,
+		"approval":  s.gated(r.Context()),
 		"away":      awayFromHome(clientAddr(r)),
+	}
+	if s.lanFailed.Load() {
+		out["problem"] = "Phones and TVs can't connect: another program on this computer uses port " + s.port() + ". Close it, then turn this on again."
 	}
 	s.proxyMu.Lock()
 	if p := s.proxy; host && !p.at.IsZero() {
@@ -470,18 +525,11 @@ func onOwnNetwork(ip net.IP) bool {
 }
 
 func (s *Server) listening() string {
-	if s.lanEnabled(context.Background()) {
-		return LANAddr(s.cfg.Addr)
+	if s.lanFailed.Load() || s.store == nil {
+		return s.cfg.Addr
 	}
-	return s.cfg.Addr
-}
-
-func (s *Server) lanEnabled(ctx context.Context) bool {
-	if s.store == nil {
-		return false
-	}
-	v, _ := s.store.Setting(ctx, lanSetting)
-	return v == "true"
+	allowed, _ := s.store.Setting(context.Background(), lanSetting)
+	return ListenAddr(s.cfg.Addr, allowed)
 }
 
 func (s *Server) setAccessNetwork(w http.ResponseWriter, r *http.Request) {
@@ -497,14 +545,15 @@ func (s *Server) setAccessNetwork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	addr := s.cfg.Addr
-	if body.LAN {
-		addr = LANAddr(s.cfg.Addr)
-	}
+	addr := ListenAddr(s.cfg.Addr, strconv.FormatBool(body.LAN))
 	if err := s.rebind(addr); err != nil {
-		s.fail(w, "move the listener", err)
+		s.log.Error("move the listener", "addr", addr, "err", err)
+		send(w, http.StatusConflict, map[string]any{
+			"error": "Nothing changed: Yoru couldn't open port " + s.port() + ". Another program on this computer may be using it.",
+		})
 		return
 	}
+	s.lanFailed.Store(false)
 
 	if err := s.store.SetSetting(r.Context(), lanSetting, strconv.FormatBool(body.LAN)); err != nil {
 		s.fail(w, "save access setting", err)
@@ -584,18 +633,25 @@ func (s *Server) allowFirewall(w http.ResponseWriter, r *http.Request) {
 	}
 	port, _ := strconv.Atoi(s.port())
 	exe, _ := os.Executable()
-	err := firewall.Allow(r.Context(), port, exe, body.Public)
-	if errors.Is(err, firewall.ErrCancelled) {
-		send(w, http.StatusConflict, map[string]any{"error": err.Error()})
-		return
-	}
-	if err != nil {
-		s.fail(w, "firewall", err)
+	if err := firewall.Allow(r.Context(), port, exe, body.Public); err != nil {
+		s.firewallFailed(w, err)
 		return
 	}
 	s.log.Info("firewall rule added", "rule", firewall.RuleName(port), "public", body.Public)
 	go s.LogFirewall(context.WithoutCancel(r.Context()))
 	s.accessFirewall(w, r)
+}
+
+func (s *Server) firewallFailed(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, firewall.ErrCancelled):
+		send(w, http.StatusConflict, map[string]any{"error": err.Error()})
+	case errors.Is(err, firewall.ErrRefused):
+		s.log.Error("firewall", "err", err)
+		send(w, http.StatusBadGateway, map[string]any{"error": firewall.ErrRefused.Error()})
+	default:
+		s.fail(w, "firewall", err)
+	}
 }
 
 func (s *Server) peersFirewall(w http.ResponseWriter, r *http.Request) {
@@ -608,9 +664,10 @@ func (s *Server) peersFirewall(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, "firewall", err)
 		return
 	}
-	bound := ""
+	bound, using := "", port
 	if s.engine != nil {
-		bound = s.engine.Network().Adapter
+		network := s.engine.Network()
+		bound, using = network.Adapter, cmp.Or(network.Port, port)
 	}
 	st = st.Keep(func(n firewall.Network) bool {
 		if virtualName.MatchString(n.Interface) {
@@ -624,6 +681,7 @@ func (s *Server) peersFirewall(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, map[string]any{
 		"status":  st.Lists(),
 		"port":    port,
+		"using":   using,
 		"allowed": st.Reachable(),
 		"blocked": st.Blocked(),
 	})
@@ -632,13 +690,8 @@ func (s *Server) peersFirewall(w http.ResponseWriter, r *http.Request) {
 func (s *Server) allowPeersFirewall(w http.ResponseWriter, r *http.Request) {
 	port := s.cfg.Torrent.PeerPort()
 	exe, _ := os.Executable()
-	err := firewall.AllowPeers(r.Context(), port, exe)
-	if errors.Is(err, firewall.ErrCancelled) {
-		send(w, http.StatusConflict, map[string]any{"error": err.Error()})
-		return
-	}
-	if err != nil {
-		s.fail(w, "firewall", err)
+	if err := firewall.AllowPeers(r.Context(), port, exe); err != nil {
+		s.firewallFailed(w, err)
 		return
 	}
 	s.log.Info("firewall rule added", "rule", firewall.PeerRuleName(port))
@@ -688,6 +741,7 @@ func (s *Server) rotateAccess(w http.ResponseWriter, r *http.Request) {
 	s.tokenMu.Unlock()
 	s.pairMu.Lock()
 	clear(s.pairs)
+	clear(s.paired)
 	s.pairMu.Unlock()
 	s.remote.cut(func(*remoteRequest) bool { return true })
 	if err := s.store.DeletePairedPush(r.Context()); err != nil {

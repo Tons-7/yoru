@@ -108,7 +108,6 @@ func TestStudioFiltersNarrowTogether(t *testing.T) {
 		{"", "[4 1 2 6 5]"},
 		{"&genres=Action", "[4 1 2 6]"},
 		{"&genres=Action,Drama", "[4 2]"},
-		{"&excludeGenres=Drama", "[1 6 5]"},
 		{"&statuses=FINISHED", "[1 2 6 5]"},
 		{"&formats=TV,MOVIE", "[4 1 2]"},
 		{"&year=2022", "[1 5]"},
@@ -120,11 +119,6 @@ func TestStudioFiltersNarrowTogether(t *testing.T) {
 		{"&q=" + "%E3%82%A4%E3%83%BC", "[5]"},
 		{"&q=a+english", "[1]"},
 		{"&q=nothing+like+this", "[]"},
-		{"&minScore=85", "[1 2]"},
-		{"&minEpisodes=12", "[1 5]"},
-		{"&maxEpisodes=2", "[2 6]"},
-		{"&country=CN", "[5]"},
-		{"&source=original", "[2]"},
 		{"&formats=TV&statuses=FINISHED&genres=Action&year=2022&season=FALL&q=show", "[1]"},
 		{"&formats=MOVIE&statuses=RELEASING", "[]"},
 	} {
@@ -147,7 +141,7 @@ func TestStudioSortsTheWholeList(t *testing.T) {
 		{"title", "[2 5 1 4 6]"},
 		{"no-such-sort", "[4 1 2 6 5]"},
 	} {
-		if ids, _ := browseIDs(t, h, "/api/browse?studio=569&excludeGenres=Mecha&sort="+tt.sort); fmt.Sprint(ids) != tt.want {
+		if ids, _ := browseIDs(t, h, "/api/browse?studio=569&formats=TV,TV_SHORT,MOVIE,OVA&sort="+tt.sort); fmt.Sprint(ids) != tt.want {
 			t.Errorf("sort %s: items %v, want %v", tt.sort, ids, tt.want)
 		}
 	}

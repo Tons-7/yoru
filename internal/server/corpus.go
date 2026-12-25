@@ -3,7 +3,7 @@ package server
 import (
 	"cmp"
 	"context"
-	"errors"
+	"encoding/json"
 	"maps"
 	"net/http"
 	"slices"
@@ -14,10 +14,8 @@ import (
 
 	"yoru/internal/bt/metainfo"
 	"yoru/internal/indexer"
-	"yoru/internal/jobs"
 	"yoru/internal/library"
 	"yoru/internal/match"
-	"yoru/internal/parse"
 	"yoru/internal/score"
 	"yoru/internal/store"
 )
@@ -25,6 +23,8 @@ import (
 type indexHolder struct {
 	mu sync.RWMutex
 	ix *match.Index
+
+	building sync.Mutex
 }
 
 func (h *indexHolder) get() *match.Index {
@@ -50,49 +50,14 @@ func (s *Server) corpusStats(w http.ResponseWriter, r *http.Request) {
 	if ix := s.index.get(); ix != nil {
 		indexed = ix.Len()
 	}
+	dates, err := s.store.SourceDates(r.Context())
+	if err != nil {
+		s.log.Warn("source dates", "err", err)
+	}
 	send(w, http.StatusOK, map[string]any{
 		"anime": stats.Anime, "titles": stats.Titles,
-		"dead": stats.Dead, "indexed": indexed,
+		"dead": stats.Dead, "indexed": indexed, "newData": dates,
 	})
-}
-
-func (s *Server) corpusRefresh(w http.ResponseWriter, r *http.Request) {
-	force := r.URL.Query().Get("force") == "true"
-
-	refresh := func(parent context.Context) error {
-		ctx, cancel := context.WithTimeout(parent, 2*time.Hour)
-		defer cancel()
-
-		report, err := s.ingester.Run(ctx, force)
-		if err != nil && report.Seeded == 0 && report.Fetched == 0 {
-			return err
-		}
-		s.log.Info("corpus refreshed", "seeded", report.Seeded,
-			"discovered", report.Discovered, "titles", report.Titles)
-		return errors.Join(err, s.RebuildIndex(ctx))
-	}
-
-	var err error
-	if s.jobs != nil {
-		err = s.jobs.RunAs("corpus", refresh)
-	} else if !s.refreshing.CompareAndSwap(false, true) {
-		err = jobs.ErrRunning
-	} else {
-		go func() {
-			defer s.refreshing.Store(false)
-			if err := refresh(context.Background()); err != nil {
-				s.log.Error("corpus refresh", "err", err)
-			}
-		}()
-	}
-	switch {
-	case errors.Is(err, jobs.ErrRunning):
-		send(w, http.StatusConflict, map[string]any{"error": "a refresh is already running"})
-	case err != nil:
-		s.fail(w, "corpus refresh", err)
-	default:
-		send(w, http.StatusAccepted, map[string]any{"status": "started"})
-	}
 }
 
 func (s *Server) episodes(w http.ResponseWriter, r *http.Request) {
@@ -104,16 +69,15 @@ func (s *Server) episodes(w http.ResponseWriter, r *http.Request) {
 
 	titlesPending := false
 	if s.enricher != nil {
-		if _, err := s.enricher.Episodes(r.Context(), id); err != nil {
-			s.log.Warn("fetch episodes", "anime", id, "err", err)
-		}
-		titlesPending = s.enricher.TitlesPending(r.Context(), id)
+		refreshing := s.enricher.Episodes(r.Context(), id)
+		titlesPending = s.enricher.TitlesPending(r.Context(), id) || refreshing
 	}
 
 	airingDue := s.importer != nil && s.store.AiringDue(r.Context(), id)
-	if airingDue {
-		_, at, _, _ := s.importer.Kept(r.Context(), id)
-		s.refreshShow(r.Context(), id, at)
+	if s.importer != nil {
+		if _, at, fresh, kept := s.importer.Kept(r.Context(), id); airingDue || kept && !fresh {
+			s.refreshShow(r.Context(), id, at)
+		}
 	}
 
 	eps, err := s.store.Episodes(r.Context(), id)
@@ -139,7 +103,8 @@ func (s *Server) episodes(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if len(eps) > 0 && (eps[0].Planned || !s.store.Finished(r.Context(), id) && s.store.EpisodesFromReleasesOnly(r.Context(), id)) {
+	planned := slices.ContainsFunc(eps, func(e store.EpisodeRow) bool { return e.Planned })
+	if len(eps) > 0 && (eps[0].Planned || planned && s.store.EpisodesBare(r.Context(), id) || !s.store.Finished(r.Context(), id) && s.store.EpisodesFromReleasesOnly(r.Context(), id)) {
 		s.deriveEpisodesAsync(id)
 	}
 	s.markFound(r.Context(), id, eps)
@@ -149,15 +114,29 @@ func (s *Server) episodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) markFound(ctx context.Context, animeID int, eps []store.EpisodeRow) {
-	if !slices.ContainsFunc(eps, func(e store.EpisodeRow) bool { return e.Planned }) {
+	var cover library.Coverage
+	if s.watcher != nil && !s.store.Finished(ctx, animeID) {
+		cover = s.watcher.Coverage(ctx)[animeID]
+	}
+	if cover.Latest == 0 && !slices.ContainsFunc(eps, func(e store.EpisodeRow) bool { return e.Planned }) {
 		return
 	}
 	ready, err := s.store.ReadyEpisodes(ctx, []int{animeID})
 	if err != nil {
 		return
 	}
+	now := time.Now().Unix()
 	for i := range eps {
-		eps[i].Found = eps[i].Planned && ready[[2]int{animeID, eps[i].Number}]
+		e := &eps[i]
+		found := ready[[2]int{animeID, e.Number}]
+		e.Found = e.Planned && found
+		if found || e.Watched || e.OnDisk || e.Local || e.AirDate == nil || *e.AirDate > now || !cover.Searches(e.Number) {
+			continue
+		}
+		e.Missing = true
+		if at, ok := s.watcher.CheckedAt(animeID, e.Number); ok {
+			e.CheckedAt = at.Unix()
+		}
 	}
 }
 
@@ -234,7 +213,8 @@ func (s *Server) cleanOrphans(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet:
 		files, err = s.cache.Orphans(r.Context(), true)
 	case r.ContentLength != 0:
-		if !decode(w, r, &body) {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&body); err != nil {
+			send(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
 			return
 		}
 		files, err = s.cache.RemoveOrphans(r.Context(), body.Names)
@@ -261,31 +241,25 @@ func (s *Server) cleanOrphans(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, map[string]any{"files": files, "removed": len(files), "freedBytes": bytes, "kept": kept})
 }
 
-func (s *Server) refreshFillers(w http.ResponseWriter, r *http.Request) {
-	if s.enricher == nil {
-		send(w, http.StatusServiceUnavailable, map[string]any{"error": "enricher unavailable"})
+func (s *Server) seasonCount(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(r.URL.Query().Get("id"))
+	if id == 0 {
+		send(w, http.StatusBadRequest, map[string]any{"error": "id is required"})
 		return
 	}
-	n, err := s.enricher.Fillers(r.Context(), r.URL.Query().Get("force") == "true")
+	if s.relations == nil {
+		send(w, http.StatusOK, map[string]any{"season": 0, "total": 0})
+		return
+	}
+	season, total, err := s.relations.Seasons(r.Context(), id)
 	if err != nil {
-		s.fail(w, "filler refresh", err)
+		if r.Context().Err() == nil {
+			s.log.Warn("count seasons", "anime", id, "err", err)
+		}
+		send(w, http.StatusServiceUnavailable, map[string]any{"error": "the seasons aren't known yet"})
 		return
 	}
-	send(w, http.StatusOK, map[string]any{"episodes": n})
-}
-
-func (s *Server) refreshSeaDex(w http.ResponseWriter, r *http.Request) {
-	if s.enricher == nil {
-		send(w, http.StatusServiceUnavailable, map[string]any{"error": "enricher unavailable"})
-		return
-	}
-	n, err := s.enricher.SeaDex(r.Context(), r.URL.Query().Get("force") == "true")
-	if err != nil {
-		s.fail(w, "seadex refresh", err)
-		return
-	}
-	count, _ := s.store.SeaDexCount(r.Context())
-	send(w, http.StatusOK, map[string]any{"fetched": n, "stored": count})
+	send(w, http.StatusOK, map[string]any{"season": season, "total": total})
 }
 
 func (s *Server) franchise(w http.ResponseWriter, r *http.Request) {
@@ -295,9 +269,11 @@ func (s *Server) franchise(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	unknown, incomplete := false, false
 	if s.relations != nil {
 		if err := s.relations.Ensure(r.Context(), id); err != nil {
 			s.log.Warn("fetch relations", "anime", id, "err", err)
+			unknown = !s.store.RelationsFetched(r.Context(), id)
 		}
 	}
 
@@ -316,13 +292,14 @@ func (s *Server) franchise(w http.ResponseWriter, r *http.Request) {
 	if len(missing) > 0 && s.importer != nil {
 		if _, err := s.importer.Hydrate(r.Context(), missing); err != nil {
 			s.log.Warn("hydrate franchise", "anime", id, "err", err)
+			incomplete = true
 		} else if fr, err = s.store.Franchise(r.Context(), id); err != nil {
 			s.fail(w, "franchise", err)
 			return
 		}
 	}
 
-	related, err := s.store.Related(r.Context(), id)
+	related, err := s.store.RelatedToShow(r.Context(), id)
 	if err != nil {
 		s.log.Warn("related entries", "anime", id, "err", err)
 	}
@@ -335,16 +312,39 @@ func (s *Server) franchise(w http.ResponseWriter, r *http.Request) {
 	if len(blank) > 0 && s.importer != nil {
 		if _, err := s.importer.Hydrate(r.Context(), blank); err != nil {
 			s.log.Warn("hydrate related", "anime", id, "err", err)
-		} else if related, err = s.store.Related(r.Context(), id); err != nil {
+			incomplete = true
+		} else if related, err = s.store.RelatedToShow(r.Context(), id); err != nil {
 			s.fail(w, "related entries", err)
 			return
 		}
 	}
 
+	if unknown && len(fr.Seasons) < 2 && len(related) == 0 {
+		send(w, http.StatusServiceUnavailable, map[string]any{"error": "The seasons couldn't be loaded. Try again."})
+		return
+	}
+
+	ids := make([]int, len(fr.Seasons))
+	for i, season := range fr.Seasons {
+		ids[i] = season.ID
+	}
+	alerts, err := s.store.FollowsOf(r.Context(), ids)
+	if err != nil {
+		s.log.Warn("alerts of the seasons", "anime", id, "err", err)
+	}
+	titles := s.store.TitleMode(r.Context(), 0)
+	for i := range fr.Seasons {
+		fr.Seasons[i].Alerts = alerts[fr.Seasons[i].ID]
+		fr.Seasons[i].Title = store.PickTitle(titles, fr.Seasons[i].Romaji, fr.Seasons[i].English)
+	}
+	for i := range related {
+		related[i].Title = store.PickTitle(titles, related[i].Romaji, related[i].English)
+	}
 	send(w, http.StatusOK, map[string]any{
-		"rootId":  fr.RootID,
-		"seasons": fr.Seasons,
-		"related": related,
+		"rootId":     fr.RootID,
+		"seasons":    fr.Seasons,
+		"related":    related,
+		"incomplete": unknown || incomplete,
 	})
 }
 
@@ -377,7 +377,8 @@ func (s *Server) episodeSources(w http.ResponseWriter, r *http.Request) {
 	if m := strings.TrimSpace(r.URL.Query().Get("magnet")); m != "" && r.Method == http.MethodPost {
 		magnet, err := metainfo.ParseMagnetUri(m)
 		if err != nil {
-			send(w, http.StatusBadRequest, map[string]any{"error": "not a magnet link: " + err.Error()})
+			s.log.Warn("read a pasted magnet link", "err", err)
+			send(w, http.StatusBadRequest, map[string]any{"error": "Yoru can't read that magnet link. Copy the whole link and paste it again, or choose another release."})
 			return
 		}
 		s.finder.Ask(id, episode, "", &indexer.Torrent{
@@ -396,6 +397,7 @@ func (s *Server) episodeSources(w http.ResponseWriter, r *http.Request) {
 		Episode: episode,
 		Season:  season,
 		Prefs:   prefs,
+		Raws:    true,
 	})
 	if err != nil {
 		s.fail(w, "episode sources", err)
@@ -413,55 +415,47 @@ func (s *Server) preferences(ctx context.Context, animeID int) score.Preferences
 	return library.Preferences(resolved)
 }
 
+func (s *Server) noFolders(ctx context.Context) bool {
+	if s.scanner == nil {
+		return true
+	}
+	roots, err := s.scanner.Roots(ctx)
+	return err == nil && len(roots) == 0
+}
+
+func (s *Server) scanIndex(ctx context.Context) (*match.Index, error) {
+	s.index.building.Lock()
+	defer s.index.building.Unlock()
+	if s.noFolders(ctx) {
+		s.index.set(nil)
+		return match.NewIndex(), nil
+	}
+	if ix := s.index.get(); ix != nil {
+		return ix, nil
+	}
+	ix, err := s.store.BuildIndex(ctx)
+	if err == nil {
+		s.index.set(ix)
+	}
+	return ix, err
+}
+
 func (s *Server) RebuildIndex(ctx context.Context) error {
+	s.index.building.Lock()
+	defer s.index.building.Unlock()
+	if s.noFolders(ctx) {
+		s.index.set(nil)
+		return nil
+	}
 	ix, err := s.store.BuildIndex(ctx)
 	if err != nil {
 		return err
 	}
+	was := s.index.get()
 	s.index.set(ix)
 	s.log.Info("match index built", "anime", ix.Len())
+	if was != nil && was.Len() == 0 && ix.Len() > 0 {
+		s.scanSoon()
+	}
 	return nil
-}
-
-func (s *Server) match(w http.ResponseWriter, r *http.Request) {
-	title := r.URL.Query().Get("title")
-	if title == "" {
-		send(w, http.StatusBadRequest, map[string]any{"error": "title is required"})
-		return
-	}
-
-	ix := s.index.get()
-	if ix == nil || ix.Len() == 0 {
-		send(w, http.StatusPreconditionFailed, map[string]any{
-			"error": "title corpus is empty; POST /api/corpus/refresh first",
-		})
-		return
-	}
-
-	rel := parse.Parse(title)
-	q := match.Query{
-		Title:   rel.Title,
-		Season:  rel.Season,
-		Episode: rel.Episode,
-	}
-	if year, _ := strconv.Atoi(r.URL.Query().Get("year")); year > 0 {
-		q.Year = year
-	}
-	if boosts, err := s.store.MatchBoosts(r.Context()); err == nil {
-		q.Boost = boosts
-	}
-
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 {
-		limit = 5
-	}
-
-	best, ok := ix.Match(q)
-	send(w, http.StatusOK, map[string]any{
-		"parsed":     rel,
-		"query":      q,
-		"matched":    ok,
-		"best":       best,
-		"candidates": ix.Rank(q, limit),
-	})
 }

@@ -77,7 +77,6 @@ function decodeMappings(mappings) {
   const lines = []
   let src = 0
   let line = 0
-  let col = 0
   for (const text of mappings.split(';')) {
     const segments = []
     let gen = 0
@@ -100,7 +99,6 @@ function decodeMappings(mappings) {
       if (fields.length >= 4) {
         src += fields[1]
         line += fields[2]
-        col += fields[3]
         segments.push([gen, src, line])
       }
     }

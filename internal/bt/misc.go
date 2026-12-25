@@ -44,6 +44,10 @@ func newRequestFromMessage(msg *pp.Message) Request {
 	}
 }
 
+func metadataPieceCount(totalSize int) int {
+	return (totalSize + (1 << 14) - 1) / (1 << 14)
+}
+
 func metadataPieceSize(totalSize, piece int) int {
 	ret := min(totalSize-piece*(1<<14), 1<<14)
 	return ret

@@ -2,6 +2,7 @@ package traversal
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
 	"slices"
 	"sync"
@@ -39,6 +40,49 @@ func nearest(nodes []fakeNode, target int160.T, k int) []fakeNode {
 	sorted := slices.Clone(nodes)
 	slices.SortFunc(sorted, func(a, b fakeNode) int { return a.id.Distance(target).Cmp(b.id.Distance(target)) })
 	return sorted[:min(k, len(sorted))]
+}
+
+func TestATraversalThatIsLedOnForeverEnds(t *testing.T) {
+	var named atomic.Uint32
+	node := func() krpc.NodeInfo {
+		n := named.Add(1)
+		var id krpc.ID
+		binary.BigEndian.PutUint32(id[:], ^n)
+		return krpc.NodeInfo{ID: id, Addr: krpc.NodeAddr{IP: net.IPv4(10, byte(n>>16), byte(n>>8), byte(n)).To4(), Port: 7000}}
+	}
+	op := Start(OperationInput{
+		DoQuery: func(context.Context, krpc.NodeAddr) QueryResult {
+			me := node()
+			return QueryResult{ResponseFrom: &me, Nodes: []krpc.NodeInfo{node(), node(), node()}}
+		},
+	})
+	op.AddNodes(types.AddrMaybeIdSliceFromNodeInfoSlice([]krpc.NodeInfo{node()}))
+	select {
+	case <-op.Stalled():
+	case <-time.After(10 * time.Second):
+		t.Error("the search never ends while each answer names closer nodes")
+	}
+	op.Stop()
+	<-op.Stopped()
+}
+
+func TestAnAddressIsAskedOnce(t *testing.T) {
+	var calls atomic.Int32
+	op := Start(OperationInput{
+		DoQuery: func(context.Context, krpc.NodeAddr) QueryResult {
+			calls.Add(1)
+			return QueryResult{}
+		},
+	})
+	var listed []krpc.NodeInfo
+	for i := range 8 {
+		listed = append(listed, krpc.NodeInfo{ID: krpc.ID{byte(i + 1)}, Addr: krpc.NodeAddr{IP: net.IPv4(10, 0, 0, 1).To4(), Port: 7000}})
+	}
+	op.AddNodes(types.AddrMaybeIdSliceFromNodeInfoSlice(listed))
+	<-op.Stalled()
+	op.Stop()
+	<-op.Stopped()
+	require.Equal(t, int32(1), calls.Load())
 }
 
 func TestTraversalConverges(t *testing.T) {

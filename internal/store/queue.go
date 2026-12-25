@@ -20,6 +20,7 @@ type QueuedDownload struct {
 	Cover    *string `json:"cover,omitempty"`
 	InfoHash string  `json:"infoHash,omitempty"`
 	Release  string  `json:"release,omitempty"`
+	Found    string  `json:"found,omitempty"`
 	Attempts int     `json:"attempts,omitempty"`
 	RetryAt  int64   `json:"retryAt,omitempty"`
 }
@@ -48,6 +49,26 @@ func (s *Store) EnqueueRelease(ctx context.Context, animeID, season, episode int
 		    info_hash = excluded.info_hash, release_name = excluded.release_name,
 		    error = NULL, attempts = 0, retry_at = NULL`,
 		animeID, strconv.Itoa(episode), episode, season, time.Now().Unix(), nullable(infoHash), nullable(name))
+	if err != nil {
+		return err
+	}
+	if _, err := s.w.ExecContext(ctx, `
+		UPDATE torrent_file SET picked = 1
+		WHERE anime_id = ? AND ep_key = ? AND selected = 1 AND lower(info_hash) = lower(?)`,
+		animeID, strconv.Itoa(episode), infoHash); err != nil {
+		return err
+	}
+	return s.EndWait(ctx, animeID, episode)
+}
+
+func (s *Store) DropArrivedFailures(ctx context.Context) error {
+	_, err := s.w.ExecContext(ctx, `
+		DELETE FROM download_queue WHERE state = 'failed' AND EXISTS (
+		    SELECT 1 FROM torrent_file f
+		    JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index = f.file_index
+		    WHERE f.anime_id = download_queue.anime_id AND f.ep_key = download_queue.ep_key
+		      AND f.selected = 1 AND c.complete = 1
+		      AND (coalesce(download_queue.info_hash, '') = '' OR lower(download_queue.info_hash) = lower(f.info_hash)))`)
 	return err
 }
 
@@ -76,6 +97,16 @@ func (s *Store) Enqueue(ctx context.Context, animeID, season int, episodes []int
 		return 0, err
 	}
 	defer stmt.Close()
+	there, err := tx.PrepareContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM download_queue WHERE anime_id = ?1 AND ep_key = ?2 AND state NOT IN ('failed','done'))
+		    OR EXISTS (SELECT 1 FROM torrent_file f
+		               JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index IN (f.file_index, ?3)
+		               WHERE f.anime_id = ?1 AND f.ep_key = ?2 AND f.selected = 1 AND c.complete = 1)
+		    OR EXISTS (SELECT 1 FROM local_file WHERE anime_id = ?1 AND episode = CAST(?2 AS INTEGER) AND missing = 0)`)
+	if err != nil {
+		return 0, err
+	}
+	defer there.Close()
 
 	now := time.Now().Unix()
 	var last sql.NullInt64
@@ -88,10 +119,19 @@ func (s *Store) Enqueue(ctx context.Context, animeID, season int, episodes []int
 		if episode <= 0 {
 			continue
 		}
+		var had bool
+		if err := there.QueryRowContext(ctx, animeID, strconv.Itoa(episode), WholeTorrent).Scan(&had); err != nil {
+			return 0, err
+		}
 		if _, err := stmt.ExecContext(ctx, animeID, strconv.Itoa(episode), episode, season, now); err != nil {
 			return 0, err
 		}
-		added++
+		if _, err := tx.ExecContext(ctx, `DELETE FROM release_wait WHERE anime_id = ? AND episode = ?`, animeID, episode); err != nil {
+			return 0, err
+		}
+		if !had {
+			added++
+		}
 	}
 	return added, tx.Commit()
 }
@@ -153,11 +193,17 @@ func (s *Store) PeekQueued(ctx context.Context) (QueuedDownload, bool, error) {
 func (s *Store) Defer(ctx context.Context, animeID int, epKey string, cause error, at time.Time) error {
 	_, err := s.w.ExecContext(ctx, `
 		UPDATE download_queue
-		SET state = 'pending', started_at = NULL, attempts = attempts + 1, retry_at = ?1, error = ?2,
-		    queued_at = max(?3, coalesce((SELECT max(queued_at) FROM download_queue
-		                                  WHERE NOT (anime_id = ?4 AND ep_key = ?5)), 0) + 1)
-		WHERE state = 'active' AND anime_id = ?4 AND ep_key = ?5`,
-		at.UnixMilli(), cause.Error(), time.Now().Unix(), animeID, epKey)
+		SET state = 'pending', started_at = NULL, attempts = attempts + 1, retry_at = ?, error = ?
+		WHERE state = 'active' AND anime_id = ? AND ep_key = ?`,
+		at.UnixMilli(), cause.Error(), animeID, epKey)
+	return err
+}
+
+func (s *Store) Postpone(ctx context.Context, animeID int, epKey string, cause error, at time.Time) error {
+	_, err := s.w.ExecContext(ctx, `
+		UPDATE download_queue SET state = 'pending', started_at = NULL, retry_at = ?, error = ?
+		WHERE state = 'active' AND anime_id = ? AND ep_key = ?`,
+		at.UnixMilli(), cause.Error(), animeID, epKey)
 	return err
 }
 
@@ -277,17 +323,32 @@ func (s *Store) QueuedDownloads(ctx context.Context) ([]QueuedDownload, error) {
 }
 
 func (s *Store) Dequeue(ctx context.Context, animeID int, epKey string) (int, error) {
-	query := `DELETE FROM download_queue WHERE anime_id = ?`
+	which := ` WHERE anime_id = ?`
 	args := []any{animeID}
 	if epKey != "" {
-		query += ` AND ep_key = ?`
+		which += ` AND ep_key = ?`
 		args = append(args, epKey)
 	}
 
-	res, err := s.w.ExecContext(ctx, query, args...)
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE torrent_file SET picked = 0`+which+` AND selected = 1 AND picked = 1
+		  AND EXISTS (SELECT 1 FROM download_queue q WHERE q.anime_id = torrent_file.anime_id
+		              AND q.ep_key = torrent_file.ep_key AND lower(q.info_hash) = lower(torrent_file.info_hash))
+		  AND EXISTS (SELECT 1 FROM torrent_file o
+		              JOIN cache_entry c ON c.info_hash = o.info_hash AND c.file_index = o.file_index AND c.complete = 1
+		              WHERE o.anime_id = torrent_file.anime_id AND o.ep_key = torrent_file.ep_key AND o.selected = 0)`,
+		args...); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM download_queue`+which, args...)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
-	return int(n), nil
+	return int(n), tx.Commit()
 }

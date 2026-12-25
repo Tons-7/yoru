@@ -1,3 +1,5 @@
+import { renameSync } from 'node:fs'
+import { join } from 'node:path'
 import { chromium } from 'playwright'
 import { prepareLocalEpisode } from './harness-lib.mjs'
 
@@ -12,7 +14,9 @@ const check = (ok, label, detail = '') => {
   if (!ok) failures++
 }
 
-check(await prepareLocalEpisode({ base: BASE, lib: process.env.YORU_LIB, anime: ANIME }), 'test episode ready')
+const LIB = process.env.YORU_LIB
+renameSync(join(LIB, 'Yoru Test Show - 01.mkv'), join(LIB, '[E2E] Yoru Test Show - 01.mkv'))
+check(await prepareLocalEpisode({ base: BASE, lib: LIB, anime: ANIME }), 'test episode ready')
 
 const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] })
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
@@ -75,6 +79,23 @@ function changed(a, b) {
   )
 }
 
+function white(data) {
+  return page.evaluate(async (b64) => {
+    const img = new Image()
+    img.src = `data:image/png;base64,${b64}`
+    await img.decode()
+    const c = document.createElement('canvas')
+    c.width = img.width
+    c.height = img.height
+    const ctx = c.getContext('2d')
+    ctx.drawImage(img, 0, 0)
+    const d = ctx.getImageData(0, 0, c.width, c.height).data
+    let n = 0
+    for (let i = 0; i < d.length; i += 4) if (d[i] > 240 && d[i + 1] > 240 && d[i + 2] > 240) n++
+    return n
+  }, data)
+}
+
 const menu = page.getByRole('dialog', { name: 'Audio & subtitles' })
 const sizes = menu.getByRole('radiogroup', { name: 'Size' })
 const size = (name) => sizes.getByRole('radio', { name, exact: true })
@@ -100,9 +121,16 @@ await sleep(1500)
 const bigger = await shot('look-size-130')
 const grown = await changed(normal, bigger)
 check(grown > 1000, 'larger size redraws the dialogue', `${grown} px changed`)
+const [smallText, largeText] = [await white(normal), await white(bigger)]
+check(largeText > smallText + 200, 'and the letters are bigger, not smaller', `${smallText} → ${largeText} white px`)
 
 await page.reload({ waitUntil: 'domcontentloaded' })
 check(await waitPlaying(), 'playback restarted after reload')
+await sleep(3000)
+await holdAt(8.5)
+const again = await shot('look-size-130-again')
+const off = await changed(bigger, again)
+check(off < grown / 2, 'after a reload the dialogue is drawn as large as before', `${off} px differ, ${grown} between the two sizes`)
 await openMenu()
 check(await sizeIs('Extra large'), 'size is remembered across loads')
 await size('Medium').click()
@@ -117,12 +145,59 @@ for (let i = 0; i < 10; i++) await page.keyboard.press('x')
 const toast = page.getByText('Subtitle delay +1.0 s').and(page.locator(':not([role=status])'))
 check(await toast.first().waitFor({ timeout: 3000 }).then(() => true, () => false), 'x shows the new delay')
 await sleep(1500)
-const delayed = await changed(gap, await shot('look-delay-plus1'))
+const plus = await shot('look-delay-plus1')
+const delayed = await changed(gap, plus)
 check(delayed > steady + 600, 'a +1 s delay shows the earlier cue in the gap', `${delayed} px changed (noise ${steady})`)
+await openMenu()
+await menu.getByRole('button', { name: 'Keep this delay for this show' }).click()
+await page.keyboard.press('Escape')
+let kept = ''
+for (let i = 0; i < 20 && !kept; i++) {
+  await sleep(250)
+  kept = (await (await fetch(`${BASE}/api/prefs?anime=${ANIME}`)).json()).overrides?.['subtitle.delay'] ?? ''
+}
+check(kept === '{"group":"E2E","delay":1}', 'the delay can be kept for the show and release group', kept)
 for (let i = 0; i < 10; i++) await page.keyboard.press('z')
 await sleep(1500)
 const back = await changed(gap, await shot('look-delay-back'))
 check(back < 1000, 'z brings it back', `${back} px changed`)
+
+await page.reload({ waitUntil: 'domcontentloaded' })
+check(await waitPlaying(), 'playback restarted with a kept delay')
+await sleep(3000)
+await holdAt(6.5)
+const reopened = await changed(plus, await shot('look-delay-kept'))
+check(reopened < delayed / 2, 'opened again, the episode has the kept delay', `${reopened} px differ, ${delayed} without it`)
+
+const lowest = () => page.evaluate(() => {
+  const layer = [...document.querySelectorAll('canvas.JASSUB')].at(-1)
+  const probe = document.createElement('canvas')
+  probe.width = 320
+  probe.height = 720
+  const ctx = probe.getContext('2d')
+  ctx.drawImage(layer, 0, 0, 320, 720)
+  const d = ctx.getImageData(0, 0, 320, 720).data
+  let last = d.length - 1
+  while (last > 0 && d[last] < 60) last -= 4
+  const box = layer.getBoundingClientRect()
+  return {
+    drawn: last > 0,
+    text: Math.round(box.top + ((Math.floor(last / 1280) + 1) / 720) * box.height),
+    bar: Math.round(document.querySelector('[data-control-bar]').getBoundingClientRect().top),
+    height: box.height,
+  }
+})
+await holdAt(8.5)
+await shot('look-low')
+const low = await lowest()
+check(low.drawn && low.text <= low.bar + 2, "a line stays above the player's controls", JSON.stringify(low))
+await openMenu()
+await menu.getByRole('radiogroup', { name: 'Position' }).getByRole('radio', { name: 'Raised', exact: true }).click()
+await page.keyboard.press('Escape')
+await sleep(1500)
+await shot('look-raised')
+const raised = await lowest()
+check(raised.drawn && raised.text < low.text - low.height * 0.05, 'Raised moves the line up', `${low.text} → ${raised.text} of ${Math.round(low.height)} px`)
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

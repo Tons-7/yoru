@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -64,30 +67,34 @@ func isoDate(d anilist.FuzzyDate) string {
 
 func (s *Server) WarmRankings(ctx context.Context) {
 	for {
+		wait := risingTTL
 		for _, sort := range []string{anilist.SortWeek, anilist.SortMonth} {
 			days, _ := anilist.RisingWindow(sort)
-			_, err := s.rising.compute(sort, func() (anilist.DiscoverPage, error) {
+			_, _, err := s.rising.compute("warm "+sort, func() (anilist.DiscoverPage, bool, error) {
 				result, err := s.anilist.Rising(ctx, days, 30)
 				if err == nil {
 					s.rising.put(sort, result)
 				}
-				return result, err
+				return result, false, err
 			})
 			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
 				s.log.Warn("warm ranking", "sort", sort, "err", err)
+				wait = warmRetry
 			}
 		}
 
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(risingTTL):
+		case <-time.After(wait):
 		}
 	}
 }
+
+var warmRetry = 5 * time.Minute
 
 func (s *Server) ranked(r *http.Request, sort string, page, perPage int) (anilist.DiscoverPage, bool, error) {
 	days, computed := anilist.RisingWindow(sort)
@@ -99,15 +106,19 @@ func (s *Server) ranked(r *http.Request, sort string, page, perPage int) (anilis
 	if hit, ok := s.rising.get(sort); ok {
 		return hit, true, nil
 	}
-	result, err := s.rising.compute(sort, func() (anilist.DiscoverPage, error) {
+	result, saved, err := s.rising.compute(sort, func() (anilist.DiscoverPage, bool, error) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
 		defer cancel()
 		result, err := s.anilist.Rising(ctx, days, max(perPage, 30))
-		if err == nil && !anilist.UsedSaved(ctx) {
+		saved := anilist.UsedSaved(ctx)
+		if err == nil && !saved {
 			s.rising.put(sort, result)
 		}
-		return result, err
+		return result, saved, err
 	})
+	if saved && !anilist.UsedSaved(r.Context()) {
+		anilist.NoteRefreshing(r.Context())
+	}
 	return result, false, err
 }
 
@@ -117,12 +128,20 @@ type risingCache struct {
 	flight singleflight.Group
 }
 
-func (c *risingCache) compute(key string, fetch func() (anilist.DiscoverPage, error)) (anilist.DiscoverPage, error) {
-	v, err, _ := c.flight.Do(key, func() (any, error) { return fetch() })
-	if err != nil {
-		return anilist.DiscoverPage{}, err
+func (c *risingCache) compute(key string, fetch func() (anilist.DiscoverPage, bool, error)) (anilist.DiscoverPage, bool, error) {
+	type answer struct {
+		page  anilist.DiscoverPage
+		saved bool
 	}
-	return v.(anilist.DiscoverPage), nil
+	v, err, _ := c.flight.Do(key, func() (any, error) {
+		page, saved, err := fetch()
+		return answer{page, saved}, err
+	})
+	if err != nil {
+		return anilist.DiscoverPage{}, false, err
+	}
+	a := v.(answer)
+	return a.page, a.saved, nil
 }
 
 type risingEntry struct {
@@ -197,8 +216,19 @@ func (s *Server) discover(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) anilistRecheck(w http.ResponseWriter, r *http.Request) {
 	if err := s.anilist.Recheck(r.Context()); err != nil {
-		send(w, http.StatusOK, map[string]any{"live": false, "error": err.Error()})
+		send(w, http.StatusOK, map[string]any{"live": false, "error": err.Error(), "cause": networkCause(err)})
 		return
 	}
+	s.showRefresh.forgetFailed()
 	send(w, http.StatusOK, map[string]any{"live": true})
+}
+
+func networkCause(err error) string {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return "certificate"
+	}
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return "dns"
+	}
+	return ""
 }

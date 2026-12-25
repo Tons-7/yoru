@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const SeaDexURL = "https://seadex.moe/api/collections/entries/records"
@@ -41,6 +42,7 @@ type seadexPage struct {
 		Incomplete bool   `json:"incomplete"`
 		Notes      string `json:"notes"`
 		Comparison string `json:"comparison"`
+		Updated    string `json:"updated"`
 		Expand     struct {
 			Torrents []struct {
 				InfoHash     string       `json:"infoHash"`
@@ -62,6 +64,7 @@ func (c *Client) SeaDex(ctx context.Context) ([]SeaDexRelease, error) {
 	const perPage = 500
 
 	var out []SeaDexRelease
+	newest := ""
 	for page := 1; ; page++ {
 		if page > seadexPages {
 			return nil, fmt.Errorf("seadex has more than %d pages", seadexPages)
@@ -72,7 +75,7 @@ func (c *Client) SeaDex(ctx context.Context) ([]SeaDexRelease, error) {
 			"expand":  {"trs"},
 		}
 
-		body, err := c.getStrict(ctx, c.url("seadex", SeaDexURL)+"?"+params.Encode())
+		body, _, err := c.getStrict(ctx, c.url("seadex", SeaDexURL)+"?"+params.Encode())
 		if err != nil {
 			return out, err
 		}
@@ -86,6 +89,7 @@ func (c *Client) SeaDex(ctx context.Context) ([]SeaDexRelease, error) {
 		}
 
 		for _, item := range res.Items {
+			newest = max(newest, item.Updated)
 			if item.AniListID == 0 {
 				continue
 			}
@@ -119,6 +123,8 @@ func (c *Client) SeaDex(ctx context.Context) ([]SeaDexRelease, error) {
 	if len(out) == 0 {
 		return nil, fmt.Errorf("seadex returned no releases")
 	}
+	made, _ := time.Parse("2006-01-02 15:04:05Z07:00", newest)
+	c.note("seadex", made, []byte(newest))
 	return out, nil
 }
 

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,7 +20,10 @@ import (
 
 type malServer struct {
 	list    string
+	held    string
 	listing chan struct{}
+	release chan struct{}
+	free    func()
 
 	mu          sync.Mutex
 	patches     []url.Values
@@ -35,12 +39,25 @@ func (m *malServer) handler(t *testing.T) http.HandlerFunc {
 			m.patches = append(m.patches, r.PostForm)
 			status := m.patchStatus
 			m.mu.Unlock()
+			if m.release != nil {
+				<-m.release
+			}
 			if status != 0 {
 				w.WriteHeader(status)
 				io.WriteString(w, `{"error":"invalid_token"}`)
 				return
 			}
 			io.WriteString(w, `{}`)
+			return
+		}
+		if !strings.Contains(r.URL.Path, "/animelist") {
+			m.mu.Lock()
+			held := m.held
+			m.mu.Unlock()
+			if held == "" {
+				held = `{}`
+			}
+			io.WriteString(w, held)
 			return
 		}
 		if m.listing != nil {

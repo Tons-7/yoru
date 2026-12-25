@@ -11,10 +11,14 @@ import (
 	"strconv"
 )
 
+const ownSubtitleLimit = 32 << 20
+
 type ownSubtitle struct {
 	Name string `json:"name"`
 	ASS  string `json:"ass"`
 }
+
+func (s *Server) ownSubtitles() string { return filepath.Join(s.cfg.DataDir(), "subtitles") }
 
 func (s *Server) ownSubtitlePath(r *http.Request) (string, bool) {
 	anime, err1 := strconv.Atoi(r.PathValue("anime"))
@@ -22,7 +26,7 @@ func (s *Server) ownSubtitlePath(r *http.Request) (string, bool) {
 	if err1 != nil || err2 != nil || anime == 0 || episode <= 0 {
 		return "", false
 	}
-	return filepath.Join(s.cfg.DataDir(), "subtitles", fmt.Sprintf("%d-%d.json", anime, episode)), true
+	return filepath.Join(s.ownSubtitles(), fmt.Sprintf("%d-%d.json", anime, episode)), true
 }
 
 func (s *Server) getOwnSubtitle(w http.ResponseWriter, r *http.Request) {
@@ -52,12 +56,12 @@ func (s *Server) putOwnSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body ownSubtitle
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&body); err != nil || body.ASS == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, ownSubtitleLimit)).Decode(&body); err != nil || body.ASS == "" {
 		send(w, http.StatusBadRequest, map[string]any{"error": "invalid subtitle"})
 		return
 	}
-	if len(body.Name) > 200 {
-		body.Name = body.Name[:200]
+	if name := []rune(body.Name); len(name) > 200 {
+		body.Name = string(name[:200])
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		s.fail(w, "keep subtitle", err)

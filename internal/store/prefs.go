@@ -96,8 +96,6 @@ var Defaults = map[string]string{
 
 	"update.auto": "true",
 
-	"quality.ladder": `["1080p:BD:HEVC:10","1080p:BD","1080p:WEB","720p"]`,
-
 	"quality.codec":          "hevc",
 	"quality.prefer":         "best",
 	"quality.max_auto_bytes": "3221225472",
@@ -150,9 +148,8 @@ var Defaults = map[string]string{
 	"sync.poll_seconds": "900",
 	"sync.auto":         "true",
 
-	"notify.enabled":      "true",
-	"notify.releases":     "sub",
-	"notify.poll_seconds": "1800",
+	"notify.enabled":  "true",
+	"notify.releases": "sub",
 
 	"autodownload.enabled": "false",
 
@@ -219,8 +216,8 @@ func (p Prefs) Float(key string) float64 {
 func (p Prefs) All() map[string]string {
 	out := make(map[string]string, len(Defaults))
 	maps.Copy(out, Defaults)
-	for k, v := range p.values {
-		if v != "" {
+	for k := range Defaults {
+		if v := p.values[k]; v != "" {
 			out[k] = v
 		}
 	}
@@ -284,6 +281,12 @@ func ensureAnime(ctx context.Context, db execer, animeID int) error {
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO anime (id, title_romaji, synced_at) VALUES (?, 'Unknown', 0)
 		ON CONFLICT(id) DO NOTHING`, animeID)
+	return err
+}
+
+func (s *Store) KeepEnglishTitle(ctx context.Context, animeID int, title string) error {
+	_, err := s.w.ExecContext(ctx,
+		`UPDATE anime SET title_english = ? WHERE id = ? AND id < 0 AND coalesce(title_english, '') = ''`, title, animeID)
 	return err
 }
 
@@ -363,7 +366,6 @@ func (s *Store) AnimePrefs(ctx context.Context, animeID int) (map[string]string,
 
 type Bookmark struct {
 	Favourite bool   `json:"favourite"`
-	Pinned    bool   `json:"pinned"`
 	Hidden    bool   `json:"hidden"`
 	Note      string `json:"note"`
 }
@@ -373,22 +375,21 @@ func (s *Store) SetBookmark(ctx context.Context, animeID int, b Bookmark) error 
 		return err
 	}
 	_, err := s.w.ExecContext(ctx, `
-		INSERT INTO user_anime (anime_id, favourite, pinned, hidden, note, updated_at,
+		INSERT INTO user_anime (anime_id, favourite, hidden, note, updated_at,
 		                        favourite_synced, favourite_dirty)
-		VALUES (?,?,?,?,?,?,0,?)
+		VALUES (?,?,?,?,?,0,?)
 		ON CONFLICT(anime_id) DO UPDATE SET
-		    favourite=excluded.favourite, pinned=excluded.pinned,
+		    favourite=excluded.favourite,
 		    hidden=excluded.hidden, note=excluded.note, updated_at=excluded.updated_at,
 		    favourite_dirty = CASE
 		        WHEN excluded.favourite <> user_anime.favourite_synced THEN 1 ELSE 0 END`,
-		animeID, boolInt(b.Favourite), boolInt(b.Pinned), boolInt(b.Hidden),
+		animeID, boolInt(b.Favourite), boolInt(b.Hidden),
 		nullable(b.Note), time.Now().Unix(), boolInt(b.Favourite))
 	return err
 }
 
 type BookmarkPatch struct {
 	Favourite *bool   `json:"favourite"`
-	Pinned    *bool   `json:"pinned"`
 	Hidden    *bool   `json:"hidden"`
 	Note      *string `json:"note"`
 }
@@ -408,18 +409,18 @@ func (s *Store) PatchBookmark(ctx context.Context, animeID int, p BookmarkPatch)
 		note = nullable(*p.Note)
 	}
 	_, err := s.w.ExecContext(ctx, `
-		INSERT INTO user_anime (anime_id, favourite, pinned, hidden, note, updated_at,
+		INSERT INTO user_anime (anime_id, favourite, hidden, note, updated_at,
 		                        favourite_synced, favourite_dirty)
-		VALUES (?1, coalesce(?2, 0), coalesce(?3, 0), coalesce(?4, 0), ?5, ?6, 0, coalesce(?2, 0))
+		VALUES (?1, coalesce(?2, 0), coalesce(?3, 0), ?4, ?5, 0, coalesce(?2, 0))
 		ON CONFLICT(anime_id) DO UPDATE SET
 		    favourite = coalesce(?2, user_anime.favourite),
-		    pinned = coalesce(?3, user_anime.pinned),
-		    hidden = coalesce(?4, user_anime.hidden),
-		    note = CASE WHEN ?7 THEN ?5 ELSE user_anime.note END,
-		    updated_at = ?6,
+		    hidden = CASE WHEN ?3 IS NULL AND ?2 = 1 THEN 0 ELSE coalesce(?3, user_anime.hidden) END,
+		    note = CASE WHEN ?6 THEN ?4 ELSE user_anime.note END,
+		    updated_at = ?5,
 		    favourite_dirty = CASE
-		        WHEN coalesce(?2, user_anime.favourite) <> user_anime.favourite_synced THEN 1 ELSE 0 END`,
-		animeID, flag(p.Favourite), flag(p.Pinned), flag(p.Hidden), note, time.Now().Unix(), p.Note != nil)
+		        WHEN ?2 IS NULL THEN user_anime.favourite_dirty
+		        WHEN ?2 <> user_anime.favourite_synced THEN 1 ELSE 0 END`,
+		animeID, flag(p.Favourite), flag(p.Hidden), note, time.Now().Unix(), p.Note != nil)
 	return err
 }
 
@@ -459,6 +460,11 @@ func (s *Store) MarkFavouriteSynced(ctx context.Context, animeID int, favourite 
 	return err
 }
 
+func (s *Store) KeepFavourites(ctx context.Context) error {
+	_, err := s.w.ExecContext(ctx, `UPDATE user_anime SET favourite_synced = 0 WHERE favourite_dirty = 0`)
+	return err
+}
+
 func (s *Store) ApplyRemoteFavourites(ctx context.Context, ids []int) (int, error) {
 	remote := make(map[int]bool, len(ids))
 	for _, id := range ids {
@@ -466,7 +472,7 @@ func (s *Store) ApplyRemoteFavourites(ctx context.Context, ids []int) (int, erro
 	}
 
 	rows, err := s.r.QueryContext(ctx,
-		`SELECT anime_id, favourite FROM user_anime WHERE favourite_dirty = 0 AND anime_id > 0`)
+		`SELECT anime_id, favourite AND favourite_synced FROM user_anime WHERE favourite_dirty = 0 AND anime_id > 0`)
 	if err != nil {
 		return 0, err
 	}
@@ -503,7 +509,7 @@ func (s *Store) ApplyRemoteFavourites(ctx context.Context, ids []int) (int, erro
 			                        favourite_synced, favourite_dirty)
 			VALUES (?,1,?,1,0)
 			ON CONFLICT(anime_id) DO UPDATE SET
-			    favourite = 1, favourite_synced = 1, updated_at = excluded.updated_at
+			    favourite = 1, favourite_synced = 1, hidden = 0, updated_at = excluded.updated_at
 			WHERE user_anime.favourite_dirty = 0`,
 			id, now); err != nil {
 			return 0, err
@@ -528,18 +534,18 @@ func (s *Store) ApplyRemoteFavourites(ctx context.Context, ids []int) (int, erro
 
 func (s *Store) Bookmark(ctx context.Context, animeID int) (Bookmark, error) {
 	var b Bookmark
-	var fav, pin, hid int
+	var fav, hid int
 	var note *string
 	err := s.r.QueryRowContext(ctx,
-		`SELECT favourite, pinned, hidden, note FROM user_anime WHERE anime_id = ?`, animeID).
-		Scan(&fav, &pin, &hid, &note)
+		`SELECT favourite, hidden, note FROM user_anime WHERE anime_id = ?`, animeID).
+		Scan(&fav, &hid, &note)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Bookmark{}, nil
 	}
 	if err != nil {
 		return Bookmark{}, err
 	}
-	b.Favourite, b.Pinned, b.Hidden = fav == 1, pin == 1, hid == 1
+	b.Favourite, b.Hidden = fav == 1, hid == 1
 	if note != nil {
 		b.Note = *note
 	}
@@ -549,7 +555,7 @@ func (s *Store) Bookmark(ctx context.Context, animeID int) (Bookmark, error) {
 const bookmarkQuery = `
 SELECT ` + libraryColumns + favouritesFrom + latestPlayback + `
 WHERE ` + favouritesWhere + `
-ORDER BY u.pinned DESC, u.updated_at DESC
+ORDER BY u.updated_at DESC
 LIMIT ? OFFSET ?`
 
 func (s *Store) Bookmarks(ctx context.Context, p Paging) (Page[LibraryItem], error) {

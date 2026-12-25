@@ -11,9 +11,10 @@ import (
 )
 
 type bucket struct {
-	changed     chansync.BroadcastCond
-	lastChanged time.Time
-	nodes       map[*node]struct{}
+	changed       chansync.BroadcastCond
+	lastChanged   time.Time
+	lastRefreshed time.Time
+	nodes         map[*node]struct{}
 }
 
 func (b *bucket) Len() int {

@@ -13,12 +13,13 @@ import {
   smoothDevice,
   SmoothMissing,
   touchDevice,
+  videoCopier,
   type SmoothFiles,
   type SmoothRate,
   type SmoothState,
 } from './smooth'
 
-function webgpuAvailable(): boolean {
+export function webgpuAvailable(): boolean {
   return typeof navigator !== 'undefined' && 'gpu' in navigator
 }
 
@@ -27,7 +28,7 @@ export type DeviceUpscale = 'auto' | 'off' | UpscaleTier
 export type AutoTier = UpscaleTier | 'off'
 
 const DEVICE_KEY = 'yoru.anime4k'
-const TIERS: readonly string[] = ['light', 'balanced', 'full']
+const TIERS: ReadonlySet<string> = new Set(['light', 'balanced', 'full'])
 const CLIMB_FIRST_MS = 5 * 60_000
 const CLIMB_MOST_MS = 2 * 60 * 60_000
 const CLIMB_FAILED_MS = 60_000
@@ -37,7 +38,7 @@ writeKey('yoru.anime4k.auto', null)
 export function deviceUpscale(): DeviceUpscale {
   const v = readKey(DEVICE_KEY)
   if (v === 'on') return 'full'
-  return v === 'off' || TIERS.includes(v ?? '') ? (v as DeviceUpscale) : 'auto'
+  return v === 'off' || TIERS.has(v ?? '') ? (v as DeviceUpscale) : 'auto'
 }
 export const setDeviceUpscale = (choice: DeviceUpscale) => writeKey(DEVICE_KEY, choice === 'auto' ? null : choice)
 
@@ -87,7 +88,7 @@ export function upscaleHere(choice: DeviceUpscale, shared: boolean, settled: Aut
   const fallback: UpscaleTier = touchDevice() ? 'light' : 'full'
   if (choice === 'off') return { enabled: false, tier: fallback, auto: false }
   if (choice !== 'auto') return { enabled: true, tier: choice, auto: false }
-  const tier = settled && settled !== 'off' ? settled : fallback
+  const tier = settled === 'off' ? 'light' : (settled ?? fallback)
   return { enabled: shared && !touchDevice() && settled !== 'off', tier, auto: true }
 }
 
@@ -283,13 +284,14 @@ async function present(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
   build: (device: GPUDevice, input: GPUTexture) => Anime4KPipeline[],
+  onBroken: (err: unknown) => void,
 ) {
   const borrowed = loadedSmoothDevice()
   const device = borrowed ?? (await takeSpare()) ?? (await newDevice())
   const made = borrowed ? recording(borrowed) : null
   const release = () => (made ? made.release() : device.destroy())
   try {
-    return presentOn(device, made?.device ?? device, video, canvas, build, release)
+    return presentOn(device, made?.device ?? device, video, canvas, build, release, onBroken)
   } catch (err) {
     release()
     throw err
@@ -303,6 +305,7 @@ function presentOn(
   canvas: HTMLCanvasElement,
   build: (device: GPUDevice, input: GPUTexture) => Anime4KPipeline[],
   release: () => void,
+  onBroken: (err: unknown) => void,
 ) {
   const context = canvas.getContext('webgpu')
   if (!context) throw new Error('no WebGPU canvas context')
@@ -329,11 +332,11 @@ function presentOn(
 
   let stopped = false
   let handle = 0
+  let broken = 0
+  const copyVideo = videoCopier(device, video, input)
   const render = () => {
     if (stopped) return
-    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-      device.queue.copyExternalImageToTexture({ source: video }, { texture: input }, [width, height])
-    }
+    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) copyVideo()
     const encoder = device.createCommandEncoder()
     for (const p of pipelines) p.pass(encoder)
     const pass = encoder.beginRenderPass({
@@ -354,11 +357,19 @@ function presentOn(
   }
   const frame = () => {
     if (stopped) return
-    render()
     handle = video.requestVideoFrameCallback(frame)
+    try {
+      render()
+      broken = 0
+    } catch (err) {
+      if (++broken < BROKEN_FRAMES) return
+      video.cancelVideoFrameCallback(handle)
+      onBroken(err)
+    }
   }
   setCanvasRedraw(canvas, render)
-  handle = video.requestVideoFrameCallback(frame)
+  if (video.paused && !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) frame()
+  else handle = video.requestVideoFrameCallback(frame)
 
   return {
     device,
@@ -373,24 +384,38 @@ function presentOn(
 
 const SLOW_FRAME_MS = 36
 const SLOW_WINDOW = 72
+const BROKEN_FRAMES = 10
 
 function sizesFor(video: HTMLVideoElement): { native: Size; target: Size } {
   const native = { width: video.videoWidth, height: video.videoHeight }
-  const fit = Math.min(
-    (window.screen.width * devicePixelRatio) / native.width,
-    (window.screen.height * devicePixelRatio) / native.height,
-  )
+  let { width, height } = window.screen
+  if (touchDevice() && width < height !== native.width < native.height) [width, height] = [height, width]
+  const fit = Math.min((width * devicePixelRatio) / native.width, (height * devicePixelRatio) / native.height)
   const scale = Math.min(2, fit)
   return { native, target: { width: Math.round(native.width * scale) & ~1, height: Math.round(native.height * scale) & ~1 } }
 }
 
 export type UpscaleState = 'off' | 'starting' | 'on' | 'unsupported' | 'failed'
 
+let running: UpscaleState = 'off'
+const runningListeners = new Set<() => void>()
+const tellRunning = (next: UpscaleState) => {
+  running = next
+  for (const listener of runningListeners) listener()
+}
+const watchRunning = (listener: () => void) => {
+  runningListeners.add(listener)
+  return () => {
+    runningListeners.delete(listener)
+  }
+}
+export const useUpscaleRunning = () => useSyncExternalStore(watchRunning, () => running)
+
 export function useAnime4K({
   video,
   canvas,
   enabled,
-  mode,
+  mode: chosen,
   tier,
   source,
   onSlow,
@@ -407,11 +432,12 @@ export function useAnime4K({
   onSlow?: () => void
   smooth?: { enabled: boolean; held: boolean; rate: SmoothRate; onSlow?: () => void }
 }): { upscale: UpscaleState; smooth: SmoothState } {
+  const mode = tier === 'light' ? 'A' : chosen
   const slow = useEffectEvent(() => onSlow?.())
   const smoothSlow = useEffectEvent(() => smooth?.onSlow?.())
   const upscaleSteps = useEffectEvent(() => !!onSlow)
   const smoothing = !!smooth?.enabled
-  const held = smoothing && !!smooth?.held
+  const held = smoothing && smooth?.held
   const pace: SmoothRate = smoothing ? (smooth?.rate ?? 'auto') : 'auto'
   const startingPace = useEffectEvent(() => pace)
   const live = useRef<{ setRate: (rate: SmoothRate) => void } | null>(null)
@@ -438,7 +464,7 @@ export function useAnime4K({
       if (!upscaleSteps()) return
       if (!video.videoWidth) return go()
       const { native, target } = sizesFor(video)
-      void readyToSwitch(pickMode(mode), raiseTier(lowered), native, target)
+      void readyToSwitch(pickMode(chosen), raiseTier(lowered), native, target)
         .catch(() => {})
         .finally(go)
     }, climbIn())
@@ -446,7 +472,7 @@ export function useAnime4K({
       gone = true
       clearTimeout(timer)
     }
-  }, [video, lowered, mode])
+  }, [video, lowered, chosen])
 
   const [generation, setGeneration] = useState(0)
   const revived = useRef(0)
@@ -517,7 +543,9 @@ export function useAnime4K({
           heldWarm.length = 0
           if (!shared) {
             timeFrames(gpu, pipelines[pipelines.length - 1], () => {
-              if (upscaleSteps()) switchWhenReady(lowerTier(tier), slow)
+              if (!upscaleSteps()) return false
+              switchWhenReady(lowerTier(tier), slow)
+              return true
             })
           }
           return pipelines
@@ -532,6 +560,7 @@ export function useAnime4K({
             held,
             rate: startingPace(),
             build,
+            signal: gone.signal,
             onSlow: () => {
               if (cancelled) return
               if (build && upscaleSteps()) switchWhenReady(lowerTier(tier), slow)
@@ -564,7 +593,11 @@ export function useAnime4K({
       }
       if (!build) return
 
-      const shown = await present(video, canvas, build)
+      const shown = await present(video, canvas, build, (err) => {
+        if (cancelled) return
+        console.warn('anime4k stopped, playing without it:', err)
+        settle('failed', smoothEnded === 'on' ? 'failed' : smoothEnded)
+      })
       stop = shown.stop
       if (cancelled) {
         shown.stop()
@@ -620,10 +653,15 @@ export function useAnime4K({
     if (!video || !canvas) return 'off'
     return ended ?? 'starting'
   }
-  return { upscale: state(enabled, current?.upscale), smooth: state(smoothing, current?.smooth) }
+  const upscale = state(enabled, current?.upscale)
+  useEffect(() => {
+    tellRunning(upscale)
+    return () => tellRunning('off')
+  }, [upscale])
+  return { upscale, smooth: state(smoothing, current?.smooth) }
 }
 
-function timeFrames(device: GPUDevice, last: Anime4KPipeline, slow: () => void) {
+function timeFrames(device: GPUDevice, last: Anime4KPipeline, slow: () => boolean) {
   const pass = last.pass.bind(last)
   let times: number[] = []
   let fired = false
@@ -635,12 +673,9 @@ function timeFrames(device: GPUDevice, last: Anime4KPipeline, slow: () => void) 
       void device.queue.onSubmittedWorkDone().then(() => {
         times.push(performance.now() - began)
         if (times.length < SLOW_WINDOW) return
-        const median = times.sort((a, b) => a - b)[times.length >> 1]
+        const median = times.toSorted((a, b) => a - b)[times.length >> 1]
         times = []
-        if (median > SLOW_FRAME_MS) {
-          fired = true
-          slow()
-        }
+        if (!fired && median > SLOW_FRAME_MS) fired = slow()
       }, () => {})
     })
   }

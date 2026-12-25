@@ -11,6 +11,17 @@ import (
 	"time"
 )
 
+func TestAnOddlyShapedVideoKeepsItsPreviewsSmall(t *testing.T) {
+	for _, tt := range []struct {
+		aspect float64
+		want   int
+	}{{16.0 / 9.0, 90}, {4.0 / 3.0, 120}, {2.39, 68}, {9.0 / 16.0, 284}, {0, 90}, {2.0 / 16384, 640}, {16384, 20}} {
+		if got := tileHeight(tt.aspect); got != tt.want {
+			t.Errorf("a picture of shape %.4f: tiles %d high, want %d", tt.aspect, got, tt.want)
+		}
+	}
+}
+
 func TestSheetFillsTheTilesAfterTheLastKeyframe(t *testing.T) {
 	ffmpeg, _ := binaries(t)
 	dir := t.TempDir()
@@ -22,7 +33,7 @@ func TestSheetFillsTheTilesAfterTheLastKeyframe(t *testing.T) {
 	}
 
 	const duration, aspect = 61.0, 16.0 / 9.0
-	NewThumbnails(ffmpeg, slog.New(slog.NewTextHandler(io.Discard, nil))).Generate(clip, dir, duration, aspect, true)
+	NewThumbnails(t.Context(), ffmpeg, slog.New(slog.NewTextHandler(io.Discard, nil))).Generate(clip, dir, duration, aspect, false, true)
 	var f *os.File
 	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 		if opened, err := os.Open(sheetPath(dir)); err == nil {

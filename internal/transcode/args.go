@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"runtime"
@@ -14,7 +15,7 @@ func (s *Session) canDecodeInHardware() bool {
 	if v == nil {
 		return false
 	}
-	if v.BitDepth > 8 && isH264(s.Plan.VideoCodec) {
+	if v.BitDepth > 8 && v.Codec == "h264" {
 		return false
 	}
 	return true
@@ -40,13 +41,9 @@ func (s *Session) args(r *run) []string {
 	switch {
 	case offset <= 0:
 	case s.sliced():
-		a = append(a, "-seek_timestamp", "1", "-ss", fmt.Sprintf("%.3f", offset))
+		a = append(a, "-seek_timestamp", "1", "-ss", fmt.Sprintf("%.6f", offset))
 	default:
-		seek := offset
-		if s.Plan.VideoCopy {
-			seek += 0.5
-		}
-		a = append(a, "-ss", fmt.Sprintf("%.3f", seek))
+		a = append(a, "-ss", fmt.Sprintf("%.3f", offset))
 	}
 
 	rate := readRate
@@ -64,15 +61,15 @@ func (s *Session) args(r *run) []string {
 	}
 
 	a = append(a, reconnectArgs(s.Source)...)
-	video := []string{"-map", "0:v:0"}
+	video := []string{"-map", "0:V:0"}
 	if s.burnPictures > 0 {
-		graph := pictureOverlay(s.burnPictures, s.burnDelay, strings.Join(s.pictureFilters(), ","))
+		graph := pictureOverlay(s.burnPictures, s.burnDelay, strings.Join(append(s.discFrame(), s.pictureFilters()...), ","))
 		if up := s.upload(); up != "" {
 			graph = strings.TrimSuffix(graph, "[v]") + "[o];[o]" + up + "[v]"
 		}
 		video = []string{"-filter_complex", graph, "-map", "[v]"}
 	}
-	a = append(a, "-i", s.Source)
+	a = append(a, Input(s.Source)...)
 	a = append(a, video...)
 	a = append(a,
 		"-map", fmt.Sprintf("0:a:%d?", s.audioTrack),
@@ -80,7 +77,7 @@ func (s *Session) args(r *run) []string {
 		"-map_chapters", "-1",
 	)
 
-	a = append(a, s.videoArgs()...)
+	a = append(a, s.videoArgs(r.from)...)
 	a = append(a, s.audioArgs()...)
 
 	cuts := []string{
@@ -114,7 +111,7 @@ func (s *Session) args(r *run) []string {
 	return a
 }
 
-func (s *Session) videoArgs() []string {
+func (s *Session) videoArgs(from int) []string {
 	if s.Plan.VideoCopy {
 		if s.Info != nil && s.Info.Video != nil && s.Info.Video.Codec == "hevc" {
 			return []string{"-c:v", "copy", "-tag:v", "hvc1"}
@@ -126,7 +123,7 @@ func (s *Session) videoArgs() []string {
 	args := []string{"-c:v", codec}
 	filters := s.pictureFilters()
 	if s.burned && s.burnPictures == 0 {
-		filters = append(filters, s.burnFilter())
+		filters = append(filters, burnFilter)
 	}
 	if up := s.upload(); up != "" {
 		filters = append(filters, up)
@@ -136,17 +133,23 @@ func (s *Session) videoArgs() []string {
 	}
 
 	gop := int(SegmentSeconds * 24)
-	if s.Info != nil && s.Info.Video != nil && s.Info.Video.FPS > 0 {
-		gop = int(math.Round(SegmentSeconds * s.Info.Video.FPS))
+	if s.Info != nil && s.Info.Video != nil {
+		if fps := cmp.Or(s.Info.Video.WrittenFPS, s.Info.Video.FPS); fps > 0 {
+			gop = int(math.Ceil(SegmentSeconds*fps - 0.01))
+		}
 	}
+	keys := []string{"-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%.0f)*lt(n_forced,%d)", SegmentSeconds, max(s.Segments-from, 1))}
+	uneven := s.keepsUnevenRate()
 	if usesHardware(codec) {
 		args = append(args, "-g", fmt.Sprint(gop), "-keyint_min", fmt.Sprint(gop))
+		if uneven {
+			args = append(append(args, keys...), "-forced-idr", "1")
+		}
 	} else {
-		args = append(args,
-			"-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%.0f)", SegmentSeconds),
-			"-sc_threshold", "0",
-			"-preset", "veryfast",
-		)
+		args = append(append(args, keys...), "-sc_threshold", "0", "-preset", "veryfast")
+	}
+	if uneven {
+		args = append(args, "-fps_mode", "vfr", "-enc_time_base", "1:90000")
 	}
 
 	rate := s.Plan.MaxRate
@@ -199,6 +202,11 @@ func (s *Session) videoArgs() []string {
 		args = append(args, "-pix_fmt", "yuv420p")
 	}
 	return args
+}
+
+func (s *Session) keepsUnevenRate() bool {
+	return s.Info != nil && s.Info.Video != nil && s.Info.Video.UnevenRate && s.Plan.MaxRate == 0 &&
+		(!usesHardware(s.Plan.VideoCodec) || strings.Contains(s.Plan.VideoCodec, "nvenc"))
 }
 
 func capArgs(codec string, rate int) []string {
@@ -264,6 +272,9 @@ func (s *Session) pictureFilters() []string {
 
 func (s *Session) audioArgs() []string {
 	if s.Plan.AudioCopy {
+		if s.Info != nil && strings.Contains(s.Info.Container, "mpegts") && s.audioTrack < len(s.Info.Audio) && s.Info.Audio[s.audioTrack].Codec == "aac" {
+			return []string{"-c:a", "copy", "-bsf:a", "aac_adtstoasc"}
+		}
 		return []string{"-c:a", "copy"}
 	}
 	if filter := s.soundFilter(); filter != "" {
@@ -321,10 +332,6 @@ func usesHardware(codec string) bool {
 		}
 	}
 	return false
-}
-
-func isH264(codec string) bool {
-	return strings.HasPrefix(codec, "libx264") || strings.HasPrefix(codec, "h264")
 }
 
 func Format(codec string) string {

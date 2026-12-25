@@ -8,7 +8,10 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/text/unicode/norm"
+
 	"yoru/internal/anilist"
+	"yoru/internal/store"
 )
 
 type studioLists struct {
@@ -116,10 +119,12 @@ func (c *studioLists) evict() {
 }
 
 func (s *Server) browseStudio(w http.ResponseWriter, r *http.Request, studio int) {
-	b := browseFilter(r.URL.Query())
+	b := browseFilter(s.browseQuery(r))
 	page, perPage := max(b.Page, 1), perPageOf(b.PerPage)
 
-	if page == 1 && !narrows(b) && !s.studioWorks.have(studio) {
+	titles := s.store.TitleMode(r.Context(), 0)
+	byShown := strings.EqualFold(b.Sort, "title") && titles == store.TitleEnglish
+	if page == 1 && !narrows(b) && !byShown && !s.studioWorks.have(studio) {
 		name, result, err := s.anilist.StudioMedia(r.Context(), studio, b.Sort, 1, perPage)
 		if err != nil {
 			s.fail(w, "studio", err)
@@ -130,21 +135,24 @@ func (s *Server) browseStudio(w http.ResponseWriter, r *http.Request, studio int
 		shown := narrowMedia(result.Media, b)
 		s.studioWorks.servedFirst(studio, b.Sort, shown)
 		send(w, http.StatusOK, map[string]any{
-			"items": s.decorate(r, shown), "page": 1, "hasMore": result.HasNextPage, "total": result.Total - result.Dropped,
+			"items": s.decorate(r, shown), "page": 1, "hasMore": result.HasNextPage,
+			"total":  result.Total - result.Dropped - (len(result.Media) - len(shown)),
 			"studio": map[string]any{"id": studio, "name": name},
 		})
 		return
 	}
 
 	list, err := s.studioWorks.get(r.Context(), studio, func() (string, []anilist.Media, error) {
-		return s.anilist.StudioWorks(r.Context(), studio)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Minute)
+		defer cancel()
+		return s.anilist.StudioWorks(ctx, studio)
 	})
 	if err != nil {
 		s.fail(w, "studio", err)
 		return
 	}
 	works := narrowMedia(list.works, b)
-	sortMedia(works, b.Sort)
+	sortMedia(works, b.Sort, titles)
 	total := len(works)
 	from := (page - 1) * perPage
 	if page > 1 && !narrows(b) {
@@ -183,29 +191,22 @@ func perPageOf(n int) int {
 }
 
 func narrows(b anilist.Browse) bool {
-	return b.Search != "" || len(b.Genres)+len(b.ExcludeGenres)+len(b.Tags)+len(b.Formats)+len(b.Statuses) > 0 ||
-		b.Year > 0 || b.Season != "" || b.MinScore > 0 || b.MinEpisodes > 0 || b.MaxEpisodes > 0 ||
-		b.Country != "" || b.Source != ""
+	return b.Search != "" || len(b.Genres)+len(b.Tags)+len(b.Formats)+len(b.Statuses) > 0 || b.Year > 0 || b.Season != ""
 }
 
 func narrowMedia(works []anilist.Media, b anilist.Browse) []anilist.Media {
-	terms := strings.Fields(strings.ToLower(b.Search))
+	terms := strings.Fields(foldTitle(b.Search))
 	adult := containsFold(b.Genres, "Hentai")
 	var out []anilist.Media
 	for _, m := range works {
 		switch {
-		case m.IsAdult != adult,
+		case m.IsAdult != adult && (adult || !b.WithAdult),
 			len(terms) > 0 && !titleHas(m, terms),
-			!hasAll(m.Genres, b.Genres), hasAny(m.Genres, b.ExcludeGenres), !hasAll(tagNames(m), b.Tags),
+			!hasAll(m.Genres, b.Genres), !hasAll(tagNames(m), b.Tags),
 			len(b.Formats) > 0 && !containsFold(b.Formats, deref(m.Format)),
 			len(b.Statuses) > 0 && !containsFold(b.Statuses, deref(m.Status)),
 			b.Year > 0 && yearOf(m) != b.Year,
-			b.Season != "" && !strings.EqualFold(deref(m.Season), b.Season),
-			b.MinScore > 0 && (m.AverageScore == nil || *m.AverageScore <= b.MinScore),
-			b.MinEpisodes > 0 && (m.Episodes == nil || *m.Episodes < b.MinEpisodes),
-			b.MaxEpisodes > 0 && (m.Episodes == nil || *m.Episodes > b.MaxEpisodes),
-			b.Country != "" && !strings.EqualFold(deref(m.CountryOfOrigin), b.Country),
-			b.Source != "" && !strings.EqualFold(deref(m.Source), b.Source):
+			b.Season != "" && !strings.EqualFold(deref(m.Season), b.Season):
 			continue
 		}
 		out = append(out, m)
@@ -213,9 +214,21 @@ func narrowMedia(works []anilist.Media, b anilist.Browse) []anilist.Media {
 	return out
 }
 
+var plainQuotes = strings.NewReplacer("’", "'", "‘", "'", "“", `"`, "”", `"`)
+
+func foldTitle(title string) string {
+	var out strings.Builder
+	for _, r := range norm.NFD.String(strings.ToLower(plainQuotes.Replace(title))) {
+		if r < 0x0300 || r > 0x036f {
+			out.WriteRune(r)
+		}
+	}
+	return norm.NFC.String(out.String())
+}
+
 func titleHas(m anilist.Media, terms []string) bool {
 	names := append([]string{deref(m.Title.Romaji), deref(m.Title.English), deref(m.Title.Native), deref(m.Title.UserPreferred)}, m.Synonyms...)
-	haystack := strings.ToLower(strings.Join(names, "\n"))
+	haystack := foldTitle(strings.Join(names, "\n"))
 	for _, t := range terms {
 		if !strings.Contains(haystack, t) {
 			return false
@@ -242,16 +255,7 @@ func tagNames(m anilist.Media) []string {
 	return out
 }
 
-func hasAny(have, want []string) bool {
-	for _, w := range want {
-		if containsFold(have, w) {
-			return true
-		}
-	}
-	return false
-}
-
-func sortMedia(works []anilist.Media, sort string) {
+func sortMedia(works []anilist.Media, sort, titles string) {
 	num := func(p *int) int {
 		if p == nil {
 			return -1
@@ -297,9 +301,10 @@ func sortMedia(works []anilist.Media, sort string) {
 			return da - db
 		}
 	case "title":
-		less = func(a, b anilist.Media) int {
-			return strings.Compare(strings.ToLower(deref(a.Title.Romaji)), strings.ToLower(deref(b.Title.Romaji)))
+		shown := func(m anilist.Media) string {
+			return foldTitle(store.PickTitle(titles, deref(m.Title.Romaji), m.Title.English))
 		}
+		less = func(a, b anilist.Media) int { return strings.Compare(shown(a), shown(b)) }
 	default:
 		less = desc(func(m anilist.Media) int { return num(m.Popularity) })
 	}

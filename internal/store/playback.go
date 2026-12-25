@@ -24,6 +24,8 @@ type TorrentRecord struct {
 	FilePath  string
 	Manual    bool
 	Picked    bool
+	Aside     bool
+	LetGo     bool
 }
 
 type PlaybackState struct {
@@ -34,7 +36,11 @@ type PlaybackState struct {
 	Played   float64
 	Ending   float64
 	Catchup  bool
+	At       time.Time
+	Report   int64
 }
+
+const reportsKept = 90 * 24 * time.Hour
 
 const EndingThreshold = "ed"
 
@@ -56,10 +62,15 @@ func finished(position, duration float64, watched bool, threshold, done float64)
 
 func (s *Store) LastPlayed(ctx context.Context) (animeID int, epKey string, ok bool) {
 	var watched, dismissed int
+	var position, duration, done float64
 	err := s.r.QueryRowContext(ctx, `
-		SELECT anime_id, ep_key, watched, dismissed FROM playback
-		ORDER BY last_played_at DESC, rowid DESC LIMIT 1`).Scan(&animeID, &epKey, &watched, &dismissed)
-	if err != nil || watched == 1 || dismissed == 1 {
+		SELECT anime_id, ep_key, watched, dismissed, position_s, coalesce(duration_s, 0), coalesce(done_s, 0) FROM playback
+		ORDER BY last_played_at DESC, rowid DESC LIMIT 1`).
+		Scan(&animeID, &epKey, &watched, &dismissed, &position, &duration, &done)
+	if err != nil || dismissed == 1 {
+		return 0, "", false
+	}
+	if watched == 1 && !resumable(position, duration, true, s.thresholdFor(ctx, animeID), done) {
 		return 0, "", false
 	}
 	return animeID, epKey, true
@@ -117,36 +128,42 @@ func (s *Store) recordTorrent(ctx context.Context, t TorrentRecord, allowed []st
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO torrent_file (info_hash, file_index, path, size_bytes, anime_id, ep_key, selected, picked)
-		VALUES (?,?,?,?,?,?,1,?)
+		VALUES (?,?,?,?,?,?,?,?)
 		ON CONFLICT(info_hash, file_index) DO UPDATE SET
 		    picked=CASE WHEN torrent_file.anime_id IS excluded.anime_id AND torrent_file.ep_key IS excluded.ep_key
 		                THEN max(torrent_file.picked, excluded.picked) ELSE excluded.picked END,
-		    anime_id=excluded.anime_id, ep_key=excluded.ep_key, selected=1`,
+		    anime_id=excluded.anime_id, ep_key=excluded.ep_key, selected=max(torrent_file.selected, excluded.selected), readied_at=NULL`,
 		t.InfoHash, t.FileIndex, t.FilePath, t.TotalSize,
-		nullableInt(t.AnimeID), nullable(t.EpKey), boolInt(t.Picked)); err != nil {
+		nullableInt(t.AnimeID), nullable(t.EpKey), boolInt(!t.Aside), boolInt(t.Picked)); err != nil {
+		return err
+	}
+
+	if !t.Aside {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE torrent_file SET selected = 0, readied_at = NULL
+			WHERE anime_id = ? AND ep_key = ? AND NOT (info_hash = ? AND file_index = ?)`,
+			nullableInt(t.AnimeID), nullable(t.EpKey), t.InfoHash, t.FileIndex); err != nil {
+			return err
+		}
+	}
+
+	var kept int
+	if err := tx.QueryRowContext(ctx,
+		`DELETE FROM cache_entry WHERE info_hash = ? AND file_index = ? RETURNING kept`,
+		t.InfoHash, WholeTorrent).Scan(&kept); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE torrent_file SET selected = 0
-		WHERE anime_id = ? AND ep_key = ? AND NOT (info_hash = ? AND file_index = ?)`,
-		nullableInt(t.AnimeID), nullable(t.EpKey), t.InfoHash, t.FileIndex); err != nil {
-		return err
-	}
-
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM cache_entry WHERE info_hash = ? AND file_index = ?`,
-		t.InfoHash, WholeTorrent); err != nil {
-		return err
-	}
-
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO cache_entry (info_hash, file_index, bytes_on_disk, pinned, last_played_at)
-		VALUES (?,?,0,0,?)
+		INSERT INTO cache_entry (info_hash, file_index, bytes_on_disk, pinned, last_played_at, kept, added_at)
+		VALUES (?1,?2,0,0,?3,?4,?3)
 		ON CONFLICT(info_hash, file_index) DO UPDATE SET
-		    last_played_at=excluded.last_played_at`,
-		t.InfoHash, t.FileIndex, now); err != nil {
+		    last_played_at=excluded.last_played_at, kept=max(cache_entry.kept, excluded.kept)`,
+		t.InfoHash, t.FileIndex, now, kept); err != nil {
 		return err
+	}
+	if t.Aside {
+		return tx.Commit()
 	}
 
 	if _, err := tx.ExecContext(ctx, `
@@ -164,6 +181,14 @@ func (s *Store) recordTorrent(ctx context.Context, t TorrentRecord, allowed []st
 }
 
 func (s *Store) TorrentForEpisode(ctx context.Context, animeID int, epKey string) (TorrentRecord, bool, error) {
+	return s.episodeTorrent(ctx, animeID, epKey, `f.selected = 1`)
+}
+
+func (s *Store) TorrentInEngine(ctx context.Context, animeID int, epKey string, engineID, fileIndex int) (TorrentRecord, bool, error) {
+	return s.episodeTorrent(ctx, animeID, epKey, `t.engine_id = ? AND f.file_index = ?`, engineID, fileIndex)
+}
+
+func (s *Store) episodeTorrent(ctx context.Context, animeID int, epKey, which string, args ...any) (TorrentRecord, bool, error) {
 	var t TorrentRecord
 	var manual int
 	err := s.r.QueryRowContext(ctx, `
@@ -172,9 +197,9 @@ func (s *Store) TorrentForEpisode(ctx context.Context, animeID int, epKey string
 		       coalesce(t.manual, 0)
 		FROM torrent_file f
 		JOIN torrent t ON t.info_hash = f.info_hash
-		WHERE f.anime_id = ? AND f.ep_key = ? AND f.selected = 1
+		WHERE f.anime_id = ? AND f.ep_key = ? AND `+which+`
 		ORDER BY t.engine_id IS NULL, t.added_at DESC
-		LIMIT 1`, animeID, epKey).
+		LIMIT 1`, append([]any{animeID, epKey}, args...)...).
 		Scan(&t.InfoHash, &t.EngineID, &t.Name, &t.Title, &t.TotalSize, &t.FileIndex, &t.FilePath, &manual)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TorrentRecord{}, false, nil
@@ -295,6 +320,7 @@ type Download struct {
 	Group      string   `json:"group,omitempty"`
 	Resolution string   `json:"resolution,omitempty"`
 	Codec      string   `json:"codec,omitempty"`
+	Whole      bool     `json:"-"`
 }
 
 func (s *Store) DownloadStatus(ctx context.Context) ([]Download, error) {
@@ -306,17 +332,19 @@ func (s *Store) DownloadStatus(ctx context.Context) ([]Download, error) {
 		       coalesce(max(f.anime_id), 0),
 		       coalesce(group_concat(f.ep_key, ','), ''),
 		       coalesce(sum(c.bytes_on_disk), 0), max(coalesce(c.pinned, 0)), max(coalesce(c.kept, 0)),
-		       max(a.title_romaji), max(a.title_english), max(a.cover_url), coalesce(t.readied_at, 0)
+		       max(a.title_romaji), max(a.title_english), max(a.cover_url), coalesce(t.readied_at, 0),
+		       min(EXISTS (SELECT 1 FROM cache_entry w WHERE w.info_hash = f.info_hash AND w.complete = 1
+		                   AND (w.file_index = f.file_index OR w.file_index = ?)))
 		FROM torrent t
 		JOIN (
-		    SELECT info_hash, file_index, anime_id, ep_key, size_bytes FROM torrent_file
-		    WHERE selected = 1
+		    SELECT info_hash, file_index, anime_id, ep_key, size_bytes FROM torrent_file f
+		    WHERE f.selected = 1 OR `+backAgain+`
 		    ORDER BY info_hash, ep_key IS NULL, CAST(ep_key AS INTEGER), file_index
 		) f ON f.info_hash = t.info_hash
 		LEFT JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index = f.file_index
 		LEFT JOIN anime a ON a.id = f.anime_id
 		GROUP BY t.info_hash
-		ORDER BY t.added_at DESC`)
+		ORDER BY t.added_at DESC`, WholeTorrent)
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +359,7 @@ func (s *Store) DownloadStatus(ctx context.Context) ([]Download, error) {
 		var readied int64
 		if err := rows.Scan(&d.InfoHash, &d.Name, &d.State, &d.TotalSize,
 			&d.AnimeID, &episodes, &d.OnDisk, &pinned, &kept,
-			&romaji, &english, &d.Cover, &readied); err != nil {
+			&romaji, &english, &d.Cover, &readied, &d.Whole); err != nil {
 			return nil, err
 		}
 		d.Pinned, d.Kept = pinned == 1, kept == 1
@@ -431,9 +459,10 @@ func (s *Store) SavePlaybackFinished(ctx context.Context, p PlaybackState) (bool
 		existed                    bool
 	)
 	var flag int
+	var last int64
 	err = tx.QueryRowContext(ctx,
-		`SELECT position_s, coalesce(duration_s, 0), played_s, watched FROM playback WHERE anime_id = ? AND ep_key = ?`,
-		p.AnimeID, p.EpKey).Scan(&position, &duration, &played, &flag)
+		`SELECT position_s, coalesce(duration_s, 0), played_s, watched, last_played_at FROM playback WHERE anime_id = ? AND ep_key = ?`,
+		p.AnimeID, p.EpKey).Scan(&position, &duration, &played, &flag, &last)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		if err := ensureAnime(ctx, tx, p.AnimeID); err != nil {
@@ -443,6 +472,33 @@ func (s *Store) SavePlaybackFinished(ctx context.Context, p PlaybackState) (bool
 		return false, false, err
 	default:
 		existed, watched = true, flag == 1
+	}
+
+	now := time.Now()
+	at := now
+	if !p.At.IsZero() && p.At.Before(now) {
+		at = p.At
+	}
+	if p.Report > 0 {
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO saved_report (anime_id, ep_key, at) VALUES (?,?,?) ON CONFLICT DO NOTHING`,
+			p.AnimeID, p.EpKey, p.Report)
+		if err != nil {
+			return false, false, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return watched, false, nil
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM saved_report WHERE at < ?`,
+			now.Add(-reportsKept).UnixMilli()); err != nil {
+			return false, false, err
+		}
+	}
+	older := last > at.Add(time.Minute).Unix()
+	kept := position
+	reachedBefore := duration > 0 && position/duration >= threshold
+	if ending > 0 {
+		reachedBefore = position >= ending
 	}
 
 	if p.Duration > 0 {
@@ -458,7 +514,13 @@ func (s *Store) SavePlaybackFinished(ctx context.Context, p PlaybackState) (bool
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO watch_time (day, seconds) VALUES (?, ?)
 			ON CONFLICT(day) DO UPDATE SET seconds = seconds + excluded.seconds`,
-			time.Now().Format("2006-01-02"), step); err != nil {
+			at.Format("2006-01-02"), step); err != nil {
+			return false, false, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO show_time (anime_id, seconds) VALUES (?, ?)
+			ON CONFLICT(anime_id) DO UPDATE SET seconds = seconds + excluded.seconds`,
+			p.AnimeID, step); err != nil {
 			return false, false, err
 		}
 	}
@@ -467,8 +529,9 @@ func (s *Store) SavePlaybackFinished(ctx context.Context, p PlaybackState) (bool
 	if ending > 0 {
 		reached = p.Position >= ending
 	}
+	var watchedAt int64
 	if reached && played >= duration*playedShare {
-		watched = true
+		watched, watchedAt = true, at.Unix()
 		if err := leaveUpNext(ctx, tx, p.AnimeID, p.EpKey); err != nil {
 			return false, false, err
 		}
@@ -477,17 +540,27 @@ func (s *Store) SavePlaybackFinished(ctx context.Context, p PlaybackState) (bool
 	if !reached || watched || !existed {
 		position = p.Position
 	}
+	if older {
+		position = kept
+	}
 
 	finished := boolInt(watched && !(existed && flag == 1))
-	resumed := boolInt(step > 0)
+	if watchedAt > 0 && flag == 1 && !reachedBefore {
+		behind, err := listBehind(ctx, tx, p.AnimeID, p.EpKey)
+		if err != nil {
+			return false, false, err
+		}
+		finished = boolInt(behind)
+	}
+	resumed := boolInt(step > 0 && !older)
 	var done any
 	if watched && ending > 0 {
 		done = ending
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO playback (anime_id, ep_key, position_s, duration_s, played_s, watched, play_count, last_played_at, done_s)
-		VALUES (?,?,?,?,?,?,?,?,?)
+		INSERT INTO playback (anime_id, ep_key, position_s, duration_s, played_s, watched, play_count, last_played_at, done_s, watched_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(anime_id, ep_key) DO UPDATE SET
 		    position_s=excluded.position_s,
 		    duration_s=coalesce(nullif(excluded.duration_s, 0), playback.duration_s),
@@ -496,13 +569,30 @@ func (s *Store) SavePlaybackFinished(ctx context.Context, p PlaybackState) (bool
 		    dismissed=CASE WHEN ? = 1 THEN 0 ELSE playback.dismissed END,
 		    play_count=playback.play_count + ?,
 		    last_played_at=excluded.last_played_at,
-		    done_s=coalesce(excluded.done_s, playback.done_s)`,
+		    done_s=coalesce(excluded.done_s, playback.done_s),
+		    watched_at=max(playback.watched_at, excluded.watched_at)`,
 		p.AnimeID, p.EpKey, position, p.Duration, played, boolInt(watched), finished,
-		time.Now().Unix(), done, resumed, finished)
+		max(last, at.Unix()), done, watchedAt, resumed, finished)
 	if err != nil {
 		return false, false, err
 	}
 	return watched, finished == 1, tx.Commit()
+}
+
+func listBehind(ctx context.Context, tx *sql.Tx, animeID int, key string) (bool, error) {
+	number, err := strconv.Atoi(key)
+	if err != nil {
+		return false, nil
+	}
+	progress, listed, err := listProgress(ctx, tx, animeID)
+	return listed && progress < number, err
+}
+
+func (s *Store) Reached(ctx context.Context, p PlaybackState) bool {
+	if ending := s.endingAt(ctx, p); ending > 0 {
+		return p.Position >= ending
+	}
+	return p.Duration > 0 && p.Position/p.Duration >= s.thresholdFor(ctx, p.AnimeID)
 }
 
 func (s *Store) thresholdFor(ctx context.Context, animeID int) float64 {
@@ -545,6 +635,7 @@ func (s *Store) SkipRanges(ctx context.Context, animeID, episode int) ([]player.
 		FROM skip_time k
 		JOIN anime a ON a.mal_id = k.mal_id
 		WHERE a.id = ? AND k.number = ?
+		  AND NOT EXISTS (SELECT 1 FROM skip_shared WHERE key = 'wrong:' || k.skip_id)
 		ORDER BY k.start_s`, animeID, episode)
 	if err != nil {
 		return nil, err
@@ -583,22 +674,42 @@ func (s *Store) playable(ctx context.Context, animeID int, epKey string, finishe
 	err := s.r.QueryRowContext(ctx, `
 		SELECT f.info_hash, coalesce(t.engine_id, 0), coalesce(t.name, ''), t.title,
 		       coalesce(f.size_bytes, 0), f.file_index, coalesce(f.path, ''),
-		       coalesce(t.manual, 0), f.picked
+		       coalesce(t.manual, 0), f.picked, `+backAgain+`
 		FROM torrent_file f
 		JOIN torrent t ON t.info_hash = f.info_hash
 		LEFT JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index = f.file_index
 		WHERE f.anime_id = ? AND f.ep_key = ?
 		  AND (f.selected = 1 AND ? = 0 OR (coalesce(c.complete, 0) = 1 AND t.engine_id IS NOT NULL))
-		ORDER BY NOT (f.selected = 1 AND f.picked = 1), coalesce(c.complete, 0) = 0, f.selected = 0,
+		ORDER BY NOT (f.selected = 1 AND f.picked = 1 AND NOT `+stoppedDownload("f")+`), f.picked < 0, coalesce(c.complete, 0) = 0, f.selected = 0,
 		         t.engine_id IS NULL, t.added_at DESC
 		LIMIT 1`, animeID, epKey, boolInt(finished)).
-		Scan(&t.InfoHash, &t.EngineID, &t.Name, &t.Title, &t.TotalSize, &t.FileIndex, &t.FilePath, &manual, &picked)
+		Scan(&t.InfoHash, &t.EngineID, &t.Name, &t.Title, &t.TotalSize, &t.FileIndex, &t.FilePath, &manual, &picked, &t.Aside)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TorrentRecord{}, false, nil
 	}
 	if err != nil {
 		return TorrentRecord{}, false, err
 	}
-	t.AnimeID, t.EpKey, t.Manual, t.Picked = animeID, epKey, manual == 1, picked == 1
+	t.AnimeID, t.EpKey, t.Manual, t.Picked, t.LetGo = animeID, epKey, manual == 1, picked == 1, picked < 0
 	return t, true, nil
+}
+
+func (s *Store) LetGoOfPick(ctx context.Context, animeID int, epKey string) error {
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	const letGo = ` lower(info_hash) IN (SELECT lower(info_hash) FROM torrent_file WHERE anime_id = ?1 AND ep_key = ?2 AND picked < 0)`
+	for _, change := range []string{
+		`UPDATE torrent_file SET picked = -1 WHERE anime_id = ?1 AND ep_key = ?2 AND picked = 1`,
+		`UPDATE torrent SET manual = 0 WHERE manual = 1 AND` + letGo + `
+			AND NOT EXISTS (SELECT 1 FROM torrent_file o WHERE o.info_hash = torrent.info_hash AND o.picked = 1)`,
+		`UPDATE download_queue SET info_hash = NULL, release_name = NULL WHERE anime_id = ?1 AND ep_key = ?2 AND` + letGo,
+	} {
+		if _, err := tx.ExecContext(ctx, change, animeID, epKey); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

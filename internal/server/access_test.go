@@ -1,17 +1,21 @@
 package server
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	qrcode "github.com/yeqown/go-qrcode/v2"
 
@@ -128,6 +132,85 @@ func TestQueryTokenSetsCookie(t *testing.T) {
 		}
 	}
 	t.Fatal("no cookie set")
+}
+
+func TestOpeningAPageKeepsADevicePaired(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	h.server.token = "s3cret"
+	kept := func(target, accept, token string) map[string]int {
+		res := h.from(t, "192.168.1.50:5555", target, http.Header{
+			"Accept": {accept}, "Cookie": {accessCookie + "=" + token + "; " + deviceCookie + "=mine"},
+		})
+		out := map[string]int{}
+		for _, c := range res.Cookies() {
+			out[c.Name+"="+c.Value] = c.MaxAge
+		}
+		return out
+	}
+	got := kept("/", "text/html", "s3cret")
+	for _, want := range []string{accessCookie + "=s3cret", deviceCookie + "=mine"} {
+		if got[want] < 300*24*3600 {
+			t.Errorf("%s lasts %d s after a page load; have %v", want, got[want], got)
+		}
+	}
+	if got := kept("/api/health", "application/json", "s3cret"); len(got) != 0 {
+		t.Errorf("an API call set %v", got)
+	}
+	if got := kept("/", "text/html", "old"); got[accessCookie+"=old"] != 0 || got[deviceCookie+"=mine"] != 0 {
+		t.Errorf("a device that isn't paired got %v", got)
+	}
+
+	h = approvalHarness(t, approvalOnce)
+	waiting := newDevice(t, h)
+	waiting.get("/?token=s3cret", true)
+	if res := waiting.get("/", true); res.StatusCode != http.StatusForbidden || len(res.Cookies()) != 0 {
+		t.Errorf("a waiting device got %d with %v", res.StatusCode, res.Cookies())
+	}
+}
+
+func TestTheSecureNameOpensOverHTTPS(t *testing.T) {
+	h := newHarness(t, config.Config{Addr: "0.0.0.0:4321"}, nil)
+	h.server.token = "s3cret"
+	was := secureName
+	t.Cleanup(func() { secureName = was })
+	name := ""
+	secureName = func(*Server) string { return name }
+
+	open := func(host, target string, change func(*http.Request)) string {
+		req := httptest.NewRequest("GET", target, nil)
+		req.RemoteAddr, req.Host = "192.168.1.50:5555", host
+		req.Header.Set("Accept", "text/html")
+		if change != nil {
+			change(req)
+		}
+		rec := httptest.NewRecorder()
+		h.handler.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTemporaryRedirect {
+			return rec.Header().Get("Location")
+		}
+		return ""
+	}
+	const host = "myyoru.duckdns.org:4321"
+	if got := open(host, "/", nil); got != "" {
+		t.Errorf("with no certificate yet, sent to %q", got)
+	}
+	name = "myyoru.duckdns.org"
+	if got := open(host, "/watch/1?token=s3cret", nil); got != "https://"+host+"/watch/1?token=s3cret" {
+		t.Errorf("sent to %q", got)
+	}
+	for what, got := range map[string]string{
+		"already secure":     open(host, "/", func(r *http.Request) { r.TLS = &tls.ConnectionState{} }),
+		"the plain address":  open("192.168.1.20:4321", "/", nil),
+		"another port":       open("myyoru.duckdns.org:8080", "/", nil),
+		"an API call":        open(host, "/api/health", func(r *http.Request) { r.Header.Set("Accept", "application/json") }),
+		"a player's link":    open(host, "/x/grant/a.mkv", nil),
+		"behind a proxy":     open(host, "/", func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "https") }),
+		"a posted form page": open(host, "/", func(r *http.Request) { r.Method = http.MethodPost }),
+	} {
+		if got != "" {
+			t.Errorf("%s was sent to %q", what, got)
+		}
+	}
 }
 
 func TestMissingTokenFailsClosedForRemotes(t *testing.T) {
@@ -355,7 +438,7 @@ func TestLoopbackRefusesOtherSitesSubrequests(t *testing.T) {
 		{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"},
 		{"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"},
 	} {
-		if rec := get("/api/torrents?q=x", header); rec.Code != http.StatusForbidden {
+		if rec := get("/api/setup", header); rec.Code != http.StatusForbidden {
 			t.Errorf("%v: status %d, want 403", header, rec.Code)
 		}
 	}
@@ -414,8 +497,21 @@ func TestHostOnlyRoutesRefusePairedDevices(t *testing.T) {
 		{"GET", "/api/app/activity", ""},
 		{"GET", "/api/app/startup", ""},
 		{"POST", "/api/app/startup", `{"on":true}`},
+		{"POST", "/api/app/start-menu", `{"on":false}`},
 		{"GET", "/api/log", ""},
 		{"POST", "/api/log/folder", ""},
+		{"POST", "/api/open-link", `{}`},
+		{"POST", "/api/together", `{}`},
+		{"GET", "/api/settings", ""},
+		{"PUT", "/api/profile/name", `{}`},
+		{"PUT", "/api/profile/avatar", ""},
+		{"DELETE", "/api/profile/avatar", ""},
+		{"PUT", "/api/sites", `{}`},
+		{"POST", "/api/sites/test", `{}`},
+		{"POST", "/api/downloads/0123456789abcdef0123456789abcdef01234567/reveal", ""},
+		{"POST", "/api/jimaku/key", `{}`},
+		{"GET", "/api/backup/full", ""},
+		{"POST", "/api/backup/full", ""},
 	} {
 		req := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
 		req.RemoteAddr = "192.168.1.50:5555"
@@ -673,7 +769,95 @@ func TestBoundDetectsRemoteReachability(t *testing.T) {
 	}
 }
 
-func TestAccessNetworkSwitchMovesTheListener(t *testing.T) {
+type cutWriter struct {
+	http.ResponseWriter
+	cut bool
+}
+
+func (w *cutWriter) SetWriteDeadline(time.Time) error {
+	w.cut = true
+	return nil
+}
+
+func TestTurningOtherDevicesOffClosesTheNetwork(t *testing.T) {
+	h := newHarness(t, config.Config{Addr: "127.0.0.1:4321"}, nil)
+	var moved []string
+	var refuse error
+	h.server.rebind = func(addr string) error { moved = append(moved, addr); return refuse }
+	h.store.SetSetting(t.Context(), lanSetting, "true")
+	open := func(from string) *cutWriter {
+		r := httptest.NewRequest(http.MethodGet, "/api/local/1/stream", nil)
+		r.RemoteAddr = from
+		w := &cutWriter{ResponseWriter: httptest.NewRecorder()}
+		t.Cleanup(h.server.remote.track(w, r))
+		return w
+	}
+	phone, here := open("192.168.1.20:5555"), open("127.0.0.1:5555")
+
+	refuse = errors.New("the port is taken")
+	if code, _ := h.call(t, "POST", "/api/access/network", `{"lan":false}`); code < 400 {
+		t.Errorf("a listener that would not move answered %d", code)
+	}
+	if v, _ := h.store.Setting(t.Context(), lanSetting); v != "true" || phone.cut {
+		t.Errorf("after a failed move: setting %q, phone cut %v; want both left alone", v, phone.cut)
+	}
+
+	refuse = nil
+	if code, out := h.call(t, "POST", "/api/access/network", `{"lan":false}`); code != http.StatusOK || out["reachable"] != false {
+		t.Fatalf("turning it off: %d %v", code, out)
+	}
+	if moved[len(moved)-1] != "127.0.0.1:4321" {
+		t.Errorf("the listener moved to %v, want this PC only", moved)
+	}
+	if v, _ := h.store.Setting(t.Context(), lanSetting); v != "false" {
+		t.Errorf("saved %q, want false", v)
+	}
+	if !phone.cut {
+		t.Error("a phone's open stream was left running")
+	}
+	if here.cut {
+		t.Error("a stream on this PC was cut")
+	}
+}
+
+func TestOtherDevicesOffWinsOverTheConfigFile(t *testing.T) {
+	for _, tc := range []struct{ configured, allowed, want string }{
+		{"0.0.0.0:9000", "", "0.0.0.0:9000"},
+		{"0.0.0.0:9000", "false", "127.0.0.1:9000"},
+		{":9000", "false", "127.0.0.1:9000"},
+		{"[::]:9000", "false", "127.0.0.1:9000"},
+		{"192.168.1.5:9000", "false", "127.0.0.1:9000"},
+		{"127.0.0.1:9000", "false", "127.0.0.1:9000"},
+		{"localhost:9000", "false", "localhost:9000"},
+		{"[::1]:9000", "false", "[::1]:9000"},
+		{"127.0.0.1:9000", "true", "0.0.0.0:9000"},
+	} {
+		if got := ListenAddr(tc.configured, tc.allowed); got != tc.want {
+			t.Errorf("%s with the switch at %q: listens on %s, want %s", tc.configured, tc.allowed, got, tc.want)
+		}
+	}
+
+	h := newHarness(t, config.Config{Addr: "0.0.0.0:4321"}, nil)
+	var moved []string
+	h.server.OnRebind(func(addr string) error { moved = append(moved, addr); return nil })
+	if _, out := h.call(t, "GET", "/api/access", ""); out["reachable"] != true {
+		t.Fatalf("before the switch is touched config.toml decides: %v", out)
+	}
+	if code, out := h.call(t, "POST", "/api/access/network", `{"lan":false}`); code != http.StatusOK || out["listening"] != "127.0.0.1:4321" {
+		t.Fatalf("turning it off: %d %v", code, out)
+	}
+	if len(moved) != 1 || moved[0] != "127.0.0.1:4321" {
+		t.Errorf("the listener moved to %v, want this PC only", moved)
+	}
+	if _, out := h.call(t, "GET", "/api/access", ""); out["reachable"] != false || out["listening"] != "127.0.0.1:4321" {
+		t.Errorf("once off: %v", out)
+	}
+	if len(h.server.PairingURLs()) != 0 {
+		t.Error("pairing links are handed out while other devices are off")
+	}
+}
+
+func TestAccessNetworkSwitchRefusesOtherDevices(t *testing.T) {
 	var moved []string
 	s := &Server{
 		cfg:    config.Config{Addr: "127.0.0.1:4321"},
@@ -695,6 +879,59 @@ func TestAccessNetworkSwitchMovesTheListener(t *testing.T) {
 		t.Errorf("the listener moved for a remote caller: %v", moved)
 	}
 }
+
+func TestAccessNetworkSwitchIsSavedOnlyWhenTheListenerMoved(t *testing.T) {
+	h := newHarness(t, config.Config{Addr: "127.0.0.1:4321"}, nil)
+	var moved []string
+	var refuse error
+	h.server.OnRebind(func(addr string) error {
+		if refuse != nil {
+			return refuse
+		}
+		moved = append(moved, addr)
+		return nil
+	})
+	saved := func() string {
+		v, _ := h.store.Setting(t.Context(), lanSetting)
+		return v
+	}
+
+	refuse = errors.New("listen tcp 0.0.0.0:4321: bind: Only one usage of each socket address")
+	code, out := h.call(t, "POST", "/api/access/network", `{"lan":true}`)
+	if msg, _ := out["error"].(string); code != http.StatusConflict || !strings.Contains(msg, "4321") || strings.Contains(msg, "bind") {
+		t.Errorf("a port that is taken answered %d %q", code, msg)
+	}
+	if saved() != "" {
+		t.Errorf("saved as %q though nothing moved", saved())
+	}
+
+	h.store.SetSetting(t.Context(), lanSetting, "true")
+	if code, _ := h.call(t, "POST", "/api/access/network", `{"lan":false}`); code != http.StatusConflict || saved() != "true" {
+		t.Errorf("turning it off without moving answered %d, saved %q", code, saved())
+	}
+
+	refuse = nil
+	phone := httptest.NewRequest("GET", "/api/local/1/stream", nil)
+	phone.RemoteAddr = "192.168.1.50:5555"
+	aborted := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	defer h.server.remote.track(aborted, phone)()
+	if code, _ := h.call(t, "POST", "/api/access/network", `{"lan":false}`); code != http.StatusOK || saved() != "false" {
+		t.Errorf("turning it off answered %d, saved %q", code, saved())
+	}
+	if !aborted.cut {
+		t.Error("a phone's open stream kept going with network access off")
+	}
+	if want := []string{"127.0.0.1:4321"}; !slices.Equal(moved, want) {
+		t.Errorf("listened on %v, want %v", moved, want)
+	}
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	cut bool
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(time.Time) error { d.cut = true; return nil }
 
 func TestAccessNetworkSwitchNeedsAListener(t *testing.T) {
 	s := &Server{cfg: config.Config{Addr: "127.0.0.1:4321"}}

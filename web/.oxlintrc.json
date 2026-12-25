@@ -1,12 +1,100 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
+  "options": { "typeAware": true, "reportUnusedDisableDirectives": "warn" },
+  "plugins": ["react", "typescript", "oxc", "unicorn", "import", "jsx-a11y", "promise", "react-perf"],
+  "categories": { "correctness": "warn", "suspicious": "warn" },
+  "env": { "browser": true, "es2024": true },
+  "ignorePatterns": ["src/player/flyhigh_web.d.ts"],
   "rules": {
     "react/rules-of-hooks": "error",
+    "react/only-export-components": ["warn", { "allowConstantExport": true }],
+    "react/no-object-type-as-default-prop": "warn",
+    "react/jsx-no-useless-fragment": ["warn", { "allowExpressions": true }],
+    "react/iframe-missing-sandbox": "off",
     "react/immutability": "off",
     "react/refs": "off",
+    "react/hooks": "off",
     "react/set-state-in-effect": "off",
     "react/preserve-manual-memoization": "off",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
+    "react/exhaustive-effect-dependencies": "off",
+    "react/memo-dependencies": "off",
+    "react/react-in-jsx-scope": "off",
+
+    "typescript/no-floating-promises": [
+      "error",
+      { "allowForKnownSafeCalls": [{ "from": "package", "name": "NavigateFunction", "package": "react-router" }] }
+    ],
+    "typescript/no-misused-promises": ["error", { "checksVoidReturn": false }],
+    "typescript/no-misused-spread": ["warn", { "allow": ["string"] }],
+    "typescript/switch-exhaustiveness-check": ["warn", { "considerDefaultExhaustiveForUnions": true }],
+    "typescript/only-throw-error": ["error", { "allowThrowingUnknown": true }],
+    "typescript/prefer-promise-reject-errors": ["error", { "allowThrowingUnknown": true }],
+    "typescript/return-await": "warn",
+    "typescript/no-deprecated": "warn",
+    "typescript/consistent-return": "off",
+    "typescript/no-unsafe-type-assertion": "off",
+
+    "eslint/preserve-caught-error": "error",
+    "eslint/no-useless-return": "warn",
+    "eslint/no-shadow": "off",
+    "eslint/no-underscore-dangle": "off",
+    "eslint/no-unmodified-loop-condition": "off",
+
+    "unicorn/no-array-sort": "warn",
+    "unicorn/no-array-reverse": "warn",
+    "unicorn/prefer-array-find": "warn",
+    "unicorn/prefer-set-has": "warn",
+    "unicorn/prefer-math-min-max": "warn",
+    "unicorn/no-useless-spread": "off",
+    "unicorn/consistent-function-scoping": "off",
+    "unicorn/prefer-add-event-listener": "off",
+    "unicorn/require-post-message-target-origin": "off",
+
+    "import/default": "off",
+    "import/no-unassigned-import": "off",
+    "promise/always-return": "off",
+    "promise/no-callback-in-promise": "off",
+
+    "jsx-a11y/label-has-associated-control": ["warn", { "controlComponents": ["Switch", "TextInput", "input"], "depth": 5 }],
+    "jsx-a11y/control-has-associated-label": ["warn", { "depth": 5, "ignoreRoles": ["separator", "presentation"] }],
+    "jsx-a11y/no-noninteractive-tabindex": ["warn", { "roles": ["tabpanel", "group"], "tags": [] }],
+    "jsx-a11y/no-noninteractive-element-interactions": ["warn", { "handlers": ["onClick", "onMouseDown", "onMouseUp"] }],
+    "jsx-a11y/no-static-element-interactions": ["warn", { "handlers": ["onClick", "onMouseUp"] }],
+    "jsx-a11y/media-has-caption": "off",
+    "jsx-a11y/no-autofocus": "off",
+    "jsx-a11y/prefer-tag-over-role": "off",
+    "jsx-a11y/interactive-supports-focus": "off",
+    "jsx-a11y/no-noninteractive-element-to-interactive-role": "off"
+  },
+  "overrides": [
+    {
+      "files": [
+        "src/components/CustomValue.tsx",
+        "src/components/StatusMenu.tsx",
+        "src/components/TrailerOverlay.tsx",
+        "src/pages/Anime.tsx",
+        "src/pages/Settings.tsx"
+      ],
+      "rules": {
+        "jsx-a11y/click-events-have-key-events": "off",
+        "jsx-a11y/no-noninteractive-element-interactions": "off",
+        "jsx-a11y/no-static-element-interactions": "off"
+      }
+    },
+    { "files": ["src/lib/downloads.ts"], "rules": { "typescript/no-deprecated": "off" } },
+    { "files": ["src/player/subtitle-canvas.ts"], "rules": { "typescript/unbound-method": "off" } },
+    {
+      "files": ["scripts/**"],
+      "env": { "node": true, "browser": true },
+      "rules": {
+        "typescript/unbound-method": "off",
+        "typescript/no-implied-eval": "off",
+        "typescript/restrict-template-expressions": "off",
+        "typescript/no-base-to-string": "off",
+        "typescript/require-array-sort-compare": "off",
+        "unicorn/no-array-sort": "off",
+        "unicorn/prefer-string-starts-ends-with": "off"
+      }
+    }
+  ]
 }

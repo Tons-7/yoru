@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { cx } from '../lib/format'
 import { ACTION_TOAST_MS, onDismiss, onToast, TOAST_MS, type Toast } from '../lib/toast'
+import { finishRemoval, holdRemoval, restartRemoval } from '../lib/undo'
 import { usePortalHome } from './keys'
 
 const LEAVE_MS = 160
+const HELD_MS = 40_000
 
 export function Toaster() {
   const [toasts, setToasts] = useState<Toast[]>([])
@@ -14,12 +16,18 @@ export function Toaster() {
   const schedule = (t: Toast) => {
     window.clearTimeout(timers.current.get(t.id))
     timers.current.set(t.id, window.setTimeout(() => dismiss(t.id), t.action ? ACTION_TOAST_MS : TOAST_MS))
+    restartRemoval(t.id)
   }
-  const hold = (id: number) => window.clearTimeout(timers.current.get(id))
+  const hold = (t: Toast) => {
+    window.clearTimeout(timers.current.get(t.id))
+    holdRemoval(t.id)
+    if (t.action && !leaving.has(t.id)) timers.current.set(t.id, window.setTimeout(() => dismiss(t.id), HELD_MS))
+  }
 
   const dismiss = (id: number) => {
     window.clearTimeout(timers.current.get(id))
     timers.current.delete(id)
+    finishRemoval(id)
     setLeaving((prev) => new Set(prev).add(id))
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((p) => p.id !== id))
@@ -53,14 +61,21 @@ export function Toaster() {
   return createPortal(
     <div
       aria-live="polite"
-      className="pointer-events-none fixed right-4 bottom-4 z-90 flex w-[calc(100vw-2rem)] flex-col gap-2 max-sm:bottom-[calc(4.5rem+env(safe-area-inset-bottom))] sm:right-auto sm:left-4 sm:w-auto sm:max-w-[min(32rem,calc(100vw-2rem))] sm:items-start"
+      className={cx(
+        'pointer-events-none fixed z-90 flex flex-col gap-2',
+        home === document.body
+          ? 'right-4 bottom-4 w-[calc(100vw-2rem)] max-sm:bottom-[calc(4.5rem+env(safe-area-inset-bottom))] sm:right-auto sm:left-4 sm:w-auto sm:max-w-[min(32rem,calc(100vw-2rem))] sm:items-start'
+          : 'top-20 left-[max(1rem,env(safe-area-inset-left))] max-w-[min(32rem,calc(100vw-2rem))] items-start',
+      )}
     >
       {toasts.map((t) => (
         <div
           key={t.id}
-          onPointerEnter={() => hold(t.id)}
+          onMouseDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          onPointerEnter={() => hold(t)}
           onPointerLeave={() => !leaving.has(t.id) && schedule(t)}
-          onFocus={() => hold(t.id)}
+          onFocus={() => hold(t)}
           onBlur={() => !leaving.has(t.id) && schedule(t)}
           className={cx(
             'pointer-events-auto flex items-start gap-3 rounded-xl bg-base-850/95 px-4 py-3 text-sm shadow-lift ring-1 backdrop-blur-xl',
@@ -71,7 +86,7 @@ export function Toaster() {
           <span
             className={cx('mt-1.5 size-2 shrink-0 rounded-full', t.tone === 'error' ? 'bg-recap' : 'bg-accent-400')}
           />
-          <p className="min-w-0 flex-1 text-base-100 sm:flex-initial">{t.message}</p>
+          <p className="min-w-0 flex-1 wrap-anywhere text-base-100 sm:flex-initial">{t.message}</p>
           {t.action && (
             <button
               onClick={() => {

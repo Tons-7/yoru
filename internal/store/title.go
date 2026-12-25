@@ -57,13 +57,13 @@ func (s *Store) ShowsForMal(ctx context.Context, malIDs []int) (map[int]MalShow,
 	}
 	mode := s.TitleMode(ctx, 0)
 	rows, err := s.r.QueryContext(ctx, `
-		SELECT j.value, coalesce(a.id, c.anime_id, 0), coalesce(l.status, ''),
+		SELECT k.mal, coalesce(k.id, 0), coalesce(l.status, ''),
 		       coalesce(a.season_year, cast(substr(a.start_date, 1, 4) AS INTEGER), c.year, 0),
 		       coalesce(a.title_romaji, ''), a.title_english
-		FROM json_each(?) j
-		LEFT JOIN anime a         ON a.mal_id = j.value
-		LEFT JOIN corpus_anime c  ON a.id IS NULL AND c.mal_id = j.value
-		LEFT JOIN list_entry l    ON l.anime_id = coalesce(a.id, c.anime_id)`, string(ids))
+		FROM (SELECT j.value AS mal, (`+pickForMal("j.value")+`) AS id FROM json_each(?) j) k
+		LEFT JOIN anime a         ON a.id = k.id
+		LEFT JOIN corpus_anime c  ON c.anime_id = k.id
+		LEFT JOIN list_entry l    ON l.anime_id = k.id`, string(ids))
 	if err != nil {
 		return nil, err
 	}
@@ -79,9 +79,7 @@ func (s *Store) ShowsForMal(ctx context.Context, malIDs []int) (map[int]MalShow,
 		if romaji != "" {
 			show.Title = PickTitle(mode, romaji, english)
 		}
-		if was, ok := out[mal]; !ok || was.Status == "" && show.Status != "" {
-			out[mal] = show
-		}
+		out[mal] = show
 	}
 	return out, rows.Err()
 }

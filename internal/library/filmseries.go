@@ -1,7 +1,9 @@
 package library
 
 import (
+	"cmp"
 	"context"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -91,8 +93,10 @@ func single(format *string, episodes *int) bool {
 		return false
 	}
 	switch strings.ToUpper(*format) {
-	case "MOVIE", "OVA", "SPECIAL", "ONA":
+	case "MOVIE", "OVA", "SPECIAL":
 		return true
+	case "ONA":
+		return episodes != nil
 	}
 	return false
 }
@@ -131,6 +135,7 @@ func (f *Finder) filmSeries(ctx context.Context, animeID int) *filmSeries {
 	if chosen < 0 {
 		return nil
 	}
+	everyone := chosen == 0 && (len(bases) == 1 || withoutNumeral(bases[1]) != bases[0])
 	var siblings []film.Entry
 	var colliding []string
 	for _, m := range members {
@@ -138,7 +143,7 @@ func (f *Finder) filmSeries(ctx context.Context, animeID int) *filmSeries {
 		if chosen > 0 && !shares && slices.Contains(seriesBases(m.Romaji), bases[0]) && !single(m.Format, m.Episodes) {
 			colliding = append(colliding, titlesOf(m)...)
 		}
-		if m.ID != animeID && (chosen == 0 || shares) {
+		if m.ID != animeID && (everyone || shares) {
 			siblings = append(siblings, film.Entry{Titles: titlesOf(m), Extra: sideStory(m.Format)})
 		}
 	}
@@ -212,7 +217,11 @@ var seriesSeparator = regexp.MustCompile(`:|\s[-–—]\s`)
 func seriesBases(title string) []string {
 	var out []string
 	for _, at := range seriesSeparator.FindAllStringIndex(title, -1) {
-		if base := strings.ToLower(strings.TrimSpace(title[:at[0]])); base != "" {
+		base := strings.ToLower(strings.TrimSpace(title[:at[0]]))
+		if bare := withoutNumeral(base); bare != "" && !slices.Contains(out, bare) {
+			out = append(out, bare)
+		}
+		if base != "" {
 			out = append(out, base)
 		}
 	}
@@ -222,6 +231,15 @@ func seriesBases(title string) []string {
 		}
 	}
 	return out
+}
+
+var trailingRoman = regexp.MustCompile(`\s+(?:i{1,3}|iv|vi{0,3}|ix|x)$`)
+
+func withoutNumeral(base string) string {
+	if trimmed := trailingRoman.ReplaceAllString(base, ""); trimmed != base {
+		return trimmed
+	}
+	return ""
 }
 
 var trailingMarker = regexp.MustCompile(`(?i)[\s:,-]+(?:chapter|movie|film|part|vol(?:ume)?|the)?\s*\d*\s*$`)
@@ -268,21 +286,183 @@ func pickSpecial(files []torrent.File) (torrent.File, int, bool) {
 	return files[found], found, true
 }
 
+func (f *Finder) onlySpecial(ctx context.Context, animeID int) bool {
+	seasons := 0
+	for _, m := range f.seriesMembers(ctx, animeID) {
+		switch {
+		case m.ID == animeID:
+		case sideStory(m.Format):
+			return false
+		case series(m.Format):
+			seasons++
+		}
+	}
+	return seasons == 1
+}
+
+func namesItself(name string, own [][]string) bool {
+	return namesAny(name, slices.DeleteFunc(slices.Clone(own), func(words []string) bool {
+		return !slices.ContainsFunc(words, func(w string) bool { return !slices.Contains(notAnEpisode, w) })
+	}))
+}
+
+func automaticFile(files []torrent.File, r score.Result) (torrent.File, int, error) {
+	if r.FileLimit <= 0 {
+		f, i, ok := pickFile(files, r)
+		if !ok {
+			return f, i, errNotInside
+		}
+		return f, i, nil
+	}
+	_, numbered := torrent.Videos(files)
+	var lengths []int64
+	for i := range numbered {
+		lengths = append(lengths, files[i].Length)
+	}
+	var episode int64
+	if slices.Sort(lengths); len(lengths) > 0 {
+		episode = lengths[len(lengths)/2]
+	}
+	if r.RuntimeMinutes > 0 && r.RuntimeMinutes < 24 {
+		episode = episode * int64(r.RuntimeMinutes) / 24
+	}
+	var named, marked []int
+	for i, f := range files {
+		name := parse.BaseName(f.Name)
+		if !parse.IsVideo(f.Name) || f.Length < episode/3 {
+			continue
+		}
+		says := specialFile.MatchString(name) || parse.Parse(name).Special
+		if namesItself(name, r.Own) && (says || numbered[i] == 0) {
+			named = append(named, i)
+		}
+		if says {
+			marked = append(marked, i)
+		}
+	}
+	at := -1
+	switch {
+	case len(named) == 1:
+		at = named[0]
+	case len(named) == 0 && len(marked) == 1 && r.OnlySpecial:
+		at = marked[0]
+	default:
+		return torrent.File{}, -1, errNotInside
+	}
+	if files[at].Length > r.FileLimit {
+		return torrent.File{}, -1, errTooLarge
+	}
+	return files[at], at, nil
+}
+
 var wholeSeries = regexp.MustCompile(
-	`(?i)\ball[\s._-]*movies?\b|\bfull[\s._-]*series\b|\bcomplete\b|\bcollection\b|\btrilogy\b|\bbox\b|\bmovies?\s*\d+\s*[-~]\s*\d+|\[\d{1,2}\s*[-~]\s*\d{1,2}\]|全集`)
+	`(?i)\ball[\s._-]*movies?\b|\bfull[\s._-]*series\b|\bcomplete\b|\bcollection\b|\btrilogy\b|\bbox\b|\bI\s*[-~]\s*(?:I{2,3}|IV|V)\b|\bmovies?\s*\d+\s*[-~]\s*\d+|\[\d{1,2}\s*[-~]\s*\d{1,2}\]|全集`)
+
+var movieFile = regexp.MustCompile(`(?i)\b(?:movies?|films?|gekijou?-?ban)\b|劇場版`)
+
+func saysFilm(path string) bool {
+	path = strings.ReplaceAll(path, `\`, "/")
+	if movieFile.MatchString(parse.BaseName(path)) {
+		return true
+	}
+	dirs := strings.Split(path, "/")
+	return len(dirs) > 2 && movieFile.MatchString(dirs[len(dirs)-2])
+}
+
+func pickOnePart(files []torrent.File, r score.Result) (i int, ok, settled bool) {
+	plain, numbered := torrent.Videos(files)
+	if len(plain)+len(numbered) < 2 {
+		return -1, false, false
+	}
+	var longest int64
+	for i, f := range files {
+		if slices.Contains(plain, i) || numbered[i] > 0 {
+			longest = max(longest, f.Length)
+		}
+	}
+	var named, marked, both []int
+	marks := 0
+	for i, f := range files {
+		if !parse.IsVideo(f.Name) || r.Movie && (f.Length < longest/4 || !slices.Contains(plain, i) && numbered[i] == 0) {
+			continue
+		}
+		mine := namesAny(parse.BaseName(f.Name), r.Own)
+		says := !r.Movie && specialFile.MatchString(parse.BaseName(f.Name)) || r.Movie && saysFilm(f.Name)
+		if mine {
+			named = append(named, i)
+		}
+		if says {
+			marked = append(marked, i)
+			if slices.Contains(plain, i) || numbered[i] > 0 {
+				marks++
+			}
+		}
+		if mine && says {
+			both = append(both, i)
+		}
+	}
+	for _, set := range [][]int{both, named, marked} {
+		if len(set) == 1 {
+			return set[0], true, true
+		}
+	}
+	if len(named) > 1 && !slices.ContainsFunc(named, func(i int) bool { return numbered[i] > 0 }) {
+		return slices.MaxFunc(named, func(a, b int) int { return cmp.Compare(files[a].Length, files[b].Length) }), true, true
+	}
+	if marks == len(plain)+len(numbered) && !r.Movie {
+		return -1, false, false
+	}
+	if !r.Release.Batch && len(numbered) < 3 {
+		numbers := map[int]bool{}
+		for _, i := range marked {
+			if n, _ := film.Number(parse.BaseName(files[i].Name)); n > 0 {
+				numbers[n] = true
+			}
+		}
+		return -1, false, len(numbers) > 1
+	}
+	if r.Movie {
+		plain = slices.DeleteFunc(plain, func(i int) bool { return specialFile.MatchString(parse.BaseName(files[i].Name)) })
+	}
+	if len(plain) == 1 && !slices.ContainsFunc(slices.Collect(maps.Keys(numbered)), func(i int) bool {
+		return files[i].Length > files[plain[0]].Length*2
+	}) {
+		return plain[0], true, true
+	}
+	return -1, false, true
+}
 
 func pickFile(files []torrent.File, r score.Result) (torrent.File, int, bool) {
 	if r.Film == nil {
-		if r.TotalEpisodes == 1 && r.Release.Batch {
+		if r.OnePart {
+			if i, ok, settled := pickOnePart(files, r); ok {
+				return files[i], i, true
+			} else if settled {
+				return torrent.File{}, -1, false
+			}
+		}
+		if r.TotalEpisodes == 1 && r.Release.Batch && !r.Movie {
 			if f, i, ok := pickSpecial(files); ok {
 				return f, i, true
 			}
 		}
 		scope := torrent.Scope{Season: r.Season, Counted: r.Counted, Others: r.Others, Named: r.Named}
+		own, at, held := torrent.File{}, -1, false
+		if r.OwnCount && r.Episode > 0 && !slices.Contains(r.Numbers, r.Episode) {
+			own, at, held = torrent.PickInPack(files, r.Episode, []int{r.Episode}, scope)
+			inFolder := r.SeasonStated && torrent.PathSeason(own.Name) == r.Season
+			if held && r.Season > 1 && (inFolder || parse.Parse(parse.BaseName(own.Name)).Season == r.Season) {
+				return own, at, true
+			}
+			held = held && !r.SeasonStated
+		}
 		if f, i, ok := torrent.PickInPack(files, r.Episode, r.Numbers, scope); ok {
 			return f, i, true
 		}
-		if r.TotalEpisodes == 1 && !r.Release.Batch {
+		if held {
+			return own, at, true
+		}
+		if (r.TotalEpisodes == 1 || r.OnePart) && !r.Release.Batch {
 			return torrent.PickVideo(files)
 		}
 		return torrent.File{}, -1, false

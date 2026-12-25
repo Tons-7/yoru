@@ -30,6 +30,7 @@ const phone = await browser.newContext({
 const phonePage = await phone.newPage()
 const errors = []
 hostPage.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
+phonePage.on('pageerror', (e) => errors.push(`phone: ${e.message.slice(0, 200)}`))
 
 await hostPage.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
 
@@ -61,6 +62,7 @@ const prompt = hostPage.getByText('A device wants to use Yoru')
 check(await prompt.waitFor({ timeout: 15000 }).then(() => true, () => false), 'the host is asked on whatever page it is on')
 check(await hostPage.getByText('Chrome on Android').isVisible(), 'the request names the device')
 await hostPage.screenshot({ path: `${SHOTS}/approval-prompt.png` })
+await hostPage.waitForTimeout(700)
 await hostPage.getByRole('button', { name: 'Accept' }).click()
 
 const opened = await phonePage.locator('#root').waitFor({ state: 'attached', timeout: 15000 }).then(() => true, () => false)
@@ -79,8 +81,42 @@ check(selfApprove.status === 403, 'a device cannot decide requests itself', Stri
 await host(`/api/access/devices/${devices[0].id}`, 'DELETE')
 check((await phoneFetch('/api/health')).status === 403, 'removing the device shuts it out again')
 
+check(await prompt.waitFor({ timeout: 15000 }).then(() => true, () => false), 'and the host is asked about it anew')
+await hostPage.waitForTimeout(700)
+await hostPage.getByRole('button', { name: 'Decline' }).click()
+await hostPage.waitForTimeout(500)
+const statuses = async () => (await host('/api/access/devices')).devices.map((d) => d.status).join(',')
+check((await statuses()) === 'pending', 'Decline asks once more first', await statuses())
+await hostPage.getByRole('button', { name: 'Decline' }).click()
+check(await prompt.waitFor({ state: 'hidden', timeout: 10000 }).then(() => true, () => false), 'confirmed, the prompt goes away')
+check((await statuses()) === 'denied', 'and the device is listed as declined', await statuses())
+await phonePage.goto(`${PHONE}/`, { waitUntil: 'domcontentloaded' })
+check(await phonePage.getByText('Access declined').isVisible(), 'the phone is told so')
+
 await host('/api/access/approval', 'POST', { mode: 'off' })
 check((await phoneFetch('/api/health')).status === 200, 'with approval off the link alone is enough')
+
+const tv = await browser.newContext({ viewport: { width: 1280, height: 720 }, ignoreHTTPSErrors: true })
+const tvPage = await tv.newPage()
+tvPage.on('pageerror', (e) => errors.push(`tv: ${e.message.slice(0, 200)}`))
+await tvPage.goto(`${PHONE}/`, { waitUntil: 'domcontentloaded' })
+const code = await tvPage.locator('.code').innerText({ timeout: 5000 }).catch(() => '')
+check(/^\S{3}-\S{3}$/.test(code), 'a device without the link shows a code', code)
+const paired = await host('/api/pair', 'POST', { code })
+check(!!paired.paired, 'the code pairs it', JSON.stringify(paired))
+check(await tvPage.locator('#root').waitFor({ state: 'attached', timeout: 20000 }).then(() => true, () => false),
+  'and its page opens Yoru by itself')
+
+await phonePage.goto(`${PHONE}/?token=${access.token}`, { waitUntil: 'domcontentloaded' })
+const schedule = phonePage.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Schedule', exact: true })
+await schedule.waitFor({ timeout: 20_000 })
+await host('/api/access/rotate', 'POST')
+await phonePage.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+const signedOut = phonePage.getByRole('alertdialog', { name: 'This device needs pairing again' })
+check(await signedOut.waitFor({ timeout: 20_000 }).then(() => true, () => false), 'a phone that is signed out is told to pair again')
+await signedOut.getByRole('button', { name: 'Reload' }).click()
+check(await phonePage.locator('.code').waitFor({ timeout: 20_000 }).then(() => true, () => false), 'Reload leads to a new code')
+check((await phonePage.evaluate(() => localStorage.getItem('yoru.token'))) === null, 'and drops the old link')
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

@@ -45,6 +45,32 @@ func TestAlertShowsFollowTheReleaseWatch(t *testing.T) {
 	}
 }
 
+func TestAlertShowsKnowWhenAComingShowStarts(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	soon := "NOT_YET_RELEASED"
+	if _, err := s.ImportList(ctx, []Anime{
+		{ID: 1, Romaji: "Coming", Synonyms: "[]", Genres: "[]", Status: &soon, StartDate: "2027-04-00"},
+		{ID: 2, Romaji: "Undated", Synonyms: "[]", Genres: "[]", Status: &soon},
+	}, nil, ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int{1, 2} {
+		if err := s.SetFollow(ctx, id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shows, err := s.AlertShows(ctx)
+	if err != nil || len(shows) != 2 {
+		t.Fatalf("%+v %v", shows, err)
+	}
+	for _, a := range shows {
+		if want := map[int]string{1: "2027-04-00"}[a.AnimeID]; a.StartDate != want {
+			t.Errorf("%s starts %q, want %q", a.Title, a.StartDate, want)
+		}
+	}
+}
+
 func TestResumePointsOnlyForPartWatchedEpisodes(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

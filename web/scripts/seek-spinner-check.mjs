@@ -31,7 +31,7 @@ const errors = []
 page.on('pageerror', (e) => errors.push(e.message.split('\n')[0].slice(0, 160)))
 
 const video = page.locator('video')
-const spinner = page.locator('.group\\/player .animate-spin')
+const spinner = page.getByRole('region', { name: 'Video player' }).getByRole('status', { name: 'Loading', exact: true })
 const spinnerDuring = async (ms) => {
   const end = Date.now() + ms
   let seen = false
@@ -72,6 +72,21 @@ check(await until(() => video.evaluate((v) => !v.paused), 5000), 'k resumed it')
 await page.keyboard.press('ArrowRight')
 check(!(await spinnerDuring(1200)), 'a short seek while playing shows no spinner either')
 check(await until(() => video.evaluate((v) => !v.paused), 5000), 'still playing after the seek')
+
+const held = []
+const segments = /\/api\/stream\/[^/]+\/\d+\.mp4/
+await page.route(segments, (route) => {
+  held.push(route)
+})
+await video.evaluate((v) => {
+  v.currentTime = 150
+})
+check(await until(() => spinner.first().isVisible(), 15_000), 'a long seek whose picture does not come shows the spinner')
+check(held.length > 0, 'the picture really was held back', String(held.length))
+await page.unroute(segments)
+await Promise.all(held.map((route) => route.continue().catch(() => {})))
+check(await until(() => video.evaluate((v) => v.currentTime > 151 && !v.paused), 30_000), 'it plays once the picture comes')
+check(await until(() => spinner.first().isVisible().then((v) => !v), 5000), 'and the spinner goes')
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

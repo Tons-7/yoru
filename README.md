@@ -30,14 +30,16 @@ a browser player and one config file.
   a phone, five tabs along the bottom; on a wide screen, more in every row. Six
   themes, or a colour of your own.
 - **Streams while downloading.** Seeking into a part not yet downloaded jumps
-  ahead of everything else queued; the rest is fetched in the background so the
-  next episode is already there.
+  ahead of everything else queued; the rest is fetched in the background, and
+  the next episode's start is loaded near the end so it begins at once.
 - **Plays anywhere.** In the browser with Anime4K upscaling, so a phone or TV on
   your network works like the laptop; in mpv (with Anime4K) or VLC; or cast to a
   Chromecast, Google TV or AirPlay device.
 - **Smooth motion.** Optional frame generation in the browser player, with or
   without Anime4K, made on the watching device's graphics card; the sound is
   held back to match.
+- **Uses your graphics card's own upscaling** in mpv and VLC on Windows, and RTX
+  HDR on NVIDIA RTX cards.
 - **Sends each device what it can play.** HEVC, 10-bit, AV1 and E-AC-3 go as
   they are where the device decodes them, converted only where it can't.
 - **Sub or dub**, chosen per show, with subtitle delay and size controls, a look
@@ -66,18 +68,21 @@ a browser player and one config file.
   not AniList. Shows you've seen open at once from Yoru's own copy.
 - **Follows airing shows:** alerts you when a new episode can actually be
   played, and of delays and new seasons, and can download them, waiting a few
-  hours for your preferred group. Alerts reach a phone even with Yoru closed.
+  hours for your preferred group. Alerts reach a phone even with the app closed
+  there, while Yoru runs on the PC.
 - **Plays files you already have.** Point it at a folder and matched episodes
   play instantly with no torrent involved.
 - **Downloads one at a time, or up to five at once**, and one held back by few
-  seeders stops holding up the rest. Downloads stay within a size you set, and
-  watched episodes can delete themselves.
+  seeders stops holding up the rest. What you stream stays within a size you
+  set, and watched episodes can delete themselves.
 
 ### Your lists
 
+- **No account needed.** Yoru keeps your list, scores and history itself; connect
+  AniList or MyAnimeList to sync them.
 - **Tracks progress** on AniList and MyAnimeList, in both directions, with
-  scores, favourites and rewatches, and keeps a history and statistics of what
-  you watched.
+  scores and rewatches (favourites too on AniList), and keeps a history and
+  statistics of what you watched.
 - **Up next list.** Line up episodes from any shows and they play one after
   another; watched ones leave the list by themselves. One button adds the next
   episode of everything you're watching.
@@ -97,8 +102,10 @@ a browser player and one config file.
 
 ### The PC it runs on
 
-- **Looks after it:** starts with Windows in the tray if you want, and keeps the
-  PC awake while another device watches or a download runs.
+- **Looks after it:** starts when you sign in, if you want, and keeps the PC
+  awake while another device watches or a download runs.
+- **Backs up to one file:** history, lists, settings and sign-ins, to restore
+  here or on a new PC.
 - **Easy on your connection**, with an optional speed limit, sharing pieces only
   while an episode downloads (or never). On your VPN's network, torrents stop
   when the VPN drops instead of using your normal connection.
@@ -111,13 +118,18 @@ a browser player and one config file.
 
 **Windows.** Get `yoru-<version>.zip` from the [latest release](https://github.com/Tons-7/yoru/releases/latest),
 extract it to a folder of its own and run `yoru.exe`. Windows warns that the
-app is unsigned: **More info → Run anyway**. It may also ask once whether
-torrent peers can connect: allow it, or later under Settings → Downloads.
+app is unsigned: **More info → Run anyway**. It may also ask once whether other
+devices can connect (torrent peers, your phone): allow it, or later in Settings.
 
-Yoru runs in the tray with no console window: click the icon to open it,
-right-click it to exit (or **Exit Yoru** in the profile menu). Settings → This
+With Smart App Control on, Windows 11 blocks unsigned apps with no such button;
+the only way is to turn it off under Windows Security → App & browser control.
+If your antivirus removes `yoru.exe`, restore it and allow Yoru's folder.
+
+Yoru runs in the tray with no console window: click the icon (maybe behind the
+**^** arrow by the clock) to open it, right-click it to exit (or **Exit Yoru**
+in the profile menu). Settings → This
 computer can keep it running when the window closes and start it when you sign
-in to Windows.
+in to Windows, and the setup guide can add it to the Start menu.
 
 **Mac.** One line in Terminal installs `Yoru.app` and opens it, with no
 security prompt to get past (fetched by `curl`, the app is not quarantined):
@@ -127,16 +139,45 @@ curl -fsSL https://github.com/Tons-7/yoru/releases/latest/download/install-mac.s
 ```
 
 It checks the download against the release's checksums and stops a running
-Yoru. ffmpeg comes from Homebrew (`brew install ffmpeg`).
+Yoru. ffmpeg comes from Homebrew (`brew install ffmpeg-full`; the plain `ffmpeg`
+there can't draw subtitles into the picture or convert HDR).
+
+`Yoru-<version>-mac-<arch>.zip` on the release page is the same app without the
+installer. macOS blocks it because it is unsigned, and may call it damaged: move
+`Yoru.app` to Applications, then run
+`xattr -dr com.apple.quarantine /Applications/Yoru.app` once in Terminal.
 
 **Linux**, and the plain Mac program, are on the same page as
-`yoru-<version>-<os>-<arch>.zip`. Install ffmpeg (and mpv, if you want the
-desktop player) with your package manager; Yoru finds them on `PATH`.
+`yoru-<version>-<os>-<arch>.zip`. On Linux the setup guide downloads ffmpeg; on
+a Mac it comes from Homebrew. mpv, the optional desktop player, comes from your
+package manager on both. Yoru finds them on `PATH`. Finding openings by sound
+needs an ffmpeg with chromaprint; Settings → Playback says when yours lacks it.
+
+On a Mac or Linux there is no tray icon. Closing Yoru's own window on Linux, or
+quitting it on a Mac, stops Yoru, unless Settings → This computer keeps it
+running; closing a browser tab doesn't. Open Yoru again,
+or go to <http://localhost:4321>, to get back to it. **Exit Yoru** in the profile
+menu also stops it. If you run Yoru as a systemd service, give the service
+`Restart=always`, or it stays off after an update.
 
 **Updates** download by themselves (unless **Update automatically** is off,
 under Settings → About) and **Restart to update** installs them. Only the
 program is replaced; your downloads, settings and history stay. When something
 goes wrong, Settings → About copies or saves the log to send.
+
+<details>
+<summary><b>Removing Yoru</b></summary>
+
+1. In Yoru, turn off starting at sign-in, and the Start menu entry in the setup
+   guide, and choose **Exit Yoru**.
+2. Delete Yoru's folder (`Yoru.app` on a Mac) and the folders named under
+   [Setup](#setup), such as `%LOCALAPPDATA%\yoru`. That deletes your history too.
+3. On Windows, delete the inbound rules whose names start with *Yoru* in Windows
+   Defender Firewall.
+4. If you connected them, remove Yoru in your AniList and MyAnimeList account
+   settings, and delete your DuckDNS name.
+
+</details>
 
 ## Setup
 
@@ -147,20 +188,22 @@ extras, takes your torrent sites and list, and sets how Yoru runs.
   Settings → Downloads → Release sites: the feed type the site serves (`nyaa` or
   `tokyotosho`), its address, and whether it is searched only for titles the
   catalogue marks adult. Test runs one search first.
-- **AniList** connects in one step from the guide or Settings → Accounts.
-  Registering your own AniList app (redirect `http://localhost:4321/callback`)
-  is optional.
-- **MyAnimeList** needs a client id of your own, from
-  <https://myanimelist.net/apiconfig> with `http://localhost:4321/mal/callback`.
+- **AniList and MyAnimeList** connect in one step from the guide or Settings →
+  Accounts. Only on a port other than 4321 does MyAnimeList need
+  [an app of your own](https://myanimelist.net/apiconfig), with
+  `http://localhost:<port>/mal/callback` as its redirect.
+- **Japanese subtitles** from Jimaku need a key from <https://jimaku.cc>,
+  pasted in Settings → Language on this machine.
 - **Peers** reach the torrent engine on port 4240 (TCP and UDP;
-  `[torrent] listen_port` changes it), and Yoru asks the router to forward it
-  over UPnP.
+  `[torrent] listen_port` in `config.toml` changes it), and Yoru asks the router
+  to forward it over UPnP (`upnp = false` in the same section stops that).
 
 <details>
 <summary><b>Torrent sites in config.toml</b></summary>
 
-`config.toml`, written beside the binary on first run, takes the same as
-blocks, read until a list is saved in the app (then restart after editing):
+`config.toml`, written on first run beside the binary (the Mac app:
+`~/Library/Application Support/Yoru`), takes the same as blocks; restart after
+editing. Once a list is saved in the app, these blocks are ignored.
 
 ```toml
 [[indexer]]
@@ -184,10 +227,10 @@ them. The Mac app keeps its program files, cache and config in
 
 To keep Yoru self-contained (a folder you can extract anywhere and run), pick a
 folder under **Setup → Where things go** (or set `data_dir` in `config.toml`).
-Yoru copies the database there and uses it from the next start.
+Picked in the guide, Yoru copies the database there and restarts to use it.
 
 Every folder Yoru writes to is a `config.toml` setting; relative paths are
-beside the binary, and a restart applies them:
+beside `config.toml`, and a restart applies them:
 
 ```toml
 data_dir = "data"        # database and window profile
@@ -195,8 +238,9 @@ cache_dir = "cache"      # downloaded episodes, transcodes, thumbnails, updates
 bin_dir = "bin"          # ffmpeg, mpv, shaders
 ```
 
-VLC is found on PATH or in Program Files. An install anywhere else (another
-drive, a portable copy) is named with `vlc_path`, its folder or its binary:
+VLC is found on PATH, in Program Files or in the Mac's Applications folder. An
+install anywhere else (another drive, a portable copy) is named with `vlc_path`,
+its folder or its binary:
 
 ```toml
 vlc_path = 'E:\VideoLAN\VLC'
@@ -208,7 +252,13 @@ vlc_path = 'E:\VideoLAN\VLC'
 
 Turn on **Settings → Devices → Allow other devices**; no restart needed.
 Anything off this machine then needs a token, so the same page shows a QR code
-to scan. Loopback stays open, so watching on the machine itself needs nothing.
+to scan. A TV or console shows a short code instead: open Yoru's address on it
+and type that code under **Pair a device**. Loopback stays open, so watching on
+the machine itself needs nothing.
+
+Yoru has to stay running on the PC; on Windows, Settings → This computer can keep
+it in the tray when the window closes. Away from home, a phone needs a VPN into
+your network (Tailscale, WireGuard) or a reverse proxy with your own domain.
 
 <details>
 <summary><b>Ask before letting a device in</b></summary>
@@ -224,8 +274,8 @@ here, and the list of devices is in Settings.
 <summary><b>Opening an episode in a phone's video app</b></summary>
 
 **Open or save** on the Watch page gives a phone's video app a link of its own:
-one file, for 12 hours, ended by a restart or by resetting the pairing. It
-never carries the access token.
+one file, for 12 hours. A restart, **Sign out all devices** or removing an
+accepted device ends it sooner. It never carries the access token.
 
 </details>
 
@@ -245,8 +295,10 @@ A minute or two later the QR code leads to `https://myyoru.duckdns.org:4321`.
 Open it on the phone and choose **Install app** (Brave, Chrome) or **Add to Home
 Screen** (Safari). Yoru points the name at this machine's home address, fetches
 a Let's Encrypt certificate and renews it. `http://localhost:4321` keeps working
-on this machine, on the same port. Saving episodes to a phone and alerts with
-Yoru closed need this address.
+on this machine, on the same port.
+
+On any device but this machine, these need that address: saving episodes, alerts
+with the app closed, casting to a Chromecast, Anime4K and smooth motion.
 
 The name points at a private address, so this works on the home network only,
 and a few routers refuse such names ("DNS rebinding protection"); Settings
@@ -260,13 +312,17 @@ tls_cert = 'yoru.example.com.crt'
 tls_key = 'yoru.example.com.key'
 ```
 
+After moving to a new PC, make a new certificate there: the old one's name still
+leads phones to the old PC.
+
 </details>
 
 <details>
 <summary><b>Behind a reverse proxy</b></summary>
 
 Give Yoru a domain or subdomain of its own (a sub-path is not supported).
-Forwarded client addresses are believed only from a proxy on this machine.
+Forwarded client addresses are believed only from a proxy on this machine. Open
+your domain on the device, then finish pairing on the PC under Settings → Devices.
 
 </details>
 
@@ -283,8 +339,8 @@ downloads; Settings → Downloads → Sharing can turn that off.
 personal, hobby, research or non-profit purposes. Commercial use of any kind,
 including selling it or a modified version, is not permitted.
 
-The torrent engine in `internal/bt` grew out of anacrolix/torrent and its DHT,
-and those files stay under the [Mozilla Public License 2.0](internal/bt/LICENSE),
+The torrent engine in `internal/bt` grew out of anacrolix/torrent, its DHT and its uTP
+library, and those files stay under the [Mozilla Public License 2.0](internal/bt/LICENSE),
 as that license requires.
 
 ### Credits
@@ -296,7 +352,7 @@ Where Yoru's anime information comes from (Yoru isn't affiliated with any of the
   and recap flags, cast and staff
 - [TheTVDB](https://thetvdb.com) and [AniDB](https://anidb.net), through ani.zip: episode titles,
   numbering and pictures
-- [AniSkip](https://aniskip.com): opening and ending times, and where you share yours
+- [AniSkip](https://github.com/aniskip): opening and ending times, and where you share yours
 - [SeaDex](https://seadex.moe): the best release of a show
 - [TRaSH Guides](https://trash-guides.info), under the MIT License: release group grades
 - [AniFiller](https://github.com/AniraTeam/AniFiller) and [Anime Filler List](https://www.animefillerlist.com):
@@ -307,12 +363,21 @@ Where Yoru's anime information comes from (Yoru isn't affiliated with any of the
 - nattadasu's [animeApi](https://github.com/nattadasu/animeApi): the links between sites' ids
 - [Jimaku](https://jimaku.cc): Japanese subtitles
 
+Built into Yoru's player and pages:
+
+- [JASSUB](https://github.com/ThaUnknown/jassub) (libass), under the LGPL: styled subtitles
+- [hls.js](https://github.com/video-dev/hls.js), under the Apache License 2.0: playing in the browser
+- [libpgs](https://github.com/Arcus92/libpgs-js), under the MIT License: Blu-ray picture subtitles
+- [Anime4K-WebGPU](https://github.com/Anime4KWebBoost/Anime4K-WebGPU), under the MIT License: upscaling
+  in the browser
+- [React](https://react.dev), under the MIT License, and the [Inter](https://github.com/rsms/inter) and
+  [Outfit](https://github.com/Outfitio/Outfit-Fonts) fonts, under the SIL Open Font License
+
 Programs Yoru downloads when you turn on what needs them (not bundled):
 
 - [FlyHigh Engine](https://github.com/getflyhigh/flyhigh-engine): smooth motion. Code under the
   Apache License 2.0, model weights under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/);
-  Yoru fetches its web release, rebuilt with a movement check for scene cuts and flashes
-  ([motion-check](https://github.com/Tons-7/flyhigh-engine/tree/motion-check))
+  Yoru fetches its web release, unmodified, from [a mirror](https://github.com/Tons-7/flyhigh-engine/releases)
 - [FFmpeg](https://ffmpeg.org), under the LGPL/GPL: converting and reading episodes
 - [mpv](https://mpv.io), under the GPL/LGPL, and [Anime4K](https://github.com/bloc97/Anime4K), under the
   MIT License: the desktop player and its upscaling
@@ -323,7 +388,7 @@ Programs Yoru downloads when you turn on what needs them (not bundled):
 
 ### Building from source
 
-Needs Go 1.26 and Node.js with pnpm.
+Needs Go 1.26 and Node.js 24 with pnpm.
 
 ```powershell
 # Build the frontend and the binary that embeds it
@@ -339,11 +404,14 @@ themselves.
 On **macOS and Linux** build with `scripts/build.sh` and run `./yoru`. The
 first-run screen downloads what it can (ffmpeg on Linux) into `bin/`; what has
 no clean prebuilt binary (ffmpeg on macOS, and mpv everywhere but Windows) is a
-package-manager install Yoru then finds on `PATH` (`brew install ffmpeg mpv`,
+package-manager install Yoru then finds on `PATH` (`brew install ffmpeg-full mpv`,
 `apt install ffmpeg mpv`). mpv is only the optional desktop player; the browser
 player needs just ffmpeg.
 
 ### Development
+
+Run `./scripts/build.ps1` once first: it installs the web packages and builds
+`web/dist`, which the Go code embeds.
 
 ```powershell
 go test ./...                    # the whole suite
@@ -356,7 +424,7 @@ cd web
 pnpm dev                         # hot reload, proxying /api to :4321
 pnpm typecheck                   # tsc, TypeScript's native compiler
 pnpm lint
-pnpm release-check               # Go suite, then every browser check on a throwaway Yoru
+pnpm release-check               # Go suite, then the browser checks on a throwaway Yoru
 ```
 
 The dev server proxies `/api` to a running `yoru.exe`, so start the binary
@@ -391,6 +459,7 @@ internal/
   library         the domain: playback, sync, scanning, notifications
   store           every SQL statement
   db              connection setup and migrations
+  config          config.toml, folders and defaults
   server          HTTP handlers
   jobs            recurring background work
   update          self-update: check, download, verify, swap
@@ -401,7 +470,7 @@ internal/
   jimaku, sound   Japanese subtitles; audio filters
   tray, proc      Windows tray and OS helpers (also power, disk, firewall, shortcut)
 web               the single-page app, embedded into the binary
-scripts           dependency fetch, build and release
+scripts           build, release, dependency version bumps and test helpers
 ```
 
 Handlers contain no SQL; `store` owns every statement;

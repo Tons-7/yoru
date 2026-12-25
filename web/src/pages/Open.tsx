@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api, ApiError } from '../lib/api'
 import { showLink } from '../lib/showLink'
 import { findRoom, parseTogether } from '../lib/together'
@@ -9,9 +9,16 @@ export function Open() {
   const [params] = useSearchParams()
   const navigate = useNavigate()
   const shared = ['url', 'text', 'title'].map((k) => params.get(k) ?? '').join(' ').trim()
+  const words = ['text', 'title']
+    .map((k) => params.get(k) ?? '')
+    .join(' ')
+    .replace(/https?:\/\/\S+/g, '')
+    .trim()
   const [problem, setProblem] = useState('')
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
+    setProblem('')
     const together = parseTogether(shared)
     if (together) {
       let cancelled = false
@@ -28,12 +35,7 @@ export function Open() {
     }
     const link = showLink(shared)
     if (!link) {
-      const words = ['text', 'title']
-        .map((k) => params.get(k) ?? '')
-        .join(' ')
-        .replace(/https?:\/\/\S+/g, '')
-        .trim()
-      navigate(words ? `/browse?q=${encodeURIComponent(words)}` : '/', { replace: true })
+      if (words || !shared) navigate(words ? `/browse?q=${encodeURIComponent(words)}` : '/', { replace: true })
       return
     }
     if (link.site === 'anilist') {
@@ -52,29 +54,30 @@ export function Open() {
     return () => {
       cancelled = true
     }
-  }, [shared, params, navigate])
+  }, [shared, words, navigate, attempt])
+
+  const room = !!parseTogether(shared)
+  const unknown = !!shared && !words && !room && !showLink(shared)
+  const stopped = unknown || !!problem
 
   return (
     <div className="mx-auto max-w-md py-16 text-center">
-      {problem ? (
-        <>
-          <p className="text-base-200">{problem}</p>
-          {parseTogether(shared) ? (
-            <div className="mt-4 flex justify-center gap-2">
-              <Button onClick={() => window.location.reload()}>Try again</Button>
-              <LinkButton to="/">Go to Home</LinkButton>
-            </div>
-          ) : (
-            <Link to={`/browse?q=${encodeURIComponent(shared)}`} className="mt-3 inline-block text-accent-300 underline">
-              Search for it instead
-            </Link>
-          )}
-        </>
-      ) : (
-        <>
-          <Spinner className="mx-auto size-8" />
-          <p className="mt-3 text-sm text-base-400">Opening the show…</p>
-        </>
+      <h1 className="sr-only">Open a link</h1>
+      <div role="status">
+        {stopped ? (
+          <p className="text-base-200">{unknown ? "Yoru can't open this link." : problem}</p>
+        ) : (
+          <>
+            <Spinner className="mx-auto size-8" />
+            <p className="mt-3 text-sm text-base-400">{room ? 'Looking for the room…' : 'Opening the show…'}</p>
+          </>
+        )}
+      </div>
+      {stopped && (
+        <div className="mt-4 flex justify-center gap-2">
+          {!unknown && <Button onClick={() => setAttempt((n) => n + 1)}>Try again</Button>}
+          <LinkButton to="/">Go to Home</LinkButton>
+        </div>
       )}
     </div>
   )

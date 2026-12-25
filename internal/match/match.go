@@ -83,9 +83,8 @@ const (
 func (r Result) Ambiguous() bool { return r.Decision == Ask }
 
 type indexed struct {
-	media  Media
-	keys   []key
-	tokens map[string]struct{}
+	media Media
+	keys  []key
 }
 
 type key struct {
@@ -113,7 +112,8 @@ func (ix *Index) Add(m Media) {
 		return
 	}
 
-	entry := indexed{media: m, tokens: map[string]struct{}{}}
+	entry, tokens := indexed{media: m}, map[string]struct{}{}
+	entry.media.Titles = nil
 	for i, raw := range m.Titles {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -128,7 +128,7 @@ func (ix *Index) Add(m Media) {
 		k.tokens = significant(k.norm)
 		entry.keys = append(entry.keys, k)
 		for _, tok := range k.tokens {
-			entry.tokens[tok] = struct{}{}
+			tokens[tok] = struct{}{}
 		}
 	}
 	if len(entry.keys) == 0 {
@@ -138,7 +138,7 @@ func (ix *Index) Add(m Media) {
 	pos := int32(len(ix.media))
 	ix.media = append(ix.media, entry)
 
-	for tok := range entry.tokens {
+	for tok := range tokens {
 		ix.byToken[tok] = append(ix.byToken[tok], pos)
 	}
 	for _, k := range entry.keys {

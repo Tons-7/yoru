@@ -2,8 +2,10 @@ import { useCallback } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { api } from '../lib/api'
 import { bytes, cx } from '../lib/format'
+import { onWindows } from '../lib/install'
 import { useDismiss, useModalFocus } from '../lib/hooks'
 import {
+  noWebGPU,
   rateFps,
   timesEpisode,
   useKnownScreenHz,
@@ -24,7 +26,7 @@ const DEVICE_CHOICES: ReadonlyArray<{ value: DeviceSmooth; label: string }> = [
 ]
 
 const DEVICE_HINTS: Record<DeviceSmooth, string> = {
-  auto: 'Follows Settings; off on phones.',
+  auto: 'Follows Settings; off on phones and tablets.',
   off: 'Never on this device.',
   on: 'Always on this device.',
 }
@@ -38,7 +40,7 @@ function rateChoices(screenHz: number, sourceHz: number): Array<{ value: SmoothR
     seen.add(fps)
     fixed.push({ value: tier, label: String(fps) })
   }
-  return [{ value: 'auto', label: 'Auto' }, ...fixed.reverse()]
+  return [{ value: 'auto', label: 'Auto' }, ...fixed.toReversed()]
 }
 
 function shownRate(rate: SmoothRate, screenHz: number, sourceHz: number): SmoothRate {
@@ -61,15 +63,17 @@ function FilesRow() {
     staleTime: 0,
     refetchInterval: (q) => {
       const stage = q.state.data?.progress?.stage
-      return stage && stage !== 'done' && stage !== 'failed' ? 1000 : false
+      if (stage && stage !== 'done' && stage !== 'failed') return 1000
+      return q.state.data?.ready ? false : 5000
     },
   })
   const install = useMutation({
+    meta: { inline: true },
     mutationFn: () => api.post('/api/setup/install/flyhigh'),
     onSettled: () => void status.refetch(),
   })
   const s = status.data
-  if (status.isError) {
+  if (status.isError && !s) {
     return <p className="text-xs text-amber-300">Couldn't ask the PC whether smooth motion is installed.</p>
   }
   if (!s) return null
@@ -86,10 +90,10 @@ function FilesRow() {
           : p?.stage === 'failed'
             ? `The download failed: ${p.error ?? 'unknown error'}`
             : outdated
-              ? `The PC has FlyHigh ${s.version}; this Yoru needs ${s.wanted} (about 2 MB).`
-              : 'Needs FlyHigh on the PC first, about 2 MB.'}
+              ? `The PC has FlyHigh ${s.version}; this Yoru needs ${s.wanted} (about 4 MB).`
+              : 'Needs FlyHigh on the PC first, about 4 MB.'}
         {!s.canInstall && !busy && ' Add it on the PC, in Settings › About › Programs Yoru uses.'}
-        {install.isError && <span className="block text-red-300">{(install.error as Error).message}</span>}
+        {install.isError && <span className="block text-red-300">{install.error.message}</span>}
       </p>
       {s.canInstall && (
         <Button size="sm" variant="primary" onClick={() => install.mutate()} disabled={busy}>
@@ -188,7 +192,7 @@ export function SmoothDialog({
         role="dialog"
         aria-modal="true"
         aria-label="Smooth motion"
-        className="animate-fade-in relative max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-xl border border-base-800 bg-base-900 p-4 shadow-2xl scrollbar-thin"
+        className="animate-fade-in relative max-h-[85dvh] w-full max-w-lg overflow-y-auto rounded-xl border border-base-800 bg-base-900 p-4 shadow-2xl scrollbar-thin"
       >
         <div className="mb-3 flex items-start justify-between gap-4">
           <div>
@@ -209,7 +213,7 @@ export function SmoothDialog({
               stopped && on
                 ? 'Off for this episode: this device fell behind.'
                 : on && running === 'unsupported'
-                  ? 'This browser has no WebGPU.'
+                  ? noWebGPU()
                   : on && running === 'failed'
                     ? "Couldn't start on this device."
                     : on && running === 'off'
@@ -262,7 +266,7 @@ export function SmoothDialog({
         <div className="mt-3 space-y-1.5 text-xs leading-snug text-base-500">
           {anime4k && <p>Anime4K ({anime4k}) runs too, before the frames are added.</p>}
           <p>Sound is delayed slightly to stay in sync.</p>
-          <p>Slow on a laptop? Give the browser High performance in Windows graphics settings.</p>
+          {onWindows && <p>Slow on a laptop? Give the browser High performance in Windows graphics settings.</p>}
           <p className="text-base-500">Frame generation by FlyHigh Engine (Apache 2.0); model under CC BY-NC 4.0.</p>
         </div>
       </div>

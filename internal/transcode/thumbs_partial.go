@@ -62,19 +62,19 @@ func partialSheet(dir string) string { return filepath.Join(dir, "partial.jpg") 
 
 func partialIndex(dir string) string { return filepath.Join(dir, "partial.json") }
 
-func (t *Thumbnails) Fill(source, dir string, duration, aspect float64, have []Span) {
+func (t *Thumbnails) Fill(source, dir string, duration, aspect float64, hdr bool, have []Span) (working bool) {
 	plan := PlanSheet(duration)
 	if t == nil || plan.Count == 0 || source == "" || len(have) == 0 {
-		return
+		return false
 	}
 	if _, err := os.Stat(sheetPath(dir)); err == nil {
-		return
+		return false
 	}
 	key := dir + "#partial"
 	t.mu.Lock()
 	if _, busy := t.running[key]; busy {
 		t.mu.Unlock()
-		return
+		return true
 	}
 	maps.DeleteFunc(t.partials, func(d string, q *partial) bool { return d != dir && time.Since(q.used) > partialIdle })
 	p := t.partials[dir]
@@ -87,9 +87,9 @@ func (t *Thumbnails) Fill(source, dir string, duration, aspect float64, have []S
 	for _, s := range have {
 		bytes += s.To - s.From
 	}
-	if bytes == p.bytes && time.Since(p.passed) < partialRetry {
+	if since := time.Since(p.passed); bytes == p.bytes && since < partialRetry || p.bytes > 0 && since < partialPace {
 		t.mu.Unlock()
-		return
+		return false
 	}
 	p.bytes, p.passed = bytes, time.Now()
 	t.running[key] = struct{}{}
@@ -101,12 +101,20 @@ func (t *Thumbnails) Fill(source, dir string, duration, aspect float64, have []S
 			delete(t.running, key)
 			t.mu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), thumbDeadline)
+		ctx, cancel := context.WithTimeout(t.ctx, thumbDeadline)
 		defer cancel()
+		if hdr {
+			plan.toneMap = t.flatten(ctx)
+		}
 		height := tileHeight(aspect)
-		made, err := t.fill(ctx, p, source, dir, plan, height, have)
+		made, more, err := t.fill(ctx, p, source, dir, plan, height, have)
 		if err != nil {
 			t.log.Debug("scrub previews so far", "err", err)
+		}
+		if more {
+			t.mu.Lock()
+			p.bytes = 0
+			t.mu.Unlock()
 		}
 		if _, err := os.Stat(sheetPath(dir)); err == nil {
 			t.dropPartial(dir)
@@ -119,30 +127,34 @@ func (t *Thumbnails) Fill(source, dir string, duration, aspect float64, have []S
 			t.log.Warn("scrub previews so far", "err", err)
 		}
 	}()
+	return true
 }
 
-func (t *Thumbnails) fill(ctx context.Context, p *partial, source, dir string, plan Sheet, height int, have []Span) (int, error) {
+func (t *Thumbnails) fill(ctx context.Context, p *partial, source, dir string, plan Sheet, height int, have []Span) (made int, more bool, err error) {
 	f, err := os.Open(source)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if p.head == nil {
 		if time.Since(p.headFailed) < partialRetry {
-			return 0, nil
+			return 0, false, nil
 		}
 		if p.head, p.scale, err = clusterHead(f, st.Size(), have); err != nil {
 			p.headFailed = time.Now()
-			return 0, err
+			return 0, false, err
 		}
 	}
 	budget := int64(scanPerPass)
 	for _, s := range have {
 		for _, gap := range unscanned(s, p.scanned) {
+			if budget <= 0 {
+				more = true
+			}
 			if budget <= 0 || ctx.Err() != nil {
 				break
 			}
@@ -151,6 +163,7 @@ func (t *Thumbnails) fill(ctx context.Context, p *partial, source, dir string, p
 			if reached <= part.From {
 				break
 			}
+			more = more || part.To < gap.To
 			part.To = reached
 			p.clusters = append(p.clusters, found...)
 			p.scanned = mergeSpans(append(p.scanned, part))
@@ -160,11 +173,10 @@ func (t *Thumbnails) fill(ctx context.Context, p *partial, source, dir string, p
 	slices.SortFunc(p.clusters, func(a, b cluster) int { return cmp.Compare(a.at, b.at) })
 	p.clusters = slices.CompactFunc(p.clusters, func(a, b cluster) bool { return a.at == b.at })
 	if err := os.MkdirAll(filepath.Join(dir, "tiles"), 0o755); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
-	made := 0
-	for i := 0; i < plan.Count && made < tilesPerPass && ctx.Err() == nil; i++ {
+	for i := 0; i < plan.Count && ctx.Err() == nil; i++ {
 		if _, err := os.Stat(tilePath(dir, i)); err == nil {
 			continue
 		}
@@ -176,21 +188,26 @@ func (t *Thumbnails) fill(ctx context.Context, p *partial, source, dir string, p
 		if !ok {
 			continue
 		}
+		if made == tilesPerPass {
+			return made, true, nil
+		}
 		body := make([]byte, to-from)
 		if _, err := f.ReadAt(body, from); err != nil && !errors.Is(err, io.EOF) {
-			return made, err
+			return made, false, err
 		}
-		if err := t.tile(ctx, p.head, body, want, tilePath(dir, i), height); err != nil {
+		if err := t.tile(ctx, p.head, body, want, tilePath(dir, i), fmt.Sprintf("scale=%d:%d%s", thumbWidth, height, plan.toneMap)); err != nil {
 			t.log.Debug("scrub preview tile", "tile", i, "err", err)
 			p.failed[i] = time.Now()
 			continue
 		}
 		made++
 	}
-	return made, nil
+	return made, more, nil
 }
 
 const partialRetry = 2 * time.Minute
+
+var partialPace = 12 * time.Second
 
 func leadingUp(clusters []cluster, have, scanned []Span, want float64, size int64) (from, to int64, ok bool) {
 	k := -1
@@ -252,30 +269,54 @@ func clusterHead(f io.ReaderAt, size int64, have []Span) ([]byte, uint64, error)
 
 func scanClusters(ctx context.Context, r io.ReaderAt, s Span, scale uint64) (out []cluster, reached int64) {
 	buf := make([]byte, scanChunk+32)
-	for from := max(0, s.From-64); from < s.To; from += scanChunk {
+	jumped := false
+	for from := max(0, s.From-64); from < s.To; {
 		if ctx.Err() != nil {
 			return out, from
+		}
+		if jumped {
+			var head [64]byte
+			n, _ := r.ReadAt(head[:], from)
+			if c, ok := clusterAt(head[:n], from, scale); ok && c.end > from {
+				out, from = append(out, c), c.end
+				continue
+			}
+			jumped = false
 		}
 		stride := int(min(scanChunk, s.To-from))
 		n, _ := r.ReadAt(buf[:stride+32], from)
 		chunk := buf[:n]
+		next := from + int64(stride)
 		for i := 0; i < min(n, stride); {
 			j := bytes.Index(chunk[i:], mkvClusterID)
 			if j < 0 || i+j >= min(n, stride) {
 				break
 			}
 			at := i + j
-			if c, ok := readCluster(chunk[at:], scale); ok {
-				c.at = from + int64(at)
-				if c.end >= 0 {
-					c.end += c.at
-				}
+			if c, ok := clusterAt(chunk[at:], from+int64(at), scale); ok {
 				out = append(out, c)
+				if c.end > c.at {
+					next, jumped = c.end, true
+					break
+				}
 			}
 			i = at + 1
 		}
+		from = next
 	}
 	return out, s.To
+}
+
+func clusterAt(b []byte, at int64, scale uint64) (cluster, bool) {
+	if !bytes.HasPrefix(b, mkvClusterID) {
+		return cluster{}, false
+	}
+	c, ok := readCluster(b, scale)
+	c.at = at
+	if c.end >= 0 {
+		c.end += at
+	}
+	return c, ok
 }
 
 func readCluster(b []byte, scale uint64) (cluster, bool) {
@@ -320,12 +361,13 @@ func blockStart(b []byte) bool {
 	return false
 }
 
-func (t *Thumbnails) tile(ctx context.Context, head, body []byte, want float64, out string, height int) error {
+func (t *Thumbnails) tile(ctx context.Context, head, body []byte, want float64, out, scale string) error {
 	part := strings.TrimSuffix(out, ".jpg") + ".part.jpg"
-	cmd := proc.Background(exec.CommandContext(ctx, t.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-		"-skip_frame", "nokey", "-copyts", "-f", "matroska", "-i", "pipe:0", "-an", "-sn", "-dn",
-		"-vf", fmt.Sprintf(`select=lte(t\,%.3f),scale=%d:%d`, want+0.001, thumbWidth, height),
-		"-fps_mode", "passthrough", "-update", "1", "-q:v", "6", part))
+	args := append([]string{"-hide_banner", "-loglevel", "error", "-y",
+		"-skip_frame", "nokey", "-copyts", "-f", "matroska"}, Input("pipe:0")...)
+	cmd := proc.Background(exec.CommandContext(ctx, t.ffmpeg.path(), append(args, "-an", "-sn", "-dn",
+		"-vf", fmt.Sprintf(`select=lte(t\,%.3f),%s`, want+0.001, scale),
+		"-fps_mode", "passthrough", "-update", "1", "-q:v", "6", part)...))
 	cmd.Stdin = io.MultiReader(bytes.NewReader(head), bytes.NewReader(body))
 	said, err := cmd.CombinedOutput()
 	if st, statErr := os.Stat(part); err != nil || statErr != nil || st.Size() == 0 {

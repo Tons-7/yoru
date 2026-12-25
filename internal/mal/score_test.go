@@ -9,7 +9,7 @@ import (
 )
 
 func TestMALScoreRoundsToTen(t *testing.T) {
-	for in, want := range map[int]int{0: 0, 4: 0, 5: 1, 85: 9, 84: 8, 100: 10, 120: 10} {
+	for in, want := range map[int]int{0: 0, 1: 1, 4: 1, 5: 1, 15: 2, 85: 9, 84: 8, 100: 10, 120: 10} {
 		if got := MALScore(in); got != want {
 			t.Errorf("MALScore(%d) = %d, want %d", in, got, want)
 		}
@@ -28,19 +28,19 @@ func TestSetProgressSendsScoreOnlyWhenRated(t *testing.T) {
 	})
 	c.SetToken(Token{Access: "acc", Expires: time.Now().Add(time.Hour)})
 
-	if err := c.SetProgress(t.Context(), 1, 3, "CURRENT", 0, 0, false); err != nil {
+	if err := c.SetProgress(t.Context(), 1, 3, "CURRENT", 0, 0, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, present := form["score"]; present {
 		t.Fatal("an unrated entry sent a score, which would clear one on the site")
 	}
-	if err := c.SetProgress(t.Context(), 1, 3, "CURRENT", 0, 85, false); err != nil {
+	if err := c.SetProgress(t.Context(), 1, 3, "CURRENT", 0, 85, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if form.Get("score") != "9" {
 		t.Fatalf("score = %q, want 9", form.Get("score"))
 	}
-	if err := c.SetProgress(t.Context(), 1, 3, "CURRENT", 0, 0, true); err != nil {
+	if err := c.SetProgress(t.Context(), 1, 3, "CURRENT", 0, 0, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if form.Get("score") != "0" {

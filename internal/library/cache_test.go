@@ -755,8 +755,10 @@ func TestMakeRoomEvictsOlderEpisodesNotTheOnesAhead(t *testing.T) {
 	spare(t, st, "other", 1, 9, 1)
 	spare(t, st, "seen", 2, 7, 1)
 	spare(t, st, "ahead", 3, 7, 3)
-	if _, err := st.MarkWatched(ctx, 7, 1); err != nil {
-		t.Fatal(err)
+	for _, show := range []int{7, 9} {
+		if _, err := st.MarkWatched(ctx, show, 1); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := st.SetSetting(ctx, "cache.budget_bytes", fmt.Sprint(3<<30)); err != nil {
 		t.Fatal(err)

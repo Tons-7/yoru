@@ -20,6 +20,9 @@ export const runningInstalled = () =>
 export const appleTouchDevice = () =>
   /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
 
+export const onWindows = /Windows/.test(navigator.userAgent)
+export const onMac = /Macintosh/.test(navigator.userAgent)
+
 export function listenForInstall() {
   installed = runningInstalled()
   window.addEventListener('beforeinstallprompt', (e) => {
@@ -68,6 +71,8 @@ export async function install(): Promise<boolean> {
 export const INSTALL_HELP: Record<Exclude<InstallState, 'ready'>, string> = {
   installed: 'Yoru is installed on this device.',
   'share-sheet': 'In Safari, tap Share, then Add to Home Screen.',
-  menu: "Use your browser's menu: Install app, or Add to Home screen.",
-  https: 'Installing needs the secure (https) address: turn it on in Settings, Devices, then open Yoru from it.',
+  menu: "Look in your browser's menu for Install, Add to Home screen or Add to Dock. If there is none, a bookmark works too.",
+  https: "Installing needs Yoru's secure (https) address. It's set up on the computer Yoru runs on, in Settings › Devices.",
 }
+
+export const secureLink = (urls?: string[]) => (urls?.[0]?.startsWith('https:') ? urls[0] : undefined)

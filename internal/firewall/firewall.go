@@ -1,6 +1,7 @@
 package firewall
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -19,6 +20,11 @@ type Rule struct {
 	Enabled   bool   `json:"enabled"`
 	LocalPort string `json:"localPort,omitempty"`
 	Protocol  string `json:"protocol,omitempty"`
+	Program   string `json:"program,omitempty"`
+}
+
+func (r Rule) isFor(exe string) bool {
+	return r.Program == "" || strings.EqualFold(r.Program, "Any") || strings.EqualFold(r.Program, exe)
 }
 
 type Status struct {
@@ -135,7 +141,19 @@ func (s Status) OnPublic() bool {
 	return false
 }
 
+func (s Status) letsAllIn(profile string) bool {
+	for _, p := range s.Profiles {
+		if strings.EqualFold(p.Name, profile) {
+			return strings.EqualFold(p.Inbound, "Allow")
+		}
+	}
+	return false
+}
+
 func (s Status) Allows(profile string) bool {
+	if s.letsAllIn(profile) {
+		return true
+	}
 	rules := append([]Rule{}, s.Program...)
 	if s.PortRule != nil {
 		rules = append(rules, *s.PortRule)
@@ -174,4 +192,26 @@ func RuleName(port int) string { return fmt.Sprintf("Yoru (LAN, TCP %d)", port) 
 
 func PeerRuleName(port int) string { return fmt.Sprintf("Yoru (torrent peers, %d)", port) }
 
-var ErrCancelled = fmt.Errorf("the administrator prompt was declined")
+var (
+	ErrCancelled = errors.New("the administrator prompt was declined")
+	ErrRefused   = errors.New("Windows didn't make the change. Another firewall or a policy may be in charge. Allow Yoru there.")
+)
+
+func macFirewall(state string) Status {
+	state = strings.ToLower(state)
+	switch {
+	case strings.Contains(state, "state = 2") || strings.Contains(state, "block all") || strings.Contains(state, "blocking all"):
+		return Status{
+			Firewall: "macOS firewall",
+			Hint: "macOS blocks all incoming connections. " +
+				"Turn that off in System Settings › Network › Firewall › Options.",
+		}
+	case strings.Contains(state, "enabled"):
+		return Status{
+			Firewall: "macOS firewall",
+			Hint: "macOS asks the first time Yoru is opened to the network. If that was declined, " +
+				"allow Yoru in System Settings › Network › Firewall › Options.",
+		}
+	}
+	return Status{}
+}

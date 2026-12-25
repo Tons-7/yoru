@@ -25,6 +25,15 @@ jobs:
           Set-Content web/dist/index.html '<!doctype html>'
           Set-Content web/dist/assets/app.js ''
       - run: go vet ./...
+      - name: go vet, the shipped builds
+        run: |
+          foreach ($os in 'windows', 'linux', 'darwin') {
+            $env:GOOS = $os
+            go vet ./...
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+        env:
+          CGO_ENABLED: 0
       - run: go test ./...
 
   web:
@@ -44,5 +53,6 @@ jobs:
           cache-dependency-path: web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: npx tsc -b --force
-      - run: npx oxlint src
+      - run: pnpm lint
+      - run: node scripts/format-check.mjs && node scripts/notes-check.mjs && node scripts/library-text-check.mjs
       - run: pnpm run build

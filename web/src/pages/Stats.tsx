@@ -1,7 +1,9 @@
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../lib/api'
+import { cx } from '../lib/format'
 import { useDocumentTitle } from '../lib/hooks'
-import { ErrorState, Skeleton } from '../components/ui'
+import { ErrorState, RefreshFailed, Skeleton } from '../components/ui'
 
 interface Taste {
   name: string
@@ -32,9 +34,9 @@ function seasonName(name: string) {
   return `${SEASONS[season] ?? season} ${year ?? ''}`.trim()
 }
 
-function monthName(month: string, short: boolean) {
+function monthName(month: string, form: 'narrow' | 'short' | 'long') {
   const [y, m] = month.split('-').map(Number)
-  return new Date(y, m - 1, 1).toLocaleDateString(undefined, short ? { month: 'narrow' } : { month: 'long', year: 'numeric' })
+  return new Date(y, m - 1, 1).toLocaleDateString(undefined, form === 'long' ? { month: 'long', year: 'numeric' } : { month: form })
 }
 
 export function StatsPage() {
@@ -48,9 +50,10 @@ export function StatsPage() {
   return (
     <div className="mx-auto w-full max-w-3xl space-y-4 sm:space-y-5">
       <h1 className="page-title">Statistics</h1>
+      {stats.isError && stats.data && <RefreshFailed retry={() => void stats.refetch()} />}
       {stats.isPending ? (
         <Skeleton className="h-96 w-full" />
-      ) : stats.isError || !stats.data ? (
+      ) : !stats.data ? (
         <ErrorState error={stats.error} retry={() => void stats.refetch()} />
       ) : stats.data.totalSeconds === 0 && stats.data.shows === 0 ? (
         <section className="surface p-6 text-center">
@@ -96,6 +99,8 @@ function Months({ months }: { months: StatsData['months'] }) {
   const peak = months.reduce((best, m) => (m.seconds > best.seconds ? m : best), months[0] ?? { month: '', seconds: 0 })
   const top = Math.max(1, peak?.seconds ?? 0)
   const now = months[months.length - 1]
+  const [picked, setPicked] = useState('')
+  const shown = months.find((m) => m.month === picked)
   return (
     <section className="surface p-4 sm:p-5" aria-labelledby="stats-months">
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
@@ -103,24 +108,43 @@ function Months({ months }: { months: StatsData['months'] }) {
           The last 12 months
         </h2>
         <p className="text-sm text-base-400 tabular-nums">
-          This month {hours(now?.seconds ?? 0)}
-          {peak && peak.seconds > 0 && peak.month !== now?.month && ` · most in ${monthName(peak.month, false)}, ${hours(peak.seconds)}`}
+          {shown ? (
+            `${monthName(shown.month, 'long')}: ${hours(shown.seconds)}`
+          ) : (
+            <>
+              This month {hours(now?.seconds ?? 0)}
+              {peak && peak.seconds > 0 && peak.month !== now?.month && ` · most in ${monthName(peak.month, 'long')}, ${hours(peak.seconds)}`}
+            </>
+          )}
         </p>
       </div>
       <ol className="mt-4 flex h-36 items-end gap-1.5 sm:gap-2" aria-label="Hours watched each month">
         {months.map((m) => (
-          <li key={m.month} className="flex h-full min-w-0 flex-1 flex-col justify-end gap-1.5">
-            <span className="sr-only">
-              {monthName(m.month, false)}: {hours(m.seconds)}
-            </span>
-            <span
-              aria-hidden
-              className={m.seconds === 0 ? 'h-1 rounded-full bg-base-800' : 'rounded-t-[4px] bg-accent-500'}
-              style={m.seconds === 0 ? undefined : { height: `${Math.max(4, (m.seconds / top) * 100)}%` }}
-            />
-            <span aria-hidden className="text-center text-[11px] text-base-500">
-              {monthName(m.month, true)}
-            </span>
+          <li key={m.month} className="h-full min-w-0 flex-1">
+            <button
+              type="button"
+              aria-pressed={m.month === picked}
+              onClick={() => setPicked(m.month === picked ? '' : m.month)}
+              className="relative flex h-full w-full flex-col gap-1.5"
+            >
+              <span className="sr-only">
+                {monthName(m.month, 'long')}: {hours(m.seconds)}
+              </span>
+              <span aria-hidden className="flex min-h-0 flex-1 items-end">
+                <span
+                  className={cx(
+                    'w-full',
+                    m.seconds === 0 ? 'h-1 rounded-full bg-base-800' : 'rounded-t-[4px] bg-accent-500',
+                    shown && m !== shown && 'opacity-50',
+                  )}
+                  style={m.seconds === 0 ? undefined : { height: `${Math.max(4, (m.seconds / top) * 100)}%` }}
+                />
+              </span>
+              <span aria-hidden className={cx('text-center text-[11px]', m === shown ? 'text-base-100' : 'text-base-500')}>
+                <span className="sm:hidden">{monthName(m.month, 'narrow')}</span>
+                <span className="max-sm:hidden">{monthName(m.month, 'short')}</span>
+              </span>
+            </button>
           </li>
         ))}
       </ol>

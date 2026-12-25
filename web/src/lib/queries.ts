@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   keepPreviousData,
+  queryOptions,
   useMutation,
   useQuery,
   useQueryClient,
   type QueryClient,
+  type QueryKey,
   type UseQueryOptions,
 } from '@tanstack/react-query'
 import {
@@ -23,7 +25,10 @@ import {
 } from './api'
 import { dayAndTime, type SpeedUnit } from './format'
 import { desktopNotifyWanted } from './notifications'
+import { freshenTitles } from './offline'
+import { currentSeason } from './season'
 import { toast } from './toast'
+import { cancelRemoval, hiddenKey, useHiddenKeys } from './undo'
 
 const tzOffset = () => -new Date().getTimezoneOffset()
 
@@ -35,12 +40,19 @@ const tzName = () => {
   }
 }
 
-export function useHome() {
+export function useHome(enabled = true) {
   return useQuery({
     queryKey: ['continue'],
     queryFn: () => api.get<Page<LibraryItem>>('/api/continue?perPage=20'),
     refetchInterval: 2 * 60_000,
+    enabled,
   })
+}
+
+export function useHalfWatched(animeId: number, episode?: number): boolean {
+  const { data } = useHome(!!episode)
+  const at = data?.items.find((item) => item.id === animeId)?.resume
+  return !!at && at.episode === episode && at.position > 0 && !at.watched
 }
 
 export function useNotInterested() {
@@ -58,24 +70,24 @@ export function useNotInterested() {
     set(animeId, true).then(
       () => {
         refresh()
-        toast(`${title} won't be suggested again`, 'info', {
+        toast(`${title} is hidden from For you and Sequels`, 'info', {
           label: 'Undo',
           run: () => void set(animeId, false).then(refresh, () => toast(`Couldn't bring back ${title}`, 'error')),
         })
       },
       (e: Error) => {
         for (const [key, data] of before) qc.setQueryData(key, data)
+        refresh()
         toast(`Couldn't hide ${title}: ${e.message}`, 'error')
       },
     )
   }
 }
 
-export function useHiddenShows(enabled = true) {
+export function useHiddenShows() {
   return useQuery({
     queryKey: ['hidden'],
     queryFn: () => api.get<{ items: { animeId: number; title: string; cover?: string }[] }>('/api/hidden'),
-    enabled,
   })
 }
 
@@ -89,7 +101,7 @@ export function useHomePicks(kind: 'sequels' | 'for-you', enabled = true) {
 }
 
 export const discoverQuery = (sort: string, perPage = 24) => ({
-  queryKey: ['discover', sort, perPage],
+  queryKey: ['discover', sort, perPage, ...(['season', 'upcoming'].includes(sort) ? [currentSeason().season] : [])],
   queryFn: () => api.get<{ items: DiscoverItem[] }>(`/api/discover${query({ sort, perPage })}`),
   staleTime: 10 * 60_000,
 })
@@ -97,6 +109,8 @@ export const discoverQuery = (sort: string, perPage = 24) => ({
 export function useDiscover(sort: string, perPage = 24, keep = false, enabled = true) {
   return useQuery({ ...discoverQuery(sort, perPage), enabled, placeholderData: keep ? keepPreviousData : undefined })
 }
+
+let alertSwitchedAt = 0
 
 export function useSetNotify(animeId: number) {
   const qc = useQueryClient()
@@ -117,9 +131,10 @@ export function useSetNotify(animeId: number) {
       for (const [key, data] of context?.before ?? []) qc.setQueryData(key, data)
     },
     onSuccess: (state) => {
-      qc.setQueryData<{ notify?: FollowState }>(['anime', animeId], (old) => (old ? { ...old, notify: state } : old))
-      qc.setQueryData(['alert', animeId], state.on)
+      alertSwitchedAt = Date.now()
+      rememberAlert(qc, animeId, state)
       void qc.invalidateQueries({ queryKey: ['alert-shows'], refetchType: 'none' })
+      void qc.invalidateQueries({ queryKey: ['franchise'] })
     },
     onSettled: () => void qc.invalidateQueries({ queryKey: ['schedule'] }),
   })
@@ -140,7 +155,7 @@ export function useSchedule(days = 7, mine = false, back = 0, enabled = true) {
         })}`,
       ),
     staleTime: 5 * 60_000,
-    refetchInterval: 5 * 60_000,
+    refetchInterval: () => Math.min(5 * 60_000, new Date().setHours(24, 0, 2, 0) - Date.now()),
     placeholderData: keepPreviousData,
   })
 }
@@ -166,22 +181,27 @@ export function useNow(every = 30_000) {
 
 export function useAired(hours = 48) {
   const now = useNow(60_000)
-  const start = Math.floor(now / 3_600_000) * 3600 - hours * 3600
+  const since = now / 1000 - hours * 3600
   return useQuery({
-    queryKey: ['aired', hours, start],
+    queryKey: ['aired', hours],
     placeholderData: keepPreviousData,
-    queryFn: () =>
-      api.get<{ items: ScheduleItem[] }>(
-        `/api/schedule${query({ start, days: Math.min(28, Math.ceil(hours / 24) + 1) })}`,
-      ),
+    queryFn: () => {
+      const at = Date.now() / 1000
+      const start = new Date((at - hours * 3600) * 1000).setHours(0, 0, 0, 0) / 1000
+      return api.get<{ items: ScheduleItem[]; partial?: boolean }>(
+        `/api/schedule${query({ start, days: Math.min(28, Math.floor((at - start) / 86_400) + 1) })}`,
+      )
+    },
+    select: (data) => ({ items: data.items.filter((item) => item.airingAt >= since), partial: data.partial }),
     staleTime: 5 * 60_000,
-    refetchInterval: 5 * 60_000,
+    refetchInterval: (q) => (q.state.data?.partial ? 60_000 : 5 * 60_000),
   })
 }
 
 export interface Season {
   id: number
   ordinal: number
+  title?: string
   romaji: string
   english?: string | null
   cover?: string | null
@@ -192,6 +212,7 @@ export interface Season {
   listStatus?: string | null
   progress: number
   onList: boolean
+  alerts?: boolean
 }
 
 export interface RelatedEntry extends Season {
@@ -203,12 +224,31 @@ export function useFranchise(animeId?: number) {
     enabled: !!animeId,
     queryKey: ['franchise', animeId],
     queryFn: () =>
-      api.get<{ rootId: number; seasons: Season[]; related: RelatedEntry[] }>(
+      api.get<{ rootId: number; seasons: Season[]; related: RelatedEntry[]; incomplete?: boolean }>(
         `/api/franchise?id=${animeId}`,
       ),
-    staleTime: 30 * 60_000,
+    staleTime: (q) => (q.state.data?.incomplete ? 60_000 : 30 * 60_000),
+    refetchInterval: (q) => (q.state.data?.incomplete && q.state.dataUpdateCount < 2 ? 60_000 : false),
   })
 }
+
+export function useSeasonCount(animeId: number) {
+  return useQuery({
+    enabled: animeId > 0,
+    queryKey: ['seasons', animeId],
+    queryFn: ({ signal }) => api.get<{ season: number; total: number }>(`/api/seasons?id=${animeId}`, signal),
+    staleTime: 30 * 60_000,
+    retry: false,
+  })
+}
+
+export const savedCard = (animeId: number) =>
+  queryOptions({
+    queryKey: ['saved-card', animeId],
+    queryFn: ({ signal }) => api.get<DiscoverItem>(`/api/anime/${animeId}/card`, signal),
+    staleTime: 30 * 60_000,
+    retry: false,
+  })
 
 export interface LibraryCounts {
   total: number
@@ -229,7 +269,14 @@ export function useTrackers() {
     queryKey: ['trackers'],
     queryFn: () => api.get<{ trackers: Tracker[] }>('/api/trackers'),
     staleTime: 60_000,
+    refetchInterval: 5 * 60_000,
   })
+}
+
+export function useTrackerNames(): string[] | undefined {
+  return useTrackers()
+    .data?.trackers.filter((t) => t.connected)
+    .map((t) => t.name)
 }
 
 export interface Download {
@@ -248,6 +295,8 @@ export interface Download {
   readiedUntil?: number
   state: string
   paused?: boolean
+  waiting?: boolean
+  lead?: number
   checking?: boolean
   mbps?: number
   peers?: number
@@ -312,6 +361,7 @@ export interface BetterCopy {
   kept: string
   episodes: string[]
   size: number
+  keptSize: number
   infoHash: string
   group: string
   resolution: string
@@ -331,7 +381,9 @@ export function useBetterCopies(animeId?: number) {
 export interface DriveRoom {
   bytes?: number
   freeBytes?: number
+  totalBytes?: number
   drive?: string
+  away?: boolean
 }
 
 export function useDriveRoom() {
@@ -353,13 +405,17 @@ export interface Queued {
   cover?: string
   infoHash?: string
   release?: string
+  found?: string
   attempts?: number
   retryAt?: number
   torrent?: Download
 }
 
-function pollable(items: Queued[] = []): boolean {
-  return items.some((q) => q.state !== 'failed' && !(q.retryAt && q.retryAt - Date.now() > 60_000))
+function pollable(queue?: { items: Queued[]; paused?: boolean }): boolean {
+  if (!queue || queue.paused) return false
+  return queue.items.some(
+    (q) => q.state !== 'failed' && q.state !== 'paused' && !(q.retryAt && q.retryAt - Date.now() > 60_000),
+  )
 }
 
 export function useDownloadQueue() {
@@ -374,32 +430,39 @@ export function useDownloadQueue() {
         short?: { freeBytes: number; drive: string; needBytes: number }
       }>('/api/download/queue'),
     staleTime: 0,
-    refetchInterval: (q) => (pollable(q.state.data?.items) ? 5000 : 15_000),
+    refetchInterval: (q) => (pollable(q.state.data) ? 5000 : 15_000),
   })
 }
 
-export function useDownloads<T = { items: Download[]; count: number }>(
-  select?: (data: { items: Download[]; count: number }) => T,
-) {
+export interface EngineWait {
+  adapter?: string
+}
+
+export interface DownloadList {
+  items: Download[]
+  count: number
+  engine?: EngineWait
+}
+
+export function useDownloads<T = DownloadList>(select?: (data: DownloadList) => T) {
   const qc = useQueryClient()
   const result = useQuery({
     select,
     queryKey: ['downloads'],
     queryFn: async () => {
       const before = qc.getQueryData<{ items: Download[] }>(['downloads'])
-      const next = await api.get<{ items: Download[]; count: number }>('/api/downloads')
+      const next = await api.get<DownloadList>('/api/downloads')
       if (before && finishedHashes(before.items) !== finishedHashes(next.items)) {
-        void qc.invalidateQueries({ queryKey: ['episodes'] })
-        void qc.invalidateQueries({ queryKey: ['download-episodes'] })
-        void qc.invalidateQueries({ queryKey: ['cache'] })
+        for (const key of ['episodes', 'download-episodes', 'cache', 'upnext']) void qc.invalidateQueries({ queryKey: [key] })
+        refreshLibraryView(qc)
       }
       return next
     },
     staleTime: 0,
     refetchInterval: (q) => {
       const moving = (q.state.data?.items ?? []).some((d) => !d.paused && d.percent < 100)
-      const queued = pollable(qc.getQueryData<{ items: Queued[] }>(['download-queue'])?.items)
-      return moving || queued ? 5000 : 15_000
+      const queued = pollable(qc.getQueryData<{ items: Queued[]; paused?: boolean }>(['download-queue']))
+      return moving || queued || q.state.data?.engine ? 5000 : 15_000
     },
   })
   return result
@@ -407,15 +470,24 @@ export function useDownloads<T = { items: Download[]; count: number }>(
 
 const finishedHashes = (items: Download[]) =>
   items
-    .filter((d) => d.percent >= 100)
-    .map((d) => d.infoHash)
-    .sort()
+    .flatMap((d) => {
+      const parts = (d as Download & { parts?: { fileIndex: number; complete: boolean }[] }).parts ?? []
+      return [
+        ...(d.percent >= 100 ? [d.infoHash] : []),
+        ...parts.filter((p) => p.complete).map((p) => `${d.infoHash}:${p.fileIndex}`),
+      ]
+    })
+    .toSorted()
     .join()
 
+const refreshLibraryView = (qc: QueryClient) =>
+  void qc.invalidateQueries({ queryKey: ['library', 'view'], refetchType: libraryHeld() ? 'none' : 'active' })
+
 export function refreshDownloads(qc: QueryClient) {
-  for (const key of ['downloads', 'download-queue', 'cache', 'episodes', 'better-copies']) {
+  for (const key of ['downloads', 'download-queue', 'cache', 'episodes', 'upnext', 'better-copies', 'release-holds']) {
     void qc.invalidateQueries({ queryKey: [key] })
   }
+  refreshLibraryView(qc)
 }
 
 export function useEpisodes(animeId: number | undefined) {
@@ -430,16 +502,23 @@ export function useEpisodes(animeId: number | undefined) {
       const data = q.state.data
       if (data?.titlesPending || data?.derivePending) return 3000
       if (data?.airingDue) return AIRED_RECHECK
-      return untilNextAiring((data?.items ?? []).map((e) => e.airDate), q.state.dataUpdatedAt)
+      const items = data?.items ?? []
+      const airing = untilNextAiring(items.map((e) => e.airDate), q.state.dataUpdatedAt)
+      if (!items.some((e) => e.missing)) return airing
+      return airing ? Math.min(airing, MISSING_RECHECK) : MISSING_RECHECK
     },
   })
 }
+
+const MISSING_RECHECK = 5 * 60_000
+
+const CLOCK_DRIFT = 3 * 60_000
 
 export const AIRED_RECHECK = 30_000
 
 export function untilAiring(airingAt: number | null | undefined): number | false {
   if (!airingAt) return false
-  return Math.min(Math.max(airingAt * 1000 - Date.now() + 15_000, 15_000), 12 * 3_600_000)
+  return Math.min(Math.max(airingAt * 1000 - Date.now() + 15_000, 15_000), 3_600_000)
 }
 
 export function untilNextAiring(times: (number | null | undefined)[], fetchedAt: number): number | false {
@@ -448,7 +527,7 @@ export function untilNextAiring(times: (number | null | undefined)[], fetchedAt:
   for (const at of times) {
     if (!at) continue
     if (at * 1000 > now) soonest = Math.min(soonest, at)
-    else if (at * 1000 >= fetchedAt) return 15_000
+    else if (at * 1000 >= Math.min(fetchedAt, now - CLOCK_DRIFT)) return 15_000
   }
   return Number.isFinite(soonest) ? untilAiring(soonest) : false
 }
@@ -490,14 +569,16 @@ export interface AnimeExtra {
   endings?: Theme[]
   staff?: Credit[]
   trailer?: string
+  staffMissing?: boolean
 }
 
 export function useAnimeExtra(animeId: number) {
   return useQuery({
-    enabled: animeId > 0,
+    enabled: !!animeId,
     queryKey: ['anime-extra', animeId],
     queryFn: () => api.get<AnimeExtra>(`/api/anime/${animeId}/extra`),
-    staleTime: 12 * 60 * 60_000,
+    staleTime: (q) => (q.state.data?.staffMissing ? 10 * 60_000 : 12 * 60 * 60_000),
+    refetchInterval: (q) => (q.state.data?.staffMissing ? 10 * 60_000 : false),
   })
 }
 
@@ -505,7 +586,8 @@ export function useFilters() {
   return useQuery({
     queryKey: ['filters'],
     queryFn: () => api.get<Record<string, unknown>>('/api/filters'),
-    staleTime: 24 * 60 * 60_000,
+    staleTime: (query) => (query.state.data?.partial ? 0 : 24 * 60 * 60_000),
+    refetchInterval: (query) => (query.state.data?.partial ? 60_000 : false),
   })
 }
 
@@ -544,49 +626,81 @@ export function useAlertsOff() {
   return usePrefs().data?.effective['notify.enabled'] === 'false'
 }
 
+export interface Prefs {
+  effective: Record<string, string>
+  defaults: Record<string, string>
+  overrides?: Record<string, string>
+}
+
 export function useSetPref() {
   const qc = useQueryClient()
   return useMutation({
     mutationKey: ['set-pref'],
+    scope: { id: 'set-pref' },
     mutationFn: (v: { key: string; value: string; animeId?: number }) =>
       api.post('/api/prefs', v),
     onMutate: async (v) => {
-      const key = ['prefs', v.animeId ?? 0]
-      await qc.cancelQueries({ queryKey: key })
-      type Prefs = { effective: Record<string, string>; defaults: Record<string, string>; overrides?: Record<string, string> }
-      const before = qc.getQueryData<Prefs>(key)
-      if (before) {
+      const queryKey = v.animeId ? ['prefs', v.animeId] : ['prefs']
+      await qc.cancelQueries({ queryKey })
+      const before = qc.getQueriesData<Prefs>({ queryKey })
+      const global = qc.getQueryData<Prefs>(['prefs', 0])?.effective[v.key]
+      const written: { key: QueryKey; was: Prefs; now: string }[] = []
+      for (const [key, prefs] of before) {
+        if (!prefs || (!v.animeId && prefs.overrides?.[v.key] !== undefined)) continue
         const cleared = !!v.animeId && v.value === ''
-        const global = qc.getQueryData<Prefs>(['prefs', 0])?.effective[v.key] ?? before.defaults[v.key] ?? ''
-        const overrides = { ...before.overrides }
+        const overrides = { ...prefs.overrides }
         if (cleared) delete overrides[v.key]
         else if (v.animeId) overrides[v.key] = v.value
+        const now = cleared ? (global ?? prefs.defaults[v.key] ?? '') : v.value
         qc.setQueryData<Prefs>(key, {
-          ...before,
-          effective: { ...before.effective, [v.key]: cleared ? global : v.value },
+          ...prefs,
+          effective: { ...prefs.effective, [v.key]: now },
           ...(v.animeId ? { overrides } : {}),
         })
+        written.push({ key, was: prefs, now })
       }
-      return { key, before }
+      return { written }
     },
-    onError: (_e, _v, context) => {
-      if (context?.before) qc.setQueryData(context.key, context.before)
+    onError: (_e, v, context) => {
+      for (const { key, was, now } of context?.written ?? []) {
+        qc.setQueryData<Prefs>(key, (old) => {
+          if (!old || old.effective[v.key] !== now) return old
+          const overrides = { ...old.overrides }
+          const own = was.overrides?.[v.key]
+          if (own === undefined) delete overrides[v.key]
+          else overrides[v.key] = own
+          return {
+            ...old,
+            effective: { ...old.effective, [v.key]: was.effective[v.key] ?? '' },
+            ...(v.animeId ? { overrides } : {}),
+          }
+        })
+      }
     },
     onSettled: () => {
       if (qc.isMutating({ mutationKey: ['set-pref'] }) > 1) return
       void qc.invalidateQueries({ queryKey: ['prefs'] })
-      void qc.invalidateQueries({ queryKey: ['settings'] })
     },
     onSuccess: (_res, v) => {
       if (v.key === 'display.titles') {
         void qc.invalidateQueries()
+        void freshenTitles().catch(() => {})
         return
       }
+      if (v.key.startsWith('quality.') || v.key === 'audio.prefer') void qc.invalidateQueries({ queryKey: ['better-copies'] })
       if (v.key === 'home.adult_picks' || v.key === 'notify.enabled') {
         void qc.invalidateQueries({ queryKey: ['schedule'] })
         void qc.invalidateQueries({ queryKey: ['aired'] })
       }
-      if (v.key === 'home.adult_picks') void qc.invalidateQueries({ queryKey: ['home'] })
+      if (v.key === 'autodownload.enabled') {
+        void qc.invalidateQueries({ queryKey: v.animeId ? ['anime', v.animeId] : ['anime'] })
+        void qc.invalidateQueries({ queryKey: v.animeId ? ['alert', v.animeId] : ['alert'] })
+        for (const key of ['alert-shows', 'schedule']) void qc.invalidateQueries({ queryKey: [key] })
+      }
+      if (v.key === 'playback.skip_chapters' || v.key === 'skips.share') void qc.invalidateQueries({ queryKey: ['skips'] })
+      if (v.key === 'home.adult_picks') {
+        for (const key of ['home', 'recommend', 'franchise', 'browse', 'browse-count', 'search']) void qc.invalidateQueries({ queryKey: [key] })
+      }
       if (v.key === 'display.spoilers') {
         for (const key of ['episodes', 'download-episodes', 'upnext', 'upnext-after', 'continue']) void qc.invalidateQueries({ queryKey: [key] })
       }
@@ -596,17 +710,18 @@ export function useSetPref() {
 
 export const LIST_STATE_KEYS = [
   'library', 'continue', 'discover', 'browse', 'schedule', 'anime', 'episodes', 'download-episodes', 'franchise',
-  'recommend', 'aired', 'bookmarks', 'search', 'history', 'upnext', 'upnext-after', 'home',
-  'person', 'character',
+  'recommend', 'aired', 'search', 'history', 'upnext', 'upnext-after', 'home',
+  'person', 'character', 'stats', 'watch-stats', 'alert-shows', 'hidden',
 ]
 
 const fetchUpNext = () => api.get<{ items: UpNextItem[] }>('/api/upnext')
 
-export function useUpNext() {
+export function useUpNext(enabled = true) {
   return useQuery({
     queryKey: ['upnext'],
     queryFn: fetchUpNext,
     refetchInterval: 2 * 60_000,
+    enabled,
   })
 }
 
@@ -644,14 +759,16 @@ export function useUpNextEdit() {
   return {
     add: useMutation({
       mutationKey,
-      mutationFn: (v: { animeId: number; episode: number }) => api.post('/api/upnext', v),
+      mutationFn: ({ animeId, episode }: { animeId: number; episode: number; title?: string; cover?: string | null }) =>
+        api.post('/api/upnext', { animeId, episode }),
       onMutate: (v) =>
         optimistic((items) => {
-          const show = items.find((it) => it.animeId === v.animeId)
-          if (!show) return items
+          const show =
+            items.find((it) => it.animeId === v.animeId) ?? (v.title ? { title: v.title, cover: v.cover ?? undefined } : undefined)
+          if (!show || items.some((it) => it.animeId === v.animeId && it.episode === v.episode)) return items
           const added = [...items, { animeId: v.animeId, episode: v.episode, title: show.title, cover: show.cover, position: 0 }]
           const shows = [...new Set(added.map((it) => it.animeId))]
-          return shows.flatMap((id) => added.filter((it) => it.animeId === id).sort((a, b) => a.episode - b.episode))
+          return shows.flatMap((id) => added.filter((it) => it.animeId === id).toSorted((a, b) => a.episode - b.episode))
         }),
       onError: restore,
       onSettled: refresh,
@@ -667,6 +784,7 @@ export function useUpNextEdit() {
     }),
     move: useMutation({
       mutationKey,
+      scope: { id: 'upnext-move' },
       mutationFn: (v: { animeId: number; to: number }) => api.post('/api/upnext/move', v),
       onMutate: (v) => optimistic((items) => reorderShows(items, v.animeId, v.to)),
       onError: restore,
@@ -686,17 +804,45 @@ export function useUpNextEdit() {
   }
 }
 
-export function refreshListState(qc: QueryClient) {
-  for (const key of LIST_STATE_KEYS) void qc.invalidateQueries({ queryKey: [key] })
-  void qc.invalidateQueries({ queryKey: ['alert-shows'] })
+let libraryEditors = 0
+
+export const libraryHeld = () => libraryEditors > 0
+
+export function holdLibrary() {
+  libraryEditors++
+  return () => {
+    libraryEditors--
+  }
+}
+
+export interface ListChange {
+  notify?: FollowState
+}
+
+export function rememberAlert(qc: QueryClient, animeId: number, notify?: FollowState) {
+  if (!notify) return
+  qc.setQueryData<{ notify?: FollowState }>(['anime', animeId], (old) => (old ? { ...old, notify } : old))
+  qc.setQueryData(['alert', animeId], notify.on)
+}
+
+export function applyFollow(qc: QueryClient, animeId: number, state: FollowState) {
+  rememberAlert(qc, animeId, state)
+  for (const key of ['alert-shows', 'schedule', 'franchise']) void qc.invalidateQueries({ queryKey: [key] })
+}
+
+export function refreshListState(qc: QueryClient, library = true) {
+  for (const key of LIST_STATE_KEYS) {
+    void qc.invalidateQueries({ queryKey: [key], refetchType: key === 'library' && !library ? 'none' : 'active' })
+  }
 }
 
 export function useRemoveStatus() {
   const qc = useQueryClient()
   return useMutation({
     meta: { inline: true },
-    mutationFn: (animeId: number) => api.del(`/api/status/${animeId}`),
-    onSuccess: () => refreshListState(qc),
+    mutationFn: (animeId: number) => api.del<ListChange>(`/api/status/${animeId}`),
+    onSuccess: (res, animeId) => rememberAlert(qc, animeId, res?.notify),
+    onSettled: () => refreshListState(qc),
   })
 }
 
@@ -705,8 +851,10 @@ export function useSetStatus({ inline = false }: { inline?: boolean } = {}) {
   return useMutation({
     meta: { inline },
     mutationFn: (v: { animeId: number; status: ListStatus; score?: number }) =>
-      api.post('/api/status', v),
-    onSuccess: () => refreshListState(qc),
+      api.post<ListChange>('/api/status', v),
+    onMutate: (v) => cancelRemoval(hiddenKey(v.animeId)),
+    onSuccess: (res, v) => rememberAlert(qc, v.animeId, res?.notify),
+    onSettled: () => refreshListState(qc),
   })
 }
 
@@ -719,24 +867,36 @@ export interface Notification {
   body: string
   createdAt: number
   read: boolean
-  payload?: { nowAt?: number; wasAt?: number }
+  payload?: { nowAt?: number; wasAt?: number; updated?: boolean; version?: string; through?: number }
 }
 
 export function notificationBody(n: Notification): string {
-  if (n.kind === 'delay' && typeof n.payload?.nowAt === 'number') return `Now ${dayAndTime(n.payload.nowAt)}`
-  return n.body
+  const at = n.kind === 'delay' ? n.payload?.nowAt : undefined
+  if (typeof at !== 'number') return n.body
+  if (at * 1000 > Date.now()) return `Now ${dayAndTime(at)}`
+  return `Moved to ${new Date(at * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`
 }
 
 interface NotificationFeed {
   items: Notification[]
   unread: number
+  last?: number
   checking?: boolean
   releases?: string
+  list?: string
+  files?: string
+  alerts?: string
 }
 
-const RELEASE_STATE_KEYS = ['episodes', 'schedule', 'aired', 'upnext', 'upnext-after']
+const RELEASE_STATE_KEYS = ['episodes', 'schedule', 'aired', 'upnext', 'upnext-after', 'anime']
+const FILE_STATE_KEYS = ['local', 'localFiles', 'episodes', 'anime', 'schedule', 'aired', 'upnext', 'upnext-after']
 
-const FEED_TOP = 30
+export function refreshLocalFiles(qc: QueryClient) {
+  for (const key of FILE_STATE_KEYS) void qc.invalidateQueries({ queryKey: [key] })
+  refreshLibraryView(qc)
+}
+
+export const FEED_TOP = 30
 
 const feedTop = (f: NotificationFeed) =>
   `${f.unread} ${f.items
@@ -744,16 +904,47 @@ const feedTop = (f: NotificationFeed) =>
     .map((n) => (n.read ? `${n.id}r` : n.id))
     .join()}`
 
+export const alertKey = (id: number) => `alert:${id}`
+
 export function useNotifications(limit = FEED_TOP) {
   const qc = useQueryClient()
+  const hidden = useHiddenKeys()
+  const select = useCallback(
+    (feed: NotificationFeed) => {
+      const removed = feed.items.filter((n) => hidden.has(alertKey(n.id)))
+      return {
+        ...feed,
+        all: feed.items,
+        items: feed.items.filter((n) => !removed.includes(n)),
+        unread: Math.max(0, feed.unread - removed.filter((n) => !n.read).length),
+      }
+    },
+    [hidden],
+  )
   return useQuery({
     queryKey: ['notifications', limit],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const before = qc.getQueryData<NotificationFeed>(['notifications', limit])
-      const feed = await api.get<NotificationFeed>(`/api/notifications${query({ limit })}`)
+      const feed = await api.get<NotificationFeed>(`/api/notifications${query({ limit })}`, signal)
+      signal.throwIfAborted()
+      const last = Math.max(0, ...(before?.items ?? []).map((n) => n.id))
+      const moved = before ? feed.items.filter((n) => n.kind === 'delay' && n.id > last) : []
+      for (const n of moved) {
+        for (const key of ['anime', 'episodes']) void qc.invalidateQueries({ queryKey: [key, n.animeId] })
+      }
+      if (moved.length > 0) void qc.invalidateQueries({ queryKey: ['schedule'] })
       if (before?.releases && feed.releases && before.releases !== feed.releases) {
         for (const key of RELEASE_STATE_KEYS) void qc.invalidateQueries({ queryKey: [key] })
       }
+      if (before?.list && feed.list && before.list !== feed.list) {
+        refreshListState(qc, !libraryHeld())
+        void qc.invalidateQueries({ queryKey: ['alert'] })
+        if (libraryHeld()) void qc.invalidateQueries({ queryKey: ['library', 'counts'] })
+      }
+      if (before?.alerts && feed.alerts && before.alerts !== feed.alerts && Date.now() - alertSwitchedAt > 90_000) {
+        for (const key of ['alert-shows', 'anime', 'alert', 'discover', 'browse', 'franchise', 'schedule']) void qc.invalidateQueries({ queryKey: [key] })
+      }
+      if (before?.files && feed.files && before.files !== feed.files) refreshLocalFiles(qc)
       for (const [key, other] of qc.getQueriesData<NotificationFeed>({ queryKey: ['notifications'] })) {
         if (key[1] !== limit && other && feedTop(other) !== feedTop(feed)) {
           void qc.invalidateQueries({ queryKey: key, exact: true })
@@ -762,9 +953,10 @@ export function useNotifications(limit = FEED_TOP) {
       return feed
     },
     staleTime: 10_000,
-    refetchInterval: (q) => (q.state.data?.checking ? 3000 : 60_000),
+    refetchInterval: (q) => (q.state.data?.checking ? 3000 : document.visibilityState === 'hidden' ? 60_000 : 30_000),
     refetchIntervalInBackground: desktopNotifyWanted(),
     placeholderData: keepPreviousData,
+    select,
   })
 }
 
@@ -801,12 +993,14 @@ export interface GPUVideo {
   hdr: boolean
   upscaleOff?: boolean
   hdrOff?: boolean
+  rtxSecond?: boolean
 }
 
 export interface SetupState {
   components: SetupComponent[]
   ready: boolean
   encoder?: string
+  encoderResting?: boolean
   toneMapper?: string
   formats?: string[] | null
   indexers: number
@@ -815,18 +1009,24 @@ export interface SetupState {
   configPath: string
   dataDir: string
   vlc?: string
+  vlcUpscale?: boolean
+  vlcHDR?: boolean
   gpuVideo?: GPUVideo | null
   strayConfig?: string
   unknownConfig?: string[]
   temporary: boolean
+  synced?: boolean
+  tlsProblem?: string
   binDir: string
   cacheDir: string
   cacheBudget: number
   libraryPaths: string[]
+  libraryFolders?: number
   progress: SetupProgress[]
 }
 
 export function useSetup(options?: {
+  enabled?: boolean
   refetchInterval?: UseQueryOptions<SetupState>['refetchInterval']
 }) {
   return useQuery({
@@ -844,12 +1044,14 @@ export interface AccessState {
   urls: string[]
   canSwitch: boolean
   host: boolean
+  approval?: boolean
   away?: boolean
+  problem?: string
   proxy?: { seen: number; client: string; site: string }
 }
 
-export function useAccess() {
-  return useQuery({ queryKey: ['access'], queryFn: () => api.get<AccessState>('/api/access') })
+export function useAccess(refetchInterval?: number) {
+  return useQuery({ queryKey: ['access'], queryFn: () => api.get<AccessState>('/api/access'), refetchInterval })
 }
 
 export interface AccessDevice {
@@ -859,6 +1061,7 @@ export interface AccessDevice {
   status: 'pending' | 'approved' | 'denied' | 'lapsed'
   requestedAt: number
   decidedAt: number
+  seenAt?: number
 }
 
 export type ApprovalMode = 'off' | 'once' | 'always'

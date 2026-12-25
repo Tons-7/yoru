@@ -1,6 +1,7 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { cx, motion } from '../lib/format'
+import { reach } from '../lib/reach'
 import { buttonClass } from '../lib/ui'
 import { Skeleton } from './ui'
 import { RailFold } from './homeLayout'
@@ -31,13 +32,11 @@ function usePlace(track: React.RefObject<HTMLDivElement | null>, title: string) 
   }, [track, key])
 }
 
-function useScrollState(track: React.RefObject<HTMLDivElement | null>) {
+function useScrollState(track: React.RefObject<HTMLDivElement | null>, bar: React.RefObject<HTMLDivElement | null>) {
   const [state, setState] = useState({
     scrollable: false,
     atStart: true,
     atEnd: false,
-    progress: 0,
-    visible: 1,
   })
 
   useEffect(() => {
@@ -49,12 +48,15 @@ function useScrollState(track: React.RefObject<HTMLDivElement | null>) {
         scrollable: max > 1,
         atStart: el.scrollLeft <= 1,
         atEnd: el.scrollLeft >= max - 1,
-        progress: max > 1 ? el.scrollLeft / max : 0,
-        visible: el.scrollWidth > 0 ? el.clientWidth / el.scrollWidth : 1,
       }
       setState((prev) =>
         (Object.keys(next) as (keyof typeof next)[]).every((k) => prev[k] === next[k]) ? prev : next,
       )
+      if (!bar.current) return
+      const share = el.scrollWidth > 0 ? Math.max((el.clientWidth / el.scrollWidth) * 100, 8) : 100
+      const progress = max > 1 ? el.scrollLeft / max : 0
+      bar.current.style.width = `${share}%`
+      bar.current.style.transform = `translateX(${(progress * (100 - share) * 100) / share}%)`
     }
     el.addEventListener('scroll', measure, { passive: true })
 
@@ -68,7 +70,7 @@ function useScrollState(track: React.RefObject<HTMLDivElement | null>) {
       resize.disconnect()
       swap.disconnect()
     }
-  }, [track])
+  }, [track, bar])
 
   return state
 }
@@ -111,8 +113,10 @@ export function Rail({
   children: ReactNode
 }) {
   const onFold = useContext(RailFold)
+  const toggleFold = folded ? onUnfold : onFold
   const track = useRef<HTMLDivElement>(null)
-  const { scrollable, atStart, atEnd, progress, visible } = useScrollState(track)
+  const bar = useRef<HTMLDivElement>(null)
+  const { scrollable, atStart, atEnd } = useScrollState(track, bar)
   usePlace(track, title)
 
   const scrollBy = (direction: 1 | -1) => {
@@ -128,48 +132,41 @@ export function Rail({
           <RailHeading title={title} to={to} />
           {meta && !folded && <span className="text-sm text-base-500 tabular-nums">{meta}</span>}
         </div>
-        {folded ? (
-          onUnfold && (
-            <button type="button" onClick={onUnfold} aria-expanded={false} aria-label={`Show ${title}`} title="Show" className={FOLD}>
-              <ChevronGlyph className="size-5 rotate-90" />
+        <div className="flex shrink-0 items-center gap-2">
+          {!folded && action && <div className={cx('flex items-center', wideAction && 'max-sm:hidden')}>{action}</div>}
+          {toggleFold && (
+            <button
+              type="button"
+              onClick={toggleFold}
+              aria-expanded={!folded}
+              aria-label={`${folded ? 'Show' : 'Fold'} ${title}`}
+              title={folded ? 'Show' : 'Fold'}
+              className={FOLD}
+            >
+              <ChevronGlyph className={cx('size-5', folded ? 'rotate-90' : '-rotate-90')} />
             </button>
-          )
-        ) : (
-          <div className="flex shrink-0 items-center gap-2">
-            {action && <div className={cx('flex items-center', wideAction && 'max-sm:hidden')}>{action}</div>}
-            {onFold && (
-              <button type="button" onClick={onFold} aria-expanded aria-label={`Fold ${title}`} title="Fold" className={FOLD}>
-                <ChevronGlyph className="size-5 -rotate-90" />
-              </button>
-            )}
-            {scrollable && (
-              <div className="hidden gap-1.5 md:flex">
-                <ArrowButton direction={-1} disabled={atStart} onClick={() => scrollBy(-1)} />
-                <ArrowButton direction={1} disabled={atEnd} onClick={() => scrollBy(1)} />
-              </div>
-            )}
-          </div>
-        )}
+          )}
+          {!folded && scrollable && (
+            <div className="flex gap-1.5 max-md:pointer-coarse:hidden">
+              <ArrowButton title={title} direction={-1} disabled={atStart} onClick={() => scrollBy(-1)} />
+              <ArrowButton title={title} direction={1} disabled={atEnd} onClick={() => scrollBy(1)} />
+            </div>
+          )}
+        </div>
       </div>
       {wideAction && action && !folded && <div className="-mt-1 mb-3 sm:hidden">{action}</div>}
 
       <div
         ref={track}
         data-rail-track
-        className={cx('no-scrollbar -mx-1 flex snap-x snap-mandatory scroll-px-1 gap-3 overflow-x-auto scroll-smooth px-1 pb-1', folded && 'hidden')}
+        className={cx('no-scrollbar -mx-1 flex snap-x snap-mandatory scroll-px-1 gap-3 overflow-x-auto motion-safe:scroll-smooth px-1 pb-1', folded && 'hidden')}
       >
         {children}
       </div>
 
       {!folded && (
         <div className={cx('mt-1.5 h-0.5 overflow-hidden rounded-full bg-base-850 pointer-coarse:hidden', !scrollable && 'invisible')} aria-hidden>
-          <div
-            className="h-full rounded-full bg-base-700"
-            style={{
-              width: `${Math.max(visible * 100, 8)}%`,
-              marginInlineStart: `${progress * (100 - Math.max(visible * 100, 8))}%`,
-            }}
-          />
+          <div ref={bar} className="h-full rounded-full bg-base-700" />
         </div>
       )}
     </section>
@@ -189,6 +186,7 @@ export function RailItem({ children, size = 'poster' }: { children: ReactNode; s
 }
 
 export function RailFailed({ title, to, retry }: { title: string; to?: string; retry: () => void }) {
+  if (useSyncExternalStore(reach.subscribe, reach.gone)) return null
   return (
     <section>
       <div className="mb-3">
@@ -226,21 +224,25 @@ const FOLD =
   'tap relative grid size-9 shrink-0 place-items-center rounded-full text-base-400 transition-colors hover:bg-base-800 hover:text-white focus-visible:outline-2 focus-visible:outline-accent-400 pointer-coarse:size-11'
 
 function ArrowButton({
+  title,
   direction,
   disabled,
   onClick,
 }: {
+  title: string
   direction: 1 | -1
-  disabled?: boolean
+  disabled: boolean
   onClick: () => void
 }) {
   return (
     <button
       type="button"
-      onClick={onClick}
-      disabled={disabled}
-      aria-label={direction === 1 ? 'Scroll right' : 'Scroll left'}
-      className="grid size-11 place-items-center rounded-full bg-base-800 text-base-200 transition-colors hover:bg-base-750 hover:text-white disabled:pointer-events-none disabled:bg-base-900 disabled:text-base-600"
+      onClick={() => {
+        if (!disabled) onClick()
+      }}
+      aria-disabled={disabled}
+      aria-label={`Scroll ${title} ${direction === 1 ? 'right' : 'left'}`}
+      className="grid size-11 place-items-center rounded-full bg-base-800 text-base-200 transition-colors hover:bg-base-750 hover:text-white aria-disabled:pointer-events-none aria-disabled:bg-base-900 aria-disabled:text-base-600"
     >
       <ChevronGlyph className={cx('size-5', direction === -1 && 'rotate-180')} />
     </button>

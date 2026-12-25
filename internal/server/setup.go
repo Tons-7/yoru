@@ -5,15 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"yoru/internal/config"
+	"yoru/internal/db"
 	"yoru/internal/deps"
 	"yoru/internal/indexer"
 	"yoru/internal/player"
@@ -49,12 +52,13 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			Required: true,
 			Present:  true,
 			Version:  "built in",
+			Problem:  readOnlyEpisodes(s.cfg.CacheDir),
 		},
 		{
 			Name: "ffmpeg", Label: "Transcoder",
 			Purpose: "ffmpeg and ffprobe. Prepares every episode for the built-in player: in a " +
 				"browser, on a phone or on a TV. Not needed if you only play in mpv or VLC.",
-			Size:    "420 MB",
+			Size:    ffmpegSize(runtime.GOOS),
 			Role:    "Needed for the built-in player",
 			Present: ffmpeg && ffprobe,
 			Problem: halfTranscoder(ffmpeg, ffprobe),
@@ -64,7 +68,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			Name: "mpv", Label: "Desktop player",
 			Purpose: "Optional external player. Better performance than a browser, " +
 				"but desktop only.",
-			Size:    "115 MB",
+			Size:    "33 MB",
 			Present: s.hasBinary("mpv"),
 			Version: versions["mpv"],
 		},
@@ -81,7 +85,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			Name: "flyhigh", Label: "Smooth motion",
 			Purpose: "FlyHigh frame generation for the built-in player: frames between the episode's own, made " +
 				"on the watching device's graphics card. Turned on per device from the player.",
-			Size:    "2 MB",
+			Size:    "4 MB",
 			Present: s.hasFlyHigh(),
 			Version: versions["flyhigh"],
 		},
@@ -96,8 +100,14 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for i := range components {
-		if components[i].Name == "ffmpeg" && components[i].Present {
+		if !components[i].Present {
+			continue
+		}
+		switch name := components[i].Name; name {
+		case "ffmpeg":
 			s.describeSystemFFmpeg(r.Context(), &components[i])
+		case "mpv", "cloudflared":
+			components[i].System = !torrent.Within(s.cfg.BinDir, s.cfg.Tool(name))
 		}
 	}
 	for i := range components {
@@ -111,9 +121,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			components[i].Latest = s.deps.LatestKnown(components[i].Name)
-			if components[i].Latest == "" {
-				go s.refreshLatest(components[i].Name)
-			}
+			go s.refreshLatest(components[i].Name)
 		}
 	}
 
@@ -141,6 +149,8 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	vlc := player.ResolveVLC(s.cfg.VLCPath())
+	vlcUpscale, vlcHDR := player.VLCDriverVideo(vlc)
 	body := map[string]any{
 		"components":     components,
 		"ready":          ready,
@@ -151,24 +161,30 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		"dataDir":        s.cfg.DataDir(),
 		"strayConfig":    s.cfg.StrayConfig(),
 		"unknownConfig":  s.cfg.UnknownKeys(),
-		"vlc":            player.ResolveVLC(s.cfg.VLCPath()),
+		"vlc":            vlc,
+		"vlcUpscale":     vlcUpscale,
+		"vlcHDR":         vlcHDR,
 		"gpuVideo":       player.GPUVideoHere(),
 		"temporary":      s.cfg.Temporary(),
+		"synced":         s.cfg.Synced(),
+		"tlsProblem":     s.tlsProblem,
 		"binDir":         s.cfg.BinDir,
 		"cacheDir":       s.cfg.CacheDir,
 		"cacheBudget":    cache,
 		"libraryPaths":   roots,
+		"libraryFolders": len(roots),
 		"progress":       []any{},
 	}
 	if s.deps != nil {
-		body["progress"] = s.deps.Status()
+		body["progress"] = withoutSolved(s.deps.Status(), components)
 	}
 	if s.streams != nil {
 		body["encoder"], body["toneMapper"] = s.streams.Converter()
 		body["formats"] = s.streams.NewerFormats()
+		body["encoderResting"] = s.streams.Resting()
 	}
 	if !fromHost(r) {
-		for _, key := range []string{"defaultDataDir", "configPath", "dataDir", "strayConfig", "binDir", "cacheDir"} {
+		for _, key := range []string{"defaultDataDir", "configPath", "dataDir", "strayConfig", "tlsProblem", "binDir", "cacheDir"} {
 			body[key] = ""
 		}
 		if body["vlc"] != "" {
@@ -178,6 +194,14 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		body["libraryPaths"] = []string{}
 	}
 	send(w, http.StatusOK, body)
+}
+
+func withoutSolved(progress []deps.Progress, components []Component) []deps.Progress {
+	return slices.DeleteFunc(progress, func(p deps.Progress) bool {
+		return p.Stage == deps.StageFailed && slices.ContainsFunc(components, func(c Component) bool {
+			return c.Name == p.Component && c.Present && (c.Latest == "" || c.Latest == c.Version)
+		})
+	})
 }
 
 var (
@@ -240,6 +264,9 @@ func (s *Server) showFolder(w http.ResponseWriter, r *http.Request) {
 	case !ok || path == "":
 		send(w, http.StatusBadRequest, map[string]any{"error": "unknown folder"})
 		return
+	case body.Which == "cache" && s.cache != nil && s.cache.Away():
+		send(w, http.StatusServiceUnavailable, map[string]any{"error": episodesAway})
+		return
 	default:
 		if err = os.MkdirAll(path, 0o755); err == nil {
 			err = openFolder(path)
@@ -270,11 +297,11 @@ func (s *Server) setDataDir(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusBadRequest, map[string]any{"error": "That folder is inside the episodes folder. Pick one outside it."})
 		return
 	}
-	if dir == s.cfg.DataDir() {
+	if sameDir(dir, s.cfg.DataDir()) {
 		send(w, http.StatusOK, map[string]any{"dataDir": dir, "copied": false, "restart": false, "same": true})
 		return
 	}
-	if pending := s.movedTo.Load(); pending != nil && *pending == filepath.Join(dir, config.Name+".db") {
+	if pending := s.movedTo.Load(); pending != nil && *pending != "" && sameDir(filepath.Dir(*pending), dir) {
 		send(w, http.StatusOK, map[string]any{"dataDir": dir, "copied": true, "restart": s.relaunch != nil})
 		return
 	}
@@ -291,12 +318,14 @@ func (s *Server) setDataDir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "cannot create folder: " + err.Error()})
+		s.log.Warn("create data folder", "err", err)
+		send(w, http.StatusBadRequest, map[string]any{"error": "Yoru can't make that folder. Check the path, and that the drive is connected and allows new folders."})
 		return
 	}
 	probe, err := os.CreateTemp(dir, ".yoru-*")
 	if err != nil {
-		send(w, http.StatusBadRequest, map[string]any{"error": "folder is not writable"})
+		s.log.Warn("write in the data folder", "err", err)
+		send(w, http.StatusBadRequest, map[string]any{"error": "Yoru can't write in that folder. Choose another one."})
 		return
 	}
 	probe.Close()
@@ -310,17 +339,44 @@ func (s *Server) setDataDir(w http.ResponseWriter, r *http.Request) {
 	target := filepath.Join(dir, config.Name+".db")
 	copied := false
 	if existing == "" && fileExists(s.cfg.DatabasePath()) {
-		if err := s.store.SnapshotTo(r.Context(), target); err != nil {
+		tmp := target + ".last"
+		os.Remove(tmp)
+		err := s.store.SnapshotTo(r.Context(), tmp)
+		if err == nil {
+			err = os.Rename(tmp, target)
+		}
+		if err != nil {
+			os.Remove(tmp)
 			unlock()
-			os.Remove(target)
-			s.fail(w, "copy database", err)
+			s.log.Error("copy database", "err", err)
+			send(w, http.StatusInsufficientStorage, map[string]any{"error": "Yoru couldn't copy your history there. Check that the drive has enough free space."})
 			return
 		}
 		copied = true
 	}
+	if existing != "" {
+		if err := db.CheckBackup(existing); err != nil {
+			unlock()
+			s.log.Warn("the history in the chosen folder", "err", err)
+			why := "The Yoru history in that folder comes from a newer Yoru. Update Yoru first."
+			if errors.Is(err, db.ErrNotBackup) {
+				why = "The Yoru history in that folder is damaged, so Yoru can't use it."
+			}
+			send(w, http.StatusBadRequest, map[string]any{"error": why})
+			return
+		}
+		if err := db.NotePrevious(existing, s.cfg.DatabasePath()); err != nil {
+			s.log.Warn("tell the other database where this one is", "err", err)
+		}
+	}
 	if err := s.cfg.SetDataDir(path); err != nil {
+		if copied {
+			os.Remove(target)
+		}
 		unlock()
-		s.fail(w, "write config", err)
+		s.log.Error("write config", "err", err)
+		send(w, http.StatusInternalServerError, map[string]any{"error": "Yoru can't change its settings file, so nothing was moved. " +
+			"If Yoru is in Program Files, move Yoru to another folder first."})
 		return
 	}
 	moving := ""
@@ -358,7 +414,7 @@ func (s *Server) FinishMove(ctx context.Context) {
 	}
 	tmp := *target + ".last"
 	os.Remove(tmp)
-	err := s.store.SnapshotTo(ctx, tmp)
+	err := s.store.FinalSnapshotTo(ctx, tmp)
 	if err == nil {
 		err = os.Rename(tmp, *target)
 	}
@@ -366,11 +422,77 @@ func (s *Server) FinishMove(ctx context.Context) {
 		os.Remove(tmp)
 		s.log.Warn("bring the moved database up to date; it holds what was there when the folder was chosen", "err", err)
 	}
+	for _, name := range []string{"subtitles", "certs"} {
+		if err := copyMissing(filepath.Join(s.cfg.DataDir(), name), filepath.Join(filepath.Dir(*target), name)); err != nil {
+			s.log.Warn("copy to the new data folder", "folder", name, "err", err)
+		}
+	}
+	look := filepath.Join("window", "Default", "Local Storage")
+	kept := filepath.Join(filepath.Dir(*target), look)
+	if _, err := os.Stat(kept); !errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	if err := copyMissing(filepath.Join(s.cfg.DataDir(), look), kept); err != nil {
+		os.RemoveAll(kept)
+		s.log.Warn("copy the window's own settings to the new data folder", "err", err)
+	}
+}
+
+func sameDir(a, b string) bool {
+	if a == b {
+		return true
+	}
+	one, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	other, err := os.Stat(b)
+	return err == nil && os.SameFile(one, other)
+}
+
+func copyMissing(from, to string) error {
+	if torrent.Within(from, to) {
+		return nil
+	}
+	return filepath.WalkDir(from, func(path string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(from, path)
+		if err != nil {
+			return err
+		}
+		dest := filepath.Join(to, rel)
+		if entry.IsDir() {
+			if entry.Name() == "locks" {
+				return filepath.SkipDir
+			}
+			return os.MkdirAll(dest, 0o700)
+		}
+		if _, err := os.Lstat(dest); err == nil || !entry.Type().IsRegular() {
+			return nil
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return writeFileAtomic(dest, body)
+	})
 }
 
 func fileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
+}
+
+func ffmpegSize(goos string) string {
+	if goos == "linux" {
+		return "40 MB"
+	}
+	return "72 MB"
 }
 
 const latestRetry = 10 * time.Minute
@@ -468,6 +590,18 @@ func (s *Server) hasBinary(name string) bool {
 	return err == nil
 }
 
+func readOnlyEpisodes(dir string) string {
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return ""
+	}
+	f, err := os.OpenFile(filepath.Join(dir, torrent.CacheLockName), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return "Yoru can't write in the episodes folder, so nothing can play or download. Give Yoru permission to write there, or choose another folder for episodes."
+	}
+	f.Close()
+	return ""
+}
+
 func halfTranscoder(ffmpeg, ffprobe bool) string {
 	switch {
 	case ffmpeg && !ffprobe:
@@ -479,7 +613,7 @@ func halfTranscoder(ffmpeg, ffprobe bool) string {
 }
 
 func (s *Server) hasShaders() bool {
-	matches, err := filepath.Glob(filepath.Join(s.cfg.BinDir, "shaders", "*.glsl"))
+	matches, err := fs.Glob(os.DirFS(filepath.Join(s.cfg.BinDir, "shaders")), "*.glsl")
 	return err == nil && len(matches) > 10
 }
 

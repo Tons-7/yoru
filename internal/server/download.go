@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,7 +15,6 @@ import (
 	"yoru/internal/library"
 	"yoru/internal/parse"
 	"yoru/internal/store"
-	"yoru/internal/torrent"
 )
 
 func detached(d time.Duration) (context.Context, context.CancelFunc) {
@@ -38,7 +39,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.store.Enqueue(r.Context(), body.AnimeID, body.Season, []int{body.Episode}); err != nil {
+	if _, err := s.enqueueAsked(r.Context(), body.AnimeID, body.Season, []int{body.Episode}); err != nil {
 		s.fail(w, "queue download", err)
 		return
 	}
@@ -49,6 +50,23 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) enqueueAsked(ctx context.Context, animeID, season int, episodes []int) (int, error) {
+	added, err := s.store.Enqueue(ctx, animeID, season, episodes)
+	if err != nil {
+		return 0, err
+	}
+	for _, episode := range episodes {
+		resumed, err := s.downloader.PauseEpisode(ctx, animeID, strconv.Itoa(episode), false)
+		if err != nil {
+			return added, err
+		}
+		if resumed {
+			added++
+		}
+	}
+	return added, nil
+}
+
 func (s *Server) downloadRelease(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		AnimeID  int    `json:"animeId"`
@@ -56,6 +74,7 @@ func (s *Server) downloadRelease(w http.ResponseWriter, r *http.Request) {
 		Season   int    `json:"season"`
 		InfoHash string `json:"infoHash"`
 		Title    string `json:"title"`
+		InLine   bool   `json:"inLine"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -82,10 +101,13 @@ func (s *Server) downloadRelease(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, "queue download", err)
 		return
 	}
-	moved, err := s.downloader.Restart(ctx, body.AnimeID, epKey)
-	if err != nil {
-		s.fail(w, "restart download", err)
-		return
+	moved := body.InLine
+	if !moved {
+		var err error
+		if moved, err = s.downloader.Restart(ctx, body.AnimeID, epKey); err != nil {
+			s.fail(w, "restart download", err)
+			return
+		}
 	}
 	if !moved {
 		if err := s.store.EnqueueRelease(ctx, body.AnimeID, body.Season, body.Episode, hash, strings.TrimSpace(body.Title)); err != nil {
@@ -128,7 +150,7 @@ func (s *Server) downloadEpisodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	added, err := s.store.Enqueue(r.Context(), body.AnimeID, body.Season, episodes)
+	added, err := s.enqueueAsked(r.Context(), body.AnimeID, body.Season, episodes)
 	if err != nil {
 		s.fail(w, "queue downloads", err)
 		return
@@ -138,64 +160,6 @@ func (s *Server) downloadEpisodes(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusAccepted, map[string]any{"queued": added, "animeId": body.AnimeID})
 }
 
-func (s *Server) downloadAll(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		AnimeID int `json:"animeId"`
-		Season  int `json:"season"`
-		From    int `json:"from"`
-		To      int `json:"to"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	if body.AnimeID == 0 {
-		send(w, http.StatusBadRequest, map[string]any{"error": "animeId is required"})
-		return
-	}
-	from, to := body.From, body.To
-	if from <= 0 {
-		from = 1
-	}
-	if to <= 0 {
-		count, err := s.store.EpisodeCount(r.Context(), body.AnimeID)
-		if err != nil || count <= 0 {
-			send(w, http.StatusPreconditionFailed, map[string]any{
-				"error": "episode count unknown; give an explicit range",
-			})
-			return
-		}
-		to = count
-	}
-	if from > to {
-		send(w, http.StatusBadRequest, map[string]any{"error": "from is past the last episode"})
-		return
-	}
-	if to-from >= 500 {
-		send(w, http.StatusBadRequest, map[string]any{"error": "range too large"})
-		return
-	}
-	if s.prefetch == nil {
-		send(w, http.StatusServiceUnavailable, map[string]any{"error": "torrent engine unavailable"})
-		return
-	}
-
-	episodes := make([]int, 0, to-from+1)
-	for episode := from; episode <= to; episode++ {
-		episodes = append(episodes, episode)
-	}
-
-	added, err := s.store.Enqueue(r.Context(), body.AnimeID, body.Season, episodes)
-	if err != nil {
-		s.fail(w, "queue downloads", err)
-		return
-	}
-	s.downloader.Wake()
-
-	send(w, http.StatusAccepted, map[string]any{
-		"queued": added, "animeId": body.AnimeID, "from": from, "to": to,
-	})
-}
-
 func (s *Server) cancelDownloadAll(w http.ResponseWriter, r *http.Request) {
 	animeID, _ := strconv.Atoi(r.PathValue("anime"))
 	if animeID == 0 {
@@ -203,10 +167,18 @@ func (s *Server) cancelDownloadAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	removed, err := s.downloader.Cancel(r.Context(), animeID, r.URL.Query().Get("episode"))
-	if err != nil {
-		s.fail(w, "cancel downloads", err)
-		return
+	episodes := r.URL.Query()["episode"]
+	if len(episodes) == 0 {
+		episodes = []string{""}
+	}
+	ctx, removed := context.WithoutCancel(r.Context()), 0
+	for _, epKey := range episodes {
+		n, err := s.downloader.Cancel(ctx, animeID, epKey)
+		if err != nil {
+			s.fail(w, "cancel downloads", err)
+			return
+		}
+		removed += n
 	}
 	send(w, http.StatusOK, map[string]any{"cancelled": removed})
 }
@@ -217,16 +189,18 @@ func (s *Server) downloadQueue(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, "download queue", err)
 		return
 	}
+	s.downloader.NameFound(items)
 
-	waiting := map[int]int{}
+	waiting, inLine := map[int]int{}, false
 	for _, q := range items {
 		if q.State != "failed" {
 			waiting[q.AnimeID]++
 		}
+		inLine = inLine || q.State == "pending"
 	}
 	out := map[string]any{"items": items, "waiting": waiting, "paused": s.downloader.Paused(),
 		"watching": s.downloader.Watching()}
-	if free, drive := s.downloader.Short(); free > 0 && len(waiting) > 0 {
+	if free, drive := s.downloader.Short(); free > 0 && inLine {
 		out["short"] = map[string]any{"freeBytes": free, "drive": drive, "needBytes": library.MinFree}
 	}
 	send(w, http.StatusOK, out)
@@ -325,13 +299,33 @@ func (s *Server) downloads(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	adapter := s.waitsFor()
+	away := err != nil || adapter != ""
+
 	out := make([]downloadItem, len(items))
 	for i, d := range items {
 		hash := strings.ToLower(d.InfoHash)
-		out[i] = downloadItem{Download: d, BitDepth: parse.Parse(d.Name).BitDepth, Files: len(live[hash].Files),
-			Parts: liveParts(parts[hash], live[hash].Files, live[hash].Included, d.Percent >= 100)}
+		waiting := false
+		if away {
+			if d.Whole {
+				d.Percent = 100
+			}
+			if waiting = d.Percent < 100; waiting {
+				d.Paused, d.Checking, d.Mbps, d.Peers = true, false, 0, 0
+			}
+		}
+		out[i] = downloadItem{Download: d, BitDepth: parse.Parse(d.Name).BitDepth, Files: len(live[hash].Files), Waiting: waiting,
+			Lead: live[hash].Lead, Parts: liveParts(parts[hash], live[hash].Files, live[hash].Included, d.Percent >= 100)}
 	}
-	send(w, http.StatusOK, map[string]any{"items": out, "count": len(out)})
+	answer := map[string]any{"items": out, "count": len(out)}
+	if away {
+		engine := map[string]string{}
+		if adapter != "" {
+			engine["adapter"] = adapter
+		}
+		answer["engine"] = engine
+	}
+	send(w, http.StatusOK, answer)
 }
 
 func (s *Server) pauseFile(w http.ResponseWriter, r *http.Request)  { s.setFilePaused(w, r, true) }
@@ -352,7 +346,7 @@ func (s *Server) setFilePaused(w http.ResponseWriter, r *http.Request, paused bo
 	key := library.FileKey(hash, index)
 	if paused {
 		if err := s.cache.PauseFile(ctx, hash, index, true); err != nil {
-			s.fail(w, "pause episode", err)
+			s.removeFailed(w, "pause episode", err)
 			return
 		}
 		s.downloader.SetUserPaused(key, true)
@@ -379,6 +373,7 @@ func (s *Server) setFilePaused(w http.ResponseWriter, r *http.Request, paused bo
 		}
 		s.downloader.SetUserPaused(hash, false)
 	}
+	s.holdRest(ctx, hash, index)
 	s.downloader.SetUserPaused(key, false)
 	inLine, err := s.store.SetReleaseQueuedPaused(ctx, hash, index, false)
 	if err != nil {
@@ -387,7 +382,7 @@ func (s *Server) setFilePaused(w http.ResponseWriter, r *http.Request, paused bo
 	}
 	if inLine == 0 {
 		if err := s.cache.PauseFile(ctx, hash, index, false); err != nil {
-			s.fail(w, "resume episode", err)
+			s.removeFailed(w, "resume episode", err)
 			return
 		}
 		if err := s.store.SetHandResumed(ctx, hash, true); err != nil {
@@ -397,9 +392,37 @@ func (s *Server) setFilePaused(w http.ResponseWriter, r *http.Request, paused bo
 			s.log.Warn("resume the pack", "err", err)
 		}
 	}
-	s.keepReadied(ctx, hash)
+	s.keepReadied(ctx, hash, index)
 	s.downloader.Wake()
 	send(w, http.StatusOK, map[string]any{"infoHash": hash, "fileIndex": index, "paused": false, "inLine": inLine})
+}
+
+func (s *Server) holdRest(ctx context.Context, hash string, index int) {
+	live, err := s.cache.Progress(ctx)
+	if err != nil || !live[hash].Paused {
+		return
+	}
+	queue, err := s.store.QueuedDownloads(ctx)
+	if err != nil {
+		s.log.Warn("hold the rest of a stopped pack", "err", err)
+		return
+	}
+	parts, err := s.store.DownloadParts(ctx)
+	if err != nil {
+		s.log.Warn("hold the rest of a stopped pack", "err", err)
+		return
+	}
+	for _, p := range parts[hash] {
+		starting := slices.ContainsFunc(queue, func(q store.QueuedDownload) bool {
+			return q.State == "active" && q.AnimeID == p.AnimeID && q.EpKey == p.EpKey
+		})
+		if p.FileIndex < 0 || p.FileIndex == index || p.Complete || p.Pinned || starting {
+			continue
+		}
+		if err := s.cache.PauseFile(ctx, hash, p.FileIndex, true); err != nil {
+			s.log.Warn("hold the rest of a stopped pack", "err", err)
+		}
+	}
 }
 
 func (s *Server) removeFile(w http.ResponseWriter, r *http.Request) {
@@ -417,21 +440,39 @@ func (s *Server) removeFile(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusConflict, map[string]any{"error": "That episode is playing right now."})
 		return
 	}
-	episodes, _ := s.store.ReleaseEpisodes(r.Context(), hash, index)
-	s.downloader.Forget(r.Context(), hash, index, episodes)
-	freed, err := s.cache.RemoveFile(r.Context(), hash, index)
+	ctx := context.WithoutCancel(r.Context())
+	episodes, _ := s.store.ReleaseEpisodes(ctx, hash, index)
+	freed, err := s.cache.RemoveFile(ctx, hash, index)
 	if err != nil {
-		s.fail(w, "remove episode", err)
+		s.removeFailed(w, "remove episode", err)
 		return
 	}
-	s.downloader.PruneHandPaused(r.Context())
+	s.downloader.Forget(ctx, hash, index, episodes)
+	s.downloader.PruneHandPaused(ctx)
 	send(w, http.StatusOK, map[string]any{"removed": hash, "fileIndex": index, "freedBytes": freed})
 }
+
+func (s *Server) removeFailed(w http.ResponseWriter, op string, err error) {
+	switch {
+	case errors.Is(err, library.ErrGone), errors.Is(err, library.ErrNotHeld):
+		send(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+	case errors.Is(err, library.ErrPlaying):
+		send(w, http.StatusConflict, map[string]any{"error": err.Error()})
+	case s.cache.Away():
+		send(w, http.StatusServiceUnavailable, map[string]any{"error": episodesAway})
+	default:
+		s.fail(w, op, err)
+	}
+}
+
+const episodesAway = "The episodes folder isn't there right now. Connect its drive and try again. If you deleted or moved the folder, restart Yoru."
 
 type downloadItem struct {
 	store.Download
 	BitDepth int                  `json:"bitDepth,omitempty"`
 	Files    int                  `json:"files,omitempty"`
+	Waiting  bool                 `json:"waiting,omitempty"`
+	Lead     *int                 `json:"lead,omitempty"`
 	Parts    []store.DownloadPart `json:"parts"`
 }
 
@@ -452,11 +493,11 @@ func liveParts(parts []store.DownloadPart, files []int64, included []bool, finis
 	return out
 }
 
-func (s *Server) packScope(ctx context.Context, animeID int) torrent.Scope {
+func (s *Server) packScope(ctx context.Context, animeID int) library.PackView {
 	if s.finder == nil {
-		return torrent.Scope{}
+		return library.PackView{}
 	}
-	return s.finder.PackScope(ctx, animeID, 1, 0)
+	return s.finder.PackView(ctx, animeID)
 }
 
 func (s *Server) betterCopies(w http.ResponseWriter, r *http.Request) {
@@ -475,18 +516,26 @@ func (s *Server) betterCopies(w http.ResponseWriter, r *http.Request) {
 func (s *Server) replaceWithBetter(w http.ResponseWriter, r *http.Request) {
 	animeID, _ := strconv.Atoi(r.PathValue("anime"))
 	var body struct {
-		InfoHash string `json:"infoHash"`
+		InfoHash string   `json:"infoHash"`
+		Episodes []string `json:"episodes"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
-	n, err := library.ReplaceWithBetter(r.Context(), s.store, s.packScope, animeID, body.InfoHash)
+	episodes, err := library.ReplaceWithBetter(r.Context(), s.store, s.packScope, animeID, body.InfoHash, body.Episodes...)
 	if err != nil {
 		send(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
-	s.downloader.Wake()
-	send(w, http.StatusOK, map[string]any{"queued": n})
+	s.downloader.Switch(r.Context(), animeID, episodes, func(key string) bool {
+		n, _ := strconv.Atoi(key)
+		if s.streams == nil {
+			return false
+		}
+		_, live := s.streams.Episode(sessionID(animeID, n))
+		return live
+	})
+	send(w, http.StatusOK, map[string]any{"queued": len(episodes)})
 }
 
 func (s *Server) dismissBetter(w http.ResponseWriter, r *http.Request) {
@@ -515,14 +564,18 @@ func (s *Server) removeDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	episodes, _ := s.store.ReleaseEpisodes(r.Context(), hash, -1)
-	_ = s.store.SetHandResumed(r.Context(), hash, false)
-	freed, err := s.cache.Remove(r.Context(), hash)
+	ctx := context.WithoutCancel(r.Context())
+	episodes, _ := s.store.ReleaseEpisodes(ctx, hash, -1)
+	_ = s.store.SetHandResumed(ctx, hash, false)
+	freed, err := s.cache.Remove(ctx, hash)
 	if err != nil {
-		s.fail(w, "remove download", err)
+		if errors.Is(err, library.ErrNotDeleted) {
+			s.downloader.Forget(ctx, hash, -1, episodes)
+		}
+		s.removeFailed(w, "remove download", err)
 		return
 	}
-	s.downloader.Forget(r.Context(), hash, -1, episodes)
+	s.downloader.Forget(ctx, hash, -1, episodes)
 	send(w, http.StatusOK, map[string]any{"removed": hash, "freedBytes": freed})
 }
 
@@ -551,11 +604,17 @@ func (s *Server) setDownloadRunning(w http.ResponseWriter, r *http.Request, run 
 		s.downloader.SetUserPaused(hash, true)
 		if err := s.cache.Pause(ctx, hash); err != nil {
 			s.downloader.SetUserPaused(hash, false)
-			s.fail(w, "pause download", err)
+			s.removeFailed(w, "pause download", err)
 			return
 		}
 		if _, err := s.store.SetReleaseQueuedPaused(ctx, hash, -1, true); err != nil {
 			s.log.Warn("keep paused episodes in line", "err", err)
+		}
+		episodes, _ := s.store.ReleaseEpisodes(ctx, hash, -1)
+		for _, e := range episodes {
+			if rec, ok, err := s.store.TorrentForEpisode(ctx, e.AnimeID, e.EpKey); err == nil && ok && strings.EqualFold(rec.InfoHash, hash) {
+				s.downloader.StopEpisode(e.AnimeID, e.EpKey)
+			}
 		}
 		send(w, http.StatusOK, map[string]any{"paused": true})
 		return
@@ -571,17 +630,17 @@ func (s *Server) setDownloadRunning(w http.ResponseWriter, r *http.Request, run 
 			s.log.Debug("remember a hand resume", "err", err)
 		}
 		if err := s.cache.Resume(ctx, hash); err != nil {
-			s.fail(w, "resume download", err)
+			s.removeFailed(w, "resume download", err)
 			return
 		}
 	}
-	s.keepReadied(ctx, hash)
+	s.keepReadied(ctx, hash, -1)
 	s.downloader.Wake()
 	send(w, http.StatusOK, map[string]any{"paused": false, "inLine": inLine})
 }
 
-func (s *Server) keepReadied(ctx context.Context, hash string) {
-	if err := s.store.ClearReadied(ctx, hash); err != nil {
+func (s *Server) keepReadied(ctx context.Context, hash string, index int) {
+	if err := errors.Join(s.store.ClearReadied(ctx, hash), s.store.ClearFileReadied(ctx, hash, index)); err != nil {
 		s.log.Warn("keep a download that was readied ahead", "hash", hash, "err", err)
 	}
 }
@@ -646,7 +705,7 @@ func (s *Server) setDownloadKept(w http.ResponseWriter, r *http.Request, kept bo
 		return
 	}
 	if err := s.cache.Keep(r.Context(), hash, kept); err != nil {
-		s.fail(w, "keep download", err)
+		s.removeFailed(w, "keep download", err)
 		return
 	}
 	send(w, http.StatusOK, map[string]any{"infoHash": hash, "kept": kept})
@@ -679,7 +738,7 @@ func (s *Server) setFileKept(w http.ResponseWriter, r *http.Request, kept bool) 
 		return
 	}
 	if !found {
-		send(w, http.StatusNotFound, map[string]any{"error": "no such file in the download"})
+		send(w, http.StatusNotFound, map[string]any{"error": library.ErrGone.Error()})
 		return
 	}
 	send(w, http.StatusOK, map[string]any{"infoHash": hash, "fileIndex": index, "kept": kept})
@@ -691,13 +750,40 @@ func (s *Server) clearDownloads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	removed, freed, err := s.cache.Clear(r.Context(), r.URL.Query().Get("scope") == "completed")
+	ctx, cancel := detached(15 * time.Minute)
+	defer cancel()
+	removed, freed, failed, err := s.cache.Clear(ctx, r.URL.Query().Get("scope") == "completed")
 	if err != nil {
-		s.fail(w, "clear downloads", err)
+		s.removeFailed(w, "clear downloads", err)
 		return
 	}
-	s.downloader.PruneHandPaused(r.Context())
-	send(w, http.StatusOK, map[string]any{"removed": removed, "freedBytes": freed})
+	s.downloader.PruneHandPaused(ctx)
+	if removed == 0 && failed > 0 {
+		send(w, http.StatusBadGateway, map[string]any{"error": s.nothingCleared(), "failed": failed})
+		return
+	}
+	out := map[string]any{"removed": removed, "freedBytes": freed}
+	if failed > 0 {
+		out["failed"] = failed
+	}
+	send(w, http.StatusOK, out)
+}
+
+func (s *Server) nothingCleared() string {
+	if adapter := s.waitsFor(); adapter != "" {
+		return "Nothing was deleted, because torrents are waiting for " + adapter + ". Connect it, then try again."
+	}
+	return "Nothing was deleted, because the torrent engine didn't answer. Try again in a minute."
+}
+
+func (s *Server) waitsFor() string {
+	if s.engine == nil {
+		return ""
+	}
+	if n := s.engine.Network(); n.Waiting {
+		return n.Adapter
+	}
+	return ""
 }
 
 func (s *Server) revealDownload(w http.ResponseWriter, r *http.Request) {

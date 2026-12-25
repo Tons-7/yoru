@@ -2,22 +2,44 @@ import { useState } from 'react'
 import { cx } from '../lib/format'
 import { useAnimeExtra, type Credit, type Theme } from '../lib/queries'
 import { PersonRow } from './People'
+import { Button, Skeleton } from './ui'
 
 const ROW = 'sm:grid sm:grid-cols-[8rem_minmax(0,1fr)] sm:gap-x-4'
 const LABEL = 'text-[13px] font-semibold text-base-400'
 const MORE = 'tap relative mt-3 text-sm font-medium text-accent-300 hover:underline'
 
 export function ShowCredits({ animeId }: { animeId: number }) {
-  const { data } = useAnimeExtra(animeId)
+  const { data, isPending, isError, refetch, isFetching } = useAnimeExtra(animeId)
   const openings = data?.openings ?? []
   const endings = data?.endings ?? []
   const staff = data?.staff ?? []
   const music = openings.length > 0 || endings.length > 0
+  if (isError && !data) {
+    return (
+      <section className="space-y-3">
+        <h2 className="section-title">Music & staff</h2>
+        <p className="flex items-center gap-3 text-sm text-red-300">
+          Couldn't load the music and staff.
+          <Button size="sm" onClick={() => void refetch()} disabled={isFetching}>
+            {isFetching ? 'Trying…' : 'Try again'}
+          </Button>
+        </p>
+      </section>
+    )
+  }
+  if (isPending) {
+    return (
+      <section className="space-y-3">
+        <h2 className="section-title">Music & staff</h2>
+        <Skeleton className="h-64 w-full" />
+      </section>
+    )
+  }
   if (!music && staff.length === 0) return null
 
   return (
     <section className="space-y-3">
-      <h2 className="section-title">Music & staff</h2>
+      <h2 className="section-title">{!music ? 'Staff' : staff.length > 0 ? 'Music & staff' : 'Music'}</h2>
       <div className={cx('surface grid gap-6 p-4 sm:p-5', music && staff.length > 0 && 'lg:grid-cols-2 lg:gap-8')}>
         {music && (
           <div className="space-y-4">
@@ -105,7 +127,7 @@ function StaffList({ staff }: { staff: Credit[] }) {
       </ul>
       {groups.length > cap && (
         <button type="button" onClick={() => setAll((v) => !v)} className={MORE}>
-          {all ? 'Show fewer' : 'Show all staff'}
+          {all ? 'Show fewer' : 'Show more staff'}
         </button>
       )}
     </div>

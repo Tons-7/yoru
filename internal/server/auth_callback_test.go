@@ -2,11 +2,14 @@ package server
 
 import (
 	"encoding/base64"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"yoru/internal/config"
 	"yoru/internal/library"
@@ -34,14 +37,14 @@ func TestAniListCallbackInstallsTheTokenOnlyOnceSaved(t *testing.T) {
 	ctx := t.Context()
 	h.store.SetSetting(ctx, "anilist.client_id", "1")
 
-	callback := func() int {
+	callback := func() string {
 		h.store.SetSetting(ctx, "anilist.state", "s")
 		res, _ := h.do(t, "GET", "/callback?state=s&code=c")
-		return res.StatusCode
+		return res.Header.Get("Location")
 	}
 
-	if code := callback(); code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want the viewer failure", code)
+	if to := callback(); to != "/settings?tab=Accounts&failed=anilist&why=refused" {
+		t.Fatalf("sent to %q, want the viewer failure", to)
 	}
 	if h.server.anilist.Authenticated() {
 		t.Fatal("a half-finished login left its token on the live client")
@@ -50,15 +53,92 @@ func TestAniListCallbackInstallsTheTokenOnlyOnceSaved(t *testing.T) {
 		t.Fatalf("stored token = %q", tok)
 	}
 
+	h.store.SetSettings(ctx, map[string]string{"anilist.state": "s", "auth.back": "setup"})
+	res, _ := h.do(t, "GET", "/callback?state=s&error=access_denied")
+	if to := res.Header.Get("Location"); to != "/setup?step=account&failed=anilist&why=declined" {
+		t.Fatalf("a declined sign-in went to %q", to)
+	}
+
 	viewerFails = false
-	if code := callback(); code != http.StatusFound {
-		t.Fatalf("status = %d", code)
+	if to := callback(); to != "/settings?connected=anilist" {
+		t.Fatalf("sent to %q", to)
 	}
 	if !h.server.anilist.Authenticated() {
 		t.Fatal("a finished login should install the token")
 	}
 	if name, _ := h.store.Setting(ctx, "anilist.user_name"); name != "tony" {
 		t.Fatalf("user = %q", name)
+	}
+}
+
+func TestConnectingBringsTheListInAndKeepsFavourites(t *testing.T) {
+	viewer, down := 7, false
+	h := newHarness(t, config.Config{}, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case down:
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"errors":[{"message":"temporarily disabled","status":403}]}`)
+		case strings.Contains(string(body), "MediaListCollection"):
+			io.WriteString(w, `{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[{"entries":[
+				{"id":900,"mediaId":5,"status":"CURRENT","score":80,"progress":4,"updatedAt":1700000000,
+				 "media":{"id":5,"title":{"romaji":"Listed"}}}]}]}}}`)
+		case strings.Contains(string(body), "mutation"):
+			t.Errorf("connecting wrote to AniList: %s", body)
+		default:
+			fmt.Fprintf(w, `{"data":{"Viewer":{"id":%d,"name":"tony","mediaListOptions":{"scoreFormat":"POINT_10"}}}}`, viewer)
+		}
+	})
+	ctx := t.Context()
+	connect := func() (int, map[string]any) {
+		return h.call(t, "POST", "/api/auth/token", `{"token":"`+jwt+`"}`)
+	}
+
+	down = true
+	if code, body := connect(); code != http.StatusBadGateway {
+		t.Fatalf("while AniList is down: %d %v", code, body)
+	}
+	down = false
+
+	if _, err := h.store.ApplyRemoteFavourites(ctx, []int{1}); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := connect(); code != http.StatusOK {
+		t.Fatalf("status %d %v", code, body)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if e, _ := h.store.ListEntry(ctx, 5); e.Progress == 4 && e.Score == 80 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the list never came in")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	h.call(t, "POST", "/api/auth/logout", "")
+	viewer = 8
+	other := strings.Replace(jwt, ".sig", ".gis", 1)
+	if code, body := h.call(t, "POST", "/api/auth/token", `{"token":"`+other+`"}`); code != http.StatusOK {
+		t.Fatalf("status %d %v", code, body)
+	}
+	if id, _ := h.store.Setting(ctx, "anilist.user_id"); id != "8" {
+		t.Fatalf("connected as %q, want the other account", id)
+	}
+	if _, err := h.store.ApplyRemoteFavourites(ctx, []int{2}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int{1, 2} {
+		if b, _ := h.store.Bookmark(ctx, id); !b.Favourite {
+			t.Errorf("favourite %d was lost to the new account", id)
+		}
+	}
+	if err := h.store.PatchBookmark(ctx, 1, store.BookmarkPatch{Note: new("again")}); err != nil {
+		t.Fatal(err)
+	}
+	if dirty, _ := h.store.DirtyFavourites(ctx); len(dirty) != 0 {
+		t.Errorf("%v would be sent to the new account", dirty)
 	}
 }
 

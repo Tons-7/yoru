@@ -72,9 +72,64 @@ check(await until(async () => !/Not found yet/i.test(await episodeRow(4).innerTe
 
 state.items = state.items.map((e) => (e.number === 4 ? { ...e, found: false } : e))
 await sleep(1000)
-check(/Not found yet/i.test(await episodeRow(4).innerText()) === false, 'nothing changes while the feed reports no new release')
+check(!/Not found yet/i.test(await episodeRow(4).innerText()), 'nothing changes while the feed reports no new release')
 state.releases = '5-200'
 check(await until(async () => /Not found yet/i.test(await episodeRow(4).innerText()), 10_000), 'a new release in the feed refreshes the open list without a reload', `${asked} asks`)
+
+const plays = []
+let failure = { error: 'no release found for episode 4' }
+await page.route('**/api/play', (route) => {
+  plays.push(route.request().postDataJSON())
+  return route.fulfill({ status: 502, json: failure })
+})
+let results = []
+await page.route('**/api/episode/sources*', (route) => route.fulfill({ json: { results, queries: ['Show'] } }))
+await page.goto(`${BASE}/watch/${ANIME}/4`, { waitUntil: 'domcontentloaded' })
+check(await until(() => page.getByText('No release found for episode 4', { exact: true }).isVisible(), 30_000), 'the watch page says when no site has the episode')
+await page.getByRole('button', { name: 'Try another release' }).click()
+const picker = page.getByRole('dialog', { name: 'Choose a release' })
+check(await until(() => picker.getByText("No release found under any of the show's titles.").last().isVisible()), 'and so does the release list')
+const title = '[Group] Show - 04 (1080p)'
+results = [{ Torrent: { title, infoHash: 'a'.repeat(40), size: 1 << 30, seeders: 9, seedersKnown: true, leechers: 0 }, Release: { Group: 'Group', Resolution: '1080p' }, score: 500, playable: true, autoPick: true }]
+await picker.getByRole('button', { name: 'Search again' }).click()
+check(await until(() => picker.getByText(title, { exact: true }).isVisible()), 'where Search again shows one that came since')
+await page.keyboard.press('Escape')
+await until(async () => !(await picker.isVisible()))
+failure = { error: 'episode 4 is out as a raw broadcast, but no subtitled release yet', rawAvailable: true, rawTitle: '[Raws] Show - 04' }
+await page.getByRole('button', { name: 'Try again', exact: true }).click()
+const raw = page.getByRole('button', { name: 'Watch the raw anyway' })
+check(await until(() => raw.isVisible()), 'Try again asks once more and brings the new answer', String(plays.length))
+await raw.click()
+check(await until(async () => plays.at(-1).allowRaw === true), 'and the raw plays only when asked for', JSON.stringify(plays.map((p) => p.allowRaw)))
+
+const left = await browser.newPage({ viewport: { width: 390, height: 844 } })
+left.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
+await left.clock.install()
+let started = 0
+let looks = 0
+let answer = { error: 'no release found for episode 4', unaired: false, notOut: true }
+await left.route('**/api/play', (route) => {
+  started++
+  return route.fulfill({ status: 502, json: { error: 'episode 4 has not aired yet; it airs in 3 minutes', notOut: true, unaired: true } })
+})
+await left.route('**/api/play/again*', (route) => {
+  looks++
+  return route.fulfill({ json: answer })
+})
+await left.goto(`${BASE}/watch/${ANIME}/4`, { waitUntil: 'domcontentloaded' })
+check(await until(() => left.getByText('Episode 4 has not aired yet; it airs in 3 minutes').isVisible(), 30_000), 'an episode that has not aired says so')
+check(looks === 0, 'and Yoru does not look again at once', String(looks))
+await left.clock.fastForward('05:10')
+check(await until(() => left.getByText('No release found for episode 4', { exact: true }).isVisible()), 'a few minutes later the page says what is true now', String(looks))
+answer = { ready: true }
+await left.clock.fastForward('05:10')
+check(await until(() => left.getByText('Episode 4 is out now.').isVisible()), 'and once the episode is out it says that', String(looks))
+check(started === 1, 'without starting it', String(started))
+await left.clock.fastForward('10:20')
+check(looks === 2, 'then it stops looking', String(looks))
+await left.getByRole('button', { name: 'Play', exact: true }).click()
+check(await until(async () => started === 2), 'Play starts it', String(started))
+check(await until(() => left.getByText('Episode 4 has not aired yet; it airs in 3 minutes').isVisible()), 'and a start that fails shows its own reason again')
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

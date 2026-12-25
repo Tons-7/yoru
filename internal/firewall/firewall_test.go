@@ -37,6 +37,13 @@ func TestReachable(t *testing.T) {
 			PortRule: &Rule{Action: "Allow", Profiles: "Private", Enabled: false}}, false},
 		{"no rule at all", Status{Supported: true, Networks: home}, false},
 		{"not Windows", Status{}, true},
+		{"the profile lets everything in", Status{Supported: true, Networks: home,
+			Profiles: []Profile{{Name: "Private", Enabled: true, Inbound: "Allow"}}}, true},
+		{"the profile lets everything in, but Yoru is blocked", Status{Supported: true, Networks: home,
+			Profiles: []Profile{{Name: "Private", Enabled: true, Inbound: "Allow"}},
+			Program:  []Rule{{Action: "Block", Profiles: "Private", Enabled: true}}}, false},
+		{"the Windows default", Status{Supported: true, Networks: home,
+			Profiles: []Profile{{Name: "Private", Enabled: true, Inbound: "NotConfigured"}}}, false},
 	}
 	for _, c := range cases {
 		if got := c.st.Reachable(); got != c.want {
@@ -45,6 +52,29 @@ func TestReachable(t *testing.T) {
 	}
 	if !(Status{Networks: cafe}).OnPublic() {
 		t.Error("a Public network was not noticed")
+	}
+}
+
+func TestTheMacFirewallStatesAreToldApart(t *testing.T) {
+	for state, want := range map[string]string{
+		"Firewall is disabled. (State = 0)":                                                    "",
+		"Firewall is enabled. (State = 1)":                                                     "asks the first time",
+		"Firewall is blocking all non-essential incoming connections. (State = 2)":             "blocks all incoming",
+		"Firewall is set to block all non-essential incoming connections":                      "blocks all incoming",
+		"Firewall is enabled. Firewall is blocking all non-essential connections. (State = 2)": "blocks all incoming",
+	} {
+		if got := macFirewall(state).Hint; (got == "") != (want == "") || !strings.Contains(got, want) {
+			t.Errorf("%s: %q, want %q", state, got, want)
+		}
+	}
+}
+
+func TestARuleForAnotherProgramIsNotYorus(t *testing.T) {
+	const exe = `C:\New\yoru.exe`
+	for program, want := range map[string]bool{"": true, "Any": true, `c:\new\yoru.exe`: true, `C:\Old\yoru.exe`: false} {
+		if got := (Rule{Program: program}).isFor(exe); got != want {
+			t.Errorf("a rule for %q: %v, want %v", program, got, want)
+		}
 	}
 }
 

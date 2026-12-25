@@ -41,10 +41,14 @@ func TestSubtitleLookFollowsTheMpv(t *testing.T) {
 		t.Errorf("older mpv, box asked: %s", got)
 	}
 	if got := strings.Join(SubtitleLookArgs("yellow-box", true, newer), " "); !strings.Contains(got, "#FFFF00") ||
-		!strings.Contains(got, "background-box") || !strings.Contains(got, "--sub-margin-y=70") {
+		!strings.Contains(got, "background-box") || !strings.Contains(got, "--sub-pos=92") ||
+		!strings.Contains(got, "--sub-ass-override=force") {
 		t.Errorf("yellow on a box, raised: %s", got)
 	}
 	if got := SubtitleLookArgs("", false, newer); got != nil {
 		t.Errorf("as made: %v", got)
+	}
+	if got := SubtitleLookArgs("", true, newer); len(got) != 1 || got[0] != "--sub-pos=92" {
+		t.Errorf("only raised: %v, want the release's own look kept", got)
 	}
 }

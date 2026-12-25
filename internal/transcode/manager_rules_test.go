@@ -169,19 +169,75 @@ func TestWhatCountsAsConverting(t *testing.T) {
 	}
 }
 
-func TestAnotherSourceReplacesEveryVariantOfTheEpisode(t *testing.T) {
+func TestAChangedFileReplacesEveryVariantOfTheEpisode(t *testing.T) {
 	m := quietManager(t)
-	seatedSession(t, m, "1-2", "old.mkv")
-	seatedSession(t, m, "1-2-keep", "old.mkv")
-	seatedSession(t, m, "1-2-dev1", "old.mkv")
-	seatedSession(t, m, "1-20", "old.mkv")
-	seatedSession(t, m, "1-2-fs", "new.mkv")
+	was, now := fileStamp{1, 1}, fileStamp{2, 2}
+	for id, source := range map[string]string{"1-2": "own.mkv", "1-2-keep": "own.mkv", "1-2-dev1": "own.mkv", "1-20": "own.mkv", "1-2-src1": "other.mkv"} {
+		seatedSession(t, m, id, source).stamp = was
+	}
+	seatedSession(t, m, "1-2-fs", "own.mkv").stamp = now
 	m.mu.Lock()
-	got := m.otherSources("1-2", "new.mkv")
+	got := m.changedFiles("1-2", "own.mkv", now)
 	m.mu.Unlock()
 	slices.Sort(got)
 	if !slices.Equal(got, []string{"1-2", "1-2-dev1", "1-2-keep"}) {
-		t.Errorf("replaced %v, want every variant on the old source", got)
+		t.Errorf("replaced %v, want every variant of the file as it was, and no other release", got)
+	}
+}
+
+func TestEachReleaseOfAnEpisodeHasItsOwnName(t *testing.T) {
+	m := quietManager(t)
+	name := func(source string) string {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		id, _ := m.nameFor("1-2", source, fileStamp{})
+		return id
+	}
+	if got := name("b.mkv"); got != "1-2" {
+		t.Fatalf("the first release is named %s", got)
+	}
+	first := seatedSession(t, m, "1-2", "a.mkv")
+	if m.OtherSource("1-2", "a.mkv") || !m.OtherSource("1-2", "b.mkv") {
+		t.Error("whether another release is open is told wrong")
+	}
+	apart := name("b.mkv")
+	if apart == "1-2" || BaseID(apart) != "1-2" || !sessionFolder.MatchString(apart+"-7") || name("c.mkv") == apart {
+		t.Fatalf("the second release is named %s", apart)
+	}
+	second := seatedSession(t, m, apart, "b.mkv")
+	if !m.OtherSource("1-2", "a.mkv") {
+		t.Error("the second release is not seen beside the first")
+	}
+	m.mu.Lock()
+	delete(m.sessions, "1-2")
+	id, s := m.nameFor("1-2", "b.mkv", fileStamp{})
+	m.mu.Unlock()
+	if id != apart || s != second || s == first {
+		t.Errorf("with the first gone, its release is looked for as %s", id)
+	}
+}
+
+func TestAStreamOnATVWaitsAnHour(t *testing.T) {
+	m := quietManager(t)
+	s := seatedSession(t, m, "1-1", "a.mkv")
+	paused := func(d time.Duration) bool {
+		s.mu.Lock()
+		s.touched = time.Now().Add(-d)
+		s.mu.Unlock()
+		return m.expire("1-1", s)
+	}
+	s.WaitLonger(true)
+	if paused(55 * time.Minute) {
+		t.Fatal("a TV paused for 55 minutes lost its stream")
+	}
+	if !paused(61 * time.Minute) {
+		t.Fatal("a TV's stream stays after an hour")
+	}
+	s = seatedSession(t, m, "1-1", "a.mkv")
+	s.WaitLonger(true)
+	s.WaitLonger(false)
+	if !paused(11 * time.Minute) {
+		t.Error("a TV that has the whole episode still holds its stream for an hour")
 	}
 }
 
@@ -347,15 +403,41 @@ func TestFontsWithoutAnExtensionAreNamed(t *testing.T) {
 }
 
 func TestAHungDiskDoesNotHoldTheIndex(t *testing.T) {
+	was, disk := openReaderAt, hungDisk{asked: make(chan struct{}, 1), answers: make(chan struct{})}
+	t.Cleanup(func() { close(disk.answers); openReaderAt = was })
+	openReaderAt = func(context.Context, string) (io.ReaderAt, int64, func(), error) {
+		return disk, 1 << 20, func() {}, nil
+	}
 	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	began := time.Now()
-	if _, err := keyframesOf(ctx, filepath.Join(t.TempDir(), "none.mkv")); err == nil {
-		t.Error("a missing file gave keyframes")
+	defer cancel()
+	go func() {
+		<-disk.asked
+		cancel()
+	}()
+	gave := make(chan error, 1)
+	go func() {
+		_, err := keyframesOf(ctx, "hung.mkv")
+		gave <- err
+	}()
+	select {
+	case err := <-gave:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("a hung read gave %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a hung read held the index")
 	}
-	if took := time.Since(began); took > 2*time.Second {
-		t.Errorf("took %s", took)
+}
+
+type hungDisk struct{ asked, answers chan struct{} }
+
+func (d hungDisk) ReadAt([]byte, int64) (int, error) {
+	select {
+	case d.asked <- struct{}{}:
+	default:
 	}
+	<-d.answers
+	return 0, io.EOF
 }
 
 func FuzzMatroska(f *testing.F) {

@@ -22,11 +22,16 @@ type Store struct {
 	settings    map[string]string
 
 	onNotify func(Notification)
+	watched  func(animeID, episode int) bool
+
+	snapshot func(ctx context.Context, path string) error
 }
 
 func (s *Store) OnNotification(f func(Notification)) { s.onNotify = f }
 
-func New(d *db.DB) *Store { return &Store{r: d.R, w: d.W} }
+func (s *Store) SkipInUpNext(watched func(animeID, episode int) bool) { s.watched = watched }
+
+func New(d *db.DB) *Store { return &Store{r: d.R, w: d.W, snapshot: d.SnapshotTo} }
 
 func (s *Store) allSettings(ctx context.Context) (map[string]string, error) {
 	s.settingsMu.RLock()

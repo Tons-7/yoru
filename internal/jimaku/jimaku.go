@@ -16,9 +16,23 @@ import (
 const site = "https://jimaku.cc"
 
 var (
-	ErrKey  = errors.New("Jimaku turned the API key down; check it under Settings, Language & display")
+	ErrKey  = errors.New("Jimaku turned the API key down; check it under Settings › Language and display")
 	ErrBusy = errors.New("Jimaku asks to wait a moment before asking again")
+
+	ErrBlocked = errors.New("A block page answered instead of Jimaku. Try again later, or on another network")
 )
+
+type unreachable struct{ cause error }
+
+func (u unreachable) Error() string { return "Couldn't reach Jimaku. Try again in a minute." }
+func (u unreachable) Unwrap() error { return u.cause }
+
+func Cause(err error) error {
+	if u, ok := errors.AsType[unreachable](err); ok {
+		return u.cause
+	}
+	return err
+}
 
 type File struct {
 	Name string `json:"name"`
@@ -44,20 +58,22 @@ func (c *Client) get(ctx context.Context, key, target string, limit int64) ([]by
 	req.Header.Set("User-Agent", "Yoru")
 	res, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("Jimaku: %w", err)
+		return nil, unreachable{err}
 	}
 	defer res.Body.Close()
 	switch {
+	case res.StatusCode == http.StatusForbidden && strings.Contains(res.Header.Get("Content-Type"), "html"):
+		return nil, ErrBlocked
 	case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden:
 		return nil, ErrKey
 	case res.StatusCode == http.StatusTooManyRequests:
 		return nil, ErrBusy
 	case res.StatusCode != http.StatusOK:
-		return nil, fmt.Errorf("Jimaku answered %s", res.Status)
+		return nil, unreachable{fmt.Errorf("Jimaku answered %s", res.Status)}
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, unreachable{err}
 	}
 	if int64(len(body)) > int64(limit) {
 		return nil, fmt.Errorf("Jimaku sent more than %d MB", int64(limit)>>20)
@@ -70,7 +86,10 @@ func (c *Client) getJSON(ctx context.Context, key, target string, out any) error
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(body, out)
+	if err := json.Unmarshal(body, out); err != nil {
+		return unreachable{err}
+	}
+	return nil
 }
 
 func (c *Client) Check(ctx context.Context, key string) error {
@@ -87,9 +106,13 @@ func (c *Client) Files(ctx context.Context, key string, anilistID, episode int) 
 	}
 	out := []File{}
 	var failed error
+	only := ""
+	if episode > 0 {
+		only = fmt.Sprintf("?episode=%d", episode)
+	}
 	for _, e := range entries {
 		var files []File
-		if err := c.getJSON(ctx, key, fmt.Sprintf("%s/api/entries/%d/files?episode=%d", c.base, e.ID, episode), &files); err != nil {
+		if err := c.getJSON(ctx, key, fmt.Sprintf("%s/api/entries/%d/files%s", c.base, e.ID, only), &files); err != nil {
 			if ctx.Err() != nil {
 				return nil, err
 			}

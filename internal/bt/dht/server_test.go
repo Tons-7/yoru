@@ -90,6 +90,27 @@ func TestAnnouncePeerNeedsToken(t *testing.T) {
 	require.Equal(t, asker.Addr().(*net.UDPAddr).Port, got.port)
 }
 
+func TestANodeThatChangedItsIdLosesItsOldEntry(t *testing.T) {
+	s1 := newServer(t, log.Default.WithNames("s1"))
+	s2 := newServer(t, log.Default.WithNames("s2"))
+	addr := NewAddr(s2.Addr())
+	old := krpc.ID{1, 2, 3}
+	bad := func(id krpc.ID) bool {
+		s1.mu.Lock()
+		defer s1.mu.Unlock()
+		n := s1.table.getNode(addr, id.Int160())
+		require.NotNil(t, n)
+		return s1.nodeIsBad(n)
+	}
+	for _, id := range []krpc.ID{old, s2.ID()} {
+		require.NoError(t, s1.AddNode(krpc.NodeInfo{ID: id, Addr: addr.KRPC()}))
+		require.False(t, bad(id))
+		require.NoError(t, s1.questionableNodePing(t.Context(), addr, id).Err)
+	}
+	require.True(t, bad(old), "another node answers at that address now")
+	require.False(t, bad(s2.ID()))
+}
+
 func newServer(t *testing.T, l log.Logger) *Server {
 	cfg := NewDefaultServerConfig()
 	cfg.WaitToReply = true

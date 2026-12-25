@@ -31,13 +31,7 @@ func Check(ctx context.Context, port int, _ string) (Status, error) {
 		}
 	case "darwin":
 		out, _ := exec.CommandContext(ctx, "/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate").Output()
-		if strings.Contains(string(out), "enabled") {
-			return Status{
-				Firewall: "macOS firewall",
-				Hint: "macOS asks the first time Yoru is opened to the network. If that was declined, " +
-					"allow Yoru in System Settings › Network › Firewall › Options.",
-			}, nil
-		}
+		return macFirewall(string(out)), nil
 	}
 	return Status{}, nil
 }

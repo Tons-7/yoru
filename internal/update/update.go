@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -28,6 +29,8 @@ import (
 	"golang.org/x/net/html"
 
 	"yoru/internal/config"
+	"yoru/internal/fetch"
+	"yoru/internal/proc"
 	"yoru/internal/store"
 )
 
@@ -185,7 +188,7 @@ func (u *Updater) Check(ctx context.Context) (Status, error) {
 
 		if all, err = u.releases(ctx); err != nil {
 			u.log.Warn("release notes", "err", err)
-			all, err = []Notes{{Version: rel.Version, Notes: rel.Notes}}, nil
+			all, err = withNotes(u.knownNotes(rel.Version), []Notes{{Version: rel.Version, Notes: rel.Notes}}), nil
 		}
 	}
 	staged := ""
@@ -206,6 +209,9 @@ func (u *Updater) Check(ctx context.Context) (Status, error) {
 			}
 			return
 		}
+		if s.Stage == StageFailed && s.Latest != nil && s.Latest.Version != rel.Version {
+			s.Stage = StageIdle
+		}
 		s.Latest = &rel
 		s.Available = rel.URL != "" && Newer(rel.Version, Version)
 		switch {
@@ -216,8 +222,11 @@ func (u *Updater) Check(ctx context.Context) (Status, error) {
 		}
 		s.Pending = pending(all, Version)
 		s.WhatsNew = whatsNew(all, Version, s.UpdatedFrom)
-		if failed != "" && failed == rel.Version && s.Stage == StageIdle && s.Error == "" {
-			s.Error = fmt.Sprintf("Yoru %s didn't start, so this version is back.", failed)
+		if s.Stage == StageIdle {
+			s.Error = ""
+			if failed != "" && failed == rel.Version {
+				s.Error = fmt.Sprintf("Yoru %s didn't start, so this version is back.", failed)
+			}
 		}
 	})
 	if err != nil {
@@ -582,7 +591,13 @@ func (u *Updater) Serving(ctx context.Context) {
 	announce := u.announce
 	u.announce = false
 	u.mu.Unlock()
-	if !announce || u.store == nil {
+	if u.store == nil {
+		return
+	}
+	if Version != "dev" {
+		u.readOffers(ctx, Version)
+	}
+	if !announce {
 		return
 	}
 	if _, err := u.store.AddNotification(ctx, store.Notification{
@@ -595,7 +610,29 @@ func (u *Updater) Serving(ctx context.Context) {
 	}
 }
 
+func (u *Updater) readOffers(ctx context.Context, upTo string) {
+	unread, err := u.store.Notifications(ctx, true, 500)
+	if err != nil {
+		u.log.Warn("read old update notifications", "err", err)
+		return
+	}
+	for _, n := range unread {
+		version, _ := n.Payload["version"].(string)
+		updated, _ := n.Payload["updated"].(bool)
+		if n.Kind != store.NotifyUpdate || updated || version == "" || Newer(version, upTo) {
+			continue
+		}
+		if err := u.store.MarkRead(ctx, n.ID); err != nil {
+			u.log.Warn("mark an old update notification read", "err", err)
+		}
+	}
+}
+
+var smallFileLimit = 30 * time.Second
+
 func (u *Updater) fetchSmall(ctx context.Context, url string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, smallFileLimit)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -628,10 +665,11 @@ func (u *Updater) notify(ctx context.Context, rel Release) {
 	if seen, _ := u.store.Setting(ctx, "update.notified"); seen == rel.Version {
 		return
 	}
+	u.readOffers(ctx, rel.Version)
 	if _, err := u.store.AddNotification(ctx, store.Notification{
 		Kind:    store.NotifyUpdate,
 		Title:   fmt.Sprintf("Yoru %s is available", rel.Version),
-		Body:    "Open Settings → About to update",
+		Body:    "Update it in Settings → About on the computer Yoru runs on",
 		Payload: map[string]any{"version": rel.Version},
 	}); err != nil {
 		u.log.Warn("update notification", "err", err)
@@ -642,22 +680,11 @@ func (u *Updater) notify(ctx context.Context, rel Release) {
 	}
 }
 
-func (u *Updater) Apply() error { return u.fetch(true) }
-
-func (u *Updater) Prepare() error { return u.fetch(false) }
-
-func (u *Updater) fetch(thenInstall bool) error {
+func (u *Updater) Prepare() error {
 	u.mu.Lock()
 	st := u.status
-	if st.Stage == StageDownloading || st.Stage == StageVerifying || st.Stage == StageRestarting {
+	if st.Stage == StageDownloading || st.Stage == StageVerifying || st.Stage == StageReady || st.Stage == StageRestarting {
 		u.mu.Unlock()
-		return nil
-	}
-	if st.Stage == StageReady {
-		u.mu.Unlock()
-		if thenInstall {
-			return u.Install()
-		}
 		return nil
 	}
 	if !st.Available || st.Latest == nil {
@@ -665,6 +692,12 @@ func (u *Updater) fetch(thenInstall bool) error {
 		return errors.New("no update available")
 	}
 	rel := *st.Latest
+	if err := replaceable(u.exe); err != nil {
+		u.status.Stage, u.status.Error = StageFailed, inWords(err)
+		u.mu.Unlock()
+		u.log.Error("update", "version", rel.Version, "err", err)
+		return errors.New(inWords(err))
+	}
 	u.status.Stage, u.status.Bytes, u.status.Total, u.status.Error = StageDownloading, 0, 0, ""
 	u.mu.Unlock()
 
@@ -672,17 +705,15 @@ func (u *Updater) fetch(thenInstall bool) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 
-		if err := u.stage(ctx, rel); err != nil {
-			u.log.Error("update", "version", rel.Version, "err", err)
-			u.set(func(s *Status) { s.Stage, s.Error = StageFailed, err.Error() })
-			return
+		if _, err := u.stagedArchive(rel.Version); err != nil {
+			if err := u.stage(ctx, rel); err != nil {
+				u.log.Error("update", "version", rel.Version, "err", err)
+				u.set(func(s *Status) { s.Stage, s.Error = StageFailed, inWords(err) })
+				return
+			}
 		}
 		u.set(func(s *Status) { s.Stage, s.Staged = StageReady, rel.Version })
-		if !thenInstall {
-			u.log.Info("update downloaded; it installs when a restart is asked for", "version", rel.Version)
-			return
-		}
-		u.Install()
+		u.log.Info("update downloaded; it installs when a restart is asked for", "version", rel.Version)
 	}()
 	return nil
 }
@@ -701,13 +732,37 @@ func (u *Updater) Install() error {
 	u.saveNotes(notes)
 	if err := u.install(version); err != nil {
 		u.log.Error("update", "version", version, "err", err)
-		u.set(func(s *Status) { s.Stage, s.Staged, s.Error = StageFailed, "", err.Error() })
-		return err
+		u.set(func(s *Status) { s.Stage, s.Staged, s.Error = StageFailed, "", inWords(err) })
+		return errors.New(inWords(err))
 	}
 	u.log.Info("restarting into the new version", "version", version)
 	if u.restart != nil {
 		go u.restart()
 	}
+	return nil
+}
+
+type worded struct {
+	words string
+	error
+}
+
+func (e worded) Unwrap() error { return e.error }
+
+func inWords(err error) string {
+	if w, ok := errors.AsType[worded](err); ok {
+		return w.words
+	}
+	return err.Error()
+}
+
+func replaceable(exe string) error {
+	f, err := os.CreateTemp(filepath.Dir(exe), ".yoru-update-*")
+	if err != nil {
+		return worded{"Yoru can't change the folder it runs from, so it can't update itself. Download the new version and replace this one by hand.", err}
+	}
+	f.Close()
+	os.Remove(f.Name())
 	return nil
 }
 
@@ -793,7 +848,7 @@ func (u *Updater) stagedArchive(version string) (string, error) {
 	}
 	archive := filepath.Join(u.staging, mark.Archive)
 	if err := verifyArchive(raw, sig, archive); err != nil {
-		return "", fmt.Errorf("the downloaded update was changed: %w", err)
+		return "", worded{"The downloaded update was changed or damaged. Download it again.", fmt.Errorf("the downloaded update was changed: %w", err)}
 	}
 	return archive, nil
 }
@@ -805,18 +860,19 @@ func (u *Updater) forgetStaged() {
 	for _, path := range []string{u.markPath(), u.sumsPath(), u.sigPath()} {
 		os.Remove(path)
 	}
-	leftovers, _ := filepath.Glob(filepath.Join(u.staging, config.Name+"-*.zip"))
-	for _, path := range leftovers {
-		os.Remove(path)
+	leftovers, _ := fs.Glob(os.DirFS(u.staging), config.Name+"-*.zip")
+	for _, name := range leftovers {
+		os.Remove(filepath.Join(u.staging, name))
 	}
 }
 
 func (u *Updater) stage(ctx context.Context, rel Release) error {
 	if rel.Sums == "" || rel.Sig == "" {
-		return errors.New("release carries no signed " + sumsFile + "; refusing an unverified binary")
+		return worded{"This release isn't signed, so Yoru doesn't install it. Try again later.",
+			errors.New("release carries no signed " + sumsFile + "; refusing an unverified binary")}
 	}
 	if err := os.MkdirAll(u.staging, 0o755); err != nil {
-		return err
+		return worded{noRoomToStage, err}
 	}
 	u.forgetStaged()
 	name := filepath.Base(rel.URL)
@@ -830,37 +886,42 @@ func (u *Updater) stage(ctx context.Context, rel Release) error {
 
 	raw, err := u.fetchSmall(ctx, rel.Sums)
 	if err != nil {
-		return fmt.Errorf("checksums: %w", err)
+		return worded{notDownloaded, fmt.Errorf("checksums: %w", err)}
 	}
 	sig, err := u.fetchSmall(ctx, rel.Sig)
 	if err != nil {
-		return fmt.Errorf("signature: %w", err)
+		return worded{notDownloaded, fmt.Errorf("signature: %w", err)}
 	}
 	if _, err := signedSum(raw, sig, name); err != nil {
-		return err
+		return worded{"This update's signature isn't right, so Yoru didn't install it.", err}
 	}
 
 	if err := u.download(ctx, rel.URL, archive); err != nil {
-		return fmt.Errorf("download: %w", err)
+		words := notDownloaded
+		if errors.Is(err, fetch.ErrStalled) {
+			words = "The download stopped because no data came for a minute. Try again."
+		}
+		return worded{words, fmt.Errorf("download: %w", err)}
 	}
 
 	u.set(func(s *Status) { s.Stage = StageVerifying })
 	if err := verifyArchive(raw, sig, archive); err != nil {
-		return err
-	}
-	if err := os.WriteFile(u.sumsPath(), raw, 0o644); err != nil {
-		return err
-	}
-	if err := os.WriteFile(u.sigPath(), sig, 0o644); err != nil {
-		return err
+		return worded{"The download was damaged on the way. Try again.", err}
 	}
 	mark, _ := json.Marshal(stagedMark{Version: rel.Version, Archive: name})
-	if err := os.WriteFile(u.markPath(), mark, 0o644); err != nil {
-		return err
+	for path, body := range map[string][]byte{u.sumsPath(): raw, u.sigPath(): sig, u.markPath(): mark} {
+		if err := os.WriteFile(path, body, 0o644); err != nil {
+			return worded{noRoomToStage, err}
+		}
 	}
 	kept = true
 	return nil
 }
+
+const (
+	notDownloaded = "The update couldn't be downloaded. Check the internet connection and the free disk space, then try again."
+	noRoomToStage = "Yoru couldn't save the update. Check the free disk space, then try again."
+)
 
 func (u *Updater) install(version string) error {
 	archive, err := u.stagedArchive(version)
@@ -868,20 +929,23 @@ func (u *Updater) install(version string) error {
 		u.forgetStaged()
 		return err
 	}
+	if err := replaceable(u.exe); err != nil {
+		return err
+	}
 	fresh := u.exe + ".new"
 	if err := extractExe(archive, fresh); err != nil {
 		os.Remove(fresh)
-		return fmt.Errorf("unpack: %w", err)
+		return worded{"The update couldn't be unpacked. Check the free disk space, then try again.", fmt.Errorf("unpack: %w", err)}
 	}
 	if err := swap(u.exe, fresh); err != nil {
 		os.Remove(fresh)
-		return fmt.Errorf("replace executable: %w", err)
+		return worded{"Yoru couldn't replace its own program file. Try again later.", fmt.Errorf("replace executable: %w", err)}
 	}
 	if err := u.launch(u.exe); err != nil {
 		if rerr := Rollback(u.exe); rerr != nil {
 			u.log.Error("restore the previous version", "err", rerr)
 		}
-		return fmt.Errorf("start the new version: %w", err)
+		return worded{fmt.Sprintf("Yoru %s didn't start, so this version is back.", version), fmt.Errorf("start the new version: %w", err)}
 	}
 	u.forgetStaged()
 	return nil
@@ -899,14 +963,38 @@ func Rollback(exe string) error {
 	}
 	failed := exe + ".failed"
 	os.Remove(failed)
-	if err := os.Rename(exe, failed); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := proc.Rename(exe, failed); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.Rename(old, exe); err != nil {
-		os.Rename(failed, exe)
+	if err := proc.Rename(old, exe); err != nil {
+		proc.Rename(failed, exe)
 		return err
 	}
+	os.Remove(startsMark(exe))
 	return nil
+}
+
+func startsMark(exe string) string { return exe + ".starts" }
+
+func UnfinishedStarts(exe string) int {
+	raw, err := os.ReadFile(startsMark(exe))
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) != 2 || fields[0] != Version {
+		return 0
+	}
+	n, _ := strconv.Atoi(fields[1])
+	return max(n, 0)
+}
+
+func NoteStarts(exe string, n int) {
+	if n <= 0 {
+		os.Remove(startsMark(exe))
+		return
+	}
+	os.WriteFile(startsMark(exe), []byte(Version+" "+strconv.Itoa(n)), 0o644)
 }
 
 func failedMark(exe string) string { return exe + ".failed-version" }
@@ -941,35 +1029,12 @@ func Relaunch(exe string) error {
 }
 
 func (u *Updater) download(ctx context.Context, url, dest string) error {
-
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	quiet := time.AfterFunc(stallAfter, func() { cancel(errStalled) })
-	defer quiet.Stop()
-	stallOr := func(err error) error {
-		if errors.Is(context.Cause(ctx), errStalled) {
-			return errStalled
-		}
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	body, err := fetch.Open(ctx, u.http, url, userAgent, stallAfter)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", userAgent)
-
-	client := *u.http
-	client.Timeout = 0
-	res, err := client.Do(req)
-	if err != nil {
-		return stallOr(err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", res.StatusCode)
-	}
-	u.set(func(s *Status) { s.Total = res.ContentLength })
+	defer body.Close()
+	u.set(func(s *Status) { s.Total = body.Total })
 
 	f, err := os.Create(dest)
 	if err != nil {
@@ -980,9 +1045,8 @@ func (u *Updater) download(ctx context.Context, url, dest string) error {
 	var done int64
 	buf := make([]byte, 256<<10)
 	for {
-		n, rerr := res.Body.Read(buf)
+		n, rerr := body.Read(buf)
 		if n > 0 {
-			quiet.Reset(stallAfter)
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				return werr
 			}
@@ -993,14 +1057,12 @@ func (u *Updater) download(ctx context.Context, url, dest string) error {
 			return f.Close()
 		}
 		if rerr != nil {
-			return stallOr(rerr)
+			return rerr
 		}
 	}
 }
 
 var stallAfter = time.Minute
-
-var errStalled = errors.New("the download stopped: no data for a minute")
 
 func signedSum(raw, sig []byte, name string) (string, error) {
 	if !ed25519.Verify(signingKey, raw, sig) {
@@ -1063,6 +1125,9 @@ func extractExe(archive, dest string) error {
 			return err
 		}
 		_, err = io.Copy(out, src)
+		if err == nil {
+			err = out.Sync()
+		}
 		return errors.Join(err, out.Close())
 	}
 	return fmt.Errorf("%s not in the archive", want)
@@ -1071,11 +1136,11 @@ func extractExe(archive, dest string) error {
 func swap(exe, fresh string) error {
 	old := exe + ".old"
 	os.Remove(old)
-	if err := os.Rename(exe, old); err != nil {
+	if err := proc.Rename(exe, old); err != nil {
 		return err
 	}
-	if err := os.Rename(fresh, exe); err != nil {
-		os.Rename(old, exe)
+	if err := proc.Rename(fresh, exe); err != nil {
+		proc.Rename(old, exe)
 		return err
 	}
 	return nil
@@ -1085,6 +1150,7 @@ func Cleanup(exe string) {
 	os.Remove(exe + ".old")
 	os.Remove(exe + ".new")
 	os.Remove(exe + ".failed")
+	os.Remove(startsMark(exe))
 }
 
 func RelaunchSelf(exe string) error { return relaunch(exe) }

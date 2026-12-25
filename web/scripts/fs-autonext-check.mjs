@@ -10,7 +10,7 @@ const SHOTS = process.env.MANUAL_SHOTS ?? process.env.SHOTS ?? '.'
 const api = async (p, init) => {
   const res = await fetch(BASE + p, {
     ...init,
-    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+    headers: { 'content-type': 'application/json', ...init?.headers },
   })
   let body
   try {

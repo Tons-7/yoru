@@ -3,6 +3,7 @@ package transcode
 import (
 	"context"
 	"fmt"
+	"image/jpeg"
 	"log/slog"
 	"maps"
 	"math"
@@ -18,18 +19,34 @@ import (
 )
 
 type Thumbnails struct {
-	ffmpeg string
+	ctx    context.Context
+	ffmpeg *tool
 	log    *slog.Logger
 
 	mu       sync.Mutex
 	running  map[string]struct{}
 	failed   map[string]time.Time
 	partials map[string]*partial
+	flattens bool
 }
 
-func NewThumbnails(ffmpeg string, log *slog.Logger) *Thumbnails {
+func (t *Thumbnails) flatten(ctx context.Context) string {
+	t.mu.Lock()
+	known := t.flattens
+	t.mu.Unlock()
+	if !known && !canToneMap(ctx, t.ffmpeg.path(), "zscale") {
+		return ""
+	}
+	t.mu.Lock()
+	t.flattens = true
+	t.mu.Unlock()
+	return ",setparams=color_primaries=bt2020:colorspace=bt2020nc," + toneMaps["zscale"]
+}
+
+func NewThumbnails(ctx context.Context, ffmpeg string, log *slog.Logger) *Thumbnails {
 	return &Thumbnails{
-		ffmpeg:   absolute(ffmpeg),
+		ctx:      ctx,
+		ffmpeg:   newTool(absolute(ffmpeg)),
 		log:      log,
 		running:  map[string]struct{}{},
 		failed:   map[string]time.Time{},
@@ -49,6 +66,8 @@ type Sheet struct {
 	Have     string  `json:"have,omitempty"`
 	Version  int     `json:"version,omitempty"`
 	Working  bool    `json:"working,omitempty"`
+
+	toneMap string
 }
 
 const (
@@ -64,8 +83,8 @@ const (
 func sheetPath(dir string) string { return filepath.Join(dir, "thumbs.jpg") }
 
 func sheetArgs(source, filter, part string) []string {
-	return []string{"-hide_banner", "-loglevel", "error", "-y", "-skip_frame", "nokey", "-i", source,
-		"-vf", filter, "-frames:v", "1", "-q:v", "6", part}
+	args := append([]string{"-hide_banner", "-loglevel", "error", "-y", "-skip_frame", "nokey"}, Input(source)...)
+	return append(args, "-vf", filter, "-frames:v", "1", "-q:v", "6", part)
 }
 
 func tail(out string) string {
@@ -102,6 +121,9 @@ func (t *Thumbnails) Read(dir string, duration float64, aspect float64) (Sheet, 
 		return Sheet{}, false
 	}
 	plan.Height = tileHeight(aspect)
+	if otherGrid(sheetPath(dir), plan) {
+		os.Remove(sheetPath(dir))
+	}
 
 	if _, err := os.Stat(sheetPath(dir)); err != nil {
 		if have := readPartial(dir); len(have) == plan.Count {
@@ -118,6 +140,16 @@ func (t *Thumbnails) Read(dir string, duration float64, aspect float64) (Sheet, 
 	return plan, true
 }
 
+func otherGrid(path string, plan Sheet) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	size, err := jpeg.DecodeConfig(f)
+	return err == nil && (size.Width != plan.Columns*thumbWidth || size.Height != plan.Rows*plan.Height)
+}
+
 func SheetFile(dir string) string {
 	for _, path := range []string{sheetPath(dir), partialSheet(dir)} {
 		if _, err := os.Stat(path); err == nil {
@@ -131,27 +163,27 @@ func tileHeight(aspect float64) int {
 	if aspect <= 0 {
 		aspect = 16.0 / 9.0
 	}
-	h := int(math.Round(float64(thumbWidth) / aspect))
+	h := int(math.Round(float64(thumbWidth) / min(max(aspect, 0.25), 8)))
 	if h%2 != 0 {
 		h++
 	}
 	return h
 }
 
-func (t *Thumbnails) Generate(source, dir string, duration, aspect float64, lean bool) {
+func (t *Thumbnails) Generate(source, dir string, duration, aspect float64, hdr, lean bool) (working bool) {
 	plan := PlanSheet(duration)
 	if t == nil || plan.Count == 0 || source == "" {
-		return
+		return false
 	}
 	if _, err := os.Stat(sheetPath(dir)); err == nil {
-		return
+		return false
 	}
 
 	t.mu.Lock()
 	_, filling := t.running[dir+"#partial"]
 	if _, busy := t.running[dir]; busy || filling || time.Since(t.failed[dir]) < thumbRetry {
 		t.mu.Unlock()
-		return
+		return busy || filling
 	}
 	t.running[dir] = struct{}{}
 	t.mu.Unlock()
@@ -163,8 +195,11 @@ func (t *Thumbnails) Generate(source, dir string, duration, aspect float64, lean
 			t.mu.Unlock()
 		}()
 
-		seeking, stop := context.WithTimeout(context.Background(), thumbDeadline)
+		seeking, stop := context.WithTimeout(t.ctx, thumbDeadline)
 		started := time.Now()
+		if hdr {
+			plan.toneMap = t.flatten(seeking)
+		}
 		workers := seekWorkers
 		if lean {
 			workers = 1
@@ -179,14 +214,17 @@ func (t *Thumbnails) Generate(source, dir string, duration, aspect float64, lean
 			t.dropPartial(dir)
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), thumbDeadline)
+		if t.ctx.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(t.ctx, thumbDeadline)
 		defer cancel()
 
 		part := filepath.Join(dir, "thumbs.part.jpg")
-		filter := fmt.Sprintf("tpad=stop_mode=clone:stop_duration=%g,fps=1/%g,scale=%d:%d,tile=%dx%d",
-			duration, plan.Interval, thumbWidth, tileHeight(aspect), plan.Columns, plan.Rows)
+		filter := fmt.Sprintf("tpad=stop_mode=clone:stop_duration=%g,fps=1/%g,scale=%d:%d%s,tile=%dx%d",
+			duration, plan.Interval, thumbWidth, tileHeight(aspect), plan.toneMap, plan.Columns, plan.Rows)
 
-		out, err := proc.Background(exec.CommandContext(ctx, t.ffmpeg, sheetArgs(source, filter, part)...)).CombinedOutput()
+		out, err := proc.Background(exec.CommandContext(ctx, t.ffmpeg.path(), sheetArgs(source, filter, part)...)).CombinedOutput()
 		if err != nil {
 			t.log.Warn("scrub previews", "err", err, "detail", tail(string(out)))
 			os.Remove(part)
@@ -205,6 +243,7 @@ func (t *Thumbnails) Generate(source, dir string, duration, aspect float64, lean
 		t.log.Info("scrub previews ready",
 			"frames", plan.Count, "took", time.Since(started).Round(time.Second))
 	}()
+	return true
 }
 
 func (t *Thumbnails) seekTiles(ctx context.Context, source, dir string, plan Sheet, height, workerCount int) bool {
@@ -282,16 +321,17 @@ func (t *Thumbnails) seekTiles(ctx context.Context, source, dir string, plan She
 }
 
 func (t *Thumbnails) seekBatchTiles(ctx context.Context, source, dir string, plan Sheet, height int, batch []int) error {
-	args := []string{"-hide_banner", "-loglevel", "error", "-y", "-threads", "2"}
+	args := []string{"-hide_banner", "-loglevel", "error", "-y"}
 	for _, i := range batch {
-		args = append(args, "-skip_frame", "nokey", "-ss", fmt.Sprintf("%.3f", float64(i)*plan.Interval), "-noaccurate_seek", "-i", source)
+		args = append(args, "-threads", "2", "-skip_frame", "nokey", "-ss", fmt.Sprintf("%.3f", float64(i)*plan.Interval), "-noaccurate_seek")
+		args = append(args, Input(source)...)
 	}
-	scale := fmt.Sprintf("scale=%d:%d", thumbWidth, height)
+	scale := fmt.Sprintf("scale=%d:%d%s", thumbWidth, height, plan.toneMap)
 	for n, i := range batch {
-		args = append(args, "-map", fmt.Sprintf("%d:v:0", n), "-frames:v", "1", "-vf", scale, "-q:v", "6",
+		args = append(args, "-map", fmt.Sprintf("%d:V:0", n), "-frames:v", "1", "-vf", scale, "-q:v", "6",
 			strings.TrimSuffix(tilePath(dir, i), ".jpg")+".part.jpg")
 	}
-	said, err := proc.Background(exec.CommandContext(ctx, t.ffmpeg, args...)).CombinedOutput()
+	said, err := proc.Background(exec.CommandContext(ctx, t.ffmpeg.path(), args...)).CombinedOutput()
 	for _, i := range batch {
 		part := strings.TrimSuffix(tilePath(dir, i), ".jpg") + ".part.jpg"
 		if st, statErr := os.Stat(part); err != nil || statErr != nil || st.Size() == 0 {

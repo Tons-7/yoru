@@ -60,7 +60,7 @@ await page.goto(`${BASE}/you`, { waitUntil: 'domcontentloaded' })
 await page.getByRole('button', { name: /^Install Yoru/ }).click()
 check(await until(() => page.url().includes('tab=Devices')), 'Install Yoru with no offer from the browser goes to Settings')
 check(await until(() => page.getByText('Install on this device', { exact: true }).isVisible()) &&
-  (await until(() => page.getByText(/^Use your browser's menu/).isVisible())), 'which says how')
+  (await until(() => page.getByText(/^Look in your browser's menu/).isVisible())), 'which says how')
 await page.evaluate(() => {
   const offer = new Event('beforeinstallprompt')
   offer.prompt = async () => {
@@ -79,7 +79,7 @@ check(await until(() => video.evaluate((v) => v.readyState >= 2), 60_000), 'the 
 await until(() => video.evaluate((v) => !v.paused && v.currentTime > 0.2), 30_000)
 const vbox = await video.boundingBox()
 const at = (fx, fy = 0.5) => [vbox.x + vbox.width * fx, vbox.y + vbox.height * fy]
-const state = () => video.evaluate((v) => ({ paused: v.paused, time: v.currentTime, rate: v.playbackRate, cls: v.className }))
+const state = () => video.evaluate((v) => ({ paused: v.paused, time: v.currentTime, rate: v.playbackRate, cls: v.getAttribute('class') ?? '' }))
 
 await touch('touchStart', [at(0.15)])
 await sleep(800)
@@ -117,9 +117,8 @@ check(await until(async () => !/object-cover/.test((await state()).cls)), 'and p
 await page.mouse.move(vbox.x + 10, vbox.y + 10)
 await page.getByRole('region', { name: 'Video player' }).getByRole('button', { name: 'Full screen', exact: true }).click()
 const full = await until(() => page.evaluate(() => !!document.fullscreenElement), 4000)
-if (!full) {
-  console.log('SKIP the swipe out of fullscreen: this browser refused fullscreen')
-} else {
+check(full, 'the Full screen button fills the phone')
+if (full) {
   const fbox = { x: 0, y: 0, width: 412, height: 915 }
   await touch('touchStart', [[fbox.width / 2, fbox.height * 0.3]])
   for (let i = 1; i <= 6; i++) {
@@ -150,6 +149,18 @@ check(await until(async () => (await captions())?.mode === 'hidden'), 'and back 
 await video.evaluate((v) => v.dispatchEvent(new Event('webkitbeginfullscreen')))
 check(await until(async () => (await captions())?.mode === 'showing'), "an iPhone's fullscreen shows them as text too")
 await video.evaluate((v) => v.dispatchEvent(new Event('webkitendfullscreen')))
+
+await page.setViewportSize({ width: 915, height: 412 })
+await page.evaluate(() => window.scrollTo(0, 0))
+await sleep(500)
+const onSide = await page.evaluate(() => {
+  const box = (el) => el?.getBoundingClientRect().toJSON()
+  return { picture: box(document.querySelector('video')), bar: box(document.querySelector('[data-control-bar]')), tall: innerHeight }
+})
+check(onSide.picture.top >= 0 && onSide.bar.bottom <= onSide.tall && onSide.picture.height > onSide.tall * 0.9,
+  'on its side the picture fills the height, with the seek bar on the screen', JSON.stringify(onSide))
+await page.mouse.move(onSide.picture.x + 30, onSide.picture.y + 60)
+check(await until(() => page.getByRole('button', { name: 'Minimize', exact: true }).isVisible()), 'and still offers Minimize')
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

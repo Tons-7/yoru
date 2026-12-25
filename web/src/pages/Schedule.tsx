@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import type { ScheduleDay, ScheduleItem } from '../lib/api'
 import { airTime, cx, dayAndTime, dayDate, dayName, whenLabel } from '../lib/format'
 import { useAlertsOff, useNow, usePrefFlag, useSchedule, useSetPref } from '../lib/queries'
 import { useMediaQuery } from '../lib/hooks'
 import { Button, Empty, ErrorState, RefreshFailed, Segmented, Skeleton } from '../components/ui'
 import { SwitchHeader, ViewSwitch } from '../components/ViewSwitch'
-import { AlertPill } from '../components/AlertPill'
+import { AlertPill, BellGlyph } from '../components/AlertPill'
 import { useAlertSwitch } from '../lib/alerts'
 import { ToggleChip } from '../components/Chips'
-import { releaseState, TONE_TEXT, useOutNow, type Range } from '../lib/aired'
+import { RANGES, releaseState, TONE_TEXT, useOutNow, type Range } from '../lib/aired'
+import { episodeCount } from '../lib/shelf'
 import { useSide, type Sides } from '../lib/view'
 import { readKey, writeKey } from '../lib/storage'
 import { RecentView } from './Recent'
@@ -36,9 +37,28 @@ function useLayoutChoice(): [Layout, (next: Layout) => void] {
   return [layout, choose]
 }
 
+const DEFAULT_RANGE: Range = '72'
+
+function useAddressChoice(key: string): [string | null, (value: string | null) => void] {
+  const [params, setParams] = useSearchParams()
+  const choose = (value: string | null) =>
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev)
+        if (value === null) next.delete(key)
+        else next.set(key, value)
+        return next
+      },
+      { replace: true },
+    )
+  return [params.get(key), choose]
+}
+
 export function SchedulePage() {
   const [side, setSide] = useSide(SIDES)
-  const [range, setRange] = useState<Range>('72')
+  const [asked, setAsked] = useAddressChoice('range')
+  const range = RANGES.find((r) => r.value === asked)?.value ?? DEFAULT_RANGE
+  const setRange = (next: Range) => setAsked(next === DEFAULT_RANGE ? null : next)
   const { unwatched } = useOutNow(range)
   const switcher = (
     <ViewSwitch<Side>
@@ -69,7 +89,7 @@ function Airing({ switcher, onOut }: { switcher: ReactNode; onOut: () => void })
 
   const days = data?.days ?? []
   const todayIndex = Math.max(0, days.findIndex((d) => d.today))
-  const [selectedDate, setSelectedDate] = useState<string | null>(null)
+  const [selectedDate, setSelectedDate] = useAddressChoice('day')
   const picked = days.findIndex((d) => d.date === selectedDate)
   const shownIndex = picked >= 0 ? picked : todayIndex
   const active = days[shownIndex]
@@ -82,6 +102,11 @@ function Airing({ switcher, onOut }: { switcher: ReactNode; onOut: () => void })
   const nowLine = earlier.length > 0 && !!nextUp && rows[0] === nextUp
   const seen = new Set<number>()
   const alerted = ahead.filter((item) => item.alerts && !seen.has(item.animeId) && seen.add(item.animeId))
+
+  const pickDay = (date: string) => {
+    setSelectedDate(date === days[todayIndex]?.date ? null : date)
+    window.scrollTo(0, 0)
+  }
 
   const upcoming = useRef<HTMLLIElement>(null)
   useEffect(() => {
@@ -152,11 +177,11 @@ function Airing({ switcher, onOut }: { switcher: ReactNode; onOut: () => void })
         </div>
       ) : (
         <>
-          {!week && <DayStrip days={days} shownIndex={shownIndex} todayIndex={todayIndex} onPick={setSelectedDate} />}
+          {!week && <DayStrip days={days} shownIndex={shownIndex} todayIndex={todayIndex} onPick={pickDay} />}
 
           {alertsOff && (
             <p className="surface flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm text-base-300">
-              Alerts are off for every show, so Alert can't be set.
+              Alerts are off for every show.
               <Button
                 size="sm"
                 onClick={() => setPref.mutate({ key: 'notify.enabled', value: 'true' })}
@@ -168,10 +193,12 @@ function Airing({ switcher, onOut }: { switcher: ReactNode; onOut: () => void })
           )}
 
           {week ? (
-            <WeekView days={days.slice(1, 8)} now={now} nextUp={nextUp} />
+            <WeekView days={days.slice(todayIndex, todayIndex + 7)} mine={mine} now={now} nextUp={nextUp} alertsOff={alertsOff} />
           ) : (
             <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_20rem]">
-              {!active || active.items.length === 0 ? (
+              {active?.missing && active.items.length === 0 ? (
+                <Empty title="Couldn't load this day" />
+              ) : !active || active.items.length === 0 ? (
                 <Empty
                   title="Nothing airing this day"
                   hint={mine ? 'Nothing from your list, at least.' : undefined}
@@ -250,7 +277,9 @@ function Airing({ switcher, onOut }: { switcher: ReactNode; onOut: () => void })
                   {alertsOff ? (
                     <p className="mt-1 text-sm text-base-500">Alerts are off for every show.</p>
                   ) : alerted.length === 0 ? (
-                    <p className="mt-1 text-sm text-base-500">None this week. Tap Alert on a show to hear when new episodes are out.</p>
+                    <p className="mt-1 text-sm text-base-500">
+                      {mine ? 'None from your list this week.' : 'None this week. Tap Alert on a show to hear when new episodes are out.'}
+                    </p>
                   ) : (
                     <ul className="mt-2 space-y-1">
                       {alerted.slice(0, 8).map((item) => (
@@ -311,7 +340,7 @@ function DayStrip({
   const today = days[todayIndex]?.date
   return (
     <div data-stuck="always" className="sticky top-[var(--bar,4rem)] z-30 -mx-4 bg-base-950 px-2 py-2 transition-[top] duration-200 sm:-mx-6 sm:px-6">
-      <div className="grid grid-cols-8 gap-0.5 sm:flex sm:snap-x sm:gap-2 sm:overflow-x-auto sm:no-scrollbar lg:grid lg:overflow-visible">
+      <div className="grid grid-cols-8 gap-0.5 sm:gap-2">
         {days.map((day, i) => {
           const isActive = i === shownIndex
           const name = dayName(day.date, day.weekday, today)
@@ -321,13 +350,13 @@ function DayStrip({
               key={day.date}
               type="button"
               aria-pressed={isActive}
-              aria-label={`${name}, ${dayDate(day.date)}, ${day.items.length} episodes${mine ? ', with shows from your list' : ''}`}
+              aria-label={`${name}, ${dayDate(day.date)}, ${day.missing ? "couldn't load" : episodeCount(day.items.length)}${mine ? ', with shows from your list' : ''}`}
               onClick={() => onPick(day.date)}
               className={cx(
                 'flex min-h-13 min-w-0 flex-col items-center justify-center rounded-xl ring-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-300',
-                'sm:min-w-[6.75rem] sm:shrink-0 sm:snap-start sm:items-start sm:px-3.5 sm:py-2 lg:min-w-0',
+                'lg:items-start lg:px-3.5 lg:py-2',
                 isActive
-                  ? 'bg-accent-500 text-on-accent ring-accent-400 sm:bg-accent-500/15 sm:text-white sm:ring-accent-400/60'
+                  ? 'bg-accent-500 text-on-accent ring-accent-400 lg:bg-accent-500/15 lg:text-white lg:ring-accent-400/60'
                   : day.today
                     ? 'bg-base-900 ring-accent-400/70 hover:bg-base-850'
                     : 'bg-base-900/60 ring-white/6 hover:bg-base-850 hover:ring-white/10',
@@ -335,33 +364,33 @@ function DayStrip({
             >
               <span
                 className={cx(
-                  'text-[11px] font-medium uppercase sm:hidden',
-                  isActive ? 'text-on-accent/85' : day.today ? 'text-accent-300' : 'text-base-400',
+                  'text-[11px] font-medium uppercase lg:hidden',
+                  isActive ? 'text-on-accent' : day.today ? 'text-accent-300' : 'text-base-400',
                 )}
               >
                 {day.weekday.slice(0, 3)}
               </span>
-              <span className="text-base leading-tight font-semibold tabular-nums sm:hidden">
+              <span className="text-base leading-tight font-semibold tabular-nums lg:hidden">
                 {Number(day.date.slice(8))}
               </span>
               <span
                 aria-hidden
                 className={cx(
-                  'mt-0.5 size-1 rounded-full sm:hidden',
+                  'mt-0.5 size-1 rounded-full lg:hidden',
                   mine ? (isActive ? 'bg-on-accent' : 'bg-accent-400') : 'bg-transparent',
                 )}
               />
               <span
                 className={cx(
-                  'flex items-center gap-1.5 text-sm font-semibold whitespace-nowrap max-sm:hidden',
+                  'flex items-center gap-1.5 text-sm font-semibold whitespace-nowrap max-lg:hidden',
                   isActive ? 'text-accent-300' : 'text-base-100',
                 )}
               >
                 {day.today && <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-accent-400" />}
                 {name}
               </span>
-              <span className="mt-0.5 flex items-center gap-1.5 text-xs whitespace-nowrap text-base-500 tabular-nums max-sm:hidden">
-                {dayDate(day.date)} · {day.items.length} ep
+              <span className="mt-0.5 flex items-center gap-1.5 text-xs whitespace-nowrap text-base-500 tabular-nums max-lg:hidden">
+                {dayDate(day.date)}{!day.missing && ` · ${day.items.length} ep`}
                 {mine && <span aria-hidden className="size-1 rounded-full bg-accent-400" />}
               </span>
             </button>
@@ -385,7 +414,7 @@ function rowMeta(item: ScheduleItem, isNext: boolean, now: number, weekday: stri
   if (state) {
     parts.push(
       <span className={TONE_TEXT[state.tone]}>
-        {state.tone === 'wait' ? 'Not found yet' : state.word}
+        {state.word}
         {state.checked && ` · ${state.checked}`}
       </span>,
     )
@@ -425,6 +454,7 @@ function ScheduleRow({
     >
       <Link to={`/anime/${item.animeId}`} className="flex min-w-0 flex-1 items-center gap-3 py-3 pl-3 sm:py-2.5">
         <span className="w-20 shrink-0 self-start pt-0.5 text-right max-sm:hidden">
+          {!first && <span className="sr-only">{airTime(item.airingAt)}</span>}
           {first && (
             <>
               <span className="block text-sm font-medium whitespace-nowrap tabular-nums text-base-100">{airTime(item.airingAt)}</span>
@@ -446,7 +476,7 @@ function ScheduleRow({
           >
             {item.title}
           </span>
-          <span className="mt-0.5 block truncate text-sm text-base-400 sm:text-xs">
+          <span className="mt-0.5 text-sm text-base-400 max-sm:line-clamp-2 sm:block sm:truncate sm:text-xs">
             {meta.parts.map((part, i) => (
               <span key={i}>
                 {i > 0 && ' · '}
@@ -515,7 +545,7 @@ function AirsNext({ item, now, alertsOff }: { item: ScheduleItem; now: number; a
   return (
     <section className="surface overflow-hidden">
       <div className="relative aspect-16/9 bg-base-850">
-        {art && <img src={art} alt="" className="size-full object-cover object-top" />}
+        {art && <img src={art} alt="" loading="lazy" className="size-full object-cover object-top" />}
         <p className="absolute top-3 left-3 rounded-md bg-base-950/90 px-2 py-0.5 text-xs font-semibold text-base-100">
           Airs next
         </p>
@@ -536,7 +566,19 @@ function AirsNext({ item, now, alertsOff }: { item: ScheduleItem; now: number; a
   )
 }
 
-function WeekView({ days, now, nextUp }: { days: ScheduleDay[]; now: number; nextUp?: ScheduleItem }) {
+function WeekView({
+  days,
+  mine,
+  now,
+  nextUp,
+  alertsOff,
+}: {
+  days: ScheduleDay[]
+  mine: boolean
+  now: number
+  nextUp?: ScheduleItem
+  alertsOff: boolean
+}) {
   const today = days.find((d) => d.today)?.date
   return (
     <div>
@@ -555,7 +597,7 @@ function WeekView({ days, now, nextUp }: { days: ScheduleDay[]; now: number; nex
                 {day.today ? `${day.weekday.slice(0, 3)} ${Number(day.date.slice(8))} · Today` : `${name} ${Number(day.date.slice(8))}`}
               </span>
               <span className="block text-xs text-base-500 tabular-nums">
-                {day.items.length} {day.items.length === 1 ? 'episode' : 'episodes'}
+                {day.missing ? "Couldn't load" : `${day.items.length} ${day.items.length === 1 ? 'episode' : 'episodes'}`}
               </span>
             </h2>
           )
@@ -572,11 +614,20 @@ function WeekView({ days, now, nextUp }: { days: ScheduleDay[]; now: number; nex
               className={cx('min-w-0 rounded-card', day.today ? 'bg-accent-500/7 ring-1 ring-accent-500/30' : 'bg-base-900/40')}
             >
               {day.items.length === 0 ? (
-                <p className="px-2.5 py-3 text-xs text-base-500">Nothing airs.</p>
+                <p className="px-2.5 py-3 text-xs text-base-500">
+                  {day.missing ? "Couldn't load this day." : mine ? 'Nothing from your list.' : 'Nothing airs.'}
+                </p>
               ) : (
                 <ul className="space-y-1.5 p-1.5">
                   {day.items.map((item, i) => (
-                    <WeekCard key={`${item.animeId}-${item.episode}`} item={item} now={now} isNext={item === nextUp} nowLine={i === nowAt} />
+                    <WeekCard
+                      key={`${item.animeId}-${item.episode}`}
+                      item={item}
+                      now={now}
+                      isNext={item === nextUp}
+                      nowLine={i === nowAt}
+                      alertsOff={alertsOff}
+                    />
                   ))}
                   {day.today && nowAt === -1 && <NowLine now={now} />}
                 </ul>
@@ -599,13 +650,47 @@ function NowLine({ now }: { now: number }) {
   )
 }
 
-function WeekCard({ item, now, isNext, nowLine }: { item: ScheduleItem; now: number; isNext: boolean; nowLine: boolean }) {
+function WeekAlert({ item, alertsOff }: { item: ScheduleItem; alertsOff: boolean }) {
+  const { change, pending } = useAlertSwitch(item.animeId, item.title)
+  return (
+    <span className="absolute top-1 right-1">
+      <button
+        type="button"
+        onClick={() => change(!item.alerts)}
+        disabled={pending || alertsOff}
+        aria-label={`${item.alerts ? 'Alert on' : 'Alert'}: ${item.title}`}
+        title={item.alerts ? 'Alert on' : 'Alert'}
+        className={cx(
+          'press tap relative grid size-8 place-items-center rounded-full transition-colors disabled:opacity-50',
+          item.alerts ? 'bg-accent-500/20 text-accent-300 hover:bg-accent-500/30' : 'text-base-300 hover:bg-white/8 hover:text-white',
+        )}
+      >
+        <BellGlyph filled={item.alerts} />
+      </button>
+    </span>
+  )
+}
+
+function WeekCard({
+  item,
+  now,
+  isNext,
+  nowLine,
+  alertsOff,
+}: {
+  item: ScheduleItem
+  now: number
+  isNext: boolean
+  nowLine: boolean
+  alertsOff: boolean
+}) {
   const aired = item.airingAt <= now
+  const bell = !aired && !item.out
   const state = releaseState(item, now)
   return (
     <>
       {nowLine && <NowLine now={now} />}
-      <li>
+      <li className="relative">
         <Link
           to={`/anime/${item.animeId}`}
           className={cx(
@@ -616,7 +701,9 @@ function WeekCard({ item, now, isNext, nowLine }: { item: ScheduleItem; now: num
         >
           <Poster item={item} dim={aired} className="h-14 w-10" />
           <span className="min-w-0 flex-1">
-            <span className={cx('block text-[13px] tabular-nums', isNext ? 'text-accent-300' : 'text-base-400')}>
+            <span
+              className={cx('block text-[13px] tabular-nums', bell && 'pr-8 pb-1 leading-[26px]', isNext ? 'text-accent-300' : 'text-base-400')}
+            >
               {airTime(item.airingAt)}
             </span>
             <span className={cx('line-clamp-2 text-sm leading-[18px] font-medium', aired ? 'text-base-300' : 'text-base-100')}>
@@ -624,14 +711,12 @@ function WeekCard({ item, now, isNext, nowLine }: { item: ScheduleItem; now: num
             </span>
             <span className="block text-xs text-base-400">
               Ep {item.episode}
-              {state ? (
-                <span className={TONE_TEXT[state.tone]}> · {state.word}</span>
-              ) : (
-                !aired && item.alerts && <span className="text-accent-300"> · Alert on</span>
-              )}
+              {state && <span className={TONE_TEXT[state.tone]}> · {state.word}</span>}
+              {item.onList && <span className="sr-only">. On your list</span>}
             </span>
           </span>
         </Link>
+        {bell && <WeekAlert item={item} alertsOff={alertsOff} />}
       </li>
     </>
   )

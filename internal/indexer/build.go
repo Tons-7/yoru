@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -14,7 +15,7 @@ const (
 func Build(kind, base string, adult bool) (Source, error) {
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" {
-		return nil, fmt.Errorf("indexer %q: url %q is not a full http(s) address", kind, base)
+		return nil, errors.New("Type the full address, starting with https://")
 	}
 	switch strings.ToLower(kind) {
 	case KindNyaa:

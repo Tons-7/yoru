@@ -3,12 +3,16 @@ import { useMutation } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import { api, ApiError } from '../lib/api'
 import { bytes, cx } from '../lib/format'
-import { useAccess, useDriveRoom, type SetupState } from '../lib/queries'
+import { onMac, onWindows } from '../lib/install'
+import { useAccess, useDriveRoom, usePrefs, type SetupState } from '../lib/queries'
+import { reloadOnceBack } from '../lib/reach'
 import { buttonClass } from '../lib/ui'
 import { BrowseFolder } from './BrowseFolder'
 import { TextInput } from './ui'
 
 type Which = 'data' | 'cache' | 'bin' | 'config'
+
+const NAMES: Record<Which, string> = { data: 'History and settings', cache: 'Episodes', bin: 'Programs', config: 'config.toml' }
 
 const ICONS: Record<'data' | 'cache' | 'bin' | 'own', ReactNode> = {
   data: (
@@ -71,24 +75,38 @@ function Place({
 export function WhereThingsGo({ setup }: { setup: SetupState }) {
   const host = useAccess().data?.host === true
   const used = useDriveRoom().data
+  const away = !!used?.away
   const [moving, setMoving] = useState(false)
   const [moved, setMoved] = useState(false)
+  const [busy, setBusy] = useState(false)
   const show = useMutation({
     meta: { inline: true },
     mutationFn: (which: Which) => api.post('/api/setup/show', { which }),
   })
-  const open = (which: Which) =>
+  const open = (which: Which, missing = false) =>
     host && (
-      <button type="button" onClick={() => show.mutate(which)} disabled={show.isPending} className={small}>
+      <button
+        type="button"
+        onClick={() => show.mutate(which)}
+        disabled={show.isPending || missing}
+        aria-label={`Open ${NAMES[which]}`}
+        className={small}
+      >
         Open
       </button>
     )
-  const folders = setup.libraryPaths ?? []
-  const budget = setup.cacheBudget
+  const folders = setup.libraryFolders ?? setup.libraryPaths?.length ?? 0
+  const budget = Number(usePrefs().data?.effective['cache.budget_bytes']) || setup.cacheBudget
   const share = budget > 0 && used?.bytes !== undefined ? Math.min(1, used.bytes / budget) : null
 
   return (
     <div>
+      {host && setup.temporary && !onMac && (
+        <p className="my-3 rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-[13px] text-amber-100">
+          Yoru is running from inside the zip, so the programs and episodes it downloads are lost. Extract it to a folder of its own
+          first.
+        </p>
+      )}
       <ul className="divide-y divide-white/5">
         <Place
           icon="data"
@@ -102,6 +120,7 @@ export function WhereThingsGo({ setup }: { setup: SetupState }) {
                 <button
                   type="button"
                   aria-expanded={moving}
+                  disabled={busy}
                   onClick={() => {
                     setMoving((v) => !v)
                     setMoved(false)
@@ -115,15 +134,24 @@ export function WhereThingsGo({ setup }: { setup: SetupState }) {
           }
         >
           {moving && (
-            <DataDirPicker fallback={setup.defaultDataDir ?? setup.dataDir} current={setup.dataDir} onMoved={() => setMoved(true)} />
+            <DataDirPicker
+              fallback={setup.defaultDataDir ?? setup.dataDir}
+              current={setup.dataDir}
+              onBusy={setBusy}
+              onMoved={() => setMoved(true)}
+            />
           )}
         </Place>
         <Place
           icon="cache"
           title="Episodes"
           text={
-            share === null ? (
-              `Kept after watching, up to ${bytes(budget)}.`
+            away ? (
+              <span className="text-amber-200">
+                The episodes drive isn't connected. Connect it to play and download episodes.
+              </span>
+            ) : share === null ? (
+              `Watched episodes stay, up to ${bytes(budget)}.`
             ) : (
               <span className="flex items-center gap-2.5">
                 <span className="tabular-nums">
@@ -136,27 +164,38 @@ export function WhereThingsGo({ setup }: { setup: SetupState }) {
             )
           }
           path={setup.cacheDir}
-          actions={open('cache')}
+          actions={open('cache', away)}
         />
         <Place icon="bin" title="Programs" text="The player engine and the other parts from Essentials." path={setup.binDir} actions={open('bin')} />
         <Place
           icon="own"
           title="Your own files"
           text={
-            folders.length > 0
-              ? `${folders.length} folder${folders.length === 1 ? '' : 's'} of episodes you already have`
+            folders > 0
+              ? `${folders} folder${folders === 1 ? '' : 's'} of episodes you already have`
               : 'Episodes you already have on this computer, played without downloading.'
           }
           actions={
             host && (
               <Link to="/settings?tab=Library" className={small}>
-                {folders.length > 0 ? 'Manage' : 'Add a folder'}
+                {folders > 0 ? 'Manage' : 'Add a folder'}
               </Link>
             )
           }
         />
       </ul>
-      {show.isError && <p className="pb-2 text-xs text-red-300">{(show.error as Error).message}</p>}
+      {show.isError && <p role="alert" className="pb-2 text-xs text-red-300">{show.error.message}</p>}
+      {setup.synced && (
+        <p className="mb-3 rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-[13px] text-amber-100">
+          The episodes folder is synced by OneDrive, so every episode is uploaded. Exit Yoru, then move Yoru's folder, or cache_dir
+          in config.toml, out of OneDrive.
+        </p>
+      )}
+      {setup.tlsProblem && (
+        <p className="mb-3 rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-[13px] break-words text-amber-100">
+          {setup.tlsProblem}
+        </p>
+      )}
       {setup.strayConfig && (
         <div className="mb-3 rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-[13px] text-amber-100">
           <p>
@@ -177,8 +216,8 @@ export function WhereThingsGo({ setup }: { setup: SetupState }) {
       {host && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-white/5 py-3.5 text-[13px] text-base-400">
           <p className="min-w-0 flex-1 basis-64">
-            Episodes and programs move by editing <code className="text-base-300">cache_dir</code> or{' '}
-            <code className="text-base-300">bin_dir</code> in config.toml, then restarting.
+            To move episodes or programs, exit Yoru, move the whole folder yourself, then change{' '}
+            <code className="text-base-300">cache_dir</code> or <code className="text-base-300">bin_dir</code> in config.toml.
           </p>
           <button type="button" onClick={() => show.mutate('config')} disabled={show.isPending} className={buttonClass('ghost', 'sm')}>
             Show config.toml
@@ -189,31 +228,38 @@ export function WhereThingsGo({ setup }: { setup: SetupState }) {
   )
 }
 
-function DataDirPicker({ fallback, current, onMoved }: { fallback: string; current: string; onMoved: () => void }) {
+function DataDirPicker({
+  fallback,
+  current,
+  onBusy,
+  onMoved,
+}: {
+  fallback: string
+  current: string
+  onBusy: (busy: boolean) => void
+  onMoved: () => void
+}) {
   const [path, setPath] = useState('')
   const move = useMutation({
     meta: { inline: true },
     mutationFn: (v: { path: string; useExisting?: boolean }) =>
       api.post<{ dataDir: string; copied: boolean; restart: boolean; same?: boolean }>('/api/setup/data-dir', v),
-    onSuccess: async (res) => {
+    onMutate: () => onBusy(true),
+    onSuccess: (res) => {
       onMoved()
-      if (!res.restart) return
-      await new Promise((r) => setTimeout(r, 2500))
-      for (let i = 0; i < 120; i++) {
-        if (await fetch('/api/access', { cache: 'no-store' }).then((r) => r.ok, () => false)) break
-        await new Promise((r) => setTimeout(r, 1000))
-      }
-      window.location.reload()
+      if (res.restart) void reloadOnceBack()
     },
+    onSettled: () => onBusy(false),
   })
-  const existing =
+  const taken =
     move.error instanceof ApiError && move.error.status === 409
-      ? ((move.error.body as { modified?: number }) ?? {})
+      ? (move.error.body as { existing?: boolean; modified?: number } | null)
       : null
+  const existing = taken?.existing === true ? taken : null
 
   if (move.isSuccess) {
     return (
-      <p role="status" className="text-[13px] text-accent-300">
+      <p role="status" className={cx('text-[13px]', move.data.same || move.data.restart ? 'text-emerald-300' : 'text-amber-200')}>
         {move.data.same
           ? 'Already using that folder.'
           : move.data.restart
@@ -229,7 +275,7 @@ function DataDirPicker({ fallback, current, onMoved }: { fallback: string; curre
         <button type="button" onClick={() => setPath('data')} className="text-accent-300 hover:underline">
           use Yoru's own folder
         </button>
-        .
+        . Yoru has to restart to use the new folder.
       </p>
       <form
         className="flex flex-wrap gap-2"
@@ -244,7 +290,7 @@ function DataDirPicker({ fallback, current, onMoved }: { fallback: string; curre
             setPath(e.target.value)
             if (existing) move.reset()
           }}
-          placeholder="D:\Yoru\data"
+          placeholder={onWindows ? 'D:\\Yoru\\data' : 'Paste a folder'}
           aria-label="New folder for history and settings"
           className="min-w-0 flex-1 basis-56"
         />
@@ -257,7 +303,7 @@ function DataDirPicker({ fallback, current, onMoved }: { fallback: string; curre
           }}
         />
         <button type="submit" disabled={move.isPending} className={buttonClass('primary')}>
-          Move here
+          {move.isPending ? 'Moving…' : 'Move here'}
         </button>
       </form>
       {existing ? (
@@ -276,13 +322,13 @@ function DataDirPicker({ fallback, current, onMoved }: { fallback: string; curre
             >
               Use that history
             </button>
-            <button type="button" onClick={() => move.reset()} className={buttonClass('secondary', 'sm')}>
+            <button type="button" onClick={() => move.reset()} disabled={move.isPending} className={buttonClass('secondary', 'sm')}>
               Cancel
             </button>
           </div>
         </div>
       ) : (
-        move.isError && <p className="text-red-300">{(move.error as Error).message}</p>
+        move.isError && <p role="alert" className="text-red-300">{move.error.message}</p>
       )}
     </div>
   )

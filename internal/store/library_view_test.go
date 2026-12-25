@@ -201,7 +201,7 @@ func TestHistoryFinishedAndEpisodesFinishedAgree(t *testing.T) {
 	for i, r := range rows {
 		if _, err := s.w.ExecContext(ctx, `
 			INSERT INTO playback (anime_id, ep_key, position_s, duration_s, played_s, watched, play_count, last_played_at, done_s)
-			VALUES (?, ?, ?, ?, 0, ?, 1, ?, ?)`, r.anime, r.ep, r.position, r.duration, r.watched, 1000+i, r.done); err != nil {
+			VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`, r.anime, r.ep, r.position, r.duration, r.watched, r.watched, 1000+i, r.done); err != nil {
 			t.Fatal(err)
 		}
 	}

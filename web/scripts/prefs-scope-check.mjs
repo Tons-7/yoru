@@ -7,7 +7,7 @@ const ANIME = Number(process.env.YORU_ANIME ?? 127230)
 const api = async (path, init) => {
   const res = await fetch(BASE + path, {
     ...init,
-    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+    headers: { 'content-type': 'application/json', ...init?.headers },
   })
   let body
   try {
@@ -90,7 +90,7 @@ check(
   await skipState(),
 )
 check(
-  (await api(`/api/prefs${'?anime=' + ANIME}`)).body?.effective?.['playback.autoskip_op'] === 'off',
+  await until(async () => (await api(`/api/prefs?anime=${ANIME}`)).body?.effective?.['playback.autoskip_op'] === 'off'),
   'the override is what changed',
 )
 check(

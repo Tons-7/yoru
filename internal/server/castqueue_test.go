@@ -17,9 +17,9 @@ func TestCastQueueFollowsAutoNext(t *testing.T) {
 	h := newHarness(t, config.Config{}, nil)
 	ctx := context.Background()
 	seedShow(t, h, 7, 12)
-	expires := time.Now().Add(time.Hour)
+	held := grant{Expires: time.Now().Add(time.Hour).Unix()}
 
-	if q := h.server.castQueue(ctx, 7, 1, "http://tv", expires, "eng"); len(q) != 0 {
+	if q := h.server.castQueue(ctx, 7, 1, "http://tv", held, "eng", ""); len(q) != 0 {
 		t.Errorf("Auto next off: queued %d", len(q))
 	}
 	for key, value := range map[string]string{"playback.autonext": "true", "playback.still_watching": "3"} {
@@ -27,7 +27,7 @@ func TestCastQueueFollowsAutoNext(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	q := h.server.castQueue(ctx, 7, 1, "http://tv", expires, "eng")
+	q := h.server.castQueue(ctx, 7, 1, "http://tv", held, "eng", "480")
 	if len(q) != 3 || q[0].Key != "7-2" || q[2].Key != "7-4" {
 		t.Fatalf("queue = %+v, want episodes 2-4", q)
 	}
@@ -36,8 +36,8 @@ func TestCastQueueFollowsAutoNext(t *testing.T) {
 	if !found || !ok {
 		t.Fatalf("the link doesn't open: %s", q[0].URL)
 	}
-	if anime, episode, lang, ok := parseCastEpisode(g.Source); !ok || anime != 7 || episode != 2 || lang != "eng" {
-		t.Errorf("link names %d %d %q (%v)", anime, episode, lang, ok)
+	if anime, episode, lang, ok := parseCastEpisode(g.Source); !ok || anime != 7 || episode != 2 || lang != "eng" || g.Quality != "480" {
+		t.Errorf("link names %d %d %q %q (%v)", anime, episode, lang, g.Quality, ok)
 	}
 	if len(q[0].Subtitles) != 1 || !strings.HasSuffix(q[0].Subtitles[0].URL, "/sub-auto.vtt") || q[0].Subtitle != "Episode 2" {
 		t.Errorf("item = %+v", q[0])
@@ -47,11 +47,15 @@ func TestCastQueueFollowsAutoNext(t *testing.T) {
 func TestTheTVOpensAQueuedEpisodeItself(t *testing.T) {
 	h, _ := streamHarness(t)
 	h.server.playback = library.NewPlayback(h.store, nil, nil, nil, t.TempDir(), slog.New(slog.DiscardHandler))
+	h.store.SetSetting(t.Context(), "playback.night", "true")
 	root := "/c/" + h.server.signGrant(grant{Source: castEpisodePrefix + "1-1:eng", Expires: time.Now().Add(time.Hour).Unix()})
 
 	code, _, playlist := h.fetch(t, "GET", root+"/playlist.m3u8")
 	if code != http.StatusOK || !bytes.HasPrefix(playlist, []byte("#EXTM3U")) {
 		t.Fatalf("the queued episode's playlist answered %d: %.120s", code, playlist)
+	}
+	if session, ok := h.server.streams.Get(h.server.tvOpens[tvKey(1, 1, "eng", "")].id); !ok || !session.Sound().Night || session.Sound().Mono {
+		t.Error("night mode stops at the episode the TV opens by itself")
 	}
 	if code, _, init := h.fetch(t, "GET", root+"/init.mp4"); code != http.StatusOK || !bytes.Contains(init[:min(len(init), 64)], []byte("ftyp")) {
 		t.Errorf("init answered %d", code)

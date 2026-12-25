@@ -3,35 +3,55 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import { api, ApiError } from '../lib/api'
 import { bytes, cx } from '../lib/format'
-import { useAccess } from '../lib/queries'
+import { onWindows } from '../lib/install'
+import { refreshLocalFiles, useAccess } from '../lib/queries'
 import { toast } from '../lib/toast'
 import { buttonClass } from '../lib/ui'
 import { BrowseFolder } from './BrowseFolder'
-import { Spinner, TextInput } from './ui'
+import { ErrorState, Skeleton, Spinner, TextInput } from './ui'
 
 interface LocalState {
   stats: { files: number; matched: number; unmatched: number; missing: number; bytes: number; anime: number }
-  roots: string[]
+  roots: string[] | null
   scanning: boolean
-  lastScan?: { seen: number; video: number; took: string; errors?: string[] } | null
+  titlesPending?: boolean
+  lastScan?: { roots?: string[] | null; seen: number; video: number; took: string; errors?: string[] } | null
 }
 
 const small = buttonClass()
+const UNREAD = ': not readable; its files were left as they were'
+const NAMED = 3
+
+function scanTrouble(scan: LocalState['lastScan']) {
+  const roots = new Set<string>()
+  const inside: string[] = []
+  let unsaved = false
+  for (const error of scan?.errors ?? []) {
+    const root = scan?.roots?.find((r) => error.startsWith(`${r}: `))
+    if (root) roots.add(root)
+    else if (error.endsWith(UNREAD)) inside.push(error.slice(0, -UNREAD.length))
+    else unsaved = true
+  }
+  return { roots, inside, unsaved }
+}
 
 export function LocalFolders() {
   const qc = useQueryClient()
-  const host = useAccess().data?.host === true
+  const access = useAccess().data
+  const host = access?.host === true
   const local = useQuery({
     queryKey: ['local'],
     queryFn: () => api.get<LocalState>('/api/local'),
-    refetchInterval: (q) => (q.state.data?.scanning ? 2000 : false),
+    refetchInterval: (q) => (q.state.data?.scanning ? 2000 : q.state.data?.titlesPending ? 10_000 : false),
   })
   const [path, setPath] = useState('')
   const save = useMutation({
     meta: { inline: true },
-    mutationFn: (paths: string[]) => api.post('/api/local/paths', { paths }),
-    onSuccess: () => {
-      for (const key of ['local', 'localFiles', 'episodes', 'anime']) void qc.invalidateQueries({ queryKey: [key] })
+    mutationFn: (paths: string[]) => api.post<{ paths: string[] }>('/api/local/paths', { paths }),
+    onSuccess: ({ paths }) => {
+      qc.setQueryData<LocalState>(['local'], (now) => now && { ...now, roots: paths })
+      refreshLocalFiles(qc)
+      void qc.invalidateQueries({ queryKey: ['setup'] })
     },
   })
   const scan = useMutation({
@@ -40,7 +60,7 @@ export function LocalFolders() {
     onSuccess: async () => {
       await qc.refetchQueries({ queryKey: ['local'] })
       if (qc.getQueryData<LocalState>(['local'])?.scanning) return
-      for (const key of ['episodes', 'anime', 'localFiles']) void qc.invalidateQueries({ queryKey: [key] })
+      refreshLocalFiles(qc)
     },
   })
   const show = useMutation({
@@ -49,16 +69,20 @@ export function LocalFolders() {
   })
 
   const scanning = !!local.data?.scanning
-  const wasScanning = useRef(scanning)
+  const titlesPending = !!local.data?.titlesPending
+  const unsettled = scanning || titlesPending
+  const wasUnsettled = useRef(unsettled)
   useEffect(() => {
-    if (wasScanning.current && !scanning) {
-      for (const key of ['episodes', 'anime', 'localFiles']) void qc.invalidateQueries({ queryKey: [key] })
-    }
-    wasScanning.current = scanning
-  }, [scanning, qc])
+    if (wasUnsettled.current && !unsettled) refreshLocalFiles(qc)
+    wasUnsettled.current = unsettled
+  }, [unsettled, qc])
 
-  const roots = local.data?.roots ?? []
-  const stats = local.data?.stats
+  if (local.isPending) return <Skeleton className="my-3 h-24 w-full" />
+  if (!local.data) return <ErrorState error={local.error} retry={() => void local.refetch()} />
+
+  const roots = local.data.roots ?? []
+  const stats = local.data.stats
+  const trouble = scanTrouble(scanning ? null : local.data.lastScan)
   const problems =
     save.error instanceof ApiError ? ((save.error.body as { paths?: Record<string, string> } | undefined)?.paths ?? {}) : {}
   const remove = (folder: string) => {
@@ -70,7 +94,8 @@ export function LocalFolders() {
             label: 'Undo',
             run: () => {
               const now = qc.getQueryData<LocalState>(['local'])?.roots ?? []
-              if (!now.includes(folder)) save.mutate([...now, folder])
+              if (now.includes(folder)) return
+              save.mutateAsync([...now, folder]).catch((e: Error) => toast(`Couldn't put ${folder} back: ${e.message}`))
             },
           }),
       },
@@ -79,7 +104,7 @@ export function LocalFolders() {
   const add = () => {
     const next = path.trim()
     if (!next) return
-    const same = (a: string) => a.replace(/[\\/]+$/, '').toLowerCase() === next.replace(/[\\/]+$/, '').toLowerCase()
+    const same = (a: string) => a.replace(/[\\/]+$/, '') === next.replace(/[\\/]+$/, '')
     if (roots.some(same)) {
       toast('That folder is already in the list', 'info')
       setPath('')
@@ -92,19 +117,24 @@ export function LocalFolders() {
     <div className="py-1">
       {roots.length > 0 ? (
         <ul className="divide-y divide-white/5">
-          {roots.map((folder) => (
-            <li key={folder} className="flex flex-wrap items-center gap-x-3.5 gap-y-2 py-3">
+          {roots.map((folder, i) => (
+            <li key={`${i} ${folder}`} className="flex flex-wrap items-center gap-x-3.5 gap-y-2 py-3">
               <span aria-hidden className="grid size-10 shrink-0 place-items-center rounded-full bg-accent-500/15 text-accent-300">
                 <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinejoin="round">
                   <path d="M3.5 8A1.5 1.5 0 0 1 5 6.5h4l2 2h8A1.5 1.5 0 0 1 20.5 10v7.5A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z" />
                 </svg>
               </span>
-              <p className="min-w-0 flex-1 basis-48 truncate font-mono text-[13px] text-base-100" title={folder}>
-                {folder}
-              </p>
+              <div className="min-w-0 flex-1 basis-48">
+                <p className="truncate font-mono text-[13px] text-base-100" title={folder}>
+                  {folder}
+                </p>
+                {trouble.roots.has(folder) && (
+                  <p className="mt-0.5 text-xs text-amber-200">Can't be read right now. Its files were left as they were.</p>
+                )}
+              </div>
               {host && (
                 <div className="flex shrink-0 gap-2 max-sm:pl-[3.375rem]">
-                  <button type="button" onClick={() => show.mutate(folder)} disabled={show.isPending} className={small}>
+                  <button type="button" onClick={() => show.mutate(folder)} disabled={show.isPending} aria-label={`Open ${folder}`} className={small}>
                     Open
                   </button>
                   <button type="button" onClick={() => remove(folder)} disabled={save.isPending} aria-label={`Remove ${folder}`} className={small}>
@@ -117,7 +147,9 @@ export function LocalFolders() {
         </ul>
       ) : (
         <p className="py-3 text-[13px] text-base-400">
-          Add a folder of anime you already have. Yoru matches each file to its show and plays it straight from disk.
+          {access && !host
+            ? 'Folders are added on the computer Yoru runs on.'
+            : 'Add a folder of anime you already have. Yoru matches each file to its show and plays it straight from disk.'}
         </p>
       )}
 
@@ -135,7 +167,7 @@ export function LocalFolders() {
               setPath(e.target.value)
               if (save.isError) save.reset()
             }}
-            placeholder="Paste a folder, like D:\Anime"
+            placeholder={onWindows ? 'Paste a folder, like D:\\Anime' : 'Paste a folder'}
             aria-label="Folder to add"
             className="min-w-0 flex-1 basis-56"
           />
@@ -146,12 +178,12 @@ export function LocalFolders() {
             onPick={(picked) => save.mutate([...roots, picked], { onSuccess: () => setPath('') })}
           />
           <button type="submit" disabled={save.isPending || path.trim() === ''} className={buttonClass('primary')}>
-            {save.isPending ? 'Adding…' : 'Add folder'}
+            {save.isPending && save.variables.length > roots.length ? 'Adding…' : 'Add folder'}
           </button>
         </form>
       )}
       {save.isError && (
-        <div className="pb-3 text-xs text-red-300">
+        <div role="alert" className="pb-3 text-xs text-red-300">
           {Object.keys(problems).length > 0 ? (
             Object.entries(problems).map(([p, why]) => (
               <p key={p}>
@@ -159,11 +191,11 @@ export function LocalFolders() {
               </p>
             ))
           ) : (
-            <p>{(save.error as Error).message}</p>
+            <p>{save.error.message}</p>
           )}
         </div>
       )}
-      {show.isError && <p className="pb-3 text-xs text-red-300">{(show.error as Error).message}</p>}
+      {show.isError && <p role="alert" className="pb-3 text-xs text-red-300">{show.error.message}</p>}
 
       {roots.length > 0 && stats && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-3 border-t border-white/5 py-3.5">
@@ -171,11 +203,11 @@ export function LocalFolders() {
             <Stat label="Files" value={stats.files.toLocaleString()} />
             <Stat label="Shows" value={stats.anime.toLocaleString()} />
             <Stat label="Size" value={bytes(stats.bytes)} />
-            {stats.unmatched > 0 && <Stat label="Need a match" value={stats.unmatched.toLocaleString()} warn />}
+            {stats.unmatched > 0 && !titlesPending && <Stat label="Need a match" value={stats.unmatched.toLocaleString()} warn />}
           </dl>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Link to="/local" className={small}>
-              {stats.unmatched > 0 ? 'Match files' : 'See files'}
+              {stats.unmatched > 0 && !titlesPending ? 'Match files' : 'See files'}
             </Link>
             {host && (
               <button type="button" onClick={() => scan.mutate()} disabled={scanning || scan.isPending} className={small}>
@@ -186,7 +218,21 @@ export function LocalFolders() {
           </div>
         </div>
       )}
-      {scan.isError && <p className="pb-3 text-xs text-red-300">{(scan.error as Error).message}</p>}
+      {roots.length > 0 && titlesPending && (
+        <p role="status" className="pb-3 text-xs text-base-400">
+          Waiting for the title list. Your files are matched once it is here.
+        </p>
+      )}
+      {roots.length > 0 && (trouble.inside.length > 0 || trouble.unsaved) && (
+        <div className="space-y-1 pb-3 text-xs break-words text-amber-200">
+          {trouble.inside.slice(0, NAMED).map((folder, i) => (
+            <p key={`${i} ${folder}`}>{folder} can't be read right now. Its files were left as they were.</p>
+          ))}
+          {trouble.inside.length > NAMED && <p>And {trouble.inside.length - NAMED} more.</p>}
+          {trouble.unsaved && <p>The last scan could not be saved. Scan again.</p>}
+        </div>
+      )}
+      {scan.isError && <p role="alert" className="pb-3 text-xs text-red-300">{scan.error.message}</p>}
     </div>
   )
 }

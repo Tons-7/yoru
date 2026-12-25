@@ -7,7 +7,8 @@ import { join } from 'node:path'
 import { chromium } from 'playwright'
 
 const REPO = process.env.YORU_REPO ?? join(process.cwd(), '..')
-const RELEASED_TAG = process.env.YORU_TAG ?? 'dd7ad5f1fbb16e02d3f6033b49d4b14fd749834f'
+const newestTag = () => spawnSync('git', ['describe', '--tags', '--abbrev=0', '--match', 'v20*'], { cwd: REPO, encoding: 'utf8' }).stdout.trim()
+const RELEASED_TAG = process.env.YORU_TAG ?? newestTag()
 const PORT = 4398
 const BASE = `http://127.0.0.1:${PORT}`
 const OLD = '1.0.0'
@@ -122,7 +123,7 @@ const gh = createServer((req, res) => {
     res.setHeader('x-ratelimit-remaining', '0')
     res.setHeader('x-ratelimit-reset', String(Math.floor(Date.now() / 1000) + 1800))
     res.end('{"message":"API rate limit exceeded"}')
-  } else if (/^\/repos\/Tons-7\/yoru\/releases\/latest/.test(url)) {
+  } else if (url.startsWith('/repos/Tons-7/yoru/releases/latest')) {
     res.setHeader('content-type', 'application/json')
     res.end(
       JSON.stringify({
@@ -135,7 +136,7 @@ const gh = createServer((req, res) => {
         ],
       }),
     )
-  } else if (/^\/repos\/Tons-7\/yoru\/releases\?/.test(url)) {
+  } else if (url.startsWith('/repos/Tons-7/yoru/releases?')) {
     res.setHeader('content-type', 'application/json')
     res.end(
       JSON.stringify([
@@ -249,9 +250,13 @@ check(updated.length === 1, 'an "Updated to Yoru" notification is raised once')
 
 const browser = await chromium.launch()
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+await page.addInitScript((old) => {
+  localStorage.setItem('yoru.whatsnew.seen', localStorage.getItem('yoru.whatsnew.seen') ?? old)
+}, OLD)
 const openAbout = async (dismiss = true) => {
   await page.goto(`${BASE}/settings?tab=About`, { waitUntil: 'domcontentloaded' })
   await page.waitForURL(/\/setup/, { timeout: 5000 }).catch(() => {})
+  if (page.url().includes('/setup')) await page.getByRole('navigation', { name: 'Main' }).waitFor({ state: 'detached', timeout: 10_000 }).catch(() => {})
   await page.evaluate(() => {
     history.pushState(null, '', '/settings?tab=About')
     dispatchEvent(new PopStateEvent('popstate'))
@@ -262,17 +267,17 @@ const openAbout = async (dismiss = true) => {
 }
 await openAbout(false)
 const big = page.getByRole('dialog', { name: `Yoru ${NEW}` })
-check(await big.waitFor({ timeout: 15000 }).then(() => true, () => false), "after the update a big What's new opens")
+check(await big.waitFor({ timeout: 15000 }).then(() => true, () => false), "after the update a big What's new opens", page.url())
 check((await big.innerText().catch(() => '')).includes(`Updated from ${OLD}`), 'it says which version it came from')
 check((await big.getByRole('heading', { name: 'The big one' }).count()) === 1, 'with the notes as headings and lists')
 await big.getByRole('button', { name: 'Got it' }).click()
 check(await big.waitFor({ state: 'detached', timeout: 3000 }).then(() => true, () => false), 'Got it closes it')
-await openAbout()
-await page.waitForTimeout(1500)
-check((await big.count()) === 0, 'and it does not come back')
+await openAbout(false)
 const whatsNew = page.getByRole('heading', { name: `What's new since ${OLD}` })
 const shown = await whatsNew.waitFor({ timeout: 15000 }).then(() => true, () => false)
 check(shown, "the About tab says what's new since the old version")
+await page.waitForTimeout(2000)
+check((await big.count()) === 0, 'and the big window does not come back')
 if (shown) {
   const section = page.locator('section', { has: whatsNew })
   check((await section.locator('details').count()) === 2, 'one fold per release')
@@ -328,6 +333,8 @@ await pill.click()
 const dialog = page.getByRole('alertdialog', { name: 'Restart Yoru to update?' })
 check(await dialog.waitFor({ timeout: 5000 }).then(() => true, () => false), 'with a room open, the restart asks first')
 check((await dialog.innerText().catch(() => '')).includes('room closes'), 'and says what it interrupts')
+await sleep(500)
+check(Math.round((await dialog.boundingBox())?.width ?? 0) === 384, 'in a window as wide as the other questions')
 await dialog.getByRole('button', { name: 'Not now' }).click()
 await sleep(1500)
 check((await dialog.count()) === 0 && (await api('/api/health')).body.version === NEW, '"Not now" leaves Yoru running')

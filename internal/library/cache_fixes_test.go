@@ -44,6 +44,51 @@ func TestAutoDeleteSparesARewatchOfACompletedShow(t *testing.T) {
 	}
 }
 
+func TestAutoDeleteSparesAReplay(t *testing.T) {
+	c, st := newCache(t)
+	ctx := context.Background()
+	st.SetSetting(ctx, "cache.autodelete", "now")
+	play := func(ep string, position, played float64, at time.Time) {
+		t.Helper()
+		if _, err := st.SavePlayback(ctx, store.PlaybackState{AnimeID: 7, EpKey: ep, Position: position, Duration: 100, Played: played, At: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finish := func(ep string, at time.Time) {
+		t.Helper()
+		play(ep, 40, 60, at)
+		play(ep, 98, 60, at)
+	}
+	month := time.Now().Add(-30 * 24 * time.Hour)
+	for _, ep := range []string{"1", "2", "3"} {
+		finish(ep, month)
+	}
+	for ep := 1; ep <= 3; ep++ {
+		episode(t, st, "ep"+string(rune('0'+ep)), ep, 7, ep)
+	}
+	if n, _ := c.AutoDelete(ctx, 7); n != 0 {
+		t.Fatalf("removed %d episodes fetched again after they were watched", n)
+	}
+
+	finish("1", time.Time{})
+	play("2", 50, 30, time.Time{})
+	if animeID, ep, ok := st.LastPlayed(ctx); !ok || animeID != 7 || ep != "2" {
+		t.Errorf("last played = %d %q %v, want the replay left halfway", animeID, ep, ok)
+	}
+	if n, _ := c.AutoDelete(ctx, 7); n != 1 {
+		t.Errorf("removed %d, want only the episode finished again", n)
+	}
+	if left := hashes(t, st); left["ep1"] || !left["ep2"] || !left["ep3"] {
+		t.Fatalf("left = %v", left)
+	}
+
+	time.Sleep(1100 * time.Millisecond)
+	st.MarkWatched(ctx, 7, 2)
+	if c.AutoDelete(ctx, 7); hashes(t, st)["ep2"] {
+		t.Error("an episode ticked by hand halfway through stays")
+	}
+}
+
 func TestEvictionOrderAgesAPackByItsNewestFile(t *testing.T) {
 	old := entry("pack", 4<<30, 10, false, false)
 	fresh := entry("pack", 4<<30, 100, false, false)
@@ -58,7 +103,7 @@ func TestClearReportsEveryFileOfAPack(t *testing.T) {
 	c, st := newCache(t)
 	cache(t, st, "batch", 1, 3<<30, false)
 	cache(t, st, "batch", 2, 3<<30, false)
-	removed, freed, err := c.Clear(context.Background(), false)
+	removed, freed, _, err := c.Clear(context.Background(), false)
 	if err != nil || removed != 1 || freed != 6<<30 {
 		t.Fatalf("removed %d freed %d err %v", removed, freed, err)
 	}

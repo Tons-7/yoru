@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"yoru/internal/config"
-	"yoru/internal/metadata"
 	"yoru/internal/store"
 )
 
@@ -34,32 +33,6 @@ func TestLocalSearchAnswersFromTheLibrary(t *testing.T) {
 	_, body = h.do(t, "GET", "/api/search/local?q=")
 	if results, _ := body["results"].([]any); len(results) != 0 {
 		t.Fatalf("empty query = %v", body)
-	}
-}
-
-func TestNextEpisodeEndpoint(t *testing.T) {
-	h := newHarness(t, config.Config{}, nil)
-	ctx := context.Background()
-	mal, eps := 900, 3
-	h.store.ImportList(ctx, []store.Anime{{ID: 1, Romaji: "Show", MalID: &mal, Episodes: &eps}}, nil, store.ImportMerge)
-	h.store.SaveEpisodes(ctx, 1, []metadata.Episode{{Number: 1}, {Number: 2}, {Number: 3}})
-	h.store.SaveFillers(ctx, []metadata.Filler{{MalID: 900, Episode: 2, Kind: "filler"}})
-
-	_, body := h.do(t, "GET", "/api/episodes/next?id=1&after=1")
-	if body["next"] != float64(2) {
-		t.Fatalf("next = %v", body["next"])
-	}
-	h.postJSON(t, "/api/prefs", map[string]any{"key": "playback.skip_filler", "value": "true", "animeId": 1})
-	_, body = h.do(t, "GET", "/api/episodes/next?id=1&after=1")
-	if body["next"] != float64(3) {
-		t.Fatalf("with skip: next = %v", body["next"])
-	}
-	_, body = h.do(t, "GET", "/api/episodes/next?id=1&after=3")
-	if body["next"] != float64(0) {
-		t.Fatalf("past the end: next = %v", body["next"])
-	}
-	if res, _ := h.do(t, "GET", "/api/episodes/next?after=1"); res.StatusCode != 400 {
-		t.Fatalf("missing id: HTTP %d", res.StatusCode)
 	}
 }
 

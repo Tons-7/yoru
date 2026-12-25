@@ -4,7 +4,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
+
+func DownloadsFolder() string {
+	dir, _ := windows.KnownFolderPath(windows.FOLDERID_Downloads, windows.KF_FLAG_DEFAULT)
+	return dir
+}
 
 func Reveal(path string) error {
 	return explore(`explorer /select,"`+path+`"`, filepath.Dir(path))

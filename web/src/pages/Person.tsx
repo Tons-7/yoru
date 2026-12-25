@@ -6,6 +6,7 @@ import { useDocumentTitle } from '../lib/hooks'
 import { ErrorState } from '../components/ui'
 import {
   ListBadge,
+  PeopleError,
   PeopleHeader,
   PeopleSection,
   PeopleSkeleton,
@@ -60,7 +61,7 @@ export function Person() {
 
   if (!(id > 0)) return <ErrorState error={new Error('Unknown person')} />
   if (person.isPending) return <PeopleSkeleton />
-  if (!p) return <ErrorState error={person.error} retry={() => void person.refetch()} />
+  if (!p) return <PeopleError error={person.error} retry={() => void person.refetch()} />
 
   const mine = p.characters.filter((c) => c.shows.some((s) => s.status))
   const others = p.characters.filter((c) => !c.shows.some((s) => s.status))
@@ -70,7 +71,7 @@ export function Person() {
   const facts = [
     born ? `Born ${born}` : '',
     p.characters.length ? `${p.characters.length} ${p.characters.length === 1 ? 'role' : 'roles'}` : '',
-    p.favorites ? `♥ ${p.favorites.toLocaleString()}` : '',
+    p.favorites ? `${p.favorites.toLocaleString()} ${p.favorites === 1 ? 'favourite' : 'favourites'} on MyAnimeList` : '',
   ].filter(Boolean)
 
   const roles = (list: Played[]) => (
@@ -86,9 +87,16 @@ export function Person() {
             badge={<ListBadge status={show?.status} />}
             under={
               show && (
-                <Link to={showPath(show)} className="tap relative mt-0.5 line-clamp-2 text-xs leading-snug text-base-500 transition-colors hover:text-base-200">
-                  {show.title}
-                  {c.shows.length > 1 && <span className="text-base-500"> · +{c.shows.length - 1}</span>}
+                <Link
+                  to={showPath(show)}
+                  className="-mb-6 block pt-1 pb-6 text-xs leading-snug text-base-500 transition-colors hover:text-base-200"
+                >
+                  <span className="line-clamp-2">{show.title}</span>
+                  {c.shows.length > 1 && (
+                    <span className="block">
+                      +{c.shows.length - 1} more {c.shows.length === 2 ? 'show' : 'shows'}
+                    </span>
+                  )}
                 </Link>
               )
             }
@@ -120,9 +128,10 @@ export function Person() {
                 image={w.show.image}
                 name={w.show.title}
                 badge={<ListBadge status={w.show.status} />}
+                lines={3}
                 under={
                   <p className="mt-0.5 line-clamp-2 text-xs leading-snug text-base-400">
-                    {[roleWords(w.positions), w.show.year].filter(Boolean).join(' · ')}
+                    {[w.show.year, roleWords(w.positions)].filter(Boolean).join(' · ')}
                   </p>
                 }
               />

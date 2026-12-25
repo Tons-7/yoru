@@ -1,23 +1,75 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useQueryClient } from '@tanstack/react-query'
+import { api, TOKEN_KEY } from '../lib/api'
 import { cx } from '../lib/format'
 import { useDismiss, useModalFocus } from '../lib/hooks'
+import { useAccess, type Notification } from '../lib/queries'
 import { readKey, writeKey } from '../lib/storage'
 import { buttonClass } from '../lib/ui'
 import { useUpdateStatus } from '../lib/update'
+import { midTask } from '../lib/version'
 import { ReleaseNotes } from './ReleaseNotes'
 
 const SEEN = 'yoru.whatsnew.seen'
+const NEW_HERE = 'new'
+
+function firstVisit() {
+  try {
+    return !Object.keys(localStorage).some((key) => key.startsWith('yoru.') && key !== TOKEN_KEY)
+  } catch {
+    return false
+  }
+}
+if (firstVisit()) writeKey(SEEN, NEW_HERE)
+
+async function readInBell(version: string) {
+  const { items } = await api.get<{ items: Notification[] }>('/api/notifications')
+  const same = items.find((n) => n.kind === 'update' && !n.read && n.payload?.updated && n.payload.version === version)
+  if (same) await api.post(`/api/notifications/read?id=${same.id}`)
+}
 
 export function WhatsNew({ hold }: { hold: boolean }) {
-  const status = useUpdateStatus().data
+  const qc = useQueryClient()
+  const host = useAccess().data?.host === true
+  const status = useUpdateStatus(true, !host).data
   const [seen, setSeen] = useState(() => readKey(SEEN))
   const notes = (status?.whatsNew ?? []).filter((n) => n.notes.trim())
   const current = status?.current ?? ''
-  if (hold || !status?.updatedFrom || notes.length === 0 || !current || seen === current) return null
+  if (seen === NEW_HERE && current) setSeen(current)
+  useEffect(() => {
+    if (current && readKey(SEEN) === NEW_HERE) writeKey(SEEN, current)
+  }, [current])
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === SEEN) setSeen(e.newValue)
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
+  const due = !hold && !!status?.updatedFrom && notes.length > 0 && !!current && seen !== current && seen !== NEW_HERE
+  const [free, setFree] = useState(false)
+  if (!due && free) setFree(false)
+  useEffect(() => {
+    if (!due || free) return
+    const look = () => {
+      if (!midTask()) setFree(true)
+    }
+    const first = window.setTimeout(look, 0)
+    const id = window.setInterval(look, 1000)
+    return () => {
+      window.clearTimeout(first)
+      window.clearInterval(id)
+    }
+  }, [due, free])
+  if (!due || !free || !status?.updatedFrom) return null
   const close = () => {
     writeKey(SEEN, current)
     setSeen(current)
+    readInBell(current).then(
+      () => qc.invalidateQueries({ queryKey: ['notifications'] }),
+      () => {},
+    )
   }
   return <Dialog version={current} from={status.updatedFrom} notes={notes} onClose={close} />
 }
@@ -33,10 +85,11 @@ function Dialog({
   notes: { version: string; notes: string; published?: string }[]
   onClose: () => void
 }) {
-  const panel = useDismiss<HTMLDivElement>(onClose)
+  const layer = useDismiss<HTMLDivElement>(onClose)
+  const panel = useRef<HTMLDivElement>(null)
   useModalFocus(panel)
   return createPortal(
-    <div className="fixed inset-0 z-70 flex items-center justify-center sm:p-6">
+    <div ref={layer} className="fixed inset-0 z-70 flex items-center justify-center sm:p-6">
       <div className="absolute inset-0 bg-black/75 backdrop-blur-sm" />
       <div
         ref={panel}
@@ -56,7 +109,12 @@ function Dialog({
           </h2>
           <p className="relative mt-1.5 text-sm text-base-300">Updated from {from}</p>
         </header>
-        <div className="min-h-0 flex-1 space-y-7 overflow-y-auto overscroll-contain px-6 pb-6">
+        <div
+          tabIndex={0}
+          role="group"
+          aria-label="What's new"
+          className="min-h-0 flex-1 space-y-7 overflow-y-auto overscroll-contain px-6 pb-6 focus-visible:ring-2 focus-visible:ring-accent-400 focus-visible:outline-hidden focus-visible:ring-inset"
+        >
           {notes.map((n) => (
             <section key={n.version}>
               {notes.length > 1 && (

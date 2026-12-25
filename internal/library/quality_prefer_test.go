@@ -43,11 +43,11 @@ func TestPreferredQualityIsAnUpperLimit(t *testing.T) {
 				Confirmed: true,
 			})
 		}
-		best, ok := score.Best(cands, Preferences(p))
-		if !ok {
+		ranked := score.Rank(cands, Preferences(p))
+		if len(ranked) == 0 || !ranked[0].AutoPick {
 			t.Fatalf("nothing picked from %v", resolutions)
 		}
-		return best.Release.Resolution
+		return ranked[0].Release.Resolution
 	}
 	set := func(v string) {
 		t.Helper()

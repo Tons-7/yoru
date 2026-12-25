@@ -3,7 +3,7 @@
 Yoru's BitTorrent engine: the client, peer wire protocol, trackers, DHT (`dht/`), metainfo and storage. Yoru's
 engine package (`internal/engine`) drives it.
 
-Files here are under the Mozilla Public License 2.0 (`LICENSE`, and `dht/LICENSE`), unlike the rest of Yoru.
+Files here are under the Mozilla Public License 2.0 (`LICENSE`, `dht/LICENSE` and `utp/LICENSE`), unlike the rest of Yoru.
 They are derived from open-source code under that licence, and changes to them stay under it.
 
 ## How it asks peers for data

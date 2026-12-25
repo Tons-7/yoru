@@ -129,7 +129,7 @@ func TestSyncLeavesTheRestOfTheBookmarkAlone(t *testing.T) {
 	ctx := context.Background()
 
 	if err := st.SetBookmark(ctx, 500, store.Bookmark{
-		Favourite: true, Pinned: true, Note: "rewatch with subs",
+		Favourite: true, Note: "rewatch with subs",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestSyncLeavesTheRestOfTheBookmarkAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !b.Favourite || !b.Pinned || b.Note != "rewatch with subs" {
+	if !b.Favourite || b.Note != "rewatch with subs" {
 		t.Fatalf("bookmark = %+v, want everything local kept", b)
 	}
 }

@@ -50,6 +50,7 @@ LIMIT ? OFFSET ?`
 func (s *Store) History(ctx context.Context, p Paging) (Page[HistoryEntry], error) {
 	mode := s.TitleMode(ctx, 0)
 	threshold := s.thresholds(ctx)
+	undated := s.undatedNext(ctx)
 
 	tx, err := s.r.BeginTx(ctx, nil)
 	if err != nil {
@@ -102,11 +103,14 @@ func (s *Store) History(ctx context.Context, p Paging) (Page[HistoryEntry], erro
 
 	for i := range out {
 		e := &out[i]
+		if n, ok := undated[e.AnimeID]; ok && e.NextEpisode == nil {
+			e.NextEpisode = &n
+		}
 		var duration float64
 		if e.Duration != nil {
 			duration = *e.Duration
 		}
-		e.Finished = playedThrough(played{e.AnimeID, e.Position, duration, e.Watched, done[i]}, threshold)
+		e.Finished = e.Watched && e.Dismissed || playedThrough(played{e.AnimeID, e.Position, duration, e.Watched, done[i]}, threshold)
 	}
 
 	var total int
@@ -117,24 +121,31 @@ func (s *Store) History(ctx context.Context, p Paging) (Page[HistoryEntry], erro
 }
 
 func (s *Store) ForgetHistory(ctx context.Context, animeID int, epKey string) (int, error) {
-	var (
-		res interface{ RowsAffected() (int64, error) }
-		err error
+	const (
+		scope   = `(?1 = 0 OR anime_id = ?1) AND (?2 = '' OR ep_key = ?2)`
+		putAway = `dismissed = 1 AND watched = 0 AND EXISTS (
+		    SELECT 1 FROM list_entry l WHERE l.anime_id = playback.anime_id AND CAST(playback.ep_key AS INTEGER) > l.progress)`
 	)
-	switch {
-	case animeID != 0 && epKey != "":
-		res, err = s.w.ExecContext(ctx,
-			`DELETE FROM playback WHERE anime_id = ? AND ep_key = ?`, animeID, epKey)
-	case animeID != 0:
-		res, err = s.w.ExecContext(ctx, `DELETE FROM playback WHERE anime_id = ?`, animeID)
-	default:
-		res, err = s.w.ExecContext(ctx, `DELETE FROM playback`)
-	}
+	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	return int(n), nil
+	defer tx.Rollback()
+	forgotten := 0
+	for _, q := range []string{
+		`DELETE FROM playback WHERE ` + scope + ` AND NOT (` + putAway + `)`,
+		`UPDATE playback SET position_s = 0, duration_s = NULL, played_s = 0, play_count = 0, done_s = NULL,
+		     watched_at = 0, last_played_at = 0
+		 WHERE ` + scope + ` AND last_played_at > 0`,
+	} {
+		res, err := tx.ExecContext(ctx, q, animeID, epKey)
+		if err != nil {
+			return 0, err
+		}
+		n, _ := res.RowsAffected()
+		forgotten += int(n)
+	}
+	return forgotten, tx.Commit()
 }
 
 type WatchStats struct {
@@ -193,7 +204,7 @@ func (s *Store) thresholds(ctx context.Context) func(animeID int) float64 {
 
 func (s *Store) finishedEpisodes(ctx context.Context) (int, error) {
 	rows, err := s.r.QueryContext(ctx, `
-		SELECT p.anime_id, p.position_s, coalesce(p.duration_s, 0), p.watched, coalesce(p.done_s, 0)
+		SELECT p.anime_id, p.position_s, coalesce(p.duration_s, 0), p.watched OR p.play_count > 0, coalesce(p.done_s, 0)
 		FROM playback p`+historyWhere)
 	if err != nil {
 		return 0, err

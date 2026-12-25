@@ -35,4 +35,8 @@ func TestTheFinalePlaysIntoTheNextSeason(t *testing.T) {
 	if got := order(5); got != "[{1 6}]" {
 		t.Errorf("mid-season %s, want episode 6", got)
 	}
+	s.w.ExecContext(ctx, `UPDATE anime SET status = 'CANCELLED' WHERE id = 2`)
+	if got := order(12); got != "[{3 1}]" {
+		t.Errorf("season 2 was cancelled, yet after the finale %s; want season 3", got)
+	}
 }

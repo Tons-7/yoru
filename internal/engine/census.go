@@ -75,8 +75,9 @@ func (e *Engine) census(en *entry, now time.Time) {
 }
 
 func firstFew(addrs []string) []string {
-	if len(addrs) > censusNamed {
-		return addrs[:censusNamed]
+	tags := make([]string, min(len(addrs), censusNamed))
+	for i := range tags {
+		tags[i] = peerTag(addrs[i])
 	}
-	return addrs
+	return tags
 }

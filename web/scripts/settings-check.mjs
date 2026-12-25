@@ -37,7 +37,7 @@ check(names.join('|') ===
   'eleven tabs, in order', names.join(' | '))
 check(await until(() => visible('Auto next episode')), 'Playback opens first, with the automatic options')
 check(!(await visible('Download ahead while watching')), 'download ahead is not under Playback')
-check(!(await visible('Show titles as')) && !(await visible('Open Yoru')), 'nor language or how Yoru runs')
+check(!(await visible('Show names in')) && !(await visible('Open Yoru')), 'nor language or how Yoru runs')
 
 const rowOf = (label) => page.locator('[data-row]', { has: page.getByText(label, { exact: true }) })
 const leftOf = (label) => rowOf(label).locator('p').first().evaluate((p) => Math.round(p.getBoundingClientRect().left))
@@ -59,7 +59,7 @@ if (process.platform === 'win32') {
 }
 check(await section('This computer').getByText('Stay awake while downloading', { exact: true }).isVisible(), 'and staying awake')
 await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Language and display' }).click()
-check(await until(() => visible('Show titles as')) && (await visible('Hide spoilers')), 'Language and display holds titles and spoilers')
+check(await until(() => visible('Show names in')) && (await visible('Hide spoilers')), 'Language and display holds titles and spoilers')
 
 const stacked = page.locator('[data-row]', { has: page.getByText('Subtitle languages', { exact: true }) })
 const gap = await stacked.evaluate((row) =>
@@ -142,27 +142,37 @@ check(await until(() => visible('Budget')), 'searching works on a phone too')
 check((await over()) <= 0, 'and its results fit the width', `${await over()}px over`)
 await page.screenshot({ path: `${SHOTS}/settings-phone-search.png` })
 
+const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
+const onPhone = await phone.newPage()
+await onPhone.goto(`${BASE}/settings?tab=Sound`, { waitUntil: 'domcontentloaded' })
+check(await until(() => onPhone.getByText("For computers. To use it on this phone, open Sharper picture in the player's menu.").isVisible()),
+  'on a phone, Anime4K says it is for computers')
+check(await onPhone.getByText("For computers. To use it on this phone, open Smooth motion in the player's menu.").isVisible(),
+  'and so does Smooth motion')
+await phone.close()
+
 await page.setViewportSize({ width: 1280, height: 900 })
 await page.goto(`${BASE}/settings?tab=Storage`, { waitUntil: 'domcontentloaded' })
 const cleared = page.waitForRequest((r) => r.url().includes('/api/downloads/clear?scope=completed'))
-await page.getByRole('button', { name: 'Clear cache' }).click()
-check(await page.getByText("Streamed episodes go; what's playing or downloading, and downloads you keep, stay").isVisible(),
-  'Clear cache asks first, saying what stays')
-await page.getByRole('button', { name: 'Clear cache' }).click()
+check(await until(() => page.getByText(/ kept · .+ not kept$/).isVisible()), 'space in use is split as Downloads splits it')
+await page.getByRole('button', { name: 'Clear episodes not kept' }).click()
+check(await page.getByText("Kept episodes, and what's playing or downloading, stay").isVisible(),
+  'Clear episodes not kept asks first, saying what stays')
+await page.getByRole('button', { name: 'Clear episodes not kept' }).click()
 await cleared
-check(await until(() => page.getByText(/^Nothing to clear: /).isVisible()), 'and says what it cleared')
+check(await until(() => page.getByText(/^Nothing to clear: /).first().isVisible()), 'and says what it cleared')
 const hint = page.locator('[data-row]', { hasText: 'In use' }).locator('p').nth(1)
 await hint.evaluate((el) => {
   window.__hints = []
   new MutationObserver(() => window.__hints.push(el.textContent)).observe(el, { childList: true, characterData: true, subtree: true })
 })
 const again = page.waitForResponse((r) => r.url().includes('/api/downloads/clear'))
-await page.getByRole('button', { name: 'Clear cache' }).click()
-await page.getByRole('button', { name: 'Clear cache' }).click()
+await page.getByRole('button', { name: 'Clear episodes not kept' }).click()
+await page.getByRole('button', { name: 'Clear episodes not kept' }).click()
 await again
 await sleep(500)
 const seen = await page.evaluate(() => window.__hints)
-check(!seen.some((t) => / cached · .* downloaded$/.test(t)), 'pressed again, it never blinks back', JSON.stringify(seen))
+check(seen.every((t) => t.startsWith('Nothing to clear: ')), 'pressed again, it never blinks back', JSON.stringify(seen))
 
 const customValue = async (tab, row, typed, bad) => {
   await page.goto(`${BASE}/settings?tab=${tab}`, { waitUntil: 'domcontentloaded' })
@@ -183,6 +193,31 @@ const customValue = async (tab, row, typed, bad) => {
   check(await until(async () => (await prefs())['cache.budget_bytes'] === String(30 * 1024 ** 3)), 'a custom 30 GB budget is saved')
   check(await until(async () => (await menu.innerText()).includes('30 GB')), 'and the menu shows it')
   await page.screenshot({ path: `${SHOTS}/settings-custom-budget.png` })
+
+  const budget = async () => Number((await prefs())['cache.budget_bytes']) / 1024 ** 3
+  const asked = []
+  await page.route('**/api/cache/over?*', (route) => {
+    asked.push(new URL(route.request().url()).searchParams.get('budget'))
+    return route.fulfill({ json: { episodes: 3, bytes: 4 * 1024 ** 3 } })
+  })
+  const smaller = async () => {
+    await menu.click()
+    await page.getByRole('option', { name: '20 GB' }).click()
+  }
+  const ask = page.getByRole('group', { name: 'Smaller budget' })
+  await smaller()
+  check(await until(() => ask.getByText('Staying under 20.0 GB deletes 3 episodes (4.0 GB).').isVisible()), 'a smaller budget says what it deletes', await ask.innerText().catch(() => ''))
+  check(asked.join() === String(20 * 1024 ** 3) && (await budget()) === 30, 'and nothing is saved yet', `${asked} / ${await budget()}`)
+  await page.screenshot({ path: `${SHOTS}/settings-smaller-budget.png` })
+  await ask.getByRole('button', { name: 'Cancel' }).click()
+  check(await until(() => ask.isHidden()) && (await budget()) === 30, 'Cancel keeps the old budget', String(await budget()))
+  await smaller()
+  await ask.getByRole('button', { name: 'Delete 3 episodes' }).click()
+  check(await until(async () => (await budget()) === 20), 'agreeing saves the smaller one', String(await budget()))
+  await menu.click()
+  await page.getByRole('option', { name: '40 GB' }).click()
+  check(await until(async () => (await budget()) === 40) && asked.length === 2, 'a bigger one is saved without asking', String(asked.length))
+  await page.unroute('**/api/cache/over?*')
 }
 {
   const unit = (await prefs())['display.speed']
@@ -194,18 +229,28 @@ const customValue = async (tab, row, typed, bad) => {
   await fetch(`${BASE}/api/prefs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: 'display.speed', value: unit }) })
 }
 
+await page.route('**/api/corpus', (route) => route.fulfill({ json: { anime: 1, newData: { seadex: Date.UTC(2026, 3, 18, 12) / 1000 } } }))
+await page.goto(`${BASE}/settings?tab=About`, { waitUntil: 'domcontentloaded' })
+const seadexDay = new Date(Date.UTC(2026, 3, 18, 12)).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
+check(await until(() => rowOf('SeaDex').getByText(`Last new data: ${seadexDay}`).isVisible()), 'a source says when it last had new data')
+check(await rowOf('TRaSH Guides').getByText('Last new data: not known yet').isVisible(), 'and says when that is not known yet')
+await page.unroute('**/api/corpus')
+
 let passwordFields = 0
+let secrets = 0
 let masked = 0
 for (const tab of ['Playback', 'Language', 'Sound', 'Accounts', 'Library', 'Notifications', 'Downloads', 'Storage', 'Devices', 'Computer', 'About', 'New']) {
   await page.goto(`${BASE}/settings?tab=${tab}`, { waitUntil: 'domcontentloaded' })
   await sleep(700)
   passwordFields += await page.locator('input[type="password"]').count()
-  masked += await page.locator('input[data-secret]').evaluateAll((els) => els.filter((el) => getComputedStyle(el).webkitTextSecurity === 'disc').length)
+  const [all, hidden] = await page.locator('input[data-secret]').evaluateAll((els) => [els.length, els.filter((el) => getComputedStyle(el).webkitTextSecurity === 'disc').length])
+  secrets += all
+  masked += hidden
 }
 check(passwordFields === 0, 'no Settings tab has a password-type field for a password manager to fill', `${passwordFields} found`)
 const box = page.getByRole('searchbox', { name: 'Search settings' })
 check((await box.getAttribute('autocomplete')) === 'off' && (await box.inputValue()) === '', 'and the Settings search box takes no saved entries', await box.inputValue())
-console.log(`     secret fields seen masked: ${masked}`)
+check(secrets > 0 && masked === secrets, 'every field for a secret shows dots', `${masked} of ${secrets}`)
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

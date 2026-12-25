@@ -81,6 +81,8 @@ func toFront(pid int) bool {
 	return true
 }
 
+func windowShown(pid int) bool { return windowOf(pid) != 0 }
+
 func askClose(pid int) bool {
 	found := windowOf(pid)
 	if found == 0 {

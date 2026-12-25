@@ -37,7 +37,7 @@ const CYCLE = 90
 
 function makeRealEpisode() {
   const scratch = join(LIB, '..')
-  const at = (s) => new Date(s * 1000).toISOString().substr(11, 11)
+  const at = (s) => new Date(s * 1000).toISOString().slice(11, 22)
   const header = readFileSync(join(scratch, 'markers.ass'), 'utf8').split('[Events]')[0]
   const cues = []
   for (let i = 0; i < LENGTH / 2; i++) {
@@ -80,7 +80,7 @@ const bytesPerSecond = Math.round((statSync(src).size / LENGTH) * SPEED)
 console.log(`seeding the marker episode at ${(bytesPerSecond / 1024).toFixed(0)} KiB/s (${SPEED}x its bitrate)`)
 
 const swarm = spawn('go', ['run', './scripts/e2e-swarm',
-  '-src', src, '-dir', join(LIB, '..', 'swarm'), '-title', title, '-count', '1',
+  '-src', src, '-dir', join(LIB, '..', 'swarm'), '-title', title, '-count', '2',
   '-listen', String(SEED_PORT), '-peer', `127.0.0.1:${PEER_PORT}`, '-http', `127.0.0.1:${PORT + 2000}`,
   '-rate', String(bytesPerSecond),
 ], { cwd: REPO, stdio: ['ignore', 'pipe', 'inherit'], detached: process.platform !== 'win32' })
@@ -101,9 +101,10 @@ const ready = await new Promise((resolve) => {
     }
   })
 })
-check(ready, 'the swarm seeds the marker episode')
+check(ready, 'the swarm seeds the marker episodes')
 if (!ready) process.exit(1)
 await post('/api/prefs', { key: 'playback.autoplay', value: 'true' })
+await post('/api/prefs', { key: 'playback.ready_next', value: 'false' })
 
 const browser = await chromium.launch({
   headless: process.env.HEADLESS !== '0',
@@ -190,7 +191,7 @@ const watch = async (label, seconds) => {
     samples.push({ at: stamp(), ...r })
     await sleep(500)
   }
-  const shown = samples.filter((s) => s.ready >= 2 && s.t > 0 && s.t % 2 > 0.1 && s.t % 2 < 0.95)
+  const shown = samples.filter((s) => s.why || (s.ready >= 2 && s.t > 0 && s.t % 2 > 0.1 && s.t % 2 < 0.95))
   const blank = shown.filter((s) => s.blank || s.why)
   const want = (t) => Math.floor(t / 2) % CYCLE
   const off = (s) => Math.min((s.cue - want(s.t) + CYCLE) % CYCLE, (want(s.t) - s.cue + CYCLE) % CYCLE)
@@ -200,6 +201,13 @@ const watch = async (label, seconds) => {
   const line = (s) => `${s.at}s t=${s.t?.toFixed(1)} ${s.paused ? 'paused ' : ''}rs=${s.ready} ${s.why ?? (s.blank ? 'BLANK' : `cue ${s.cue} (want ${want(s.t ?? 0)})`)}`
   for (const s of samples.filter((_, i) => i % 4 === 0 || samples[i].blank || samples[i].why)) console.log('   ' + line(s))
   return { samples, shown, blank, wrong, lastBlank }
+}
+
+const plays = (r, from, label) => {
+  const times = r.samples.filter((s) => Number(s.at) > from && s.t !== undefined).map((s) => s.t)
+  const judged = r.shown.filter((s) => Number(s.at) > from && !s.why).length
+  check(judged >= 4 && times.at(-1) > times[0] + 1, `${label}: the video plays on`,
+    `${times[0]?.toFixed(1)} → ${times.at(-1)?.toFixed(1)} s, ${judged} samples judged`)
 }
 
 const playing = () => page.evaluate(() => {
@@ -212,9 +220,9 @@ const dumpEvents = async () => {
   console.log('   requests:')
   for (const l of log.splice(0)) console.log('     ' + l)
 }
-const downloaded = async () => {
+const downloaded = async (episode = 1) => {
   const items = (await (await fetch(`${BASE}/api/downloads`)).json()).items ?? []
-  const it = items.find((d) => d.animeId === ANIME)
+  const it = items.find((d) => d.animeId === ANIME && d.episode === String(episode))
   return it ? `${it.percent?.toFixed?.(0) ?? it.percent}%` : 'not listed'
 }
 
@@ -225,6 +233,8 @@ console.log(`downloaded so far: ${await downloaded()}`)
 
 const base = await watch('from the start', 10)
 check(base.blank.length <= 2, 'subtitles show from the start', `${base.blank.length} blank`)
+check(base.wrong.length <= 2, 'and the right ones', `${base.wrong.length} wrong`)
+const wrongAfter = (r, from) => r.wrong.filter((s) => Number(s.at) > from).length
 await dumpEvents()
 
 if (process.env.LOST !== '0') {
@@ -238,7 +248,9 @@ if (process.env.LOST !== '0') {
   await dumpEvents()
   const settled = r.shown.filter((s) => Number(s.at) > 25)
   const late = settled.filter((s) => s.blank || s.why)
+  plays(r, 25, 'session lost')
   check(late.length <= 2, 'session lost: subtitles come back without a refresh', `${late.length}/${settled.length} blank after 25 s`)
+  check(wrongAfter(r, 25) <= 2, 'session lost: and they are the right lines', `${wrongAfter(r, 25)} wrong`)
 }
 
 if (process.env.SPLICE !== '0') {
@@ -282,6 +294,7 @@ if (process.env.SPLICE !== '0') {
   const late = dropped.shown.filter((s) => Number(s.at) > 5).filter((s) => s.blank || s.why)
   check(served === 1, 'the partial answer was served', `${served}`)
   check(late.length <= 1, 'lines already loaded survive an answer that lacks them', `${late.length} blank`)
+  check(wrongAfter(dropped, 5) <= 2, 'and the right lines show', `${wrongAfter(dropped, 5)} wrong`)
 
   console.log('\n== a broken answer')
   armed = 'broken'
@@ -293,6 +306,7 @@ if (process.env.SPLICE !== '0') {
   const lost = broken.shown.filter((s) => Number(s.at) > 5).filter((s) => s.blank || s.why)
   check(served === 2, 'the broken answer was served', `${served}`)
   check(lost.length <= 1, 'a broken answer does not wipe the lines', `${lost.length} blank`)
+  check(wrongAfter(broken, 5) <= 2, 'nor shift them', `${wrongAfter(broken, 5)} wrong`)
   await page.unroute('**/subtitle/**')
 
   const noted = readFileSync(join(LIB, '..', 'server.log'), 'utf8').split('\n').filter((l) => /event=subtitles/.test(l))
@@ -300,24 +314,39 @@ if (process.env.SPLICE !== '0') {
   check(noted.some((l) => /lines missing/.test(l)), 'and when an answer lacks lines it already had', noted.slice(-4).join(' | '))
 }
 
-const results = []
-for (const [label, to] of [['skip ahead 60 s', (t) => t + 60], ['skip ahead 30 s', (t) => t + 30], ['skip back 50 s', (t) => t - 50]]) {
-  console.log(`\n== ${label} (downloaded ${await downloaded()})`)
+t0 = Date.now()
+await page.goto(`${BASE}/watch/${ANIME}/2`, { waitUntil: 'domcontentloaded' })
+check(await until(playing, 180_000), 'a second episode plays, hardly downloaded yet')
+
+for (const [label, to, past] of [['skip ahead 60 s', (t) => t + 60, true], ['skip ahead 30 s', (t) => t + 30], ['skip back 50 s', (t) => t - 50]]) {
+  console.log(`\n== ${label} (downloaded ${await downloaded(2)})`)
+  const aim = await page.evaluate((code) => {
+    const v = document.querySelector('video')
+    return Math.max(0, Math.min(v.duration - 15, new Function('t', `return (${code})(t)`)(v.currentTime)))
+  }, to.toString())
+  if (past) {
+    const loaded = await fetch(`${BASE}/api/stream/${ANIME}-2/loaded`).then((r) => r.json()).catch(() => ({}))
+    check(loaded.ranges?.every(([from, end]) => aim < from || aim + 10 >= end) === true, `${label}: goes past the downloaded part`, `to ${aim.toFixed(0)} s, has ${JSON.stringify(loaded.ranges)}`)
+  }
   t0 = Date.now()
   await page.evaluate((code) => {
     const v = document.querySelector('video')
+    const over = v.ended
     v.currentTime = Math.max(0, Math.min(v.duration - 15, new Function('t', `return (${code})(t)`)(v.currentTime)))
+    if (over) void v.play()
   }, to.toString())
   const r = await watch(label, WATCH_S)
   await dumpEvents()
   const settled = r.shown.filter((s) => Number(s.at) > 8)
   const late = settled.filter((s) => s.blank || s.why)
-  results.push({ label, late: late.length, settled: settled.length, wrong: r.wrong.length })
+  plays(r, 8, label)
   check(late.length <= 2, `${label}: subtitles stay after the first 8 s`, `${late.length}/${settled.length} blank after 8 s`)
   check(r.wrong.length <= 2, `${label}: the right line shows`, `${r.wrong.length} wrong`)
 }
 
 console.log('\nconsole errors: ' + ([...new Set(errors)].slice(0, 8).join(' | ') || 'none'))
+const crashes = errors.filter((e) => e.startsWith('uncaught:'))
+check(crashes.length === 0, 'no page errors', crashes.join(' | '))
 await browser.close()
 killSwarm()
 console.log(failures ? `\n${failures} FAILED` : '\nall passed')

@@ -45,12 +45,14 @@ func TestReaddedTorrentAnnouncesAgain(t *testing.T) {
 
 	tt, err := cl.AddTorrent(mi)
 	require.NoError(t, err)
+	tt.DownloadAll()
 	wait("started")
 	tt.Drop()
 	wait("stopped")
 
-	_, err = cl.AddTorrent(mi)
+	tt, err = cl.AddTorrent(mi)
 	require.NoError(t, err)
+	tt.DownloadAll()
 	wait("started")
 
 	cl.lock()

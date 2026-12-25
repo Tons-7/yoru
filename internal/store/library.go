@@ -1,9 +1,9 @@
 package store
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -160,27 +160,39 @@ ON CONFLICT(id) DO UPDATE SET
         ELSE excluded.synced_at END
 WHERE ` + animeChanged()
 
+const countAlreadyRead = `EXISTS (SELECT 1 FROM tracker_push p WHERE p.tracker = '` + AniListTracker + `'
+    AND p.anime_id = excluded.anime_id AND p.repeat_count = excluded.repeat_count)`
+
 const entryUpdateSet = `
     status=excluded.status, progress=excluded.progress, score=excluded.score,
-    repeat_count=excluded.repeat_count, notes=excluded.notes,
+    progress_before=CASE WHEN excluded.status = 'COMPLETED' AND list_entry.status = 'COMPLETED'
+        THEN list_entry.progress_before END,
+    notes=excluded.notes,
     private=excluded.private, hidden=excluded.hidden,
     started_at=excluded.started_at, completed_at=excluded.completed_at,
     remote_updated_at=excluded.remote_updated_at,
     local_updated_at=max(list_entry.local_updated_at, excluded.local_updated_at), dirty=0`
 
 func buildUpsertEntry(guard bool) string {
-	where := ""
+	where, count := "", `excluded.repeat_count`
 	if guard {
-		where = " WHERE list_entry.dirty = 0 AND excluded.remote_updated_at > list_entry.remote_updated_at"
+		count = `(CASE WHEN ` + countAlreadyRead + ` THEN list_entry.repeat_count ELSE excluded.repeat_count END)`
+		where = ` WHERE list_entry.dirty = 0 AND (excluded.remote_updated_at > list_entry.remote_updated_at
+		    OR (excluded.remote_updated_at = list_entry.remote_updated_at AND (
+		        (list_entry.score = 0 AND excluded.score > 0)
+		        OR (coalesce(list_entry.notes, '') = '' AND coalesce(excluded.notes, '') <> '')
+		        OR (excluded.repeat_count > list_entry.repeat_count AND NOT ` + countAlreadyRead + `))))`
 	}
+	set := entryUpdateSet + `, repeat_count=` + count + `,
+    repeat_undone=CASE WHEN ` + count + ` > list_entry.repeat_count THEN 0 ELSE list_entry.repeat_undone END`
 	return `
 INSERT INTO list_entry (
     id, anime_id, status, progress, score, repeat_count, notes,
     private, hidden, started_at, completed_at,
     remote_updated_at, local_updated_at, dirty
 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0)
-ON CONFLICT(id) DO UPDATE SET` + entryUpdateSet + where + `
-ON CONFLICT(anime_id) DO UPDATE SET id=excluded.id,` + entryUpdateSet + where
+ON CONFLICT(id) DO UPDATE SET` + set + where + `
+ON CONFLICT(anime_id) DO UPDATE SET id=excluded.id,` + set + where
 }
 
 var (
@@ -205,6 +217,13 @@ func (s *Store) IsAdult(ctx context.Context, animeID int) (bool, error) {
 		return false, err
 	}
 	return adult == 1, nil
+}
+
+func (s *Store) IsPrivate(ctx context.Context, animeID int) (bool, error) {
+	var private bool
+	err := s.r.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM list_entry WHERE anime_id = ? AND private = 1)`, animeID).Scan(&private)
+	return private, err
 }
 
 func (s *Store) Format(ctx context.Context, animeID int) *string {
@@ -250,11 +269,7 @@ func (s *Store) ImportList(ctx context.Context, anime []Anime, entries []Entry, 
 		statement = upsertEntryBase
 	}
 	for _, e := range entries {
-		_, err := tx.ExecContext(ctx, statement,
-			e.ID, e.AnimeID, e.Status, e.Progress, e.Score, e.Repeat, e.Notes,
-			boolInt(e.Private), boolInt(e.Hidden),
-			nullable(e.StartedAt), nullable(e.CompletedAt), e.UpdatedAt, cmp.Or(int64(e.UpdatedAt), now))
-		if err != nil {
+		if _, err := takeEntry(ctx, tx, statement, e); err != nil {
 			return ImportResult{}, err
 		}
 	}
@@ -300,9 +315,14 @@ func dropMissingEntries(ctx context.Context, tx *sql.Tx, keep []Entry) (int, err
 	}
 
 	for _, id := range stale {
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM list_entry WHERE anime_id = ?`, id); err != nil {
-			return 0, err
+		for _, q := range []string{
+			`DELETE FROM list_entry WHERE anime_id = ?`,
+			`DELETE FROM tracker_push WHERE tracker = '` + AniListTracker + `' AND anime_id = ?`,
+			`DELETE FROM follow WHERE anime_id = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, id); err != nil {
+				return 0, err
+			}
 		}
 	}
 	return len(stale), nil
@@ -332,7 +352,12 @@ var librarySortSQL = map[string]string{
 	"airing":   "a.next_airing_at IS NULL, a.next_airing_at < unixepoch(), a.next_airing_at, a.title_romaji",
 	"progress": "e.progress DESC, e.local_updated_at DESC",
 	"watched":  "coalesce(p.last_played_at, 0) DESC, e.remote_updated_at DESC, e.local_updated_at DESC, a.title_romaji",
-	"new": `(a.status = 'RELEASING' AND coalesce(a.next_episode, 1) - 1 > coalesce(e.progress, 0)) DESC,
+	"new": `coalesce(CASE
+	            WHEN a.next_episode IS NOT NULL
+	                THEN a.status = 'RELEASING' AND a.next_episode - (coalesce(a.next_airing_at, 0) = 0 OR a.next_airing_at > unixepoch()) > coalesce(e.progress, 0)
+	            ELSE a.status IN ('RELEASING', 'FINISHED') AND a.episode_count > coalesce(e.progress, 0)
+	                 AND unixepoch() - unixepoch(a.end_date) >= -9 * 3600 AND unixepoch() - unixepoch(a.end_date) < 7 * 86400
+	        END, 0) DESC,
 	        coalesce(p.last_played_at, 0) DESC, e.local_updated_at DESC, a.title_romaji`,
 	"added": "e.id < 0 DESC, abs(e.id) DESC",
 	"status": `CASE e.status WHEN 'CURRENT' THEN 0 WHEN 'PLANNING' THEN 1 WHEN 'REPEATING' THEN 2
@@ -342,8 +367,11 @@ var librarySortSQL = map[string]string{
 
 const libraryWhere = `
 WHERE (?1 = '' OR e.status = ?1)
-  AND (?2 = '' OR a.title_romaji LIKE ?2 ESCAPE '\' OR a.title_english LIKE ?2 ESCAPE '\'
-       OR a.synonyms LIKE ?2 ESCAPE '\')
+  AND (?2 = '' OR NOT EXISTS (
+         SELECT 1 FROM json_each(?2) w
+         WHERE NOT (a.title_romaji LIKE w.value ESCAPE '\' OR coalesce(a.title_english, '') LIKE w.value ESCAPE '\'
+                    OR coalesce(a.title_native, '') LIKE w.value ESCAPE '\' OR replace(a.synonyms, '\u0026', '&') LIKE w.value ESCAPE '\'))
+       {fts})
   AND (?5 = '' OR a.format = ?5 OR (?5 = 'TV' AND a.format = 'TV_SHORT'))
   AND (?6 = 0 OR a.status = 'RELEASING')
   AND (?7 = 0
@@ -408,18 +436,30 @@ var inProgress = `dismissed = 0 AND position_s >= 15
 
 const latestFirst = `ORDER BY last_played_at DESC, watched, CAST(ep_key AS INTEGER) DESC, ep_key DESC`
 
+func undatedEpisode(animeID, episode string) string {
+	return `EXISTS (
+          SELECT 1 FROM airing_delay w JOIN anime wa ON wa.id = w.anime_id
+          WHERE w.anime_id = ` + animeID + ` AND w.episode <= ` + episode + ` AND w.now_at IS NULL
+            AND wa.next_episode IS NULL AND coalesce(wa.status, '') <> 'FINISHED'
+            AND NOT EXISTS (SELECT 1 FROM notified_release n WHERE n.anime_id = w.anime_id AND n.episode >= w.episode)
+            AND NOT EXISTS (SELECT 1 FROM local_file lf WHERE lf.anime_id = w.anime_id AND lf.episode >= w.episode AND lf.missing = 0)
+            AND NOT EXISTS (SELECT 1 FROM torrent_file tf WHERE tf.anime_id = w.anime_id AND tf.selected = 1
+                            AND CAST(tf.ep_key AS INTEGER) >= w.episode))`
+}
+
 var continuePicks = `
 WITH resume AS (
     SELECT anime_id, ep_key, position_s, duration_s, watched, last_played_at, rn
     FROM (SELECT playback.*, ROW_NUMBER() OVER (PARTITION BY anime_id ` + latestFirst + `) AS rn
           FROM playback WHERE dismissed = 0) playback
     WHERE rn = 1 AND ` + inProgress + `
+      AND NOT EXISTS (SELECT 1 FROM list_entry l WHERE l.anime_id = playback.anime_id AND l.status = 'DROPPED')
 ),
 upnext AS (
     SELECT e.anime_id,
            cast(e.progress + 1 AS TEXT) AS ep_key,
            NULL AS position_s, NULL AS duration_s, 0 AS watched,
-           coalesce((SELECT max(last_played_at) FROM playback p WHERE p.anime_id = e.anime_id),
+           coalesce((SELECT nullif(max(last_played_at), 0) FROM playback p WHERE p.anime_id = e.anime_id),
                     e.local_updated_at) AS last_played_at
     FROM list_entry e
     JOIN anime a ON a.id = e.anime_id
@@ -429,12 +469,17 @@ upnext AS (
       AND (a.next_episode IS NULL OR a.next_airing_at IS NULL
            OR e.progress + 1 < a.next_episode
            OR (e.progress + 1 = a.next_episode AND a.next_airing_at <= unixepoch()))
+      AND NOT ` + undatedEpisode("e.anime_id", "e.progress + 1") + `
+      AND NOT ` + breakEpisode("e.anime_id", "e.progress + 1") + `
       AND e.anime_id NOT IN (SELECT anime_id FROM resume WHERE rn = 1)
       AND NOT EXISTS (
           SELECT 1 FROM playback d
           WHERE d.anime_id = e.anime_id
-            AND d.ep_key = cast(e.progress + 1 AS TEXT)
-            AND d.dismissed = 1)
+            AND d.dismissed = 1
+            AND CAST(d.ep_key AS INTEGER) - e.progress - 1 = (
+                SELECT count(*) FROM filler f
+                WHERE f.mal_id = a.mal_id AND f.number > e.progress AND f.number < CAST(d.ep_key AS INTEGER)
+                  AND (f.kind = 'filler' OR coalesce(f.recap, 0) = 1)))
 ),
 picks AS (
     SELECT anime_id, ep_key, position_s, duration_s, watched, last_played_at
@@ -472,19 +517,33 @@ func (f LibraryFilter) extras() []any {
 }
 
 func (s *Store) Library(ctx context.Context, f LibraryFilter, p Paging) (Page[LibraryItem], error) {
-	like := ""
-	if q := strings.TrimSpace(f.Query); q != "" {
-		like = "%" + escapeLike(q) + "%"
+	words, extras, whole := "", f.extras(), ""
+	if q := plainQuotes.Replace(strings.TrimSpace(f.Query)); q != "" {
+		var like []string
+		for _, word := range strings.Fields(q) {
+			like = append(like, "%"+escapeLike(word)+"%")
+		}
+		raw, err := json.Marshal(like)
+		if err != nil {
+			return Page[LibraryItem]{}, err
+		}
+		words = string(raw)
+		if !needsSubstringMatch(q) {
+			whole = `OR a.id IN (SELECT rowid FROM anime_fts WHERE anime_fts MATCH ?11)`
+			extras = append(extras, ftsPrefix(q))
+		}
 	}
+	where := strings.NewReplacer("{fts}", whole)
 	return s.libraryPage(ctx, p,
-		libraryQuery(f.Sort, f.Favourite, s.TitleMode(ctx, 0)),
-		append([]any{f.Status, like, p.PerPage + 1, p.Offset()}, f.extras()...),
-		`SELECT count(*)`+libraryFrom(f.Favourite)+libraryFilterWhere(f.Favourite),
-		append([]any{f.Status, like, 0, 0}, f.extras()...))
+		where.Replace(libraryQuery(f.Sort, f.Favourite, s.TitleMode(ctx, 0))),
+		append([]any{f.Status, words, p.PerPage + 1, p.Offset()}, extras...),
+		where.Replace(`SELECT count(*)`+libraryFrom(f.Favourite)+libraryFilterWhere(f.Favourite)),
+		append([]any{f.Status, words, 0, 0}, extras...))
 }
 
 func (s *Store) libraryPage(ctx context.Context, p Paging, query string, args []any, count string, countArgs []any) (Page[LibraryItem], error) {
 	mode := s.TitleMode(ctx, 0)
+	undated := s.undatedNext(ctx)
 	tx, err := s.r.BeginTx(ctx, nil)
 	if err != nil {
 		return Page[LibraryItem]{}, err
@@ -497,6 +556,11 @@ func (s *Store) libraryPage(ctx context.Context, p Paging, query string, args []
 	var total int
 	if err := tx.QueryRowContext(ctx, count, countArgs...).Scan(&total); err != nil {
 		return Page[LibraryItem]{}, err
+	}
+	for i := range items {
+		if n, ok := undated[items[i].ID]; ok && items[i].NextEpisode == nil {
+			items[i].NextEpisode = &n
+		}
 	}
 	return NewPage(items, p, total), nil
 }
@@ -546,7 +610,20 @@ func (s *Store) statusCounts(ctx context.Context, query string, into map[string]
 
 func (s *Store) ContinueWatching(ctx context.Context, p Paging) (Page[LibraryItem], error) {
 	threshold := s.watchedThreshold(ctx)
-	return s.libraryPage(ctx, p, continueQuery, []any{threshold, p.PerPage + 1, p.Offset()}, continueCountQuery, []any{threshold})
+	page, err := s.libraryPage(ctx, p, continueQuery, []any{threshold, p.PerPage + 1, p.Offset()}, continueCountQuery, []any{threshold})
+	if err != nil {
+		return page, err
+	}
+	for i := range page.Items {
+		it := &page.Items[i]
+		if it.Resume != nil {
+			continue
+		}
+		if next, err := s.NextEpisode(ctx, it.ID, it.Progress); err == nil && next > it.Progress+1 {
+			it.Resume = &Resume{EpKey: strconv.Itoa(next), Episode: &next}
+		}
+	}
+	return page, nil
 }
 
 func libraryRows(ctx context.Context, tx *sql.Tx, mode string, query string, args ...any) ([]LibraryItem, error) {

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -27,6 +28,9 @@ import (
 
 	"github.com/bodgit/sevenzip"
 	"github.com/ulikunitz/xz"
+
+	"yoru/internal/fetch"
+	"yoru/internal/proc"
 )
 
 type Release struct {
@@ -134,12 +138,7 @@ func (m *Manager) Latest(ctx context.Context, name string) (string, error) {
 		return "", err
 	}
 
-	m.mu.Lock()
-	if m.latest == nil {
-		m.latest = map[string]latestVersion{}
-	}
-	m.latest[name] = latestVersion{version: rel.Version, at: time.Now()}
-	m.mu.Unlock()
+	m.keepLatest(name, rel.Version)
 	return rel.Version, nil
 }
 
@@ -149,10 +148,12 @@ func (m *Manager) LatestKnown(name string) string {
 	return m.latest[name].version
 }
 
+var lookupTimeout = time.Minute
+
 func New(binDir string, log *slog.Logger) *Manager {
 	return &Manager{
 		binDir:  binDir,
-		http:    &http.Client{Timeout: 30 * time.Minute},
+		http:    &http.Client{Timeout: lookupTimeout},
 		log:     log,
 		github:  "https://api.github.com",
 		gyan:    "https://www.gyan.dev/ffmpeg/builds",
@@ -200,7 +201,6 @@ func (m *Manager) Install(name string) error {
 			})
 			return
 		}
-		m.set(name, func(p *Progress) { p.Stage = StageDone })
 		m.log.Info("dependency installed", "component", name)
 
 		m.mu.Lock()
@@ -209,6 +209,7 @@ func (m *Manager) Install(name string) error {
 		if hook != nil {
 			hook(name)
 		}
+		m.set(name, func(p *Progress) { p.Stage = StageDone })
 	}()
 	return nil
 }
@@ -234,8 +235,11 @@ func (m *Manager) set(name string, apply func(*Progress)) {
 
 func (m *Manager) install(ctx context.Context, spec *component) error {
 	release, err := spec.resolve(ctx, m)
+	if _, ok := errors.AsType[limited](err); ok {
+		return err
+	}
 	if err != nil {
-		return fmt.Errorf("resolve: %w", err)
+		return fmt.Errorf("couldn't look up the newest version: %w", err)
 	}
 	m.set(spec.name, func(p *Progress) {
 		p.Stage = StageDownloading
@@ -323,29 +327,16 @@ func (m *Manager) install(ctx context.Context, spec *component) error {
 var errChecksum = errors.New("checksum mismatch, refusing to install")
 
 func (m *Manager) download(ctx context.Context, name, url, dest, digest string) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	quiet := time.AfterFunc(stallAfter, func() { cancel(errStalled) })
-	defer quiet.Stop()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	body, err := fetch.Open(ctx, m.http, url, userAgent, stallAfter)
+	if refused, ok := errors.AsType[fetch.Status](err); ok {
+		return fmt.Errorf("%w from %s", refused, url)
+	}
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", userAgent)
+	defer body.Close()
 
-	client := *m.http
-	client.Timeout = 0
-	res, err := client.Do(req)
-	if err != nil {
-		return stallOr(ctx, err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: HTTP %d", url, res.StatusCode)
-	}
-
-	m.set(name, func(p *Progress) { p.Total = res.ContentLength })
+	m.set(name, func(p *Progress) { p.Total = body.Total })
 
 	f, err := os.Create(dest)
 	if err != nil {
@@ -358,13 +349,12 @@ func (m *Manager) download(ctx context.Context, name, url, dest, digest string) 
 		sum, digest = md5.New(), h
 	}
 	n, err := io.Copy(io.MultiWriter(f, sum), &counter{
-		reader: res.Body,
+		reader: body,
 		report: func(n int64) { m.set(name, func(p *Progress) { p.Bytes = n }) },
-		alive:  func() { quiet.Reset(stallAfter) },
 	})
 	f.Close()
 	if err != nil {
-		return stallOr(ctx, err)
+		return err
 	}
 
 	if digest == "" {
@@ -383,30 +373,17 @@ func (m *Manager) download(ctx context.Context, name, url, dest, digest string) 
 
 var stallAfter = time.Minute
 
-var errStalled = errors.New("the download stopped: no data for a minute")
-
-func stallOr(ctx context.Context, err error) error {
-	if errors.Is(context.Cause(ctx), errStalled) {
-		return errStalled
-	}
-	return err
-}
-
 type counter struct {
 	reader   io.Reader
 	report   func(int64)
-	alive    func()
 	total    int64
 	reported int64
 }
 
 func (c *counter) Read(p []byte) (int, error) {
 	n, err := c.reader.Read(p)
-	if n > 0 && c.alive != nil {
-		c.alive()
-	}
 	c.total += int64(n)
-	if c.total-c.reported > 4<<20 {
+	if c.total-c.reported >= 256<<10 {
 		c.reported = c.total
 		c.report(c.total)
 	}
@@ -460,11 +437,8 @@ func untar(ctx context.Context, archive, dest string, keep func(string) bool) er
 		if h.Typeflag != tar.TypeReg || keep != nil && !keep(h.Name) {
 			continue
 		}
-		target := filepath.Join(dest, filepath.FromSlash(h.Name))
-		if !strings.HasPrefix(target, filepath.Clean(dest)+string(os.PathSeparator)) {
-			return fmt.Errorf("archive entry escapes the target directory: %s", h.Name)
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		target, err := entryPath(dest, h.Name)
+		if err != nil {
 			return err
 		}
 		if err := writeEntry(openTar{r}, target); err != nil {
@@ -485,23 +459,7 @@ func unzip(archive, dest string, keep func(string) bool) error {
 	defer r.Close()
 
 	for _, f := range r.File {
-		target := filepath.Join(dest, filepath.FromSlash(f.Name))
-		if !strings.HasPrefix(target, filepath.Clean(dest)+string(os.PathSeparator)) {
-			return fmt.Errorf("archive entry escapes the target directory: %s", f.Name)
-		}
-		if keep != nil && !f.FileInfo().IsDir() && !keep(f.Name) {
-			continue
-		}
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		if err := writeEntry(f, target); err != nil {
+		if err := unpackEntry(f, f.Name, f.FileInfo().IsDir(), dest, keep); err != nil {
 			return err
 		}
 	}
@@ -516,27 +474,33 @@ func un7z(archive, dest string, keep func(string) bool) error {
 	defer r.Close()
 
 	for _, f := range r.File {
-		target := filepath.Join(dest, filepath.FromSlash(f.Name))
-		if !strings.HasPrefix(target, filepath.Clean(dest)+string(os.PathSeparator)) {
-			return fmt.Errorf("archive entry escapes the target directory: %s", f.Name)
-		}
-		if keep != nil && !f.FileInfo().IsDir() && !keep(f.Name) {
-			continue
-		}
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		if err := writeEntry(f, target); err != nil {
+		if err := unpackEntry(f, f.Name, f.FileInfo().IsDir(), dest, keep); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func unpackEntry(f entry, name string, dir bool, dest string, keep func(string) bool) error {
+	target, err := entryPath(dest, name)
+	if err != nil {
+		return err
+	}
+	if dir {
+		return os.MkdirAll(target, 0o755)
+	}
+	if keep != nil && !keep(name) {
+		return nil
+	}
+	return writeEntry(f, target)
+}
+
+func entryPath(dest, name string) (string, error) {
+	target := filepath.Join(dest, filepath.FromSlash(name))
+	if !strings.HasPrefix(target, filepath.Clean(dest)+string(os.PathSeparator)) {
+		return "", fmt.Errorf("archive entry escapes the target directory: %s", name)
+	}
+	return target, nil
 }
 
 type entry interface {
@@ -544,6 +508,9 @@ type entry interface {
 }
 
 func writeEntry(f entry, target string) error {
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
 	src, err := f.Open()
 	if err != nil {
 		return err
@@ -630,11 +597,11 @@ func swapIn(dest string) error {
 	old := dest + ".old"
 	os.Remove(old)
 	if _, err := os.Stat(dest); err == nil {
-		if err := os.Rename(dest, old); err != nil {
+		if err := proc.Rename(dest, old); err != nil {
 			return fmt.Errorf("replace %s: %w", filepath.Base(dest), err)
 		}
 	}
-	if err := os.Rename(dest+".new", dest); err != nil {
+	if err := proc.Rename(dest+".new", dest); err != nil {
 		os.Rename(old, dest)
 		return fmt.Errorf("replace %s: %w", filepath.Base(dest), err)
 	}
@@ -679,8 +646,10 @@ var obsolete = []string{"rqbit"}
 const installInFlight = time.Hour
 
 func (m *Manager) RemoveObsolete() []string {
-	staging, _ := filepath.Glob(filepath.Join(m.binDir, ".install-*"))
-	for _, p := range staging {
+	bin := os.DirFS(m.binDir)
+	staging, _ := fs.Glob(bin, ".install-*")
+	for _, name := range staging {
+		p := filepath.Join(m.binDir, name)
 		if info, err := os.Stat(p); err == nil && time.Since(info.ModTime()) < installInFlight {
 			continue
 		}
@@ -693,8 +662,10 @@ func (m *Manager) RemoveObsolete() []string {
 		}
 		if c.into != "" && c.glob != "" {
 			for _, ext := range []string{".new", ".old"} {
-				found, _ := filepath.Glob(filepath.Join(m.binDir, c.into, c.glob+ext))
-				leftovers = append(leftovers, found...)
+				found, _ := fs.Glob(bin, path.Join(c.into, c.glob+ext))
+				for _, name := range found {
+					leftovers = append(leftovers, filepath.Join(m.binDir, name))
+				}
 			}
 		}
 		for _, p := range leftovers {
@@ -759,7 +730,20 @@ func (m *Manager) record(name, version string) error {
 	if err != nil {
 		return err
 	}
-	return writeWhole(path, raw)
+	if err := writeWhole(path, raw); err != nil {
+		return err
+	}
+	m.keepLatest(name, version)
+	return nil
+}
+
+func (m *Manager) keepLatest(name, version string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.latest == nil {
+		m.latest = map[string]latestVersion{}
+	}
+	m.latest[name] = latestVersion{version: version, at: time.Now()}
 }
 
 func writeWhole(path string, raw []byte) error {

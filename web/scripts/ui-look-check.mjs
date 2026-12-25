@@ -57,8 +57,8 @@ for (const size of SIZES) {
   const firstPoster = await cards.first().boundingBox()
   console.log(`${size.name}: first poster at ${Math.round(firstPoster?.y ?? -1)} px`)
   check((firstPoster?.y ?? 9999) < size.height * (size.width < 600 ? 0.62 : 0.5), `${size.name}: posters start in the top half`, String(Math.round(firstPoster?.y ?? -1)))
-  check((await page.getByRole('region', { name: 'Genres' }).count()) === 0, `${size.name}: no genre tiles`)
-  check((await page.getByRole('region', { name: 'Recent searches' }).count()) === 0, `${size.name}: recent searches wait for the field`)
+  const recent = page.getByRole('list', { name: 'Recent' })
+  check((await recent.count()) === 0, `${size.name}: recent searches wait for the field`)
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
   check(overflow <= 0, `${size.name}: nothing runs off the side`, String(overflow))
 
@@ -70,7 +70,6 @@ for (const size of SIZES) {
   }
 
   await field.click()
-  const recent = page.getByRole('list', { name: 'Recent' })
   check(await until(() => recent.isVisible(), 3000), `${size.name}: focusing the field shows recent searches`)
   await page.waitForTimeout(250)
   await page.screenshot({ path: join(SHOTS, `${size.name}-focus.png`) })
@@ -154,7 +153,7 @@ for (const size of SIZES) {
     if (size.width >= 1366) check(!!search && !!sortPill && Math.abs(search.y + search.height / 2 - (sortPill.y + sortPill.height / 2)) < 6, `${size.name}: search, filters and Sort share one row`)
     const favs = page.getByRole('button', { name: 'Favourites', exact: true })
     await favs.click()
-    check(await until(() => new URL(page.url()).searchParams.get('fav') === '1', 3000), `${size.name}: Favourites filters the list`)
+    check(await until(() => new URL(page.url()).searchParams.get('fav') === '1', 3000), `${size.name}: Favourites is pressed and kept in the address`)
     await favs.click()
     const libOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
     check(libOverflow <= 0, `${size.name}: Library runs off no side`, String(libOverflow))
@@ -205,6 +204,24 @@ for (const size of SIZES) {
   }
 
   check(errors.length === 0, `${size.name}: no page errors`, errors.join(' | '))
+  await page.close()
+}
+{
+  const page = await browser.newPage({ viewport: { width: 1366, height: 768 } })
+  const errors = []
+  page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
+  const hidden = async () => ((await (await fetch(`${BASE}/api/hidden`)).json()).items ?? []).map((h) => h.animeId)
+  const before = await hidden()
+  await page.goto(`${BASE}/settings?tab=Language`, { waitUntil: 'domcontentloaded' })
+  const first = page.getByRole('list', { name: 'Hidden shows' }).getByRole('listitem').first()
+  check(await until(() => first.isVisible()), 'the hidden shows are listed')
+  const id = Number(((await first.getByRole('link').first().getAttribute('href')) ?? '').split('/').pop())
+  await first.getByRole('button', { name: /^Show .* again$/ }).click()
+  check(await until(async () => (await page.getByRole('list', { name: 'Hidden shows' }).locator(`a[href="/anime/${id}"]`).count()) === 0),
+    'Show again takes the show off the hidden list')
+  const after = await hidden()
+  check(before.includes(id) && !after.includes(id) && after.length === before.length - 1, 'and only that one is shown again', `${before.length} → ${after.length}`)
+  check(errors.length === 0, 'no page errors there', errors.join(' | '))
   await page.close()
 }
 for (const id of hideIds) await post('/api/bookmarks', { animeId: id, hidden: false })

@@ -5,7 +5,7 @@ import { cx } from '../lib/format'
 import { useAccess, useNotifications } from '../lib/queries'
 import { useNewSettings } from '../lib/whatsNew'
 import { ActivityMark } from './ActivityRing'
-import { placeOf, type Place } from './places'
+import { placeOf, topIfHere, type Place } from './places'
 import { useAccount } from './you'
 import { Avatar } from './YouBits'
 
@@ -25,7 +25,7 @@ export function BottomTabs() {
   return (
     <nav
       aria-label="Main"
-      className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-base-950/90 pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] backdrop-blur-xl backdrop-saturate-150"
+      className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-base-950 pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
     >
       <div className="flex">
         {PLACES.map(({ place, to, label, icon: Icon }) => (
@@ -53,7 +53,7 @@ function YouTab({ active, useActivity }: { active: boolean; useActivity: () => A
   const fresh = useNewSettings().unseen
   const busy = activity.count > 0
   const cornerTaken = busy || activity.trouble > 0
-  const dot = attention ? 'bg-amber-400' : unread > 0 || done || fresh ? 'bg-sky-300' : null
+  const dot = attention ? 'bg-amber-400' : unread > 0 || done ? 'bg-sky-300' : fresh ? 'bg-accent-400' : null
   const words = [
     activityWords(activity, done),
     unread > 0 && `${unread} unread ${unread === 1 ? 'notification' : 'notifications'}`,
@@ -106,6 +106,7 @@ function Tab({
   return (
     <Link
       to={to}
+      onClick={(e) => topIfHere(e, to)}
       aria-current={active ? 'page' : undefined}
       aria-label={name}
       className={cx(

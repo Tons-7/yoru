@@ -2,6 +2,7 @@ package score
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -13,14 +14,37 @@ type GroupTier struct {
 	Level int
 	Name  string
 	match *regexp.Regexp
+
+	byName, remux bool
 }
 
+var (
+	remuxWord  = regexp.MustCompile(`(?i)\bremux\b`)
+	needsRemux = regexp.MustCompile(`(?i)\(\?<?=[^)]*remux`)
+	notBefore  = regexp.MustCompile(`(?i)(^|[^a-z0-9])not-$`)
+)
+
 func NewGroupTier(kind string, level int, name, pattern string) GroupTier {
+	t := GroupTier{Kind: kind, Level: level, Name: name}
 	re, err := regexp.Compile("(?i)" + pattern)
 	if err != nil {
-		re = regexp.MustCompile(`(?i)(^|[^a-z0-9])` + regexp.QuoteMeta(name) + `($|[^a-z0-9])`)
+		t.byName, t.remux = true, needsRemux.MatchString(pattern)
+		re = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(` + regexp.QuoteMeta(name) + `)(?:$|[^a-z0-9-])`)
 	}
-	return GroupTier{Kind: kind, Level: level, Name: name, match: re}
+	t.match = re
+	return t
+}
+
+func (t GroupTier) names(title string) bool {
+	if !t.byName {
+		return t.match.MatchString(title)
+	}
+	if t.remux && !remuxWord.MatchString(title) {
+		return false
+	}
+	return slices.ContainsFunc(t.match.FindAllStringSubmatchIndex(title, -1), func(at []int) bool {
+		return !notBefore.MatchString(title[:at[2]])
+	})
 }
 
 var groupTiers atomic.Pointer[[]GroupTier]
@@ -42,7 +66,7 @@ func tiersOf(title string, rel parse.Release) (grade *GroupTier, lq bool) {
 	disc := rel.Source == "BD" || rel.Source == "BDRemux" || rel.Source == "DVD"
 	for i := range *tiers {
 		t := &(*tiers)[i]
-		if !t.match.MatchString(title) {
+		if !t.names(title) {
 			continue
 		}
 		switch {

@@ -1,4 +1,4 @@
-import { createContext } from 'react'
+import { createContext, type KeyboardEvent } from 'react'
 import { cx } from './format'
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger'
@@ -19,6 +19,11 @@ const SIZES: Record<ButtonSize, string> = {
 
 export const overlayButton = 'rounded-md px-3 py-1.5 text-sm pointer-coarse:min-h-11'
 
+export const confirmPanel =
+  'relative w-full max-w-sm animate-rise rounded-xl border border-base-800 bg-base-900 p-5 shadow-2xl'
+
+export const confirmTitle = 'text-lg font-semibold text-white'
+
 export const focusRing =
   'focus:outline-hidden focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-base-950'
 
@@ -31,4 +36,12 @@ export function buttonClass(variant: ButtonVariant = 'secondary', size: ButtonSi
   )
 }
 
+export function saveOnEnter(e: KeyboardEvent<HTMLInputElement>) {
+  if (e.key !== 'Enter') return
+  const box = e.currentTarget
+  box.blur()
+  if (!window.matchMedia('(pointer: coarse)').matches) box.focus()
+}
+
 export const ControlLabel = createContext<string | undefined>(undefined)
+export const ControlHint = createContext<string | undefined>(undefined)

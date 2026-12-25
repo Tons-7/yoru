@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,6 +36,17 @@ func (r *recentIDs) fresh(media []anilist.Media, now time.Time) []anilist.Media 
 	return out
 }
 
+func (r *recentIDs) note(ids []int, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.seen == nil {
+		r.seen = map[int]time.Time{}
+	}
+	for _, id := range ids {
+		r.seen[id] = now
+	}
+}
+
 func (i *Importer) Remember(ctx context.Context, media []anilist.Media) {
 	if anilist.UsedSaved(ctx) {
 		return
@@ -43,8 +55,10 @@ func (i *Importer) Remember(ctx context.Context, media []anilist.Media) {
 	if len(media) == 0 {
 		return
 	}
-	go i.remember(context.WithoutCancel(ctx), media)
+	i.saving.Go(func() { i.remember(context.WithoutCancel(ctx), media) })
 }
+
+func (i *Importer) Wait() { i.saving.Wait() }
 
 func (i *Importer) remember(ctx context.Context, media []anilist.Media) {
 	if _, err := i.Save(ctx, media); err != nil {
@@ -59,6 +73,15 @@ func (i *Importer) remember(ctx context.Context, media []anilist.Media) {
 		entries[n] = mediaToEntry(m)
 	}
 	added, err := i.store.NotInCorpus(ctx, ids)
+	if err == nil {
+		var recent []int
+		for _, m := range media {
+			if slices.Contains(added, m.ID) && recentlyMade(m) {
+				recent = append(recent, m.ID)
+			}
+		}
+		err = i.store.QueueSeasonCheck(ctx, recent)
+	}
 	if err == nil {
 		_, err = i.store.SaveCorpus(ctx, entries)
 	}
@@ -111,9 +134,16 @@ func (i *Importer) Kept(ctx context.Context, id int) (m anilist.Media, at time.T
 		aired := k.NextAiringAt > 0 && k.NextAiringAt <= now.Unix()
 		fresh = age < AiringFreshFor && !aired
 	default:
-		fresh = age < UpcomingFreshFor
+		fresh = age < AiringFreshFor || age < UpcomingFreshFor && !begun(m.StartDate, now)
 	}
-	return m, k.SyncedAt, fresh, true
+	return m, k.SyncedAt, fresh && age > -time.Minute, true
+}
+
+var japan = time.FixedZone("JST", 9*3600)
+
+func begun(d anilist.FuzzyDate, now time.Time) bool {
+	return d.Year != nil && d.Month != nil && d.Day != nil &&
+		!now.Before(time.Date(*d.Year, time.Month(*d.Month), *d.Day, 0, 0, 0, 0, japan))
 }
 
 func FromRecord(a store.Anime) anilist.Media {
@@ -136,7 +166,6 @@ func FromRecord(a store.Anime) anilist.Media {
 	_ = json.Unmarshal([]byte(a.Genres), &m.Genres)
 	_ = json.Unmarshal([]byte(a.Synonyms), &m.Synonyms)
 	_ = json.Unmarshal([]byte(a.Tags), &m.Tags)
-	_ = json.Unmarshal([]byte(a.Links), &m.Links)
 
 	var studios []string
 	_ = json.Unmarshal([]byte(a.Studios), &studios)

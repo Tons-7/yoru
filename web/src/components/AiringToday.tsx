@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import type { ScheduleItem } from '../lib/api'
 import { toCard } from '../lib/cards'
-import { airTime, cx, playLabel } from '../lib/format'
+import { airTime, cx, isFilm } from '../lib/format'
 import { useNow, useSchedule } from '../lib/queries'
 import { releaseState, TONE_TEXT } from '../lib/aired'
 import { HoverInfo } from './HoverInfo'
@@ -11,6 +11,8 @@ import { Badge } from './ui'
 
 const TITLE = 'Airing today'
 const TO = '/schedule?view=coming'
+
+let placedAt = ''
 
 export function AiringToday({ folded, onUnfold }: { folded: boolean; onUnfold: () => void }) {
   const schedule = useSchedule(1)
@@ -36,6 +38,9 @@ export function AiringToday({ folded, onUnfold }: { folded: boolean; onUnfold: (
     const track = el?.closest<HTMLElement>('[data-rail-track]')
     if (!el || !track || !today || placed.current === today.date) return
     placed.current = today.date
+    const spot = `${today.date} ${next?.animeId}-${next?.episode}`
+    if (placedAt === spot) return
+    placedAt = spot
     const left = track.scrollLeft + el.getBoundingClientRect().left - track.getBoundingClientRect().left - 4
     track.scrollTo({ left, behavior: 'instant' })
   }, [today, next, folded])
@@ -83,7 +88,7 @@ function AiringCard({ item, next, aired, now }: { item: ScheduleItem; next: bool
         color: item.colour,
         cover: item.cover,
         progress: item.progress,
-        play: aired ? { to: `/watch/${item.animeId}/${item.episode}`, label: playLabel(item.episode, false) } : undefined,
+        play: aired ? { episode: item.episode, film: isFilm({ format: item.format, episodes: item.show?.episodes }) } : undefined,
       }}
     >
       <Link to={`/anime/${item.animeId}`} className="press group/airing block rounded-card focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white">
@@ -95,6 +100,7 @@ function AiringCard({ item, next, aired, now }: { item: ScheduleItem; next: bool
               loading="lazy"
               className={cx(
                 'size-full object-cover transition-transform duration-300 group-hover/airing:scale-105',
+                !item.show?.banner && 'object-[center_20%]',
                 aired && 'brightness-75',
               )}
             />
@@ -107,9 +113,14 @@ function AiringCard({ item, next, aired, now }: { item: ScheduleItem; next: bool
           <span className={cx('min-w-0 truncate', aired && 'text-base-500')}>
             {airTime(item.airingAt)} · Ep {item.episode}
           </span>
-          {next && <Badge tone="sky">Next</Badge>}
+          {next && <Badge tone="accent">Next</Badge>}
         </p>
-        {state && <p className={cx('text-[13px]', TONE_TEXT[state.tone])}>{state.word}</p>}
+        {state && (
+          <p className={cx('text-[13px]', TONE_TEXT[state.tone])}>
+            {state.word}
+            {state.checked && <span className="text-base-500"> · {state.checked}</span>}
+          </p>
+        )}
       </Link>
     </HoverInfo>
   )

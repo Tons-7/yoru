@@ -76,7 +76,7 @@ try {
   await unfold.click()
   check(await until(() => cards('Sequels you missed').first().isVisible()), 'Show opens it again')
   await rail('Sequels you missed').getByRole('button', { name: 'Add to list' }).first().click()
-  await page.getByRole('menuitem', { name: 'Plan to watch' }).click()
+  await page.getByRole('menuitemradio', { name: 'Plan to watch' }).click()
   check(await until(() => rail('Sequels you missed').getByRole('button', { name: 'Listed as Plan to watch' }).first().isVisible()),
     "a sequel's bookmark fills once it's on the list")
   await page.close()
@@ -96,7 +96,7 @@ try {
   check(await until(async () => (await forYouSwitch.getAttribute('aria-checked')) === 'false'), 'For you switched off')
   forYouAsked = 0
   await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
-  await until(() => page.getByRole('heading', { name: 'Top 10', exact: true }).isVisible())
+  check(await until(() => page.getByRole('heading', { name: 'Top 10', exact: true }).isVisible()), 'Home loads without it')
   check((await page.getByRole('heading', { name: 'For you', exact: true }).count()) === 0 && forYouAsked === 0,
     'and it leaves Home, nothing asked for it', `asked ${forYouAsked}`)
   const shownAgain = await fetch(`${BASE}/api/prefs`, { method: 'POST', body: JSON.stringify({ key: 'home.hidden', value: '[]' }) })
@@ -106,7 +106,7 @@ try {
   page = await fresh()
   await page.route('**/api/home/{sequels,for-you}', (route) => route.fulfill({ json: { items: [] } }))
   await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
-  await until(() => page.getByRole('heading', { name: 'Top 10', exact: true }).isVisible())
+  check(await until(() => page.getByRole('heading', { name: 'Top 10', exact: true }).isVisible()), 'Home loads with no picks')
   check((await page.getByRole('heading', { name: /^(Sequels you missed|For you)$/ }).count()) === 0, 'with nothing to show, neither rail is there')
   await page.close()
 
@@ -210,6 +210,23 @@ try {
   check(await card.getByRole('link', { name: 'Reconnect', exact: true }).isVisible(), 'Reconnect takes its place')
   await card.getByRole('button', { name: 'Use my own client' }).click()
   check(await until(() => card.getByLabel('Client ID').isVisible()), 'Use my own client opens the keys form')
+
+  const imports = []
+  await page.route('**/api/sync?*', (route) => {
+    imports.push(new URL(route.request().url()).searchParams.get('mode'))
+    return route.fulfill({ json: { entries: 3, removed: imports.at(-1) === 'replace' ? 1 : 0 } })
+  })
+  await card.getByRole('button', { name: 'Merge list', exact: true }).click()
+  check(await until(() => card.getByText('Imported 3 entries.').isVisible()), 'Merge list brings the list in and says how many')
+  check(imports.join(',') === 'merge', 'as a merge', imports.join(','))
+  await card.getByText('Replace', { exact: true }).click()
+  await card.getByRole('button', { name: 'Replace list', exact: true }).click()
+  const replace = card.getByRole('button', { name: 'Yes, replace', exact: true })
+  check(await until(() => replace.isVisible()), 'Replace list asks first')
+  check(imports.length === 1, 'and sends nothing yet', imports.join(','))
+  await replace.click()
+  check(await until(() => card.getByText('Imported 3 entries, removed 1.').isVisible()), 'then replaces, saying what went')
+  check(imports.join(',') === 'merge,replace', 'as a replace', imports.join(','))
   await page.close()
 
   check(errors.length === 0, 'no page errors', errors.join(' | '))

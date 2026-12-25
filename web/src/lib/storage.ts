@@ -10,7 +10,5 @@ export function writeKey(key: string, value: string | null) {
   try {
     if (value === null) localStorage.removeItem(key)
     else localStorage.setItem(key, value)
-  } catch {
-    return
-  }
+  } catch {}
 }

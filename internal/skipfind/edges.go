@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"yoru/internal/proc"
+	"yoru/internal/transcode"
 )
 
 const (
@@ -30,9 +31,10 @@ func SnapWindow(at float64) (from, length float64) {
 }
 
 func Silences(ctx context.Context, ffmpeg, path string, start, length float64) ([]Quiet, error) {
-	cmd := proc.Background(exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-nostats",
-		"-ss", fmt.Sprintf("%.3f", start), "-t", fmt.Sprintf("%.3f", length), "-i", path,
-		"-vn", "-sn", "-dn", "-af", "silencedetect=n=-45dB:d=0.25", "-f", "null", "-"))
+	args := append([]string{"-hide_banner", "-nostats",
+		"-ss", fmt.Sprintf("%.3f", start), "-t", fmt.Sprintf("%.3f", length)}, transcode.Input(path)...)
+	cmd := proc.Background(exec.CommandContext(ctx, ffmpeg, append(args,
+		"-vn", "-sn", "-dn", "-af", "silencedetect=n=-45dB:d=0.25", "-f", "null", "-")...))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

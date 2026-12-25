@@ -1,6 +1,7 @@
 package bt
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -204,9 +205,6 @@ func (p *Peer) close() {
 	if p.t != nil {
 		p.t.decPeerPieceAvailability(p)
 	}
-	for _, f := range p.callbacks.PeerClosed {
-		f(p)
-	}
 }
 
 func (p *Peer) Close() error {
@@ -316,13 +314,14 @@ func (c *Peer) receiveChunk(msg *pp.Message) error {
 
 	cl := t.cl
 
-	if t.haveChunk(ppReq) {
+	piece := t.piece(ppReq.Index.Int())
+	piece.freed = piece.freed && piece.purePriority() == PiecePriorityNone
+
+	if t.haveChunk(ppReq) || piece.freed {
 		redundant = true
 		c.modifyRelevantConnStats(add(1, func(cs *ConnStats) *Count { return &cs.ChunksReadWasted }))
 		return nil
 	}
-
-	piece := t.piece(ppReq.Index.Int())
 
 	c.modifyRelevantConnStats(add(1, func(cs *ConnStats) *Count { return &cs.ChunksReadUseful }))
 	c.modifyRelevantConnStats(add(int64(len(msg.Piece)), func(cs *ConnStats) *Count { return &cs.BytesReadUsefulData }))
@@ -370,9 +369,6 @@ func (c *Peer) receiveChunk(msg *pp.Message) error {
 	if t.pieceAllDirty(pieceIndex(ppReq.Index)) && piece.pendingWrites == 0 {
 		t.queuePieceCheck(pieceIndex(ppReq.Index))
 	}
-
-	cl.event.Broadcast()
-	t.deferPublishPieceStateChange(pieceIndex(ppReq.Index))
 
 	return nil
 }
@@ -427,7 +423,7 @@ type connectionTrust struct {
 }
 
 func (l connectionTrust) Cmp(r connectionTrust) int {
-	return multiless.New().Bool(l.Implicit, r.Implicit).Int64(l.NetGoodPiecesDirted, r.NetGoodPiecesDirted).OrderingInt()
+	return multiless.New().Bool(l.Implicit, r.Implicit).Then(cmp.Compare(l.NetGoodPiecesDirted, r.NetGoodPiecesDirted)).OrderingInt()
 }
 
 func (cn *Peer) newPeerPieces() *roaring.Bitmap {
@@ -440,11 +436,6 @@ func (cn *Peer) newPeerPieces() *roaring.Bitmap {
 		}
 	}
 	return ret
-}
-
-func (p *Peer) TryAsPeerConn() (*PeerConn, bool) {
-	pc, ok := p.legacyPeerImpl.(*PeerConn)
-	return pc, ok
 }
 
 type peerLocalPublicAddr = IpPort

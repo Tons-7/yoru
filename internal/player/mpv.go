@@ -2,16 +2,19 @@ package player
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,9 +53,12 @@ type Options struct {
 	Anime4KSize    string
 	Audio          string
 	SubLanguages   []string
+	SubTrack       int
+	Follows        bool
 	Sound          sound.Options
 	SubLook        string
 	SubRaise       bool
+	SubDelay       float64
 	SoftwareDecode bool
 	Deband         bool
 	Soften         bool
@@ -64,7 +70,10 @@ type Options struct {
 func SubtitleLookArgs(look string, raise bool, takes func(option string) bool) []string {
 	var out []string
 	if raise {
-		out = append(out, "--sub-margin-y=70")
+		out = append(out, "--sub-pos=92")
+	}
+	if look != "" {
+		out = append(out, "--sub-ass-override=force", "--sub-font-size=46")
 	}
 	if !takes("sub-border-style") {
 		switch look {
@@ -134,7 +143,7 @@ func SubtitleLanguages(codes []string) string {
 }
 
 type MPV struct {
-	binary   string
+	binary   func() string
 	base     string
 	socket   string
 	launches atomic.Int64
@@ -152,8 +161,11 @@ type MPV struct {
 	opts     Options
 	lastSkip float64
 	driver   driverState
+	window   map[string]string
+	desk     desk
 
 	listMu            sync.Mutex
+	listed            string
 	options, profiles string
 }
 
@@ -171,8 +183,13 @@ func (m *MPV) takes(option string) bool {
 func (m *MPV) listing(kept *string, arg string) string {
 	m.listMu.Lock()
 	defer m.listMu.Unlock()
+	binary := m.binary()
+	if m.listed != "" && m.listed != binary {
+		m.options, m.profiles = "", ""
+	}
+	m.listed = binary
 	if *kept == "" {
-		out, err := m.ask(arg)
+		out, err := ask(binary, arg)
 		if out == "" && err == nil {
 			out = " "
 		}
@@ -191,14 +208,14 @@ func (m *MPV) profile(names ...string) string {
 	return ""
 }
 
-func (m *MPV) ask(arg string) (string, error) {
+func ask(binary, arg string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := proc.Hide(exec.CommandContext(ctx, m.binary, "--no-config", arg)).Output()
+	out, err := proc.Hide(exec.CommandContext(ctx, binary, "--no-config", arg)).Output()
 	return string(out), err
 }
 
-func New(binary, socket string, log *slog.Logger) *MPV {
+func New(binary func() string, socket string, log *slog.Logger) *MPV {
 	if socket == "" {
 		socket = defaultSocket()
 	}
@@ -208,7 +225,7 @@ func New(binary, socket string, log *slog.Logger) *MPV {
 		socket:  socket,
 		log:     log,
 		events:  make(chan Event, eventBuffer),
-		shaders: filepath.Join(filepath.Dir(binary), "shaders"),
+		shaders: filepath.Join(filepath.Dir(binary()), "shaders"),
 	}
 }
 
@@ -227,6 +244,10 @@ func (m *MPV) Events() <-chan Event {
 	return m.events
 }
 
+func errNotInstalled(name string) error {
+	return fmt.Errorf("%s isn't installed. Install it in Settings › Playback, or choose another player there.", name)
+}
+
 func (m *MPV) Play(ctx context.Context, opts Options) error {
 	m.playMu.Lock()
 	defer m.playMu.Unlock()
@@ -242,18 +263,26 @@ func (m *MPV) Play(ctx context.Context, opts Options) error {
 	m.events = events
 	m.exited = exited
 	m.socket = uniqueSocket(m.base, m.launches.Add(1))
+	if opts.Follows {
+		opts.Extra = append(slices.Clone(opts.Extra), m.windowArgs()...)
+	}
+	m.window = map[string]string{}
 	m.mu.Unlock()
 
-	if _, err := os.Stat(m.binary); err != nil {
-		return fmt.Errorf("mpv not found at %s", m.binary)
+	binary := m.binary()
+	if _, err := os.Stat(binary); err != nil {
+		m.log.Warn("mpv is missing", "path", binary, "err", err)
+		return errNotInstalled("mpv")
 	}
 
-	cmd := exec.Command(m.binary, m.launchArgs(opts, driver)...)
+	cmd := exec.Command(binary, m.launchArgs(opts, driver)...)
 	said := &tail{}
 	cmd.Stdout, cmd.Stderr = said, said
+	raise := m.desk.raiser(opts.Follows, time.Now())
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start mpv: %w", err)
 	}
+	raise(cmd.Process.Pid)
 	m.mu.Lock()
 	m.cmd = cmd
 	socket := m.socket
@@ -272,7 +301,10 @@ func (m *MPV) Play(ctx context.Context, opts Options) error {
 			err = fmt.Errorf("%w: %s", err, last)
 		}
 		m.log.Warn("mpv did not start", "err", err)
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("mpv didn't start. Try again.")
 	}
 
 	m.mu.Lock()
@@ -289,7 +321,7 @@ func (m *MPV) Play(ctx context.Context, opts Options) error {
 	go m.readLoop(conn, events)
 	go m.reap(cmd, events, exited)
 
-	props := []string{"time-pos", "duration", "pause"}
+	props := []string{"time-pos", "duration", "pause", "fullscreen", "window-maximized", "mute", "volume", "speed"}
 	if driver.mode != "" {
 		props = append(props, "video-params", "video-target-params", "display-width", "display-height")
 	}
@@ -304,11 +336,16 @@ func (m *MPV) driverFor(opts Options) driverState {
 		return driverState{}
 	}
 	mode, adapter := mpvDriver(graphicsCards())
-	hdr := opts.GPUHDR && mode == "nvidia"
-	if mode == "" || !opts.GPUUpscale && !hdr {
+	upscale := opts.GPUUpscale
+	if upscale && mode == "nvidia" {
+		super, _ := rtxSwitches(adapter)
+		upscale = !super.known || super.on
+	}
+	hdr := opts.GPUHDR && mode == "nvidia" && (upscale || displayHDR())
+	if mode == "" || !upscale && !hdr {
 		return driverState{}
 	}
-	return driverState{mode: mode, adapter: adapter, upscale: opts.GPUUpscale, hdr: hdr}
+	return driverState{mode: mode, adapter: adapter, upscale: upscale, hdr: hdr}
 }
 
 func (m *MPV) args(opts Options) []string {
@@ -316,11 +353,15 @@ func (m *MPV) args(opts Options) []string {
 }
 
 func (m *MPV) launchArgs(opts Options, driver driverState) []string {
+	title := cmp.Or(opts.Title, "Yoru")
 	args := []string{
 		"--input-ipc-server=" + m.socket,
 		"--force-window=immediate",
 		"--keep-open=no",
-		"--title=" + orDefault(opts.Title, "Yoru"),
+		"--loop-file=no",
+		"--loop-playlist=no",
+		"--title=" + strings.ReplaceAll(title, "$", "$$"),
+		"--force-media-title=" + title,
 		"--cache=yes",
 		"--demuxer-max-bytes=256MiB",
 		"--demuxer-readahead-secs=30",
@@ -336,6 +377,15 @@ func (m *MPV) launchArgs(opts Options, driver driverState) []string {
 	}
 	if slang := SubtitleLanguages(opts.SubLanguages); slang != "" {
 		args = append(args, "--slang="+slang)
+	}
+	switch {
+	case opts.SubTrack == NoSubtitles:
+		args = append(args, "--sid=no")
+	case opts.SubTrack > 0:
+		args = append(args, fmt.Sprintf("--sid=%d", opts.SubTrack))
+	}
+	if opts.SubDelay != 0 {
+		args = append(args, fmt.Sprintf("--sub-delay=%.3f", opts.SubDelay))
 	}
 	args = append(args, sound.MPVArgs(opts.Sound)...)
 	args = append(args, SubtitleLookArgs(opts.SubLook, opts.SubRaise, m.takes)...)
@@ -414,17 +464,21 @@ func (t *tail) String() string {
 }
 
 type ipcMessage struct {
-	Event string          `json:"event"`
-	Name  string          `json:"name"`
-	Data  json.RawMessage `json:"data"`
-	Rsn   string          `json:"reason"`
+	Event     string          `json:"event"`
+	Name      string          `json:"name"`
+	Data      json.RawMessage `json:"data"`
+	Rsn       string          `json:"reason"`
+	FileError string          `json:"file_error"`
+	Answers   int64           `json:"request_id"`
+	Error     string          `json:"error"`
 }
 
 func (m *MPV) readLoop(conn net.Conn, events chan Event) {
 	scan := bufio.NewScanner(conn)
 	scan.Buffer(make([]byte, 0, 8192), 1<<20)
 
-	var duration float64
+	var duration, at float64
+	ended := false
 	for scan.Scan() {
 		var msg ipcMessage
 		if err := json.Unmarshal(scan.Bytes(), &msg); err != nil {
@@ -432,14 +486,16 @@ func (m *MPV) readLoop(conn net.Conn, events chan Event) {
 		}
 
 		switch msg.Event {
+		case "":
+			m.filterAnswered(msg.Answers, msg.Error)
 		case "property-change":
 			switch msg.Name {
 			case "duration":
 				json.Unmarshal(msg.Data, &duration)
 			case "time-pos":
 				var pos float64
-				if json.Unmarshal(msg.Data, &pos) == nil {
-					m.onPosition(events, pos, duration)
+				if json.Unmarshal(msg.Data, &pos) == nil && !ended {
+					at = m.onPosition(events, pos, duration)
 				}
 			case "pause":
 				var paused bool
@@ -449,22 +505,31 @@ func (m *MPV) readLoop(conn net.Conn, events chan Event) {
 				if len(msg.Data) > 0 && string(msg.Data) != "null" {
 					m.screenChanged(msg.Name, msg.Data)
 				}
+			case "fullscreen", "window-maximized", "mute", "volume", "speed":
+				m.keepWindow(msg.Name, msg.Data)
 			}
 		case "end-file":
-			deliver(events, Event{Kind: EventEnd, Duration: duration, Reason: msg.Rsn})
+			if msg.Rsn == "error" {
+				m.log.Warn("mpv could not play the episode", "err", msg.FileError)
+			}
+			ended = true
+			deliver(events, Event{Kind: EventEnd, Position: at, Duration: duration, Reason: msg.Rsn})
 		}
 	}
 }
 
-func (m *MPV) onPosition(events chan Event, pos, duration float64) {
+func (m *MPV) onPosition(events chan Event, pos, duration float64) float64 {
 	emit(events, Event{Kind: EventPosition, Position: pos, Duration: duration})
 
 	m.mu.Lock()
-	opts, last := m.opts, m.lastSkip
+	opts, last, cmd := m.opts, m.lastSkip, m.cmd
 	m.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		m.desk.note(cmd.Process.Pid, time.Now())
+	}
 
 	if !opts.AutoSkip {
-		return
+		return pos
 	}
 	if r, ok := skipTarget(opts.SkipRanges, pos, last); ok {
 		m.mu.Lock()
@@ -472,7 +537,50 @@ func (m *MPV) onPosition(events chan Event, pos, duration float64) {
 		m.mu.Unlock()
 		m.log.Info("auto-skip", "kind", r.Kind, "to", r.End)
 		m.Seek(r.End)
+		return r.End
 	}
+	return pos
+}
+
+func (m *MPV) SetSkipRanges(ranges []SkipRange) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.opts.SkipRanges, m.opts.AutoSkip = ranges, len(ranges) > 0
+}
+
+func (m *MPV) WithDesktop(d Desktop) *MPV {
+	m.desk.Desktop = d
+	return m
+}
+
+func (m *MPV) keepWindow(name string, data json.RawMessage) {
+	var value any
+	if json.Unmarshal(data, &value) != nil {
+		return
+	}
+	said := ""
+	switch v := value.(type) {
+	case bool:
+		said = "no"
+		if v {
+			said = "yes"
+		}
+	case float64:
+		said = strconv.FormatFloat(v, 'f', -1, 64)
+	default:
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.window[name] = said
+}
+
+func (m *MPV) windowArgs() []string {
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(m.window)) {
+		out = append(out, "--"+name+"="+m.window[name])
+	}
+	return out
 }
 
 func (m *MPV) screenChanged(name string, data json.RawMessage) {
@@ -522,11 +630,37 @@ func (m *MPV) retune(change func(*driverState)) {
 	if want == "" {
 		cmd = []any{"vf", "remove", driverLabel}
 	}
-	if err := m.send(map[string]any{"command": cmd}); err != nil {
+	id, err := m.request(map[string]any{"command": cmd})
+	if err != nil {
 		m.log.Warn("graphics card video", "err", err)
 		return
 	}
-	m.log.Info("graphics card video", "filter", want)
+	m.mu.Lock()
+	m.driver.asked = id
+	m.mu.Unlock()
+}
+
+func (m *MPV) filterAnswered(id int64, answer string) {
+	m.mu.Lock()
+	if id == 0 || id != m.driver.asked {
+		m.mu.Unlock()
+		return
+	}
+	filter := m.driver.applied
+	refused := answer != "success" && filter != ""
+	again := refused && m.driver.hdr && strings.Contains(filter, trueHDR)
+	if again {
+		m.driver.hdr = false
+	}
+	m.mu.Unlock()
+	if !refused {
+		m.log.Info("graphics card video", "filter", filter)
+		return
+	}
+	m.log.Warn("mpv refused the graphics card filter", "filter", filter, "err", answer)
+	if again {
+		m.retune(func(*driverState) {})
+	}
 }
 
 func skipTarget(ranges []SkipRange, pos, last float64) (SkipRange, bool) {
@@ -543,21 +677,27 @@ func (m *MPV) Seek(seconds float64) error {
 }
 
 func (m *MPV) send(cmd map[string]any) error {
+	_, err := m.request(cmd)
+	return err
+}
+
+func (m *MPV) request(cmd map[string]any) (int64, error) {
 	m.mu.Lock()
 	conn := m.conn
 	m.mu.Unlock()
 
 	if conn == nil {
-		return fmt.Errorf("mpv not running")
+		return 0, fmt.Errorf("mpv not running")
 	}
-	cmd["request_id"] = m.reqID.Add(1)
+	id := m.reqID.Add(1)
+	cmd["request_id"] = id
 
 	payload, err := json.Marshal(cmd)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	_, err = conn.Write(append(payload, '\n'))
-	return err
+	return id, err
 }
 
 func (m *MPV) reap(cmd *exec.Cmd, events chan Event, exited chan struct{}) {
@@ -626,11 +766,4 @@ func deliver(events chan Event, e Event) {
 	case events <- e:
 	case <-time.After(30 * time.Second):
 	}
-}
-
-func orDefault(v, fallback string) string {
-	if v == "" {
-		return fallback
-	}
-	return v
 }

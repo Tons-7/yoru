@@ -101,7 +101,11 @@ try {
 
   await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
   await page.locator('video').first().waitFor({ timeout: 30_000 })
+  await page.evaluate(() => { const v = document.querySelector('video'); v.muted = true; v.play().catch(() => {}) })
+  check(await until(async () => (await playing()) && (await time()) > 1, 30_000), 'opened again, it plays')
   await page.evaluate(() => document.querySelector('video').pause())
+  await until(async () => !(await playing()))
+  await sleep(500)
   await page.getByRole('link', { name: 'Home', exact: true }).first().click()
   await sleep(800)
   check((await page.locator('video').count()) === 0 && !(await dock.isVisible()), 'left paused, it ends as before')
@@ -115,23 +119,49 @@ try {
   }
   await post('/api/local/assign', { id: second?.id, animeId: ANIME, episode: 2 })
   await post('/api/prefs', { key: 'playback.autonext', value: 'true' })
+  const askAfterOne = async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    const answer = await route.fetch()
+    const body = await answer.json()
+    return route.fulfill({ response: answer, json: { ...body, effective: { ...body.effective, 'playback.still_watching': '1' } } })
+  }
+  await page.route('**/api/prefs**', askAfterOne)
   await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
   await page.locator('video').first().waitFor({ timeout: 30_000 })
   await page.evaluate(() => { const v = document.querySelector('video'); v.muted = true; v.play().catch(() => {}) })
   await until(async () => (await playing()) && (await time()) > 1, 30_000)
   await page.getByRole('link', { name: 'Home', exact: true }).first().click()
   await until(() => dock.isVisible())
-  await page.evaluate(() => {
+  const mini = page.locator('.fixed', { has: page.locator('video') })
+  const toEnd = () => page.evaluate(() => {
     const v = document.querySelector('video')
     v.currentTime = v.duration - 0.6
     void v.play()
   })
+  await toEnd()
+  check(await until(() => mini.getByRole('button', { name: /Episode 2\b.*Plays in \d second/ }).isVisible(), 20_000),
+    'docked, the end says which episode comes and in how many seconds')
+  check(await mini.getByRole('button', { name: 'Play now' }).isVisible(), 'with a Play now button')
+  await mini.getByRole('button', { name: 'Cancel' }).click()
+  await sleep(6500)
+  check((await mini.getByRole('button', { name: /Episode 1\b/ }).isVisible()) && !(await playing()), 'Cancel there stops the countdown')
+  await toEnd()
   check(
-    await until(async () => (await time()) < 10 && (await playing()), 30_000),
+    await until(async () => (await time()) < 10 && (await playing()) &&
+      (await page.locator('.fixed', { has: page.locator('video') }).getByRole('button', { name: /Episode 2\b/ }).first().isVisible()), 30_000),
     'docked, auto next still plays the next episode when one ends',
     `${await time()} s, ${(await playing()) ? 'playing' : 'stopped'}`,
   )
   check(new URL(page.url()).pathname === '/' && (await dock.isVisible()), 'without leaving the page it was docked on')
+  await until(async () => (await time()) > 1)
+  await toEnd()
+  const asks = mini.getByRole('button', { name: /^Still watching\?/ })
+  check(await until(() => asks.isVisible(), 20_000) &&
+    (await mini.getByRole('button', { name: 'Keep watching' }).isVisible()), 'docked, it also asks Still watching?')
+  await mini.getByRole('button', { name: 'Stop here' }).click()
+  check(await until(async () => !(await asks.isVisible())) && (await dock.isVisible()) && !(await playing()),
+    'and Stop here ends it there')
+  await page.unroute('**/api/prefs**', askAfterOne)
   await dock.click()
 
   await page.evaluate(() => localStorage.removeItem('yoru.mini.corner'))
@@ -146,6 +176,23 @@ try {
   const bar = await page.locator('video').first().evaluate((v) => v.closest('.fixed')?.getBoundingClientRect().toJSON())
   const tabs = await page.getByRole('navigation', { name: 'Main' }).last().boundingBox()
   check(bar && tabs && bar.bottom <= tabs.y + 1 && bar.right <= 390, 'as a bar above the tabs', JSON.stringify({ bar, tabs }))
+
+  await page.goto(`${BASE}/anime/${ANIME}`, { waitUntil: 'domcontentloaded' })
+  await page.getByRole('link', { name: /^Episode 1\b/ }).first().click()
+  await until(async () => new URL(page.url()).pathname === `/watch/${ANIME}/1`)
+  await page.getByRole('link', { name: /^Episode 2\b/ }).first().click()
+  await until(async () => new URL(page.url()).pathname === `/watch/${ANIME}/2`)
+  await page.locator(`a[href="/anime/${ANIME}"]`).first().click()
+  await until(async () => new URL(page.url()).pathname === `/anime/${ANIME}`)
+  await page.goBack()
+  await until(async () => new URL(page.url()).pathname === `/watch/${ANIME}/2`)
+  await page.locator('video').first().waitFor({ timeout: 30_000 })
+  await page.evaluate(() => { const v = document.querySelector('video'); v.muted = true; v.play().catch(() => {}) })
+  await until(() => playing())
+  await page.locator('video').first().hover()
+  await page.getByRole('button', { name: 'Minimize', exact: true }).click()
+  check(await until(() => dock.isVisible()) && new URL(page.url()).pathname === `/anime/${ANIME}`,
+    'come back to with Back, Minimize still leaves the watch pages', page.url())
   check(errors.length === 0, 'no page errors', errors.join(' | '))
 } finally {
   await browser.close()

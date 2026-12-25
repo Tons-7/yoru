@@ -125,7 +125,7 @@ if (LOG) {
   await page.route('**/api/stream/*/playlist.m3u8', async (route) => {
     const res = await route.fetch()
     const body = await res.text()
-    last = body.trim().split('\n').filter((l) => l.endsWith('.mp4')).pop()
+    last = body.trim().split('\n').findLast((l) => l.endsWith('.mp4'))
     await route.fulfill({ response: res, body })
   })
   await page.route(/\/api\/stream\/[^/]+\/\d+\.mp4$/, (route) =>

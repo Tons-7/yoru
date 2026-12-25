@@ -14,7 +14,6 @@ import (
 
 	"yoru/internal/anilist"
 	"yoru/internal/config"
-	"yoru/internal/corpus"
 	"yoru/internal/db"
 	"yoru/internal/indexer"
 	"yoru/internal/library"
@@ -60,14 +59,13 @@ func newHarness(t *testing.T, cfg config.Config, upstream http.HandlerFunc, extr
 		anilist.WithOAuthBase(srv.URL),
 		anilist.WithoutRateLimit())
 
-	h.indexer = &stubIndexer{}
+	importer := library.NewImporter(h.store, al, log)
+	t.Cleanup(importer.Wait)
 	deps := Deps{
 		Config:   cfg,
 		Store:    h.store,
 		AniList:  al,
-		Importer: library.NewImporter(h.store, al, log),
-		Ingester: library.NewIngester(h.store, corpus.NewFetcher(), al, log),
-		Indexer:  h.indexer,
+		Importer: importer,
 		Log:      log,
 	}
 	for _, f := range extra {
@@ -78,14 +76,11 @@ func newHarness(t *testing.T, cfg config.Config, upstream http.HandlerFunc, extr
 	return h
 }
 
-type stubIndexer struct {
-	results []indexer.Torrent
-	err     error
-}
+type stubIndexer struct{ results []indexer.Torrent }
 
 func (s *stubIndexer) Name() string { return "stub" }
 func (s *stubIndexer) Search(context.Context, indexer.Query) ([]indexer.Torrent, error) {
-	return s.results, s.err
+	return s.results, nil
 }
 
 func (h *harness) do(t *testing.T, method, target string) (*http.Response, map[string]any) {
@@ -128,7 +123,7 @@ func TestHealth(t *testing.T) {
 func TestSearchSkipsUpstreamForShortQueries(t *testing.T) {
 	h := newHarness(t, config.Config{}, nil)
 
-	for _, q := range []string{"", "f", "fr"} {
+	for _, q := range []string{"", "f", "f%20"} {
 		res, body := h.do(t, "GET", "/api/search?q="+q)
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("%q: status %d", q, res.StatusCode)
@@ -139,6 +134,17 @@ func TestSearchSkipsUpstreamForShortQueries(t *testing.T) {
 	}
 	if h.calls() != 0 {
 		t.Fatalf("%d upstream calls made for short queries", h.calls())
+	}
+}
+
+func TestSearchFindsShowsWithTwoLetterTitles(t *testing.T) {
+	h := newHarness(t, config.Config{}, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"data":{"Page":{"media":[{"id":116589,"title":{"romaji":"86"},"episodes":11}]}}}`)
+	})
+	for _, q := range []string{"86", "%E9%8A%80%E9%AD%82"} {
+		if _, body := h.do(t, "GET", "/api/search?q="+q); len(body["results"].([]any)) != 1 {
+			t.Errorf("%s: %v, want the show", q, body)
+		}
 	}
 }
 
@@ -167,8 +173,8 @@ func TestSearchSurfacesUpstreamFailure(t *testing.T) {
 	})
 
 	res, body := h.do(t, "GET", "/api/search?q=frieren")
-	if res.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502", res.StatusCode)
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", res.StatusCode)
 	}
 	if body["error"] == nil {
 		t.Fatal("no error message returned")
@@ -208,68 +214,6 @@ func TestPerPageIsClamped(t *testing.T) {
 
 	if got := body["perPage"].(float64); got > 200 {
 		t.Fatalf("perPage = %v, want it clamped", got)
-	}
-}
-
-func TestTorrentsRequiresQuery(t *testing.T) {
-	h := newHarness(t, config.Config{}, nil)
-	res, body := h.do(t, "GET", "/api/torrents")
-
-	if res.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", res.StatusCode)
-	}
-	if body["error"] == nil {
-		t.Fatal("no error message returned")
-	}
-}
-
-func TestTorrentsEnrichesResults(t *testing.T) {
-	h := newHarness(t, config.Config{}, nil)
-	h.indexer.results = []indexer.Torrent{{
-		Title:    "[SubsPlease] Sousou no Frieren - 10 (1080p) [7D35515E].mkv",
-		InfoHash: "abc123",
-		Seeders:  189,
-		Size:     1503238553,
-	}}
-
-	res, body := h.do(t, "GET", "/api/torrents?q=frieren")
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d", res.StatusCode)
-	}
-
-	results := body["results"].([]any)
-	if len(results) != 1 {
-		t.Fatalf("got %d results", len(results))
-	}
-	first := results[0].(map[string]any)
-
-	magnet, _ := first["magnet"].(string)
-	if !strings.HasPrefix(magnet, "magnet:?xt=urn:btih:abc123") {
-		t.Errorf("magnet = %q", magnet)
-	}
-
-	parsed, ok := first["parsed"].(map[string]any)
-	if !ok {
-		t.Fatal("parsed fields missing")
-	}
-	if parsed["Group"] != "SubsPlease" {
-		t.Errorf("group = %v", parsed["Group"])
-	}
-	if parsed["Episode"].(float64) != 10 {
-		t.Errorf("episode = %v", parsed["Episode"])
-	}
-	if parsed["Resolution"] != "1080p" {
-		t.Errorf("resolution = %v", parsed["Resolution"])
-	}
-}
-
-func TestTorrentsSurfacesIndexerFailure(t *testing.T) {
-	h := newHarness(t, config.Config{}, nil)
-	h.indexer.err = io.ErrUnexpectedEOF
-
-	res, _ := h.do(t, "GET", "/api/torrents?q=frieren")
-	if res.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502", res.StatusCode)
 	}
 }
 
@@ -325,8 +269,8 @@ func TestCallbackRejectsBadState(t *testing.T) {
 	h.store.SetSetting(context.Background(), "anilist.state", "expected")
 
 	res, _ := h.do(t, "GET", "/callback?code=abc&state=forged")
-	if res.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 for a mismatched state", res.StatusCode)
+	if to := res.Header.Get("Location"); to != "/settings?tab=Accounts&failed=anilist&why=expired" {
+		t.Fatalf("a mismatched state went to %q", to)
 	}
 }
 
@@ -334,8 +278,8 @@ func TestCallbackRejectsMissingState(t *testing.T) {
 	h := newHarness(t, config.Config{}, nil)
 
 	res, _ := h.do(t, "GET", "/callback?code=abc")
-	if res.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", res.StatusCode)
+	if to := res.Header.Get("Location"); to != "/settings?tab=Accounts&failed=anilist&why=expired" {
+		t.Fatalf("a missing state went to %q", to)
 	}
 }
 
@@ -389,8 +333,8 @@ func TestCallbackRejectsMissingCode(t *testing.T) {
 	h.store.SetSetting(context.Background(), "anilist.state", "expected")
 
 	res, _ := h.do(t, "GET", "/callback?state=expected")
-	if res.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", res.StatusCode)
+	if to := res.Header.Get("Location"); to != "/settings?tab=Accounts&failed=anilist&why=declined" {
+		t.Fatalf("a missing code went to %q", to)
 	}
 }
 
@@ -402,8 +346,8 @@ func TestCallbackSurfacesExchangeFailure(t *testing.T) {
 	h.store.SetSetting(context.Background(), "anilist.state", "expected")
 
 	res, _ := h.do(t, "GET", "/callback?code=abc&state=expected")
-	if res.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502", res.StatusCode)
+	if to := res.Header.Get("Location"); to != "/settings?tab=Accounts&failed=anilist&why=refused" {
+		t.Fatalf("a refused exchange went to %q", to)
 	}
 	if token, _ := h.store.Setting(context.Background(), "anilist.token"); token != "" {
 		t.Fatal("a token was stored despite the exchange failing")

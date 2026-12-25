@@ -22,9 +22,10 @@ const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
 	<key>CFBundleExecutable</key><string>yoru</string>
 	<key>CFBundleIconFile</key><string>yoru</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>LSMinimumSystemVersion</key><string>12.0</string>
+	<key>LSMinimumSystemVersion</key><string>13.0</string>
 	<key>LSUIElement</key><true/>
 	<key>NSHighResolutionCapable</key><true/>
+	<key>NSLocalNetworkUsageDescription</key><string>Yoru asks your router to open its download port, so more peers can reach it.</string>
 </dict>
 </plist>
 `

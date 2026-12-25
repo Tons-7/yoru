@@ -136,6 +136,59 @@ func TestBookmarks(t *testing.T) {
 	}
 }
 
+func TestAShowYouTakeUpIsNoLongerNotInterested(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	yes := true
+	for id := 1; id <= 4; id++ {
+		seedAnime(t, s, id)
+		if err := s.PatchBookmark(ctx, id, BookmarkPatch{Hidden: &yes}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.PatchBookmark(ctx, 1, BookmarkPatch{Favourite: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyRemoteFavourites(ctx, []int{2}); err != nil {
+		t.Fatal(err)
+	}
+	for id := 1; id <= 2; id++ {
+		if b, _ := s.Bookmark(ctx, id); !b.Favourite || b.Hidden {
+			t.Errorf("show %d = %+v, want a favourite that is no longer hidden", id, b)
+		}
+	}
+	if err := s.SetListStatus(ctx, 3, StatusCurrent, -1); err != nil {
+		t.Fatal(err)
+	}
+	shows, err := s.HiddenShows(ctx)
+	if err != nil || len(shows) != 1 || shows[0].AnimeID != 4 {
+		t.Errorf("not interested = %+v, %v; want only show 4", shows, err)
+	}
+	if ids, _ := s.HiddenIDs(ctx); len(ids) != 1 || !ids[4] {
+		t.Errorf("hidden ids = %v, want only 4", ids)
+	}
+}
+
+func TestNotInterestedFollowsTheTitleLanguage(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	english, yes := "Frieren", true
+	if _, err := s.ImportList(ctx, []Anime{{ID: 1, Romaji: "Sousou no Frieren", English: &english}}, nil, ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PatchBookmark(ctx, 1, BookmarkPatch{Hidden: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	for mode, want := range map[string]string{"english": "Frieren", "romaji": "Sousou no Frieren"} {
+		if err := s.SetSetting(ctx, "display.titles", mode); err != nil {
+			t.Fatal(err)
+		}
+		if shows, err := s.HiddenShows(ctx); err != nil || len(shows) != 1 || shows[0].Title != want {
+			t.Errorf("with %s titles: %+v, %v; want %q", mode, shows, err, want)
+		}
+	}
+}
+
 func TestPatchBookmarkKeepsUntouchedFields(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

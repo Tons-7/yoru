@@ -34,7 +34,9 @@ func (s *Store) DeleteDevicePush(ctx context.Context, device string) error {
 }
 
 func (s *Store) DeleteAnonymousPairedPush(ctx context.Context) error {
-	_, err := s.w.ExecContext(ctx, `DELETE FROM push_subscription WHERE paired = 1 AND device = ''`)
+	_, err := s.w.ExecContext(ctx, `
+		DELETE FROM push_subscription
+		WHERE paired = 1 AND device NOT IN (SELECT id FROM access_device WHERE status = 'approved')`)
 	return err
 }
 

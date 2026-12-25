@@ -245,6 +245,12 @@
     scroll-padding-top: 5rem;
   }
 
+  @media (width < 40rem) {
+    html {
+      scroll-padding-bottom: calc(3.75rem + env(safe-area-inset-bottom));
+    }
+  }
+
   html:has(:fullscreen) {
     scrollbar-gutter: auto;
   }
@@ -384,6 +390,10 @@
     @apply rounded-card bg-base-900;
   }
 
+  .tap {
+    position: relative;
+  }
+
   .press:active {
     animation: press 120ms var(--ease-standard) forwards;
   }
@@ -438,7 +448,8 @@
 }
 
 @media (prefers-contrast: more) {
-  :root {
+  :root,
+  :root[data-theme] {
     --color-base-600: #8b93a5;
     --color-base-500: #b3bbcc;
     --color-base-400: #c8cfdc;

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"maps"
+	"slices"
 	"strconv"
 	"time"
 
@@ -13,11 +14,44 @@ import (
 
 var neighbours = []int{-1, 1, -2, 2, -3, 3}
 
+func (s *Server) comparable(ctx context.Context, animeID, episode int, parts []string) (out []string) {
+	beside := slices.ContainsFunc(neighbours, func(d int) bool {
+		if episode+d < 1 {
+			return false
+		}
+		_, ok := s.episodeOnDisk(ctx, animeID, episode+d)
+		return ok
+	})
+	for _, part := range parts {
+		if _, kept := s.store.SkipPrint(ctx, animeID, part); kept || beside {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func (s *Server) findSkipsLater(animeID, episode int, parts []string) bool {
+	if s.streams == nil || len(parts) == 0 || !s.canFind() {
+		return false
+	}
+	s.findMu.Lock()
+	at, tried := s.findTried[sessionID(animeID, episode)]
+	s.findMu.Unlock()
+	if tried && time.Since(at) < time.Hour {
+		return false
+	}
+	_, whole := s.episodeOnDisk(context.Background(), animeID, episode)
+	return (!whole || s.streams.Converting()) && len(s.comparable(context.Background(), animeID, episode, parts)) > 0
+}
+
 func (s *Server) findSkipsSoon(animeID, episode int, parts []string) bool {
 	if s.streams == nil || len(parts) == 0 || s.streams.Converting() || !s.canFind() {
 		return false
 	}
 	if _, ok := s.episodeOnDisk(context.Background(), animeID, episode); !ok {
+		return false
+	}
+	if parts = s.comparable(context.Background(), animeID, episode, parts); len(parts) == 0 {
 		return false
 	}
 	key := sessionID(animeID, episode)
@@ -61,18 +95,19 @@ func (s *Server) findSkips(ctx context.Context, animeID, episode int, parts []st
 			}
 			probed[path] = info
 		}
-		start, length := 0.0, min(skipfind.OpeningWindow, info.Duration*0.45)
-		if part == "ed" {
-			start, length = max(0, info.Duration-skipfind.EndingWindow), skipfind.EndingWindow
-		}
+		start, length := skipfind.Window(part, info.Duration)
 		items, err = skipfind.Fingerprint(ctx, ffmpeg, path, start, length)
 		return start, items, err
 	}
-	at := func(start float64, from, to int) (float64, float64) {
-		return start + float64(from)*skipfind.Point, start + float64(to)*skipfind.Point
+	at := func(path string, start float64, from, to int) (float64, float64) {
+		end := start + float64(to-1)*skipfind.Point + skipfind.Heard/2
+		return start + float64(from)*skipfind.Point, min(end, probed[path].Duration)
 	}
 	save := func(ep int, path, part string, from, to float64) {
-		r := player.SkipRange{Kind: part, Start: from, End: to, Source: "found"}
+		if s.store.FoundRejected(ctx, animeID, ep, part) {
+			return
+		}
+		r := player.SkipRange{Kind: part, Start: from, End: to, Source: "found", Length: probed[path].Duration}
 		s.snapEdges(ctx, path, probed[path].Chapters, &r)
 		if err := s.store.SaveOwnSkip(ctx, animeID, ep, r); err != nil {
 			s.log.Warn("save found skip", "anime", animeID, "episode", ep, "err", err)
@@ -87,7 +122,7 @@ func (s *Server) findSkips(ctx context.Context, animeID, episode int, parts []st
 		}
 		if kept, ok := s.store.SkipPrint(ctx, animeID, part); ok {
 			if m, ok := skipfind.Covers(kept, items); ok {
-				from, to := at(start, m.BStart, m.BEnd)
+				from, to := at(path, start, m.BStart, m.BEnd)
 				save(episode, path, part, from, to)
 				s.log.Info("skip found from the show's print", "anime", animeID, "episode", episode, "part", part)
 				continue
@@ -109,9 +144,9 @@ func (s *Server) findSkips(ctx context.Context, animeID, episode int, parts []st
 			if !ok {
 				continue
 			}
-			from, to := at(start, m.AStart, m.AEnd)
+			from, to := at(path, start, m.AStart, m.AEnd)
 			save(episode, path, part, from, to)
-			from, to = at(oStart, m.BStart, m.BEnd)
+			from, to = at(other, oStart, m.BStart, m.BEnd)
 			save(episode+d, other, part, from, to)
 			if err := s.store.SaveSkipPrint(ctx, animeID, part, items[m.AStart:m.AEnd]); err != nil {
 				s.log.Warn("keep skip print", "anime", animeID, "err", err)
@@ -122,7 +157,32 @@ func (s *Server) findSkips(ctx context.Context, animeID, episode int, parts []st
 	}
 }
 
+func (s *Server) playedOnDisk(ctx context.Context, animeID, episode int) (path string, playing bool) {
+	return s.releaseOnDisk(ctx, animeID, episode, 0)
+}
+
+func (s *Server) releaseOnDisk(ctx context.Context, animeID, episode int, length float64) (path string, playing bool) {
+	if s.streams == nil {
+		return "", false
+	}
+	session, playing := s.streams.EpisodeOf(sessionID(animeID, episode), length)
+	if !playing || !isTorrentSource(session.Source) {
+		if playing {
+			path = session.Source
+		}
+		return path, playing
+	}
+	rec, found, err := s.torrentBehind(ctx, animeID, episode, session.Source)
+	if err != nil || !found || !s.torrentWhole(ctx, rec) {
+		return "", true
+	}
+	return s.cachePath(rec), true
+}
+
 func (s *Server) episodeOnDisk(ctx context.Context, animeID, episode int) (string, bool) {
+	if path, _ := s.playedOnDisk(ctx, animeID, episode); path != "" {
+		return path, true
+	}
 	if f, err := s.store.LocalEpisode(ctx, animeID, episode); err == nil && f.Path != "" {
 		return f.Path, true
 	}
@@ -130,7 +190,7 @@ func (s *Server) episodeOnDisk(ctx context.Context, animeID, episode int) (strin
 	if err != nil || !ok {
 		return "", false
 	}
-	if !s.store.FileComplete(ctx, rec.InfoHash, rec.FileIndex) && (s.cache == nil || !s.cache.Finished(ctx, rec.InfoHash)) {
+	if !s.torrentWhole(ctx, rec) {
 		return "", false
 	}
 	path := s.cachePath(rec)

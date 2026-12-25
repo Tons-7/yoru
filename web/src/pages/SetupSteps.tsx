@@ -4,10 +4,14 @@ import { Link } from 'react-router-dom'
 import { api, type Tracker } from '../lib/api'
 import { bytes, cx } from '../lib/format'
 import { useAvatarEdit, useProfile } from '../lib/profile'
-import { setDeviceAlerts } from '../lib/push'
+import { onMac } from '../lib/install'
+import { DESKTOP_NOTIFY_KEY } from '../lib/notifications'
+import { REFUSAL, setDeviceAlerts } from '../lib/push'
 import type { SetupComponent, SetupState } from '../lib/queries'
 import { SECRET, secretClass } from '../lib/secret'
-import { AFTER, AUDIO, BUDGETS_GB, FIRST_PICKS, PARTS, PICTURE, TITLES, partMoving, type Guide, type Screen } from '../lib/setupGuide'
+import { useSignInProblem } from '../lib/signIn'
+import { readKey } from '../lib/storage'
+import { AFTER, AUDIO, BUDGETS_GB, PARTS, PICTURE, TITLES, closeHint, partMoving, startMenuHint, type AppStartup, type Guide, type Screen } from '../lib/setupGuide'
 import { buttonClass } from '../lib/ui'
 import { AvatarEditor } from '../components/AvatarEditor'
 import { NameChoice } from '../components/NameChoice'
@@ -18,7 +22,10 @@ import { Avatar } from '../components/YouBits'
 import { ProgressBar, Segmented, inputClass } from '../components/ui'
 import { useUpdateStatus } from '../lib/update'
 import { useAutoDeleteChoice, useFocusBack } from '../lib/autoDelete'
+import { skipMode } from '../player/skipMode'
 import { AutoDeleteAsk } from '../components/AutoDeleteChoice'
+import { BudgetAsk } from '../components/BudgetChoice'
+import { useBudgetChoice } from '../lib/budgetChoice'
 
 export interface StepProps {
   guide: Guide
@@ -33,7 +40,7 @@ const mark = 'grid size-6 shrink-0 place-items-center rounded-full'
 
 export function Essentials({ guide, setup, back, next }: StepProps) {
   const qc = useQueryClient()
-  const [picked, setPicked] = useState(() => new Set(FIRST_PICKS))
+  const { picked, togglePart: toggle } = guide
   const install = useMutation({
     meta: { inline: true },
     mutationFn: (name: string) => api.post(`/api/setup/install/${name}`),
@@ -44,12 +51,6 @@ export function Essentials({ guide, setup, back, next }: StepProps) {
   const wanted = guide.parts.filter(
     (c) => picked.has(c.name) && !c.present && !c.manual && !blocked(c) && !partMoving(guide.progress(c.name)),
   )
-  const toggle = (name: string) =>
-    setPicked((was) => {
-      const now = new Set(was)
-      if (!now.delete(name)) now.add(name)
-      return now
-    })
 
   return (
     <Frame
@@ -58,7 +59,15 @@ export function Essentials({ guide, setup, back, next }: StepProps) {
     >
       {setup.temporary && (
         <p className="rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-sm text-amber-100">
-          Yoru is running from inside the zip, so its settings are lost when the zip closes. Extract it to a folder of its own first.
+          {onMac
+            ? 'Yoru is running from a temporary place, so it cannot update itself. Move it to Applications and open it from there first.'
+            : 'Yoru is running from inside the zip, so the programs and episodes it downloads are lost. Extract it to a folder of its own first.'}
+        </p>
+      )}
+      {setup.synced && !setup.temporary && (
+        <p className="rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-sm text-amber-100">
+          The episodes folder is synced by OneDrive, so every episode is uploaded. Exit Yoru, then move Yoru's folder, or cache_dir
+          in config.toml, out of OneDrive.
         </p>
       )}
       <Card>
@@ -67,6 +76,7 @@ export function Essentials({ guide, setup, back, next }: StepProps) {
             const part = PARTS[c.name] ?? { title: c.label, text: c.purpose }
             const progress = guide.progress(c.name)
             const running = partMoving(progress)
+            const unpacking = progress?.stage === 'extracting'
             const failed = progress?.stage === 'failed'
             const percent = progress && progress.total > 0 ? (progress.bytes / progress.total) * 100 : 0
             const fixed = c.present || running || !!c.manual
@@ -83,12 +93,12 @@ export function Essentials({ guide, setup, back, next }: StepProps) {
                   <span className="mt-1 block text-[13px] text-base-400">
                     {locked ? `Needs the ${(PARTS[c.needs ?? '']?.title ?? c.needs ?? '').toLowerCase()}.` : part.text}
                   </span>
-                  {running && <ProgressBar value={percent} label={`Downloading ${part.title}`} className="mt-2" />}
-                  {failed && <span className="mt-1 block text-xs text-red-300">{progress?.error ?? 'The download failed.'} Continue tries again.</span>}
+                  {running && <ProgressBar value={percent} label={`${unpacking ? 'Unpacking' : 'Downloading'} ${part.title}`} className="mt-2" />}
+                  {failed && <span className="mt-1 block text-xs text-red-300">{progress?.error ?? 'The download failed.'} {wanted.includes(c) ? 'Continue tries again.' : 'Tick it to try again.'}</span>}
                   {c.problem && <span className="mt-1 block text-xs text-red-300">{c.problem}</span>}
                   {!c.present && c.manual && (
                     <span className="mt-2 block text-xs text-base-400">
-                      Install it yourself, then reload: <code className="rounded bg-base-800 px-2 py-1 text-base-100 select-all">{c.manual}</code>
+                      Install it yourself, then {c.name === 'ffmpeg' ? 'restart Yoru' : 'reload'}: <code className="rounded bg-base-800 px-2 py-1 text-base-100 select-all">{c.manual}</code>
                     </span>
                   )}
                 </span>
@@ -96,7 +106,9 @@ export function Essentials({ guide, setup, back, next }: StepProps) {
                   {c.present
                     ? 'Installed'
                     : running
-                      ? progress && progress.total > 0
+                      ? unpacking
+                        ? 'Unpacking…'
+                        : progress && progress.total > 0
                         ? `${bytes(progress.bytes)} of ${bytes(progress.total)}`
                         : 'Starting'
                       : c.size}
@@ -145,7 +157,7 @@ export function Essentials({ guide, setup, back, next }: StepProps) {
         </ul>
       </Card>
       <p className="text-[13px] text-base-400">
-        {install.isError ? <span className="text-red-300">{(install.error as Error).message}</span> : "Setup carries on while these download. You don't have to wait here."}
+        {install.isError ? <span role="alert" className="text-red-300">{install.error.message}</span> : "Setup carries on while these download. You don't have to wait here."}
       </p>
       <Footer back={back}>
         <Continue
@@ -170,7 +182,7 @@ export function Sources({ guide, back, skip, next }: StepProps) {
         <SitesEditor />
       </Card>
       <p className={cx('text-[13px]', guide.notes.sources.warn ? 'text-amber-200' : 'text-base-400')}>
-        {guide.notes.sources.warn ?? 'Saved as you add them. The first site in the list is searched first.'}
+        {guide.notes.sources.warn ?? 'Saved as you add them.'}
       </p>
       <Footer back={back} skip={guide.notes.sources.done ? undefined : skip}>
         <Continue onClick={next} />
@@ -198,6 +210,7 @@ function TrackerCard({ tracker }: { tracker: Tracker }) {
   const quick = tracker.configured ? undefined : tracker.tokenUrl
   const action = tracker.reconnect ? 'Sign in again' : 'Connect'
   const open = !tracker.connected || tracker.reconnect
+  const signIn = useSignInProblem(tracker)
   return (
     <Card label={tracker.name} className={cx('flex flex-col gap-3 px-5 py-4', tracker.connected && !tracker.reconnect && 'border-emerald-400/40')}>
       <div className="flex flex-wrap items-center gap-3.5">
@@ -241,6 +254,11 @@ function TrackerCard({ tracker }: { tracker: Tracker }) {
           </Link>
         )}
       </div>
+      {signIn && (
+        <p role="alert" className="text-[13px] text-red-300">
+          {signIn}
+        </p>
+      )}
       {pasting && quick && open && (
         <div className="flex flex-wrap items-end gap-2.5 border-t border-base-850 pt-3">
           <label className="min-w-0 flex-1 basis-56 text-xs font-medium text-base-300">
@@ -255,7 +273,7 @@ function TrackerCard({ tracker }: { tracker: Tracker }) {
           <button type="button" onClick={() => connect.mutate()} disabled={connect.isPending || code.trim() === ''} className={buttonClass('primary')}>
             {connect.isPending ? 'Connecting…' : 'Connect'}
           </button>
-          {connect.isError && <p className="basis-full text-xs text-red-300">{(connect.error as Error).message}</p>}
+          {connect.isError && <p role="alert" className="basis-full text-xs text-red-300">{connect.error.message}</p>}
         </div>
       )}
     </Card>
@@ -309,7 +327,14 @@ export function Account({ guide, back, skip, next }: StepProps) {
             }}
           />
         )}
-        {upload.isError && <p className="text-xs text-red-300">{(upload.error as Error).message}</p>}
+        {upload.isError && (
+          <div role="alert" className="flex flex-wrap items-center gap-3 text-xs text-red-300">
+            {upload.error.message}
+            <button type="button" onClick={() => upload.mutate(upload.variables)} className={buttonClass(undefined, 'sm')}>
+              Try again
+            </button>
+          </div>
+        )}
         <NameChoice host />
       </Card>
       <Footer back={back} skip={guide.notes.account.done ? undefined : skip}>
@@ -320,17 +345,36 @@ export function Account({ guide, back, skip, next }: StepProps) {
 }
 
 export function Watching({ guide, back, next }: StepProps) {
-  const skips = guide.value('playback.autoskip_op') === 'auto' && guide.value('playback.autoskip_ed') === 'auto'
+  const openings = skipMode(guide.value('playback.autoskip_op'))
+  const endings = skipMode(guide.value('playback.autoskip_ed'))
+  const skips = openings === 'auto' && endings === 'auto'
   return (
-    <Frame title="How you like to watch" lead="Yoru uses these for every show. Any show can still have its own.">
-      <Choices label="Sound" name="sound" value={guide.value('audio.prefer') || 'sub'} options={AUDIO} onChange={(v) => guide.set('audio.prefer', v)} />
+    <Frame title="How you like to watch" lead="Yoru uses these for every show. Sound and skipping can differ per show.">
+      <Choices
+        label="Sound"
+        name="sound"
+        value={guide.value('audio.prefer') || 'sub'}
+        options={AUDIO}
+        onChange={(v) => {
+          guide.set('audio.prefer', v)
+          guide.set('notify.releases', v === 'either' ? 'both' : v)
+        }}
+      />
       <Choices label="Picture" name="picture" value={guide.value('quality.prefer') || 'best'} options={PICTURE} onChange={(v) => guide.set('quality.prefer', v)} />
       <Choices label="Show names in" name="titles" columns={2} value={guide.value('display.titles') || 'english'} options={TITLES} onChange={(v) => guide.set('display.titles', v)} />
       <Card>
         <ul>
           <ToggleRow
             title="Skip openings and endings by itself"
-            hint={skips ? 'With an Undo each time.' : 'A Skip button shows instead.'}
+            hint={
+              openings !== endings
+                ? 'Openings and endings are set separately in Settings.'
+                : skips
+                  ? 'With an Undo each time.'
+                  : openings === 'off'
+                    ? 'No Skip button shows either. Settings can bring it back.'
+                    : 'A Skip button shows instead.'
+            }
             on={skips}
             onChange={(v) => {
               guide.set('playback.autoskip_op', v ? 'auto' : 'button')
@@ -356,21 +400,23 @@ export function Storage({ guide, setup, back, next }: StepProps) {
   const budgets = BUDGETS_GB.map((gb) => String(gb * GB))
   if (budget && !budgets.includes(budget)) budgets.push(budget)
   budgets.sort((a, b) => Number(a) - Number(b))
+  const budgetChoice = useBudgetChoice(budget, (v) => guide.set('cache.budget_bytes', v))
   const deleteChoice = useAutoDeleteChoice(guide.value('cache.autodelete') || 'off', (v) => guide.set('cache.autodelete', v))
   const deleteSpot = useFocusBack(!!deleteChoice.asking)
   return (
     <Frame
       title="Where things go"
-      lead="Episodes are kept after you watch them, so a rewatch starts at once. Say how much room they may take."
+      lead="Episodes stay after you watch them, so a rewatch starts at once. Say how much room they may take."
     >
       <Card className="px-5 py-5 sm:px-6">
         <div className="flex flex-wrap items-baseline justify-between gap-3">
           <h2 className="text-[15px] font-semibold text-white">Space watched episodes may use</h2>
-          <span className="text-[13px] text-base-400">Your own downloads don't count.</span>
+          <span className="text-[13px] text-base-400">Episodes you keep don't count.</span>
         </div>
         <div
           role="radiogroup"
           aria-label="Space watched episodes may use"
+          data-control
           className="mt-3.5 flex flex-wrap gap-2"
           onKeyDown={(e) => {
             const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key]
@@ -378,7 +424,7 @@ export function Storage({ guide, setup, back, next }: StepProps) {
             e.preventDefault()
             const at = Math.max(0, budgets.indexOf(budget))
             const next = budgets[(at + step + budgets.length) % budgets.length]
-            guide.set('cache.budget_bytes', next)
+            void budgetChoice.choose(next)
             e.currentTarget.querySelector<HTMLElement>(`[data-budget="${next}"]`)?.focus()
           }}
         >
@@ -392,17 +438,22 @@ export function Storage({ guide, setup, back, next }: StepProps) {
                 data-budget={value}
                 aria-checked={active}
                 tabIndex={active || (!budgets.includes(budget) && value === budgets[0]) ? 0 : -1}
-                onClick={() => guide.set('cache.budget_bytes', value)}
+                onClick={() => void budgetChoice.choose(value)}
                 className={cx(
                   'h-11 rounded-full border px-5 text-sm transition-colors',
                   active ? 'border-accent-500 bg-accent-500/10 font-semibold text-white' : 'border-base-700 text-base-200 hover:border-base-500',
                 )}
               >
-                {`${Number((Number(value) / GB).toFixed(1))} GB`}
+                {`${Number((Number(value) / GB).toFixed(2))} GB`}
               </button>
             )
           })}
         </div>
+        {budgetChoice.asking && (
+          <div className="mt-3.5">
+            <BudgetAsk choice={budgetChoice} />
+          </div>
+        )}
         <p className="mt-3.5 text-[13px] text-base-400">When it fills up, the oldest watched episodes go first.</p>
       </Card>
       <div ref={deleteSpot} className="contents">
@@ -419,7 +470,10 @@ export function Storage({ guide, setup, back, next }: StepProps) {
         <WhereThingsGo setup={setup} />
       </Card>
       <Footer back={back}>
-        <Continue onClick={next} disabled={!!deleteChoice.asking || deleteChoice.busy} />
+        <Continue
+          onClick={next}
+          disabled={!!deleteChoice.asking || deleteChoice.busy || !!budgetChoice.asking || budgetChoice.busy}
+        />
       </Footer>
     </Frame>
   )
@@ -430,11 +484,17 @@ export function Computer({ guide, back, next }: StepProps) {
   const fromSource = !!useUpdateStatus().data?.fixed
   const startup = useQuery({
     queryKey: ['app-startup'],
-    queryFn: () => api.get<{ on: boolean; tray: boolean }>('/api/app/startup'),
+    queryFn: () => api.get<AppStartup>('/api/app/startup'),
   })
   const setStartup = useMutation({
     meta: { inline: true },
-    mutationFn: (on: boolean) => api.post<{ on: boolean; tray: boolean }>('/api/app/startup', { on }),
+    mutationFn: (on: boolean) => api.post<AppStartup>('/api/app/startup', { on }),
+    onSuccess: (data) => qc.setQueryData(['app-startup'], data),
+  })
+  const startMenu = startup.data?.startMenu
+  const setStartMenu = useMutation({
+    meta: { inline: true },
+    mutationFn: (on: boolean) => api.post<AppStartup>('/api/app/start-menu', { on }),
     onSuccess: (data) => qc.setQueryData(['app-startup'], data),
   })
   const [alertNote, setAlertNote] = useState('')
@@ -444,11 +504,18 @@ export function Computer({ guide, back, next }: StepProps) {
     guide.set('notify.enabled', String(on))
     setAlertNote('')
     try {
-      if (!on) await setDeviceAlerts(false)
-      else if (!(await setDeviceAlerts(true))) setAlertNote('Notifications are blocked for Yoru, so alerts only show inside it.')
+      const refused = await setDeviceAlerts(on)
+      if (refused === 'closed')
+        setAlertNote("The browser's question was closed, so alerts only show inside Yoru. You can allow them later in Settings.")
+      else if (refused) setAlertNote(REFUSAL[refused] || 'Notifications are blocked for Yoru, so alerts only show inside it.')
     } catch {
       setAlertNote('Alerts show while Yoru is open.')
     }
+  }
+  const finish = () => {
+    const unasked = readKey(DESKTOP_NOTIFY_KEY) === null && !alertNote
+    if (guide.on('notify.enabled') && unasked) void setDeviceAlerts(true).catch(() => {})
+    next()
   }
   return (
     <Frame
@@ -460,34 +527,36 @@ export function Computer({ guide, back, next }: StepProps) {
           <ToggleRow
             title="Start Yoru when I sign in"
             hint={
-              startup.isError
-                ? (startup.error as Error).message
-                : setStartup.isError
-                  ? (setStartup.error as Error).message
-                  : tray
-                    ? 'Starts quietly in the tray, with no window.'
-                    : 'Starts quietly in the background, with no window.'
+              tray
+                ? 'Starts quietly in the tray, with no window.'
+                : 'Starts quietly in the background, with no window.'
             }
+            error={((startup.data ? null : startup.error) ?? setStartup.error)?.message}
             on={startup.data?.on ?? false}
             disabled={!startup.data || setStartup.isPending}
             onChange={(v) => setStartup.mutate(v)}
           />
-          {tray && (
+          {startMenu && (
             <ToggleRow
-              title="When I close the window"
-              hint={closes === 'tray' ? 'Downloads and your other devices keep going.' : 'Downloads and your other devices stop with it.'}
-            >
-              <Segmented
-                label="When I close the window"
-                value={closes}
-                onChange={(v) => guide.set('window.on_close', v)}
-                options={[
-                  { value: 'tray', label: 'Keep in the tray' },
-                  { value: 'exit', label: 'Exit Yoru' },
-                ]}
-              />
-            </ToggleRow>
+              title="Yoru in the Start menu"
+              hint={startMenuHint(startMenu)}
+              error={setStartMenu.error?.message}
+              on={startMenu.on}
+              disabled={setStartMenu.isPending}
+              onChange={(v) => setStartMenu.mutate(v)}
+            />
           )}
+          <ToggleRow title="When I close the window" hint={closeHint(closes === 'tray', tray)}>
+            <Segmented
+              label="When I close the window"
+              value={closes}
+              onChange={(v) => guide.set('window.on_close', v)}
+              options={[
+                { value: 'tray', label: tray ? 'Keep in the tray' : 'Keep running' },
+                { value: 'exit', label: 'Exit Yoru' },
+              ]}
+            />
+          </ToggleRow>
           <ToggleRow
             title="Tell me when a new episode can be played"
             hint={alertNote || "For shows you're watching. Yoru asks once to show notifications."}
@@ -507,8 +576,13 @@ export function Computer({ guide, back, next }: StepProps) {
           />
         </ul>
       </Card>
+      {!tray && (
+        <p className="text-[13px] text-base-400">
+          Closing the browser tab doesn't stop Yoru; use Exit Yoru in the profile menu.
+        </p>
+      )}
       <Footer back={back}>
-        <Continue label="Finish" onClick={next} />
+        <Continue label="Finish" onClick={finish} />
       </Footer>
     </Frame>
   )

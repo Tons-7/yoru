@@ -69,11 +69,14 @@ func TestWalkStampsOnlyWhatItAskedFor(t *testing.T) {
 	al := relationsServer(t, map[int]string{
 		1: media(1, edge("PARENT", 2, "TV"), edge("SIDE_STORY", 3, "MOVIE")),
 		2: media(2, edge("SIDE_STORY", 1, "OVA"), edge("SEQUEL", 4, "TV")),
+		3: media(3, edge("SIDE_STORY", 1, "OVA"), edge("SEQUEL", 5, "MOVIE")),
 		4: media(4, edge("PREQUEL", 2, "TV")),
+		5: media(5, edge("PREQUEL", 3, "MOVIE")),
 	}, &asked)
 	st := prefetchStore(t)
 	ctx := context.Background()
-	for _, a := range []store.Anime{tvEntry(1, "2021-01-01"), tvEntry(2, "2020-01-01"), tvEntry(4, "2022-01-01")} {
+	for _, a := range []store.Anime{tvEntry(1, "2021-01-01"), tvEntry(2, "2020-01-01"), tvEntry(3, "2021-06-01"),
+		tvEntry(4, "2022-01-01"), tvEntry(5, "2023-01-01")} {
 		if _, err := st.ImportList(ctx, []store.Anime{a}, nil, store.ImportMerge); err != nil {
 			t.Fatal(err)
 		}
@@ -82,8 +85,11 @@ func TestWalkStampsOnlyWhatItAskedFor(t *testing.T) {
 	if err := r.Ensure(ctx, 1); err != nil {
 		t.Fatal(err)
 	}
-	if st.RelationsStale(ctx, 3, relationsMaxAge) {
-		t.Error("the film reached by the walk should count as walked")
+	if err := r.Ensure(ctx, 3); err != nil {
+		t.Fatal(err)
+	}
+	if films, _ := st.Franchise(ctx, 3); len(films.Seasons) != 2 {
+		t.Errorf("a side-story film shows %+v, want its own sequel too", films.Seasons)
 	}
 	if !st.RelationsStale(ctx, 2, relationsMaxAge) {
 		t.Error("the parent series was stamped as walked without being asked for")

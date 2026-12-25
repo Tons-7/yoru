@@ -20,7 +20,7 @@ func TestBundleRoot(t *testing.T) {
 func TestWithPackageDirs(t *testing.T) {
 	sep := string(filepath.ListSeparator)
 	got := withPackageDirs(strings.Join([]string{"/usr/bin", "/usr/local/bin"}, sep))
-	want := strings.Join([]string{"/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin"}, sep)
+	want := strings.Join([]string{"/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin"}, sep)
 	if got != want {
 		t.Errorf("PATH = %q, want %q", got, want)
 	}

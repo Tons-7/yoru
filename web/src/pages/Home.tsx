@@ -1,11 +1,12 @@
 import { useState, type ReactNode } from 'react'
 import { useMutation, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { api, type DiscoverItem, type LibraryItem, type ScheduleItem } from '../lib/api'
+import { api, type DiscoverItem, type LibraryItem } from '../lib/api'
 import { toCard } from '../lib/cards'
+import { isFilm } from '../lib/format'
+import { useMarkWatched } from '../lib/library'
 import { browseSeason, currentSeason, nextSeason } from '../lib/season'
 import {
-  refreshListState,
   useAired,
   useAlertsOff,
   useDiscover,
@@ -17,10 +18,10 @@ import {
   useUpNextEdit,
 } from '../lib/queries'
 import { toast } from '../lib/toast'
-import { outDay } from '../lib/libraryText'
 import { AiringToday } from '../components/AiringToday'
 import { EditHomeSheet } from '../components/EditHome'
 import { Hero } from '../components/Hero'
+import { heroSlides } from '../components/heroSlides'
 import { RailFold, useHomeLayout, type HomeRowId } from '../components/homeLayout'
 import { MoreMenu } from '../components/MoreMenu'
 import { PosterCard } from '../components/PosterCard'
@@ -37,6 +38,7 @@ export function Home() {
   const [params, setParams] = useSearchParams()
   const editingHome = params.get('edit') === 'home'
   const setEditingHome = (open: boolean) => {
+    if (window.location.pathname !== '/') return
     const next = new URLSearchParams(params)
     if (open) next.set('edit', 'home')
     else next.delete('edit')
@@ -44,32 +46,29 @@ export function Home() {
   }
 
   const trending = useDiscover('trending', 20)
-  const seasonal = useDiscover('season', 20)
-  const upcoming = useDiscover('upcoming', 20)
-  const continuing = useHome()
+  const seasonal = useDiscover('season', 20, false, layout.shown('season'))
+  const upcoming = useDiscover('upcoming', 20, false, layout.shown('upcoming'))
+  const continuing = useHome(layout.shown('upnext'))
   const sequels = useHomePicks('sequels', layout.wanted('sequels'))
   const forYou = useHomePicks('for-you', layout.wanted('foryou'))
-  const aired = useAired(48)
-  const upNext = useUpNext()
+  const upNext = useUpNext(layout.shown('upnext'))
   const alertsOff = useAlertsOff()
-  const upNextEmpty = upNext.isSuccess && upNext.data.items.length === 0
   const [editingList, setEditingList] = useState(false)
-
-  const now = useNow() / 1000
-  const released = (aired.data?.items ?? [])
-    .filter((item) => item.airingAt <= now)
-    .sort((a, b) => b.airingAt - a.airingAt)
-    .slice(0, 20)
+  const now = useNow(600_000) / 1000
 
   const queued = new Set((upNext.data?.items ?? []).map((it) => it.animeId))
-  const resuming = (continuing.data?.items ?? []).filter((item) => !queued.has(item.id))
+  const queuedEpisodes = new Set((upNext.data?.items ?? []).map((it) => `${it.animeId}-${it.episode}`))
+  const resuming = (continuing.data?.items ?? []).filter(
+    (item) => !queued.has(item.id) || (!!item.resume && !queuedEpisodes.has(`${item.id}-${item.resume.episode}`)),
+  )
 
   const seen = new Map<number, number>()
   const mark = (id: number) => seen.set(id, (seen.get(id) ?? 0) + 1)
-  for (const show of (trending.data?.items ?? []).filter((a) => a.cover).slice(0, 10)) mark(show.id)
+  const topTen = layout.shown('trending') ? (trending.data?.items ?? []).filter((a) => a.cover).slice(0, 10) : []
+  const slides = heroSlides(trending.data?.items, now).map((s) => s.anime)
+  for (const id of new Set([...slides, ...topTen].map((a) => a.id))) mark(id)
   if (layout.shown('upnext')) {
-    for (const id of queued) mark(id)
-    for (const item of resuming) mark(item.id)
+    for (const id of new Set([...queued, ...resuming.map((item) => item.id)])) mark(id)
   }
   const fresh = (items: DiscoverItem[], most: number) => {
     const out = items.filter((a) => (seen.get(a.id) ?? 0) < most)
@@ -85,12 +84,20 @@ export function Home() {
     else if (id === 'upcoming') picked.upcoming = fresh(soonestFirst(upcoming.data?.items ?? []), 2)
   }
 
+  const upNextSettled = !continuing.isPending && !upNext.isPending
+  const upNextFailed = upNextSettled ? [continuing, upNext].filter((q) => q.isError && !q.data) : []
+
   const row = (id: HomeRowId): ReactNode => {
     const fold = { folded: layout.folded(id), onUnfold: layout.unfold(id) }
     switch (id) {
       case 'upnext':
-        if (continuing.isError && !continuing.data && upNextEmpty)
-          return <RailFailed title="Up next" retry={() => void continuing.refetch()} />
+        if (resuming.length === 0 && !upNext.data?.items.length && upNextFailed.length > 0) {
+          return fold.folded ? (
+            <Rail title="Up next" {...fold}>{null}</Rail>
+          ) : (
+            <RailFailed title="Up next" retry={() => upNextFailed.forEach((q) => void q.refetch())} />
+          )
+        }
         return (
           <UpNextRail
             onEdit={() => setEditingList(true)}
@@ -117,7 +124,7 @@ export function Home() {
           />
         )
       case 'released':
-        return <ReleasedRail result={aired} items={released} {...fold} />
+        return <ReleasedRail {...fold} />
       case 'upcoming':
         return (
           <ShowsRail
@@ -157,7 +164,7 @@ export function Home() {
           Edit Home
         </Button>
       </div>
-      <UpNextSheet open={editingList} onClose={() => setEditingList(false)} />
+      {editingList && <UpNextSheet open onClose={() => setEditingList(false)} />}
       <EditHomeSheet open={editingHome} onClose={() => setEditingHome(false)} layout={layout} />
     </div>
   )
@@ -183,7 +190,7 @@ function ShowsRail({
 }: Fold & {
   title: string
   to?: string
-  result: UseQueryResult<unknown>
+  result: UseQueryResult
   items: DiscoverItem[]
   quiet?: boolean
   alert?: boolean
@@ -192,6 +199,7 @@ function ShowsRail({
   dismissable?: boolean
 }) {
   const notInterested = useNotInterested()
+  if (folded && result.isError && !result.data) return <Rail title={title} to={to} folded onUnfold={onUnfold}>{null}</Rail>
   if (result.isError && !result.data) return <RailFailed title={title} to={to} retry={() => void result.refetch()} />
   if (result.isPending) {
     if (quiet) return null
@@ -213,14 +221,16 @@ function ShowsRail({
   )
 }
 
-function ReleasedRail({
-  result,
-  items,
-  folded,
-  onUnfold,
-}: Fold & { result: UseQueryResult<unknown>; items: ScheduleItem[] }) {
+function ReleasedRail({ folded, onUnfold }: Fold) {
   const title = 'Recently released'
   const to = '/schedule?view=out'
+  const result = useAired(48)
+  const now = useNow() / 1000
+  const items = (result.data?.items ?? [])
+    .filter((item) => item.airingAt <= now)
+    .toSorted((a, b) => b.airingAt - a.airingAt)
+    .slice(0, 20)
+  if (folded && result.isError && !result.data) return <Rail title={title} to={to} folded onUnfold={onUnfold}>{null}</Rail>
   if (result.isError && !result.data) return <RailFailed title={title} to={to} retry={() => void result.refetch()} />
   if (result.isPending) return folded ? null : <RailSkeleton title={title} to={to} size="still" />
   if (items.length === 0) return null
@@ -237,27 +247,28 @@ function ReleasedRail({
 }
 
 function ContinueCard({ item }: { item: LibraryItem }) {
-  const now = useNow() / 1000
   const resume = item.resume
   const episode = resume?.episode ?? item.progress + 1
   const qc = useQueryClient()
   const navigate = useNavigate()
   const { add } = useUpNextEdit()
+  const lineUp = () =>
+    void add.mutateAsync({ animeId: item.id, episode, title: item.title, cover: item.cover }).then(
+      () => toast(`Added episode ${episode} of ${item.title} to Up next`, 'info'),
+      () => {},
+    )
   const dismiss = useMutation({
-    mutationFn: (undo: boolean) => api.post('/api/continue/dismiss', { animeId: item.id, episode, undo }),
-    onSuccess: (_res, undo) => {
+    mutationFn: (v: { episode: number; undo: boolean }) => api.post('/api/continue/dismiss', { animeId: item.id, ...v }),
+    onSuccess: (_res, { episode: hidden, undo }) => {
       void qc.invalidateQueries({ queryKey: ['continue'] })
       if (undo) return
-      toast(`${item.title} won't show in Continue`, 'info', { label: 'Undo', run: () => dismiss.mutate(true) })
+      toast(`Episode ${hidden} of ${item.title} hidden from Up next`, 'info', {
+        label: 'Undo',
+        run: () => dismiss.mutate({ episode: hidden, undo: true }),
+      })
     },
   })
-  const watched = useMutation({
-    mutationFn: () => api.post('/api/watched', { animeId: item.id, episode, watched: true }),
-    onSuccess: () => {
-      refreshListState(qc)
-      toast(`Marked episode ${episode} of ${item.title} watched`, 'info')
-    },
-  })
+  const watched = useMarkWatched()
 
   return (
     <ResumeCard
@@ -267,12 +278,8 @@ function ContinueCard({ item }: { item: LibraryItem }) {
       episode={episode}
       position={resume?.position}
       duration={resume?.duration}
-      fallback="Next episode"
-      extra={
-        !resume && item.nextEpisode != null && episode >= item.nextEpisode && item.nextAiringAt
-          ? `out ${outDay(item.nextAiringAt, now)}`
-          : undefined
-      }
+      fallback={isFilm(item) ? 'Film' : 'Next episode'}
+      film={isFilm(item)}
       menu={
         <MoreMenu
           label={`More for ${item.title}`}
@@ -280,9 +287,13 @@ function ContinueCard({ item }: { item: LibraryItem }) {
           className="size-11 rounded-full"
           items={[
             { label: 'Go to show', run: () => navigate(`/anime/${item.id}`) },
-            { label: `Queue episode ${episode}`, run: () => add.mutate({ animeId: item.id, episode }), disabled: add.isPending },
-            { label: 'Mark as watched', run: () => watched.mutate(), disabled: watched.isPending },
-            { label: 'Hide from Continue', note: 'Progress stays', run: () => dismiss.mutate(false), danger: true },
+            { label: 'Add to your Up next list', note: `Episode ${episode}`, run: lineUp, disabled: add.isPending },
+            {
+              label: 'Mark watched',
+              run: () => watched.mutate({ animeId: item.id, episode, title: item.title }),
+              disabled: watched.isPending,
+            },
+            { label: 'Hide from Up next', note: 'Progress stays', run: () => dismiss.mutate({ episode, undo: false }), danger: true },
           ]}
         />
       }

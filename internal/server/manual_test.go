@@ -60,6 +60,12 @@ func TestWatchedToggleByHand(t *testing.T) {
 		t.Fatalf("progress = %d after unmarking 3, want 2", e.Progress)
 	}
 
+	h.postJSON(t, "/api/watched", map[string]any{"animeId": 1, "episode": 8})
+	h.postJSON(t, "/api/watched", map[string]any{"animeId": 1, "episode": 2, "through": 3, "watched": false})
+	if e, _ := h.store.ListEntry(ctx, 1); e.Progress != 8 {
+		t.Fatalf("progress = %d after unmarking a replay of 2 to 3, want 8", e.Progress)
+	}
+
 	res, _ = h.postJSON(t, "/api/watched", map[string]any{"animeId": 1})
 	if res.StatusCode != 400 {
 		t.Fatalf("missing episode: HTTP %d", res.StatusCode)
@@ -92,11 +98,6 @@ func TestBookmarkEndpoints(t *testing.T) {
 	res, _ := h.postJSON(t, "/api/bookmarks", map[string]any{"animeId": 1, "favourite": true, "note": "gem"})
 	if res.StatusCode != 200 {
 		t.Fatalf("HTTP %d", res.StatusCode)
-	}
-	_, body := h.do(t, "GET", "/api/bookmarks")
-	items, _ := body["items"].([]any)
-	if len(items) != 1 {
-		t.Fatalf("favourites = %v", body)
 	}
 	b, _ := h.store.Bookmark(context.Background(), 1)
 	if !b.Favourite || b.Note != "gem" {

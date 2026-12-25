@@ -109,6 +109,12 @@ function write(next: Saved) {
   for (const l of listeners) l()
 }
 
+window.addEventListener('storage', (e) => {
+  if (e.key !== STORE && e.key !== null) return
+  saved = read()
+  for (const l of listeners) l()
+})
+
 function subscribe(l: () => void) {
   listeners.add(l)
   return () => listeners.delete(l)
@@ -129,7 +135,11 @@ export function pressedKey(e: KeyboardEvent): string {
 export function actionFor(e: KeyboardEvent): KeyAction | undefined {
   const key = pressedKey(e)
   const find = (k: string) => KEY_ACTIONS.find((a) => keyOf(a.id) === k || a.fixed?.includes(k))?.id
-  return find(key) ?? (key !== key.toLowerCase() ? find(key.toLowerCase()) : undefined)
+  const typed = find(key) ?? (key !== key.toLowerCase() ? find(key.toLowerCase()) : undefined)
+  if (typed || !/^[^\p{Script=Latin}\P{L}]$/u.test(key) || e.getModifierState('AltGraph')) return typed
+  const letter = /^Key([A-Z])$/.exec(e.code)?.[1]
+  if (!letter) return undefined
+  return (e.shiftKey ? find(letter) : undefined) ?? find(letter.toLowerCase())
 }
 
 export function holderOf(key: string, except?: KeyAction): KeyAction | undefined {

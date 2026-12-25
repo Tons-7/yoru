@@ -7,6 +7,7 @@ import { ErrorState } from '../components/ui'
 import {
   Face,
   ListBadge,
+  PeopleError,
   PeopleHeader,
   PeopleSection,
   PeopleSkeleton,
@@ -39,11 +40,11 @@ export function CharacterPage() {
 
   if (!(id > 0)) return <ErrorState error={new Error('Unknown character')} />
   if (character.isPending) return <PeopleSkeleton />
-  if (!c) return <ErrorState error={character.error} retry={() => void character.refetch()} />
+  if (!c) return <PeopleError error={character.error} retry={() => void character.refetch()} />
 
   const facts = [
     c.appearances.length ? `In ${c.appearances.length} ${c.appearances.length === 1 ? 'show' : 'shows'}` : '',
-    c.favorites ? `♥ ${c.favorites.toLocaleString()}` : '',
+    c.favorites ? `${c.favorites.toLocaleString()} ${c.favorites === 1 ? 'favourite' : 'favourites'} on MyAnimeList` : '',
   ].filter(Boolean)
 
   return (

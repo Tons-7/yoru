@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	"yoru/internal/film"
+	"yoru/internal/indexer"
 	"yoru/internal/parse"
 	"yoru/internal/score"
 	"yoru/internal/store"
@@ -21,6 +23,7 @@ type BetterCopy struct {
 
 	Episodes []string `json:"episodes"`
 	Size     int64    `json:"size"`
+	KeptSize int64    `json:"keptSize"`
 
 	InfoHash   string `json:"infoHash"`
 	Group      string `json:"group"`
@@ -36,21 +39,31 @@ type BetterCopy struct {
 	held   bool
 }
 
-type ScopeFor func(ctx context.Context, animeID int) torrent.Scope
+type PackView struct {
+	torrent.Scope
+	Film *film.Key
+}
+
+type ScopeFor func(ctx context.Context, animeID int) PackView
+
+func (v PackView) pick(files []torrent.File, nums []int) (torrent.File, bool) {
+	f, _, ok := pickFile(files, score.Result{Candidate: score.Candidate{
+		Release: parse.Release{Batch: true}, Film: v.Film, Episode: nums[0], Numbers: nums,
+		Season: v.Season, Counted: v.Counted, Others: v.Others, Named: v.Named,
+	}})
+	return f, ok
+}
 
 const dismissedPref = "seadex.dismissed"
 
 func BetterCopies(ctx context.Context, st *store.Store, scope ScopeFor, animeID int) ([]BetterCopy, error) {
-	kept, err := st.KeptCopies(ctx)
+	kept, err := st.KeptCopies(ctx, animeID)
 	if err != nil {
 		return nil, err
 	}
 	byShow := map[int][]store.KeptCopy{}
 	var order []int
 	for _, k := range kept {
-		if animeID != 0 && k.AnimeID != animeID {
-			continue
-		}
 		if _, seen := byShow[k.AnimeID]; !seen {
 			order = append(order, k.AnimeID)
 		}
@@ -76,7 +89,7 @@ func betterFor(ctx context.Context, st *store.Store, kept []store.KeptCopy, pref
 	if err != nil || len(picks) == 0 {
 		return BetterCopy{}, false
 	}
-	var scope torrent.Scope
+	var scope PackView
 	if scopeFor != nil {
 		scope = scopeFor(ctx, animeID)
 	}
@@ -116,12 +129,13 @@ func betterFor(ctx context.Context, st *store.Store, kept []store.KeptCopy, pref
 		return BetterCopy{}, false
 	}
 
+	runtime := st.EpisodeRuntime(ctx, animeID)
 	offers := map[string]*BetterCopy{}
 	all := map[string][]string{}
 	var keys []string
 	for _, p := range parsed {
 		hash := strings.ToLower(p.InfoHash)
-		if !strings.EqualFold(p.Tracker, "Nyaa") || slices.Contains(turnedDown, hash) {
+		if !strings.EqualFold(p.Tracker, "Nyaa") || p.Broken || slices.Contains(turnedDown, hash) {
 			continue
 		}
 		files, rel := p.files, p.rel
@@ -133,12 +147,16 @@ func betterFor(ctx context.Context, st *store.Store, kept []store.KeptCopy, pref
 			if o != nil && o.hashes[k.EpKey] != "" {
 				continue
 			}
-			if rank < score.ResolutionRank(keptRelease(k).Resolution, prefs) {
+			mine := keptRelease(k).Resolution
+			if rank < score.ResolutionRank(mine, prefs) || sharper(mine, rel.Resolution) {
+				continue
+			}
+			if prefs.Audio == "dub" && !p.DualAudio && hasDub(k, prefs) {
 				continue
 			}
 			nums := numbers[k.EpKey]
-			f, _, ok := torrent.PickInPack(files, nums[0], nums, scope)
-			if !ok {
+			f, ok := scope.pick(files, nums)
+			if !ok || refusedPick(p.Group, f, nums[0], runtime, prefs) {
 				continue
 			}
 			if o == nil {
@@ -179,20 +197,23 @@ func betterFor(ctx context.Context, st *store.Store, kept []store.KeptCopy, pref
 	})
 	best.InfoHash = best.hashes[best.Episodes[0]]
 	for _, k := range kept {
-		if k.EpKey == best.Episodes[0] {
+		if best.hashes[k.EpKey] == "" {
+			continue
+		}
+		best.KeptSize += k.Size
+		if best.Kept == "" && k.EpKey == best.Episodes[0] {
 			best.Kept = k.Name
-			break
 		}
 	}
 	return *best, true
 }
 
 func preferOffer(a, b BetterCopy, prefs score.Preferences) bool {
-	if len(a.Episodes) != len(b.Episodes) {
-		return len(a.Episodes) > len(b.Episodes)
-	}
 	if a.rank != b.rank {
 		return a.rank > b.rank
+	}
+	if len(a.Episodes) != len(b.Episodes) {
+		return len(a.Episodes) > len(b.Episodes)
 	}
 	if a.held != b.held {
 		return a.held
@@ -200,7 +221,30 @@ func preferOffer(a, b BetterCopy, prefs score.Preferences) bool {
 	if a.DualAudio != b.DualAudio {
 		return a.DualAudio == (prefs.Audio == "dub")
 	}
-	return false
+	return a.Size < b.Size
+}
+
+func sharper(a, b string) bool {
+	x, errA := strconv.Atoi(strings.TrimSuffix(strings.ToLower(a), "p"))
+	y, errB := strconv.Atoi(strings.TrimSuffix(strings.ToLower(b), "p"))
+	return errA == nil && errB == nil && x > y
+}
+
+func hasDub(k store.KeptCopy, prefs score.Preferences) bool {
+	return !score.Unwanted(score.Candidate{Release: parse.Parse(parse.BaseName(k.Path))}, prefs) ||
+		!score.Unwanted(score.Candidate{Release: parse.Parse(k.Name)}, prefs)
+}
+
+func refusedPick(group string, f torrent.File, episode, runtime int, prefs score.Preferences) bool {
+	name := parse.BaseName(f.Name)
+	rel := parse.Parse(name)
+	rel.Batch, rel.Episode, rel.EpisodeEnd = false, episode, 0
+	if group != "" {
+		rel.Group = group
+	}
+	return score.Refused(score.Candidate{
+		Torrent: indexer.Torrent{Title: name, Size: f.Length}, Release: rel, Episode: episode, RuntimeMinutes: runtime,
+	}, prefs)
 }
 
 type seaPick struct {
@@ -209,7 +253,7 @@ type seaPick struct {
 	rel   parse.Release
 }
 
-func alreadyBest(k store.KeptCopy, picks []seaPick, nums []int, scope torrent.Scope, prefs score.Preferences) bool {
+func alreadyBest(k store.KeptCopy, picks []seaPick, nums []int, scope PackView, prefs score.Preferences) bool {
 	mine := keptRelease(k)
 	if mine.Group == "" {
 		return false
@@ -226,7 +270,7 @@ func alreadyBest(k store.KeptCopy, picks []seaPick, nums []int, scope torrent.Sc
 			(prefs.Audio == "dub" && p.DualAudio && !mine.DualAudio) {
 			return false
 		}
-		if f, _, ok := torrent.PickInPack(p.files, nums[0], nums, scope); ok && parse.Parse(parse.BaseName(f.Name)).Version > mine.Version {
+		if f, ok := scope.pick(p.files, nums); ok && parse.Parse(parse.BaseName(f.Name)).Version > mine.Version {
 			return false
 		}
 	}
@@ -292,38 +336,37 @@ func offerWith(ctx context.Context, st *store.Store, scope ScopeFor, animeID int
 	}
 	hash := strings.ToLower(infoHash)
 	for _, o := range offers {
-		for _, h := range o.hashes {
-			if h == hash {
-				return o, true, nil
-			}
+		if slices.Contains(o.all, hash) {
+			return o, true, nil
 		}
 	}
 	return BetterCopy{}, false, nil
 }
 
-func ReplaceWithBetter(ctx context.Context, st *store.Store, scope ScopeFor, animeID int, infoHash string) (int, error) {
+func ReplaceWithBetter(ctx context.Context, st *store.Store, scope ScopeFor, animeID int, infoHash string, shown ...string) ([]string, error) {
 	o, ok, err := offerWith(ctx, st, scope, animeID, infoHash)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if !ok {
-		return 0, fmt.Errorf("that release is no longer offered for this show")
+	if len(shown) > 0 {
+		o.Episodes = slices.DeleteFunc(o.Episodes, func(ep string) bool { return !slices.Contains(shown, ep) })
+	}
+	if !ok || len(o.Episodes) == 0 {
+		return nil, fmt.Errorf("that release is no longer offered for this show")
 	}
 	seasons := map[string]int{}
-	if kept, err := st.KeptCopies(ctx); err == nil {
+	if kept, err := st.KeptCopies(ctx, animeID); err == nil {
 		for _, k := range kept {
-			if k.AnimeID == animeID {
-				seasons[k.EpKey] = keptRelease(k).Season
-			}
+			seasons[k.EpKey] = keptRelease(k).Season
 		}
 	}
-	var queued int
+	var queued []string
 	for _, ep := range o.Episodes {
 		n, _ := strconv.Atoi(ep)
 		if err := st.EnqueueRelease(ctx, animeID, seasons[ep], n, o.hashes[ep], o.Release); err != nil {
 			return queued, err
 		}
-		queued++
+		queued = append(queued, ep)
 	}
 	return queued, nil
 }

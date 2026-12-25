@@ -32,8 +32,7 @@ func TestLiveWatcherAnnouncesTheEpisodeThatAired(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sources := liveSources(t)
-	w := NewWatcher(st, NewFinder(st, sources, log), sources, log)
+	w := NewWatcher(st, NewFinder(st, liveSources(t), log), log)
 	rep, err := w.Poll(ctx)
 	if err != nil {
 		t.Fatal(err)

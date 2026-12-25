@@ -71,9 +71,6 @@ func (c *Client) List(ctx context.Context, userID int) ([]ListEntry, error) {
 	if err := c.QueryFresh(ctx, listQuery, map[string]any{"userId": userID}, &out); err != nil {
 		return nil, err
 	}
-	if out.MediaListCollection.HasNextChunk {
-		c.log.Warn("anilist sent only part of the list")
-	}
 
 	seen := make(map[int]struct{})
 	var entries []ListEntry
@@ -86,7 +83,33 @@ func (c *Client) List(ctx context.Context, userID int) ([]ListEntry, error) {
 			entries = append(entries, e)
 		}
 	}
+	if out.MediaListCollection.HasNextChunk {
+		c.log.Warn("anilist sent only part of the list")
+		return entries, ErrIncomplete
+	}
 	return entries, nil
+}
+
+const heldQuery = `query Held($id: Int!) {
+  Media(id: $id, type: ANIME) {
+    mediaListEntry {
+      id mediaId status progress repeat notes private hiddenFromStatusLists
+      score(format: POINT_100)
+      startedAt { year month day }
+      completedAt { year month day }
+      updatedAt
+    }
+  }
+}`
+
+func (c *Client) Held(ctx context.Context, mediaID int) (*ListEntry, error) {
+	var out struct {
+		Media struct {
+			Entry *ListEntry `json:"mediaListEntry"`
+		} `json:"Media"`
+	}
+	err := c.QueryFresh(ctx, heldQuery, map[string]any{"id": mediaID}, &out)
+	return out.Media.Entry, err
 }
 
 const saveQuery = `mutation Save($mediaId: Int!, $progress: Int, $status: MediaListStatus, $completedAt: FuzzyDateInput, $repeat: Int, $scoreRaw: Int) {
@@ -95,9 +118,9 @@ const saveQuery = `mutation Save($mediaId: Int!, $progress: Int, $status: MediaL
   }
 }`
 
-func (c *Client) SetProgress(ctx context.Context, mediaID, progress int, status string, completed *FuzzyDate, repeat, score int, clearScore bool) (ListEntry, error) {
+func (c *Client) SetProgress(ctx context.Context, mediaID, progress int, status string, completed *FuzzyDate, repeat, score int, clearScore, lowerRepeat bool) (ListEntry, error) {
 	vars := map[string]any{"mediaId": mediaID, "progress": progress}
-	if repeat > 0 {
+	if repeat > 0 || lowerRepeat {
 		vars["repeat"] = repeat
 	}
 	if score > 0 || clearScore {

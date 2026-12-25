@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"yoru/internal/config"
 	"yoru/internal/library"
 	"yoru/internal/store"
 	"yoru/internal/torrent"
@@ -26,14 +29,54 @@ func (s *Server) localStats(w http.ResponseWriter, r *http.Request) {
 
 	roots, err := s.scannerRoots(r)
 	if err != nil {
-		s.log.Warn("library roots", "err", err)
+		s.log.Error("library roots", "err", err)
+		send(w, http.StatusBadGateway, map[string]any{"error": "Your library folders couldn't be read. Try again."})
+		return
 	}
+	last := s.lastScan()
+	if !fromHost(r) {
+		roots, last = folderNames(roots), withoutPaths(last)
+	}
+	ix := s.index.get()
 	send(w, http.StatusOK, map[string]any{
-		"stats":    stats,
-		"roots":    roots,
-		"lastScan": s.lastScan(),
-		"scanning": s.scanning.Load(),
+		"stats":         stats,
+		"roots":         roots,
+		"lastScan":      last,
+		"scanning":      s.scanning.Load(),
+		"titlesPending": len(roots) > 0 && (ix == nil || ix.Len() == 0),
 	})
+}
+
+func folderName(path string) string {
+	if name := filepath.Base(path); name != string(filepath.Separator) {
+		return name
+	}
+	return path
+}
+
+func folderNames(paths []string) []string {
+	var names []string
+	for _, p := range paths {
+		names = append(names, folderName(p))
+	}
+	return names
+}
+
+func withoutPaths(last *library.ScanReport) *library.ScanReport {
+	if last == nil {
+		return nil
+	}
+	out := *last
+	out.Roots, out.Errors = folderNames(last.Roots), slices.Clone(last.Errors)
+	for i := range out.Errors {
+		for _, root := range last.Roots {
+			if real, err := filepath.EvalSymlinks(root); err == nil {
+				out.Errors[i] = strings.ReplaceAll(out.Errors[i], real, folderName(root))
+			}
+			out.Errors[i] = strings.ReplaceAll(out.Errors[i], root, folderName(root))
+		}
+	}
+	return &out
 }
 
 func (s *Server) localFiles(w http.ResponseWriter, r *http.Request) {
@@ -66,10 +109,6 @@ func (s *Server) localScan(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if s.index.get() == nil {
-		send(w, http.StatusServiceUnavailable, map[string]any{"error": "Still building the title index; try again in a moment."})
-		return
-	}
 	status := "queued"
 	if s.claimScan() {
 		status = "started"
@@ -82,11 +121,14 @@ func (s *Server) localScan(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
+	if !fromHost(r) {
+		roots = folderNames(roots)
+	}
 	send(w, http.StatusAccepted, map[string]any{"status": status, "roots": roots})
 }
 
 func (s *Server) ScanLibrary(ctx context.Context) error {
-	if s.index.get() == nil || !s.claimScan() {
+	if !s.claimScan() {
 		return nil
 	}
 	return s.runScan(ctx)
@@ -105,7 +147,10 @@ func (s *Server) claimScan() bool {
 func (s *Server) runScan(ctx context.Context) error {
 	for {
 		s.rescan.Store(false)
-		_, err := s.scanner.Scan(ctx, s.index.get())
+		ix, err := s.scanIndex(ctx)
+		if err == nil {
+			_, err = s.scanner.Scan(ctx, ix)
+		}
 		s.scanning.Store(false)
 		if err != nil || !s.rescan.Load() || !s.scanning.CompareAndSwap(false, true) {
 			return err
@@ -138,7 +183,13 @@ func (s *Server) setLibraryPaths(w http.ResponseWriter, r *http.Request) {
 		if p == "" {
 			continue
 		}
-		abs, err := filepath.Abs(p)
+		if kept := filepath.Clean(p); slices.Contains(current, kept) {
+			if !slices.ContainsFunc(clean, func(c string) bool { return sameFolder(c, kept) }) {
+				clean = append(clean, kept)
+			}
+			continue
+		}
+		abs, err := filepath.Abs(config.ExpandHome(p))
 		if err != nil {
 			problems[p] = err.Error()
 			continue
@@ -152,10 +203,12 @@ func (s *Server) setLibraryPaths(w http.ResponseWriter, r *http.Request) {
 		}
 		info, err := os.Stat(abs)
 		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			problems[p] = "this folder doesn't exist"
 		case err != nil:
-			problems[p] = "not readable"
+			problems[p] = "Yoru can't open this folder"
 		case !info.IsDir():
-			problems[p] = "not a directory"
+			problems[p] = "this is a file, not a folder"
 		case s.cfg.CacheDir != "" && (torrent.Within(s.cfg.CacheDir, abs) || torrent.Within(abs, s.cfg.CacheDir)):
 			problems[p] = "holds Yoru's own downloads; a library folder must be elsewhere"
 		default:
@@ -177,25 +230,54 @@ func (s *Server) setLibraryPaths(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	roots := make([]string, 0, len(clean))
+	linkAway := false
 	for _, root := range clean {
 		if real, err := filepath.EvalSymlinks(root); err == nil {
 			root = real
+		} else if info, err := os.Lstat(root); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+			linkAway = true
+			if target, err := os.Readlink(root); err == nil {
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(root), target)
+				}
+				roots = append(roots, target)
+			}
 		}
 		roots = append(roots, root)
 	}
-	if _, err := s.store.SweepOutside(r.Context(), roots); err != nil {
+	if linkAway {
+		var gone []string
+		for _, root := range current {
+			if slices.Contains(clean, root) {
+				continue
+			}
+			if real, err := filepath.EvalSymlinks(root); err == nil {
+				root = real
+			}
+			gone = append(gone, root)
+		}
+		_, err = s.store.SweepRemoved(r.Context(), gone, roots)
+	} else {
+		_, err = s.store.SweepOutside(r.Context(), roots)
+	}
+	if err != nil {
 		s.log.Warn("retire files outside the library", "err", err)
 	}
-	if len(clean) > 0 {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-			defer cancel()
-			if err := s.ScanLibrary(ctx); err != nil {
-				s.log.Warn("library scan", "err", err)
-			}
-		}()
-	}
+	s.scanSoon()
 	send(w, http.StatusOK, map[string]any{"paths": clean})
+}
+
+func (s *Server) scanSoon() {
+	if s.scanner == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		if err := s.ScanLibrary(ctx); err != nil {
+			s.log.Warn("library scan", "err", err)
+		}
+	}()
 }
 
 func (s *Server) forgetMissing(w http.ResponseWriter, r *http.Request) {
@@ -232,6 +314,55 @@ func (s *Server) assignLocalFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	send(w, http.StatusOK, map[string]any{"id": body.ID, "animeId": body.AnimeID, "episode": body.Episode})
+}
+
+func (s *Server) localFolder(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(r.PathValue("id"))
+	animeID, _ := strconv.Atoi(r.URL.Query().Get("anime"))
+	episode, _ := strconv.Atoi(r.URL.Query().Get("episode"))
+	if animeID == 0 || episode < 1 {
+		send(w, http.StatusBadRequest, map[string]any{"error": "Pick a show and an episode first."})
+		return
+	}
+	found, err := library.MatchFolder(r.Context(), s.store, id, animeID, episode)
+	if err != nil {
+		s.fail(w, "local folder", err)
+		return
+	}
+	send(w, http.StatusOK, found)
+}
+
+func (s *Server) assignLocalFolder(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AnimeID int `json:"animeId"`
+		Episode int `json:"episode"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	id, _ := strconv.Atoi(r.PathValue("id"))
+	if body.AnimeID == 0 || body.Episode < 1 {
+		send(w, http.StatusBadRequest, map[string]any{"error": "Pick a show and an episode first."})
+		return
+	}
+	found, err := library.MatchFolder(r.Context(), s.store, id, body.AnimeID, body.Episode)
+	if err != nil {
+		s.fail(w, "local folder", err)
+		return
+	}
+	if found.Files == 0 {
+		send(w, http.StatusNotFound, map[string]any{"error": "This file isn't in the folder any more."})
+		return
+	}
+	if err := s.store.EnsureAnime(r.Context(), body.AnimeID); err != nil {
+		s.fail(w, "ensure anime", err)
+		return
+	}
+	if err := s.store.AssignLocalFiles(r.Context(), body.AnimeID, found.Episodes); err != nil {
+		s.fail(w, "assign local folder", err)
+		return
+	}
+	send(w, http.StatusOK, found)
 }
 
 func (s *Server) localStream(w http.ResponseWriter, r *http.Request) {

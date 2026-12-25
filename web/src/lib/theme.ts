@@ -68,8 +68,6 @@ export function useTheme() {
     const { page, on, fill } = paint(theme, black, accent)
     try {
       localStorage.setItem(KEY, JSON.stringify(theme === 'custom' ? { theme, black, accent, fill, page, on } : { theme, black }))
-    } catch {
-      return
-    }
+    } catch {}
   }, [theme, black, accent])
 }

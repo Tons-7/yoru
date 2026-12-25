@@ -1,9 +1,9 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import type { FollowState } from '../lib/api'
-import type { CardAnime } from '../lib/cards'
-import { cx, playLabel, posterSet, tint } from '../lib/format'
+import { airedBy, formatName, type CardAnime } from '../lib/cards'
+import { cx, isFilm, posterSet, scoreText, starts, tint } from '../lib/format'
 import { useNow } from '../lib/queries'
 import { Badge, ProgressBar } from './ui'
 import { AlertPill } from './AlertPill'
@@ -12,15 +12,6 @@ import { HoverInfo } from './HoverInfo'
 import { StatusMenu } from './StatusMenu'
 
 const WEEK = 7 * 86_400
-
-function starts(date?: string | null) {
-  const m = date?.match(/^(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?$/)
-  const [year, month, day] = [Number(m?.[1] ?? 0), Number(m?.[2] ?? 0), Number(m?.[3] ?? 0)]
-  if (!year) return null
-  if (!month) return `Starts ${year}`
-  const when = new Date(year, month - 1, day || 1)
-  return `Starts ${when.toLocaleDateString(undefined, day ? { month: 'short', day: 'numeric' } : { month: 'short', year: 'numeric' })}`
-}
 
 const count = (n: number) => n.toLocaleString()
 
@@ -42,8 +33,10 @@ export function PosterCard({
   const href = to ?? `/anime/${anime.id}`
   const now = useNow(600_000) / 1000
   const [loaded, setLoaded] = useState(false)
+  const facts = useId()
   const watched = anime.progress ?? 0
-  const released = anime.aired ?? anime.episodes
+  const aired = airedBy(anime, now)
+  const released = aired ?? anime.episodes
   const nextEpisode =
     anime.airing === 'NOT_YET_RELEASED' ||
     (released != null && watched >= released) ||
@@ -52,8 +45,8 @@ export function PosterCard({
       : watched + 1
   const quickPlay = !!nextEpisode && watched > 0 && (anime.status === 'CURRENT' || anime.status === 'REPEATING')
   const airing = anime.airing === 'RELEASING'
-  const fresh = airing && !!anime.aired && !!anime.nextAiringAt && anime.nextAiringAt - now <= WEEK
-  const format = anime.format?.replace('_', ' ')
+  const fresh = airing && !!aired && !!anime.nextAiringAt && Math.abs(anime.nextAiringAt - now) <= WEEK
+  const format = formatName(anime.format)
   const start = starts(anime.startDate)
 
   return (
@@ -62,12 +55,7 @@ export function PosterCard({
         ...anime,
         status: anime.airing,
         listStatus: anime.status,
-        play: nextEpisode
-          ? {
-              to: `/watch/${anime.id}/${nextEpisode}`,
-              label: playLabel(nextEpisode, watched > 0),
-            }
-          : undefined,
+        play: nextEpisode ? { episode: nextEpisode, film: isFilm(anime) } : undefined,
       }}
     >
     <div className="group/card relative">
@@ -82,6 +70,7 @@ export function PosterCard({
           if (img) img.style.viewTransitionName = 'show-art'
         }}
         aria-label={anime.title}
+        aria-describedby={`${facts}-badge ${facts}`}
         className="press block rounded-poster focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
       >
         <div
@@ -117,19 +106,22 @@ export function PosterCard({
           <span aria-hidden className="pointer-events-none absolute inset-0 rounded-poster ring-1 ring-white/8 ring-inset" />
 
           {anime.badge ? (
-            <div className="absolute top-1.5 left-1.5">
+            <div id={`${facts}-badge`} className="absolute top-1.5 left-1.5">
               <Badge tone="overlay">{anime.badge}</Badge>
             </div>
           ) : fresh ? (
-            <span className="absolute top-1.5 left-1.5 flex items-center gap-1.5 rounded-md bg-base-950/85 px-1.5 py-0.5 text-xs font-semibold text-base-100 backdrop-blur-sm">
+            <span
+              id={`${facts}-badge`}
+              className="absolute top-1.5 left-1.5 flex items-center gap-1.5 rounded-md bg-base-950/85 px-1.5 py-0.5 text-xs font-semibold text-base-100"
+            >
               <span className="size-1.5 rounded-full bg-sky-300" />
-              New Ep {count(anime.aired!)}
+              New Ep {count(aired)}
             </span>
           ) : null}
 
           {typeof anime.percent === 'number' && anime.percent > 0 && (
             <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-linear-to-t from-base-950/80 to-transparent p-2 pt-6">
-              <ProgressBar value={anime.percent} />
+              <ProgressBar value={anime.percent} label="Watched" />
             </div>
           )}
         </div>
@@ -141,7 +133,7 @@ export function PosterCard({
             to={`/watch/${anime.id}/${nextEpisode}`}
             aria-label={`Play episode ${nextEpisode} of ${anime.title}`}
             className={cx(
-              'tap pointer-events-auto absolute left-2 flex h-8 items-center gap-1 rounded-full bg-base-950/80 pr-3 pl-2 text-xs font-semibold text-white shadow-md ring-1 ring-white/15 backdrop-blur-sm transition-colors hover:bg-accent-500 hover:text-on-accent',
+              'tap pointer-events-auto absolute left-2 flex h-8 items-center gap-1 rounded-full bg-base-950/80 pr-3 pl-2 text-xs font-semibold text-white shadow-md ring-1 ring-white/15 transition-colors hover:bg-accent-500 hover:text-on-accent',
               typeof anime.percent === 'number' && anime.percent > 0 ? 'bottom-6' : 'bottom-2',
             )}
           >
@@ -152,7 +144,7 @@ export function PosterCard({
       )}
 
       <div className="absolute top-1.5 right-1.5">
-        <StatusMenu animeId={anime.id} current={anime.status} compact quiet={quietList} onNotInterested={onNotInterested} />
+        <StatusMenu animeId={anime.id} title={anime.title} current={anime.status} compact quiet={quietList} onNotInterested={onNotInterested} />
       </div>
 
       <Link to={href} tabIndex={-1} aria-hidden className="mt-2 block">
@@ -162,15 +154,15 @@ export function PosterCard({
         >
           {anime.title}
         </p>
-        <p className="mt-0.5 flex items-center gap-1.5 text-xs whitespace-nowrap text-base-400 tabular-nums">
+        <p id={facts} className="mt-0.5 flex items-center gap-1.5 text-xs whitespace-nowrap text-base-400 tabular-nums">
           <span className="min-w-0 truncate">
             {anime.airing === 'NOT_YET_RELEASED' ? (
               start ? <span className="text-sky-300">{start}</span> : 'Date not set yet'
             ) : airing ? (
               <>
                 <span className="text-sky-300">Airing</span>
-                {anime.aired
-                  ? ` · Ep ${count(anime.aired)}${anime.episodes && anime.episodes > anime.aired ? ` of ${count(anime.episodes)}` : ''}`
+                {aired
+                  ? ` · Ep ${count(aired)}${anime.episodes && anime.episodes > aired ? ` of ${count(anime.episodes)}` : ''}`
                   : ''}
               </>
             ) : (
@@ -181,7 +173,7 @@ export function PosterCard({
           </span>
           {anime.myScore ? (
             <span className="ml-auto shrink-0 text-accent-300" title="Your score">
-              ★ {Math.round(anime.myScore / 10)}/10
+              ★ {scoreText(anime.myScore)}/10
             </span>
           ) : anime.score ? (
             <span className="ml-auto shrink-0 text-amber-300">★ {(anime.score / 10).toFixed(1)}</span>
@@ -197,14 +189,17 @@ export function PosterCard({
 function AlertButton({ animeId, title, told }: { animeId: number; title: string; told?: boolean | null }) {
   const qc = useQueryClient()
   const { change, pending, asked } = useAlertSwitch(animeId, title)
+  const known = () => {
+    const page = qc.getQueryState<{ notify?: FollowState }>(['anime', animeId])
+    return page?.isInvalidated ? undefined : page?.data?.notify?.on
+  }
   const saved = useQuery({
     queryKey: ['alert', animeId],
-    queryFn: () => qc.getQueryData<{ notify?: FollowState }>(['anime', animeId])?.notify?.on ?? null,
+    queryFn: () => known() ?? null,
     staleTime: Infinity,
     gcTime: 5 * 60_000,
   })
-  const known = qc.getQueryData<{ notify?: FollowState }>(['anime', animeId])?.notify?.on
-  const on = asked ?? known ?? saved.data ?? told ?? false
+  const on = asked ?? known() ?? saved.data ?? told ?? false
   return <AlertPill on={on} title={title} onToggle={() => change(!on)} pending={pending} wide className="mt-2" />
 }
 

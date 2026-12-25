@@ -62,9 +62,74 @@ func TestCastPlaysASessionThroughItsLink(t *testing.T) {
 			t.Errorf("%s: %d, %d bytes", file, code, len(body))
 		}
 	}
+	session, ok := h.server.streams.Get(sessionID(1, 1))
+	if !ok || session.IdleLimit() != time.Hour {
+		t.Fatalf("a TV in the middle of the episode is kept for %v, want an hour", session.IdleLimit())
+	}
+	if code, _ := tv(root + fmt.Sprint(session.Segments-1) + ".mp4"); code != http.StatusOK || session.IdleLimit() >= time.Hour {
+		t.Errorf("a TV that has the whole episode is kept for %v (%d)", session.IdleLimit(), code)
+	}
 	vtt, _ := url.Parse(subs[0].(map[string]any)["url"].(string))
 	if code, body := tv(vtt.Path); code != http.StatusOK || !strings.HasPrefix(string(body), "WEBVTT") || !strings.Contains(string(body), "00:01.000 --> 00:05.000") {
 		t.Errorf("subtitles: %d %q", code, body)
+	}
+}
+
+func TestAStreamWaitsAnHourOnlyWhileATVShowsIt(t *testing.T) {
+	h, source := streamHarness(t)
+	if code, out := h.call(t, "POST", "/api/stream/open?id=1&episode=1&airplay=true&source="+source, ""); code != http.StatusOK {
+		t.Fatalf("open: %d %v", code, out)
+	}
+	t.Cleanup(func() { h.server.streams.Close(sessionID(1, 1)) })
+	for _, step := range []struct {
+		say  string
+		hour bool
+	}{{"", false}, {`{"on":true}`, true}, {`{"on":false}`, false}} {
+		if step.say != "" {
+			if code, out := h.call(t, "POST", "/api/stream/"+sessionID(1, 1)+"/tv", step.say); code != http.StatusOK {
+				t.Fatalf("%s: %d %v", step.say, code, out)
+			}
+		}
+		session, ok := h.server.streams.Get(sessionID(1, 1))
+		if !ok || (session.IdleLimit() == time.Hour) != step.hour {
+			t.Errorf("after %q: kept for %v", step.say, session.IdleLimit())
+		}
+	}
+}
+
+func TestEachReleaseOfAnEpisodeKeepsItsOwnSkips(t *testing.T) {
+	h, _ := streamHarness(t)
+	ctx := t.Context()
+	file, err := h.store.LocalEpisode(ctx, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := file.Path
+	other, err := h.server.streams.Open(ctx, sessionID(1, 1)+"-srcother", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := h.server.streams.Open(ctx, sessionID(1, 1), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		h.server.streams.Close(other.ID)
+		h.server.streams.Close(first.ID)
+	})
+	info := *other.Info
+	info.Duration += 60
+	info.Chapters = []transcode.Chapter{{Kind: "op", Title: "Opening", Start: 90, End: 180}}
+	other.Info, other.Source = &info, source+"other"
+
+	if got := h.server.chapterSkips(1, 1, info.Duration, nil); len(got) != 1 {
+		t.Errorf("the release with chapters gives %d skips, want its opening", len(got))
+	}
+	if got := h.server.chapterSkips(1, 1, first.Info.Duration, nil); len(got) != 0 {
+		t.Errorf("the other release got %v, want nothing of the first", got)
+	}
+	if got := h.server.chapterSkips(1, 1, info.Duration+500, nil); len(got) != 0 {
+		t.Errorf("a length neither release has got %v", got)
 	}
 }
 
@@ -81,6 +146,35 @@ Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\pos(0,0)\p1}m 0 0 l 320 0 320 240 0 240{\p0}
 `
+
+func TestCastFallsBackToTextWhereFFmpegCannotDraw(t *testing.T) {
+	h, source := streamHarness(t)
+	code, opened := h.call(t, "POST", "/api/stream/open?id=1&episode=1&source="+source, "")
+	if code != http.StatusOK {
+		t.Fatalf("open answered %d: %v", code, opened)
+	}
+	if !h.server.canDrawSubtitles() {
+		t.Skip("this ffmpeg has no subtitles filter")
+	}
+	var other toolCheck
+	if other.has(h.server.cfg.Tool("ffmpeg"), "-filters", "no-such-filter") {
+		t.Error("a filter that doesn't exist was found")
+	}
+	drawCheck.Lock()
+	drawCheck.ok, drawCheck.at = false, time.Now()
+	drawCheck.Unlock()
+	t.Cleanup(func() {
+		drawCheck.Lock()
+		drawCheck.tool = ""
+		drawCheck.Unlock()
+	})
+	index := opened["subtitles"].([]any)[0].(map[string]any)["index"]
+	code, link := h.call(t, "POST", fmt.Sprintf("/api/stream/%s/cast?burn=%v&delay=0", opened["id"], index), "")
+	note, _ := link["note"].(string)
+	if code != http.StatusOK || link["burned"] != false || len(link["subtitles"].([]any)) != 1 || !strings.Contains(note, "can't draw") {
+		t.Fatalf("cast link: %d %v; want the text track and why", code, link)
+	}
+}
 
 func TestCastWithSubtitlesDrawnIn(t *testing.T) {
 	h, source := streamHarnessWith(t, boxASS)

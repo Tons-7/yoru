@@ -127,10 +127,9 @@ func seedLikeTheApp(t *testing.T, st *store.Store, al *anilist.Client, log *slog
 	if err := NewRelations(st, al, log).Ensure(ctx, animeID); err != nil {
 		t.Fatal(err)
 	}
-	n, err := NewEnricher(st, metadata.New(), log).Episodes(ctx, animeID)
-	if err != nil {
+	if err := NewEnricher(st, metadata.New(), log).fetchEpisodes(ctx, animeID); err != nil {
 		t.Fatal(err)
 	}
 	alias, _ := st.EpisodeAlias(ctx, animeID, 1)
-	t.Logf("seeded %d: %d episodes, ep1 alias=%+v", animeID, n, alias)
+	t.Logf("seeded %d: ep1 alias=%+v", animeID, alias)
 }

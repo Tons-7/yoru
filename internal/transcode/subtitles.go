@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +25,7 @@ const subtitleDeadline = 45 * time.Second
 const subtitleRefresh = 8 * time.Second
 
 type Subtitles struct {
-	ffmpeg string
+	ffmpeg *tool
 
 	mu   sync.Mutex
 	done map[string]struct{}
@@ -32,7 +34,7 @@ type Subtitles struct {
 
 func NewSubtitles(ffmpeg string) *Subtitles {
 	return &Subtitles{
-		ffmpeg: absolute(ffmpeg),
+		ffmpeg: newTool(absolute(ffmpeg)),
 		done:   map[string]struct{}{},
 		busy:   map[string]*sync.Mutex{},
 	}
@@ -144,8 +146,8 @@ func (s *Subtitles) Extract(ctx context.Context, source, dir string, track int, 
 	ctx, cancel := context.WithTimeout(ctx, subtitleDeadline)
 	defer cancel()
 
-	args := append([]string{"-hide_banner", "-loglevel", "error", "-nostdin"}, reconnectArgs(source)...)
-	args = append(args, "-i", source, "-map", fmt.Sprintf("0:%d", track))
+	args := append([]string{"-hide_banner", "-loglevel", "error", "-nostdin", "-copyts"}, reconnectArgs(source)...)
+	args = append(append(args, Input(source)...), "-map", fmt.Sprintf("0:%d", track))
 	if isASS(codec) {
 		args = append(args, "-c:s", "copy")
 	} else {
@@ -154,7 +156,7 @@ func (s *Subtitles) Extract(ctx context.Context, source, dir string, track int, 
 	staging := path + ".part"
 	args = append(args, "-f", subtitleExt(codec), "-y", staging)
 
-	out, err := proc.Hide(exec.CommandContext(ctx, s.ffmpeg, args...)).CombinedOutput()
+	out, err := proc.Hide(exec.CommandContext(ctx, s.ffmpeg.path(), args...)).CombinedOutput()
 
 	cues := dialogueLines(staging)
 	have := dialogueLines(path)
@@ -163,6 +165,9 @@ func (s *Subtitles) Extract(ctx context.Context, source, dir string, track int, 
 		return "", fmt.Errorf("extract subtitle %d: %w: %s", track, err, strings.TrimSpace(string(out)))
 	}
 
+	if err != nil {
+		keepWholeLines(staging)
+	}
 	if have > 0 {
 		if mergeErr := mergeInto(staging, path); mergeErr != nil {
 			os.Remove(staging)
@@ -211,7 +216,7 @@ func (s *Subtitles) ExtractAround(ctx context.Context, source, dir string, track
 		"-copyts",
 	}
 	args = append(args, reconnectArgs(source)...)
-	args = append(args, "-i", source, "-map", fmt.Sprintf("0:%d", track))
+	args = append(append(args, Input(source)...), "-map", fmt.Sprintf("0:%d", track))
 	if isASS(codec) {
 		args = append(args, "-c:s", "copy")
 	} else {
@@ -219,8 +224,11 @@ func (s *Subtitles) ExtractAround(ctx context.Context, source, dir string, track
 	}
 	staging := path + ".around"
 	args = append(args, "-f", subtitleExt(codec), "-y", staging)
-	out, err := proc.Hide(exec.CommandContext(ctx, s.ffmpeg, args...)).CombinedOutput()
+	out, err := proc.Hide(exec.CommandContext(ctx, s.ffmpeg.path(), args...)).CombinedOutput()
 	defer os.Remove(staging)
+	if err != nil {
+		keepWholeLines(staging)
+	}
 
 	if dialogueLines(staging) == 0 {
 		if err != nil {
@@ -234,6 +242,12 @@ func (s *Subtitles) ExtractAround(ctx context.Context, source, dir string, track
 		}
 	}
 	return path, os.Rename(staging, path)
+}
+
+func keepWholeLines(path string) {
+	if raw, err := os.ReadFile(path); err == nil {
+		os.WriteFile(path, []byte(wholeLines(string(raw))), 0o644)
+	}
 }
 
 func mergeInto(read, have string) error {
@@ -266,7 +280,9 @@ func dialogueLines(path string) int {
 	return n
 }
 
-func (s *Subtitles) ExtractFonts(ctx context.Context, source, dir string, attachments []Attachment) ([]FontFile, error) {
+const fontsPerRun = 100
+
+func (s *Subtitles) ExtractFonts(ctx context.Context, source, dir string, attachments []Attachment, complete bool) ([]FontFile, error) {
 	fontDir := filepath.Join(dir, "fonts")
 
 	if entries, err := os.ReadDir(fontDir); err == nil && len(entries) > 0 {
@@ -285,7 +301,10 @@ func (s *Subtitles) ExtractFonts(ctx context.Context, source, dir string, attach
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
-	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
+	if !remote(source) {
+		source = absolute(source)
+	}
+	var dumps []string
 	used := map[string]bool{}
 	for i, a := range attachments {
 		name := safeFontName(a.Filename, i)
@@ -293,21 +312,27 @@ func (s *Subtitles) ExtractFonts(ctx context.Context, source, dir string, attach
 			name = fmt.Sprintf("%d-%s", i, name)
 		}
 		used[strings.ToLower(name)] = true
-		args = append(args, fmt.Sprintf("-dump_attachment:%d", a.Index), filepath.Join(partDir, name))
+		dumps = append(dumps, fmt.Sprintf("-dump_attachment:%d", a.Index), name)
 	}
-	args = append(args, "-i", source, "-t", "0", "-f", "null", "-")
-
-	_ = proc.Hide(exec.CommandContext(ctx, s.ffmpeg, args...)).Run()
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("fonts: %w", err)
+	for batch := range slices.Chunk(dumps, 2*fontsPerRun) {
+		args := append([]string{"-hide_banner", "-loglevel", "error", "-nostdin"}, batch...)
+		cmd := proc.Hide(exec.CommandContext(ctx, s.ffmpeg.path(), append(append(args, Input(source)...), "-t", "0", "-f", "null", "-")...))
+		cmd.Dir = partDir
+		err := cmd.Run()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("fonts: %w", ctx.Err())
+		}
+		if _, ran := errors.AsType[*exec.ExitError](err); err != nil && !ran {
+			return nil, fmt.Errorf("fonts: %w", err)
+		}
 	}
 	nameFonts(partDir)
 	for _, f := range listFonts(partDir) {
 		path := filepath.Join(partDir, f.Name)
-		switch fontHeader(path) {
-		case fontArriving:
+		switch state := fontHeader(path); {
+		case !complete && (state == fontArriving || state == fontBlank):
 			return nil, fmt.Errorf("font %s is not whole yet", f.Name)
-		case fontBroken:
+		case state == fontBroken || state == fontBlank:
 			os.Remove(path)
 		}
 	}
@@ -345,6 +370,7 @@ type fontState int
 const (
 	fontWhole fontState = iota
 	fontArriving
+	fontBlank
 	fontBroken
 )
 
@@ -360,7 +386,7 @@ func fontHeader(path string) fontState {
 	case n == 0:
 		return fontBroken
 	case head == [4]byte{}:
-		return fontArriving
+		return fontBlank
 	}
 	switch string(head[:n]) {
 	case "\x00\x01\x00\x00", "OTTO", "true", "typ1":

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"yoru/internal/indexer"
+	"yoru/internal/score"
 	"yoru/internal/store"
 )
 
@@ -41,7 +42,7 @@ func pollWith(t *testing.T, st *store.Store, results []indexer.Torrent) WatchRep
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	source := fixedIndexer{results: results}
-	w := NewWatcher(st, NewFinder(st, source, log), source, log)
+	w := NewWatcher(st, NewFinder(st, source, log), log)
 
 	rep, err := w.Poll(context.Background())
 	if err != nil {
@@ -82,6 +83,38 @@ func TestNotifiesOnceTheEpisodeHasAired(t *testing.T) {
 	}
 }
 
+func TestAFilmAlertSaysFilm(t *testing.T) {
+	ctx := context.Background()
+	st := prefetchStore(t)
+	film, one := "MOVIE", 1
+	if _, err := st.ImportList(ctx, []store.Anime{
+		{ID: 8, Romaji: "Film", Synonyms: "[]", Genres: "[]", Format: &film, Episodes: &one},
+		{ID: 9, Romaji: "Series", Synonyms: "[]", Genres: "[]"},
+	}, nil, store.ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.DiscardHandler)
+	w := NewWatcher(st, NewFinder(st, fixedIndexer{}, log), log)
+	for id, want := range map[int]string{8: "The film is available", 9: "Episode 1 is available"} {
+		var found score.Result
+		found.Torrent = release(goodHash, "Release", 1)
+		if err := w.notify(ctx, id, 1, &found, nil, false); err != nil {
+			t.Fatal(err)
+		}
+		items, err := st.Notifications(ctx, false, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		said := false
+		for _, n := range items {
+			said = said || *n.AnimeID == id && n.Title == want
+		}
+		if !said {
+			t.Errorf("no alert for %d says %q: %+v", id, want, items)
+		}
+	}
+}
+
 func TestAutoDownloadWithNotificationsOff(t *testing.T) {
 	anHourAgo := time.Now().Add(-time.Hour).Unix()
 	st := airingStore(t, 6, anHourAgo, 5)
@@ -98,7 +131,7 @@ func TestAutoDownloadWithNotificationsOff(t *testing.T) {
 		release("1111111111111111111111111111111111111111",
 			"[Group] Bleach - Sennen Kessen-hen - Kashin Tan - 06 [1080p].mkv", 40),
 	}}
-	w := NewWatcher(st, NewFinder(st, source, log), source, log).
+	w := NewWatcher(st, NewFinder(st, source, log), log).
 		WithDownloader(NewDownloader(st, NewPrefetcher(st, nil, nil, log), nil, log))
 	rep, err := w.Poll(ctx)
 	if err != nil {
@@ -158,28 +191,5 @@ func TestStatedPackStillAnnounces(t *testing.T) {
 
 	if rep.Notified != 1 {
 		t.Errorf("notified %d times, want the stated range to count", rep.Notified)
-	}
-}
-
-func TestFollowAired(t *testing.T) {
-	now := time.Now().Unix()
-	tests := []struct {
-		name    string
-		follow  store.Follow
-		episode int
-		want    bool
-	}{
-		{"no airing data", store.Follow{}, 6, true},
-		{"episode before the next one", store.Follow{NextEpisode: 6, NextAiringAt: now + 3600}, 5, true},
-		{"the episode still to air", store.Follow{NextEpisode: 6, NextAiringAt: now + 3600}, 6, false},
-		{"one past the next", store.Follow{NextEpisode: 6, NextAiringAt: now + 3600}, 7, false},
-		{"airing time already passed", store.Follow{NextEpisode: 6, NextAiringAt: now - 60}, 6, true},
-		{"episode but no time", store.Follow{NextEpisode: 6}, 6, true},
-		{"time but no episode", store.Follow{NextAiringAt: now + 3600}, 6, true},
-	}
-	for _, tt := range tests {
-		if got := tt.follow.Aired(tt.episode, now); got != tt.want {
-			t.Errorf("%s: Aired(%d) = %v, want %v", tt.name, tt.episode, got, tt.want)
-		}
 	}
 }

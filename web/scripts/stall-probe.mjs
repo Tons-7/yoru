@@ -9,7 +9,7 @@ const ANIME = Number(process.env.YORU_ANIME ?? 127230)
 const EP = 4
 
 const api = async (path, init) => {
-  const res = await fetch(BASE + path, { ...init, headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) } })
+  const res = await fetch(BASE + path, { ...init, headers: { 'content-type': 'application/json', ...init?.headers } })
   const text = await res.text()
   try {
     return { ok: res.ok, body: JSON.parse(text) }

@@ -56,6 +56,7 @@ type Entry struct {
 	Watched    int
 	Rewatching bool
 	Rewatched  int
+	Finished   string
 	Updated    time.Time
 }
 
@@ -65,42 +66,92 @@ func MALScore(score int) int {
 	if score <= 0 {
 		return 0
 	}
-	return min(10, (score+5)/10)
+	return max(1, min(10, (score+5)/10))
 }
 
 func (e Entry) ListStatus() string {
-	if e.Rewatching && strings.EqualFold(e.Status, StatusWatching) {
+	partway := strings.EqualFold(e.Status, StatusCompleted) && e.Watched < e.Episodes
+	if e.Rewatching && (strings.EqualFold(e.Status, StatusWatching) || partway) {
 		return "REPEATING"
 	}
 	return StatusToAniList(e.Status)
 }
 
+func fullDate(date string) string {
+	for layout, rest := range map[string]string{"2006": "-00-00", "2006-01": "-00", time.DateOnly: ""} {
+		if _, err := time.Parse(layout, date); err == nil {
+			return date + rest
+		}
+	}
+	return ""
+}
+
+type listNode struct {
+	ID          int    `json:"id"`
+	Title       string `json:"title"`
+	NumEpisodes int    `json:"num_episodes"`
+}
+
+type listStatus struct {
+	Status             string    `json:"status"`
+	Score              int       `json:"score"`
+	NumEpisodesWatched int       `json:"num_episodes_watched"`
+	IsRewatching       bool      `json:"is_rewatching"`
+	NumTimesRewatched  int       `json:"num_times_rewatched"`
+	FinishDate         string    `json:"finish_date"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+func toEntry(node listNode, s listStatus) Entry {
+	return Entry{
+		AnimeID:    node.ID,
+		Title:      node.Title,
+		Episodes:   node.NumEpisodes,
+		Status:     s.Status,
+		Score:      s.Score,
+		Watched:    s.NumEpisodesWatched,
+		Rewatching: s.IsRewatching,
+		Rewatched:  s.NumTimesRewatched,
+		Finished:   fullDate(s.FinishDate),
+		Updated:    s.UpdatedAt,
+	}
+}
+
 type listPage struct {
 	Data []struct {
-		Node struct {
-			ID          int    `json:"id"`
-			Title       string `json:"title"`
-			NumEpisodes int    `json:"num_episodes"`
-		} `json:"node"`
-		ListStatus struct {
-			Status             string    `json:"status"`
-			Score              int       `json:"score"`
-			NumEpisodesWatched int       `json:"num_episodes_watched"`
-			IsRewatching       bool      `json:"is_rewatching"`
-			NumTimesRewatched  int       `json:"num_times_rewatched"`
-			UpdatedAt          time.Time `json:"updated_at"`
-		} `json:"list_status"`
+		Node       listNode   `json:"node"`
+		ListStatus listStatus `json:"list_status"`
 	} `json:"data"`
 	Paging struct {
 		Next string `json:"next"`
 	} `json:"paging"`
 }
 
-const maxPages = 50
+const (
+	maxPages     = 50
+	statusFields = "{status,score,num_episodes_watched,is_rewatching,num_times_rewatched,finish_date,updated_at},num_episodes"
+)
+
+func (c *Client) Held(ctx context.Context, animeID int) (*Entry, error) {
+	var out struct {
+		listNode
+		Mine *listStatus `json:"my_list_status"`
+	}
+	q := url.Values{"fields": {"my_list_status" + statusFields}}
+	err := c.get(ctx, fmt.Sprintf("%s/anime/%d?%s", c.api, animeID, q.Encode()), &out)
+	if e, ok := errors.AsType[*Error](err); ok && e.Status == http.StatusNotFound {
+		return nil, nil
+	}
+	if err != nil || out.Mine == nil {
+		return nil, err
+	}
+	e := toEntry(out.listNode, *out.Mine)
+	return &e, nil
+}
 
 func (c *Client) List(ctx context.Context) ([]Entry, error) {
 	q := url.Values{
-		"fields": {"list_status{status,score,num_episodes_watched,is_rewatching,num_times_rewatched,updated_at},num_episodes"},
+		"fields": {"list_status" + statusFields},
 		"limit":  {"1000"},
 		"nsfw":   {"true"},
 	}
@@ -117,17 +168,7 @@ func (c *Client) List(ctx context.Context) ([]Entry, error) {
 		}
 
 		for _, row := range page.Data {
-			out = append(out, Entry{
-				AnimeID:    row.Node.ID,
-				Title:      row.Node.Title,
-				Episodes:   row.Node.NumEpisodes,
-				Status:     row.ListStatus.Status,
-				Score:      row.ListStatus.Score,
-				Watched:    row.ListStatus.NumEpisodesWatched,
-				Rewatching: row.ListStatus.IsRewatching,
-				Rewatched:  row.ListStatus.NumTimesRewatched,
-				Updated:    row.ListStatus.UpdatedAt,
-			})
+			out = append(out, toEntry(row.Node, row.ListStatus))
 		}
 		next = page.Paging.Next
 		if next != "" && !sameHost(next, c.api) {
@@ -143,13 +184,13 @@ func sameHost(a, b string) bool {
 	return err1 == nil && err2 == nil && ua.Scheme == ub.Scheme && strings.EqualFold(ua.Host, ub.Host)
 }
 
-func (c *Client) SetProgress(ctx context.Context, animeID, watched int, status string, rewatched, score int, clearScore bool) error {
+func (c *Client) SetProgress(ctx context.Context, animeID, watched int, status string, rewatched, score int, clearScore, lowerRewatched bool) error {
 	if animeID <= 0 {
 		return fmt.Errorf("mal: invalid anime id %d", animeID)
 	}
 
 	form := url.Values{"num_watched_episodes": {strconv.Itoa(watched)}}
-	if rewatched > 0 {
+	if rewatched > 0 || lowerRewatched {
 		form.Set("num_times_rewatched", strconv.Itoa(rewatched))
 	}
 	if s := MALScore(score); s > 0 || clearScore {

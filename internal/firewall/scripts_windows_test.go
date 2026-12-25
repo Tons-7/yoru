@@ -38,6 +38,20 @@ func TestTheElevatedScriptsAreValidPowerShell(t *testing.T) {
 	}
 }
 
+func TestANetworkNameKeepsItsLetters(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	const name = "กาแฟ 猫カフェ é"
+	profile := "function Get-NetConnectionProfile { [pscustomobject]@{ Name = " + quote(name) +
+		"; InterfaceAlias = 'Wi-Fi'; NetworkCategory = 'Public' } }\n" +
+		"function Get-NetFirewallRule { }\nfunction Get-NetFirewallApplicationFilter { }\nfunction Get-NetFirewallProfile { }\n"
+	out, err := powershell(ctx, "-EncodedCommand",
+		encoded(profile+fmt.Sprintf(statusScript, quote("Yoru"), programFilter(oddPath)))).Output()
+	if err != nil || !strings.Contains(string(out), name) {
+		t.Fatalf("the status names the network %s, %v; want %s", out, err, name)
+	}
+}
+
 func TestAPathWithBracketsIsMatchedExactly(t *testing.T) {
 	filter := programFilter(oddPath)
 	if !strings.Contains(filter, `-Program 'C:\Program Files\It''s ?mine?\yoru.exe'`) ||

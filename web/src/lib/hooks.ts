@@ -5,17 +5,24 @@ export type CardSize = 'md' | 'lg' | 'xl' | '2xl'
 export function useCardSize(card: RefObject<HTMLElement | null>): CardSize {
   const [size, setSize] = useState<CardSize>('md')
   useLayoutEffect(() => {
-    const player = card.current?.offsetParent
-    if (!player) return
+    const el = card.current
+    if (!el) return
+    let player: Element | null = null
     const measure = () => {
+      if (!el.offsetParent) return
+      if (player !== el.offsetParent) {
+        if (player) watch.unobserve(player)
+        player = el.offsetParent
+        watch.observe(player)
+      }
       const { width, height } = player.getBoundingClientRect()
       setSize(
         width >= 1500 && height >= 850 ? '2xl' : width >= 1100 && height >= 600 ? 'xl' : width >= 700 && height >= 400 ? 'lg' : 'md',
       )
     }
+    const watch = new (el.ownerDocument.defaultView ?? window).ResizeObserver(measure)
+    watch.observe(el)
     measure()
-    const watch = new (player.ownerDocument.defaultView ?? window).ResizeObserver(measure)
-    watch.observe(player)
     return () => watch.disconnect()
   }, [card])
   return size
@@ -34,7 +41,16 @@ export function useClampPage(empty: boolean, page: number, total: number | undef
   }, [empty, page, total, perPage])
 }
 
-export function useModalFocus<T extends HTMLElement>(ref: React.RefObject<T | null>, open = true) {
+export function focusBeside(pressed: HTMLElement, selector: string, root: ParentNode | null | undefined, fallback?: () => void) {
+  if (document.activeElement !== pressed) return
+  const all = [...(root?.querySelectorAll<HTMLElement>(selector) ?? [])]
+  const at = all.indexOf(pressed)
+  const beside = at < 0 ? undefined : (all[at + 1] ?? all[at - 1])
+  if (beside) beside.focus()
+  else fallback?.()
+}
+
+export function useModalFocus<T extends HTMLElement>(ref: React.RefObject<T | null>, open = true, tabbed?: React.RefObject<boolean>) {
   useEffect(() => {
     if (!open) return
     const opener = document.activeElement as HTMLElement | null
@@ -43,7 +59,7 @@ export function useModalFocus<T extends HTMLElement>(ref: React.RefObject<T | nu
         ref.current?.querySelectorAll<HTMLElement>(
           'button:not([disabled]), a[href], input:not([disabled]), select, textarea, iframe, [tabindex]:not([tabindex="-1"])',
         ) ?? [],
-      )
+      ).filter((el) => el.tabIndex >= 0)
     let panel = ref.current
     let frame = 0
     const focused = () => (ref.current?.ownerDocument ?? document).activeElement
@@ -52,10 +68,11 @@ export function useModalFocus<T extends HTMLElement>(ref: React.RefObject<T | nu
         panel = ref.current
         return
       }
-      const first = focusables()[0]
+      const marked = ref.current?.querySelector<HTMLElement>('[data-autofocus]')
+      const first = marked ?? focusables()[0]
       if (first) {
         panel = ref.current
-        first.focus({ focusVisible: false })
+        first.focus(marked || tabbed?.current ? undefined : { focusVisible: false })
       } else if (tries > 0) {
         frame = requestAnimationFrame(() => focusIn(tries - 1))
       }
@@ -76,18 +93,71 @@ export function useModalFocus<T extends HTMLElement>(ref: React.RefObject<T | nu
         first.focus()
       }
     }
+    let pointed = false
+    const onInput = (e: Event) => {
+      pointed = e.type === 'pointerdown'
+    }
     const docs = new Set([document, ref.current?.ownerDocument ?? document])
-    for (const doc of docs) doc.addEventListener('keydown', onKey)
+    for (const doc of docs) {
+      doc.addEventListener('keydown', onKey)
+      doc.addEventListener('keydown', onInput, true)
+      doc.addEventListener('pointerdown', onInput, true)
+    }
     return () => {
       cancelAnimationFrame(frame)
-      for (const doc of docs) doc.removeEventListener('keydown', onKey)
+      for (const doc of docs) {
+        doc.removeEventListener('keydown', onKey)
+        doc.removeEventListener('keydown', onInput, true)
+        doc.removeEventListener('pointerdown', onInput, true)
+      }
       const now = document.activeElement
-      if (!now || now === document.body || panel?.contains(now)) opener?.focus?.()
+      if (!now || now === document.body || panel?.contains(now)) opener?.focus?.(pointed ? { focusVisible: false } : undefined)
     }
-  }, [ref, open])
+  }, [ref, open, tabbed])
 }
 
-export function useDismiss<T extends HTMLElement>(onClose: () => void, active = true) {
+export function useFocusBack(asking: boolean) {
+  const opener = useRef<HTMLButtonElement>(null)
+  const was = useRef(asking)
+  useEffect(() => {
+    const now = document.activeElement
+    if (was.current && !asking && (!now || now === document.body)) opener.current?.focus({ preventScroll: true })
+    was.current = asking
+  }, [asking])
+  return opener
+}
+
+export function focusOpener(box: HTMLElement | null) {
+  const at = box?.ownerDocument.activeElement
+  const opener = box?.querySelector<HTMLElement>('[aria-expanded="true"]')
+  if (at && at !== opener && box?.contains(at)) opener?.focus({ preventScroll: true })
+}
+
+function swallowTap(doc: Document) {
+  const stop = (e: Event) => {
+    e.preventDefault()
+    e.stopPropagation()
+    done()
+  }
+  let timer = 0
+  const lifted = () => {
+    window.clearTimeout(timer)
+    timer = window.setTimeout(done, 400)
+  }
+  const done = () => {
+    window.clearTimeout(timer)
+    doc.removeEventListener('click', stop, true)
+    doc.removeEventListener('touchstart', done, true)
+    doc.removeEventListener('touchend', lifted, true)
+    doc.removeEventListener('touchcancel', done, true)
+  }
+  doc.addEventListener('click', stop, true)
+  doc.addEventListener('touchstart', done, true)
+  doc.addEventListener('touchend', lifted, true)
+  doc.addEventListener('touchcancel', done, true)
+}
+
+export function useDismiss<T extends HTMLElement>(onClose: () => void, active = true, eatTap = false) {
   const ref = useRef<T>(null)
   const close = useEffectEvent(onClose)
 
@@ -101,11 +171,16 @@ export function useDismiss<T extends HTMLElement>(onClose: () => void, active = 
       return !portal || portal.contains(ref.current)
     }
     function onPointer(e: MouseEvent | TouchEvent) {
-      if (outside(e.target as Node | null)) close()
+      if (!outside(e.target as Node | null)) return
+      if (eatTap && e.type === 'touchstart') swallowTap((e.target as Node).ownerDocument ?? document)
+      close()
     }
+    const onHistory = () => close()
     outsideLayers.add(outside)
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape' && dismissLayers.at(-1) === layer) close()
+      if (e.key !== 'Escape' || dismissLayers.at(-1) !== layer) return
+      e.preventDefault()
+      close()
     }
     const docs = new Set([document, ref.current?.ownerDocument ?? document])
     for (const doc of docs) {
@@ -116,8 +191,10 @@ export function useDismiss<T extends HTMLElement>(onClose: () => void, active = 
     const Watcher = (window as { CloseWatcher?: new () => { onclose: (() => void) | null; destroy: () => void } }).CloseWatcher
     const back = Watcher ? new Watcher() : null
     if (back) back.onclose = () => close()
+    window.addEventListener('popstate', onHistory)
     return () => {
       back?.destroy()
+      window.removeEventListener('popstate', onHistory)
       dismissLayers.splice(dismissLayers.indexOf(layer), 1)
       outsideLayers.delete(outside)
       for (const doc of docs) {
@@ -126,7 +203,7 @@ export function useDismiss<T extends HTMLElement>(onClose: () => void, active = 
         doc.removeEventListener('keydown', onKey)
       }
     }
-  }, [active])
+  }, [active, eatTap])
 
   return ref
 }
@@ -151,9 +228,20 @@ export function useEscapeLayer(on: boolean, onEscape: () => void, skip?: () => b
       e.preventDefault()
       escape()
     }
+    const pip = (window as { documentPictureInPicture?: EventTarget & { window: Window | null } }).documentPictureInPicture
+    let floating: Window | null = null
+    const follow = () => {
+      floating?.removeEventListener('keydown', onKey, true)
+      floating = pip?.window ?? null
+      floating?.addEventListener('keydown', onKey, true)
+    }
     window.addEventListener('keydown', onKey, true)
+    follow()
+    pip?.addEventListener('enter', follow)
     return () => {
       window.removeEventListener('keydown', onKey, true)
+      floating?.removeEventListener('keydown', onKey, true)
+      pip?.removeEventListener('enter', follow)
       dismissLayers.splice(dismissLayers.indexOf(layer), 1)
     }
   }, [on])
@@ -163,8 +251,26 @@ export function menuItems(menu: HTMLElement | null): HTMLElement[] {
   return [...(menu?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])].filter((el) => el.offsetParent !== null)
 }
 
+export function walkOptions(e: React.KeyboardEvent<HTMLElement>) {
+  walk(e, [...e.currentTarget.querySelectorAll<HTMLElement>('[role="option"]')])
+}
+
+export function walkRadios(e: React.KeyboardEvent<HTMLElement>) {
+  const all = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')]
+  const at = all.indexOf(e.currentTarget.ownerDocument.activeElement as HTMLElement)
+  const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0
+  if (!step || at < 0) return
+  e.preventDefault()
+  const next = all[(at + step + all.length) % all.length]
+  next.focus()
+  next.click()
+}
+
 export function walkMenu(e: React.KeyboardEvent<HTMLElement>) {
-  const all = menuItems(e.currentTarget)
+  walk(e, menuItems(e.currentTarget))
+}
+
+function walk(e: React.KeyboardEvent<HTMLElement>, all: HTMLElement[]) {
   const at = all.indexOf(e.currentTarget.ownerDocument.activeElement as HTMLElement)
   const moves: Record<string, number | undefined> = { ArrowDown: at + 1, ArrowUp: Math.max(at, 0) - 1, Home: 0, End: -1 }
   const to = moves[e.key]
@@ -184,6 +290,16 @@ export function useMenuButton() {
   }, [])
   useEffect(() => {
     if (open && byKey.current) menuItems(menu.current)[0]?.focus()
+  }, [open])
+  useEffect(() => {
+    const panel = menu.current
+    if (!open || !panel) return
+    const onLeave = (e: FocusEvent) => {
+      const to = e.relatedTarget as Node | null
+      if (to && !panel.contains(to) && !trigger.current?.contains(to)) setOpen(false)
+    }
+    panel.addEventListener('focusout', onLeave)
+    return () => panel.removeEventListener('focusout', onLeave)
   }, [open])
   const toggle = useCallback(
     (e: React.MouseEvent) => {
@@ -222,6 +338,7 @@ export function useAnchorBox<T extends HTMLElement>(trigger: React.RefObject<T |
       cancelAnimationFrame(frame)
       window.removeEventListener('resize', soon)
       window.removeEventListener('scroll', soon, { capture: true })
+      setBox(undefined)
     }
   }, [trigger, open])
   return open ? box : undefined
@@ -256,6 +373,8 @@ export function useMediaQuery(query: string): boolean {
   )
   return useSyncExternalStore(subscribe, () => list.matches)
 }
+
+export const useSidewaysPhone = () => useMediaQuery('(pointer: coarse) and (orientation: landscape) and (max-height: 32rem)')
 
 const mediaLists = new Map<string, MediaQueryList>()
 
@@ -296,6 +415,7 @@ export function useSwipeDown(onClose: () => void) {
   const start = (e: React.PointerEvent) => {
     if (e.button !== 0) return
     const from = e.clientY
+    const began = e.timeStamp
     let moved = 0
     const onMove = (ev: PointerEvent) => {
       moved = Math.max(0, ev.clientY - from)
@@ -308,12 +428,14 @@ export function useSwipeDown(onClose: () => void) {
       stopDrag.current = null
       setDragging(false)
     }
-    const onEnd = () => {
+    const onEnd = (ev: PointerEvent) => {
       stop()
-      if (moved > 80) onClose()
+      const flick = ev.type === 'pointerup' && ev.timeStamp - began < 300 && moved > 30
+      if (moved > 80 || flick) onClose()
       else setDrop(0)
     }
     stopDrag.current = stop
+    setDrop(0)
     setDragging(true)
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onEnd)

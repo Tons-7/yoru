@@ -36,22 +36,19 @@ func until(t *testing.T, what string, ok func() bool) {
 
 func TestQueueingEpisodesByNumber(t *testing.T) {
 	h, _ := downloadsHarness(t)
+	if code, _ := h.call(t, "POST", "/api/download/episodes", `{"animeId":1,"episodes":[6]}`); code != http.StatusServiceUnavailable {
+		t.Errorf("with no engine: %d", code)
+	}
+	h.server.prefetch = library.NewPrefetcher(h.store, nil, nil, quiet)
 	for body, why := range map[string]string{
 		`{"episodes":[5]}`:                    "no show",
 		`{"animeId":1,"episodes":[]}`:         "no episodes",
 		`{"animeId":1,"episodes":[0,-3]}`:     "no real episode",
 		`{"animeId":1,"episodes":"everything`: "not JSON",
 	} {
-		if code, out := h.call(t, "POST", "/api/download/episodes", body); code != http.StatusBadRequest && code != http.StatusServiceUnavailable {
+		if code, out := h.call(t, "POST", "/api/download/episodes", body); code != http.StatusBadRequest {
 			t.Errorf("%s: %d %v", why, code, out)
 		}
-	}
-	if code, _ := h.call(t, "POST", "/api/download/episodes", `{"animeId":1,"episodes":[6]}`); code != http.StatusServiceUnavailable {
-		t.Errorf("with no engine: %d", code)
-	}
-	h.server.prefetch = library.NewPrefetcher(h.store, nil, nil, quiet)
-	if code, out := h.call(t, "POST", "/api/download/episodes", `{"animeId":1,"episodes":[0,-3]}`); code != http.StatusBadRequest {
-		t.Errorf("no real episode: %d %v", code, out)
 	}
 	if code, out := h.call(t, "POST", "/api/download/episodes", `{"animeId":1,"season":1,"episodes":[6,0,6,5,-1,2]}`); code >= 300 {
 		t.Fatalf("%d %v", code, out)
@@ -114,17 +111,13 @@ func TestPausingOneEpisodeOfAPack(t *testing.T) {
 func TestReleaseHoldRoutes(t *testing.T) {
 	h, _ := downloadsHarness(t)
 	ctx := t.Context()
-	for _, target := range []string{"/api/releases/check", "/api/releases/preview"} {
-		if code, _ := h.call(t, "POST", target, ""); code != http.StatusServiceUnavailable {
-			t.Errorf("%s with no watcher: %d", target, code)
-		}
+	if code, _ := h.call(t, "POST", "/api/releases/preview", ""); code != http.StatusServiceUnavailable {
+		t.Errorf("a preview with no watcher: %d", code)
 	}
 	finder := library.NewFinder(h.store, h.indexer, quiet)
-	h.server.watcher = library.NewWatcher(h.store, finder, h.indexer, quiet)
-	for _, target := range []string{"/api/releases/check", "/api/releases/preview"} {
-		if code, out := h.call(t, "POST", target, ""); code != http.StatusOK {
-			t.Errorf("%s: %d %v", target, code, out)
-		}
+	h.server.watcher = library.NewWatcher(h.store, finder, quiet)
+	if code, out := h.call(t, "POST", "/api/releases/preview", ""); code != http.StatusOK {
+		t.Errorf("a preview: %d %v", code, out)
 	}
 
 	if code, out := h.call(t, "GET", "/api/releases/waiting", ""); code != http.StatusOK || len(out["items"].([]any)) != 0 {
@@ -197,25 +190,17 @@ func TestCatalogueRoutes(t *testing.T) {
 	h := newHarness(t, config.Config{}, nil)
 	h.store.ImportList(t.Context(), []store.Anime{{ID: 1, Romaji: "Show", Synonyms: "[]", Genres: "[]"}}, nil, store.ImportMerge)
 	for target, want := range map[string]int{
-		"GET /api/corpus":            http.StatusOK,
-		"GET /api/franchise":         http.StatusBadRequest,
-		"GET /api/franchise?id=1":    http.StatusOK,
-		"POST /api/fillers/refresh":  http.StatusServiceUnavailable,
-		"POST /api/seadex/refresh":   http.StatusServiceUnavailable,
-		"GET /api/access/me":         http.StatusOK,
-		"GET /api/access/qr.svg?url": http.StatusPreconditionFailed,
+		"GET /api/corpus":         http.StatusOK,
+		"GET /api/franchise":      http.StatusBadRequest,
+		"GET /api/franchise?id=1": http.StatusOK,
+		"GET /api/access/me":      http.StatusOK,
 	} {
 		method, path, _ := strings.Cut(target, " ")
 		code, out := h.call(t, method, path, "")
-		if code != want && !strings.Contains(path, "qr.svg") {
+		if code != want {
 			t.Errorf("%s: %d %v, want %d", target, code, out, want)
 		}
 	}
-	h.server.refreshing.Store(true)
-	if code, _ := h.call(t, "POST", "/api/corpus/refresh", ""); code != http.StatusConflict {
-		t.Errorf("a refresh while one runs: %d", code)
-	}
-	h.server.refreshing.Store(false)
 	if _, out := h.call(t, "GET", "/api/access/me", ""); out["status"] != store.DeviceApproved {
 		t.Errorf("the host's own status: %v", out)
 	}
@@ -333,7 +318,8 @@ func TestProgressSavedAwayAllowsForThePhonesClock(t *testing.T) {
 	if at, _ := h.store.ResumeAt(t.Context(), 1, "2"); at != 600 {
 		t.Fatalf("resumes at %v: an hour-old report replaced a newer one", at)
 	}
-	if code, out := h.call(t, "POST", "/api/saved/progress", fmt.Sprintf(`{"now":%d,"items":[%s]}`, behind, item)); code != http.StatusOK || out["saved"] != float64(1) {
+	item = strings.Replace(item, fmt.Sprint(behind), fmt.Sprint(behind+1), 1)
+	if code, out := h.call(t, "POST", "/api/saved/progress", fmt.Sprintf(`{"now":%d,"items":[%s]}`, behind+1, item)); code != http.StatusOK || out["saved"] != float64(1) {
 		t.Fatalf("%d %v", code, out)
 	}
 	if at, _ := h.store.ResumeAt(t.Context(), 1, "2"); at != 900 {
@@ -349,7 +335,7 @@ func TestAutoUpdateHoldsBack(t *testing.T) {
 	update.Version = "2026.1.1"
 	t.Cleanup(func() { update.Version = version })
 
-	run := func(t *testing.T, auto string, failed bool) (downloads int, st update.Status) {
+	run := func(t *testing.T, auto, held string) (downloads int, st update.Status) {
 		h := newHarness(t, config.Config{}, nil)
 		h.store.SetSetting(t.Context(), "update.auto", auto)
 		tries := make(chan string, 100)
@@ -379,7 +365,10 @@ func TestAutoUpdateHoldsBack(t *testing.T) {
 		if st, err := u.Check(t.Context()); err != nil || !st.Available {
 			t.Fatalf("check: %+v, %v", st, err)
 		}
-		if failed {
+		switch held {
+		case "not installed":
+			h.server.notInstalled.Store("2027.1.1")
+		case "not started":
 			v := update.Version
 			update.Version = "2027.1.1"
 			update.RememberFailed(dir + "/yoru.exe")
@@ -388,6 +377,9 @@ func TestAutoUpdateHoldsBack(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
 		go func() { h.server.AutoUpdate(ctx); close(done) }()
+		if auto == "true" && held == "" {
+			until(t, "the download to begin", func() bool { return len(tries) > 0 })
+		}
 		time.Sleep(300 * time.Millisecond)
 		cancel()
 		<-done
@@ -395,13 +387,15 @@ func TestAutoUpdateHoldsBack(t *testing.T) {
 		return len(tries), u.Status()
 	}
 
-	if n, _ := run(t, "false", false); n != 0 {
+	if n, _ := run(t, "false", ""); n != 0 {
 		t.Errorf("turned off, yet downloaded %d times", n)
 	}
-	if n, _ := run(t, "true", true); n != 0 {
-		t.Errorf("a version that did not start was downloaded %d times", n)
+	for _, held := range []string{"not started", "not installed"} {
+		if n, _ := run(t, "true", held); n != 0 {
+			t.Errorf("a version noted as %q was downloaded %d times", held, n)
+		}
 	}
-	n, st := run(t, "true", false)
+	n, st := run(t, "true", "")
 	if n == 0 || st.Stage != update.StageFailed {
 		t.Fatalf("turned on: %d downloads, %+v", n, st)
 	}

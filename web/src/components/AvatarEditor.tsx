@@ -5,6 +5,7 @@ import { Button } from './ui'
 
 const MAX_ZOOM = 4
 const CIRCLE_SHARE = 0.84
+const UNREADABLE = "That picture couldn't be opened. Try a JPEG, PNG or WebP."
 
 export function AvatarEditor({ file, onCancel, onSave }: { file: File; onCancel: () => void; onSave: (image: string) => void }) {
   const panel = useDismiss<HTMLDivElement>(onCancel)
@@ -24,9 +25,9 @@ export function AvatarEditor({ file, onCancel, onSave }: { file: File; onCancel:
     img.onload = () => {
       if (gone) return
       if (img.naturalWidth && img.naturalHeight) setPicture(img)
-      else setProblem("That picture couldn't be read.")
+      else setProblem(UNREADABLE)
     }
-    img.onerror = () => !gone && setProblem("That picture couldn't be read.")
+    img.onerror = () => !gone && setProblem(UNREADABLE)
     img.src = url
     return () => {
       gone = true
@@ -91,14 +92,17 @@ export function AvatarEditor({ file, onCancel, onSave }: { file: File; onCancel:
         role="dialog"
         aria-modal="true"
         aria-label="Edit picture"
-        className="animate-fade-in relative w-full max-w-xl rounded-xl border border-base-800 bg-base-900 p-4 shadow-2xl"
+        className="animate-fade-in relative max-h-[calc(100dvh-1rem)] w-full max-w-xl overflow-y-auto scrollbar-thin rounded-xl border border-base-800 bg-base-900 p-4 shadow-2xl"
       >
         <h2 className="text-base font-semibold text-white">Edit picture</h2>
-        <p className="mt-0.5 text-xs text-base-500">Drag or use the arrow keys to move it. The slider zooms.</p>
+        <p className="mt-0.5 text-xs text-base-500">
+          Drag or use the arrow keys to move it. The slider zooms.
+          {file.type === 'image/gif' && ' A GIF is saved as a still picture.'}
+        </p>
 
         <div
           ref={stage}
-          tabIndex={picture ? 0 : -1}
+          tabIndex={0}
           role="group"
           aria-label="Picture position: arrow keys move it"
           onKeyDown={(e) => {
@@ -108,7 +112,7 @@ export function AvatarEditor({ file, onCancel, onSave }: { file: File; onCancel:
             e.preventDefault()
             setAt(held({ x: pos.x + by[0], y: pos.y + by[1] }))
           }}
-          className="relative mt-4 aspect-4/3 max-h-[60vh] w-full touch-none overflow-hidden rounded-lg bg-base-950 select-none focus-visible:ring-2 focus-visible:ring-accent-400 focus-visible:outline-hidden"
+          className="relative mt-4 aspect-4/3 max-h-[max(9rem,min(60dvh,100dvh-15rem))] w-full touch-none overflow-hidden rounded-lg bg-base-950 select-none focus-visible:ring-2 focus-visible:ring-accent-400 focus-visible:outline-hidden"
           style={{ cursor: picture ? 'grab' : 'default' }}
           onPointerDown={(e) => {
             if (!picture) return
@@ -151,11 +155,12 @@ export function AvatarEditor({ file, onCancel, onSave }: { file: File; onCancel:
             disabled={!picture}
             onChange={(e) => zoomTo(Number(e.target.value))}
             aria-label="Zoom"
+            aria-valuetext={`${Math.round(zoom * 100)}%`}
             className="min-w-0 flex-1 accent-accent-500"
           />
         </label>
 
-        {problem && <p className="mt-3 text-xs text-red-300">{problem}</p>}
+        {problem && <p role="alert" className="mt-3 text-xs text-red-300">{problem}</p>}
 
         <div className="mt-4 flex justify-end gap-2">
           <Button variant="ghost" onClick={onCancel}>

@@ -74,7 +74,7 @@ func TestCandidatesWithoutASeasonNeverPickAnEarlierSeasonPack(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	p := NewPlayback(st, NewFinder(st, fixedIndexer{results: slimeReleases}, log), nil, nil, t.TempDir(), log)
 
-	cands, err := p.candidates(context.Background(), PlayRequest{
+	cands, _, err := p.candidates(context.Background(), PlayRequest{
 		AnimeID: slimeS3, Episode: 2, Prefs: score.DefaultPreferences(),
 	})
 	if err != nil {

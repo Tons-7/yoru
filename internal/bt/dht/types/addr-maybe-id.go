@@ -56,11 +56,10 @@ func (me AddrMaybeId) String() string {
 func (l AddrMaybeId) CloserThan(r AddrMaybeId, target int160.T) bool {
 	ml := multiless.New().Bool(!l.Id.Ok, !r.Id.Ok)
 	if l.Id.Ok && r.Id.Ok {
-		ml = ml.Cmp(l.Id.Value.Distance(target).Cmp(r.Id.Value.Distance(target)))
+		ml = ml.Then(l.Id.Value.Distance(target).Cmp(r.Id.Value.Distance(target)))
 	}
 	if !ml.Ok() {
-		ml = ml.Cmp(l.Addr.Addr().Compare(r.Addr.Addr()))
-		ml = multiless.EagerOrdered(ml, l.Addr.Port(), r.Addr.Port())
+		ml = ml.Then(l.Addr.Compare(r.Addr))
 	}
 	return ml.Less()
 }

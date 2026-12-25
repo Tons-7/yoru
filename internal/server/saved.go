@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"yoru/internal/store"
@@ -27,7 +28,7 @@ func (s *Server) appFiles(w http.ResponseWriter, _ *http.Request) {
 	sum := sha1.Sum(index)
 	files := []string{"/"}
 	err = fs.WalkDir(assets, ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || path == "sw.js" || path == "index.html" {
+		if err != nil || d.IsDir() || path == "sw.js" || path == "index.html" || strings.HasPrefix(path, "screenshots/") {
 			return err
 		}
 		files = append(files, "/"+path)
@@ -50,12 +51,32 @@ func (s *Server) savedReady(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	rec, found, err := s.store.TorrentForEpisode(ctx, animeID, strconv.Itoa(episode))
+	rec, found, err := s.store.PlayableForEpisode(ctx, animeID, strconv.Itoa(episode))
 	if err != nil {
 		s.fail(w, "saved ready", err)
 		return
 	}
 	send(w, http.StatusOK, map[string]any{"ready": found && s.torrentWhole(ctx, rec), "downloading": found})
+}
+
+func (s *Server) savedPlace(w http.ResponseWriter, r *http.Request) {
+	animeID, _ := strconv.Atoi(r.URL.Query().Get("anime"))
+	epKey, ctx := r.URL.Query().Get("episode"), r.Context()
+	last, err := s.store.PlayedAt(ctx, animeID, epKey)
+	if err != nil {
+		s.fail(w, "saved place", err)
+		return
+	}
+	if last == 0 {
+		send(w, http.StatusOK, map[string]any{})
+		return
+	}
+	position, err := s.store.ResumeAt(ctx, animeID, epKey)
+	if err != nil {
+		s.fail(w, "saved place", err)
+		return
+	}
+	send(w, http.StatusOK, map[string]any{"position": position, "ago": time.Since(time.Unix(last, 0)).Milliseconds()})
 }
 
 type savedWatch struct {
@@ -64,6 +85,7 @@ type savedWatch struct {
 	Position float64 `json:"position"`
 	Duration float64 `json:"duration"`
 	Played   float64 `json:"played"`
+	Ending   float64 `json:"ending,omitempty"`
 	At       int64   `json:"at"`
 }
 
@@ -87,12 +109,12 @@ func (s *Server) savedProgress(w http.ResponseWriter, r *http.Request) {
 			invalid++
 			continue
 		}
-		at := time.UnixMilli(item.At).Add(skew + time.Minute).Unix()
-		if last, err := s.store.PlayedAt(ctx, item.AnimeID, epKey(item.Episode)); err == nil && last > at {
-			continue
+		state := store.PlaybackState{AnimeID: item.AnimeID, Position: item.Position,
+			Duration: item.Duration, Played: item.Played, Ending: item.Ending, Catchup: true, Report: item.At}
+		if item.At > 0 {
+			state.At = time.UnixMilli(item.At).Add(skew)
 		}
-		done, err := s.saveState(ctx, item.Episode, store.PlaybackState{AnimeID: item.AnimeID, Position: item.Position,
-			Duration: item.Duration, Played: item.Played, Catchup: true})
+		done, err := s.saveState(ctx, item.Episode, state)
 		if err != nil {
 			s.log.Warn("saved progress", "anime", item.AnimeID, "episode", item.Episode, "err", err)
 			failed = append(failed, item)

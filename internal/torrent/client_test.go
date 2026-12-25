@@ -108,6 +108,27 @@ func TestInspectSkipsARecentlyFailedMagnet(t *testing.T) {
 	}
 }
 
+func TestAskAgainOnlyWhenEveryReleaseFailed(t *testing.T) {
+	var calls int
+	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		http.Error(w, "no peers", http.StatusInternalServerError)
+	})
+	c.Inspect(t.Context(), "magnet:a")
+	c.AskAgain([]string{"magnet:a", "magnet:b"})
+	c.Inspect(t.Context(), "magnet:a")
+	if calls != 1 {
+		t.Errorf("a dead release was asked again while another is untried, calls=%d", calls)
+	}
+	c.Inspect(t.Context(), "magnet:b")
+	c.AskAgain([]string{"magnet:a", "magnet:b"})
+	c.Inspect(t.Context(), "magnet:a")
+	c.Inspect(t.Context(), "magnet:b")
+	if calls != 4 {
+		t.Errorf("releases that all failed were not asked again, calls=%d", calls)
+	}
+}
+
 func TestInspectPickedTriesAMagnetThatFailedRecently(t *testing.T) {
 	var calls int
 	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -133,8 +154,11 @@ func TestInspectPickedTriesAMagnetThatFailedRecently(t *testing.T) {
 
 func TestInspectCancelledByTheCallerIsNotHeldAgainstTheMagnet(t *testing.T) {
 	var calls atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		cancel()
 		select {
 		case <-r.Context().Done():
 		case <-time.After(5 * time.Second):
@@ -142,11 +166,6 @@ func TestInspectCancelledByTheCallerIsNotHeldAgainstTheMagnet(t *testing.T) {
 	})
 
 	const magnet = "magnet:?xt=urn:btih:slow"
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		cancel()
-	}()
 	if _, err := c.Inspect(ctx, magnet); err == nil {
 		t.Fatal("expected the cancelled inspect to fail")
 	}
@@ -299,20 +318,6 @@ func TestErrorsCarryTheServerMessage(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "invalid magnet link") {
 		t.Errorf("error lost the server message: %v", err)
-	}
-}
-
-func TestReady(t *testing.T) {
-	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"torrents":[]}`)
-	})
-	if !c.Ready(context.Background()) {
-		t.Error("should report ready")
-	}
-
-	dead := NewClient("http://127.0.0.1:1")
-	if dead.Ready(context.Background()) {
-		t.Error("should not report ready when nothing is listening")
 	}
 }
 

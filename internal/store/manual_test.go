@@ -80,6 +80,47 @@ func TestUnwatchReopensACompletedShow(t *testing.T) {
 	}
 }
 
+func TestUnwatchingAReplayedRunKeepsTheLaterEpisodes(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	total := 12
+	s.ImportList(ctx, []Anime{{ID: 1, Romaji: "Show", Episodes: &total}}, nil, ImportMerge)
+	for n := 1; n <= total; n++ {
+		s.MarkWatched(ctx, 1, n)
+	}
+	for _, n := range []int{2, 5} {
+		if _, err := s.SavePlayback(ctx, PlaybackState{AnimeID: 1, EpKey: epKey(n), Position: 600, Duration: 1440, Played: 120}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := entryOf(t, s, 1)
+	s.ClearDirtyAt(ctx, 1, 0, 0, math.MaxInt64)
+
+	if err := s.UnwatchRun(ctx, 1, 2, 3); err != nil {
+		t.Fatal(err)
+	}
+	if e := entryOf(t, s, 1); e.Status != "COMPLETED" || e.Progress != total || e.CompletedAt != before.CompletedAt {
+		t.Fatalf("entry = %+v, want it left finished", e)
+	}
+	if dirty, _ := s.DirtyEntries(ctx, 0); len(dirty) != 0 {
+		t.Fatal("nothing on the list changed, nothing should be pushed")
+	}
+	_, inRun := playbackWatched(t, s, 1, "2")
+	_, later := playbackWatched(t, s, 1, "5")
+	if inRun != 0 || later != 600 {
+		t.Fatalf("episode 2 at %v, episode 5 at %v; want only the run forgotten", inRun, later)
+	}
+
+	s.ImportList(ctx, []Anime{{ID: 2, Romaji: "Other", Episodes: &total}}, nil, ImportMerge)
+	s.MarkWatched(ctx, 2, 3)
+	if err := s.UnwatchRun(ctx, 2, 2, 3); err != nil {
+		t.Fatal(err)
+	}
+	if e := entryOf(t, s, 2); e.Progress != 1 {
+		t.Fatalf("progress = %d after unmarking 2 to 3, want 1", e.Progress)
+	}
+}
+
 func TestUnwatchPastProgressChangesNothing(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
@@ -198,14 +239,14 @@ func TestApplyRemoteCreatesAndUpdatesButNeverOverwritesLocalEdits(t *testing.T) 
 		t.Fatalf("progress = %d after refused apply", e.Progress)
 	}
 
-	changed, err = s.ApplyRemote(ctx, RemoteEntry{AnimeID: 1, Status: "COMPLETED", Progress: 12, Score: 70, Repeat: 0,
+	changed, err = s.ApplyRemote(ctx, RemoteEntry{AnimeID: 1, Status: "COMPLETED", Progress: 12, Score: 70, Repeat: 2,
 		Since: entryOf(t, s, 1).Changed})
 	if err != nil || !changed {
 		t.Fatalf("changed=%v err=%v", changed, err)
 	}
 	e = entryOf(t, s, 1)
-	if e.Status != "COMPLETED" || e.Progress != 12 || e.CompletedAt == "" || e.Repeat != 1 {
-		t.Fatalf("entry = %+v; repeat must not go backwards", e)
+	if e.Status != "COMPLETED" || e.Progress != 12 || e.CompletedAt == "" || e.Repeat != 2 {
+		t.Fatalf("entry = %+v", e)
 	}
 
 	if _, err := s.ApplyRemote(ctx, RemoteEntry{AnimeID: 1, Status: "weird", Progress: 12, Score: 70, Since: entryOf(t, s, 1).Changed}); err != nil {

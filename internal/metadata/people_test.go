@@ -88,6 +88,13 @@ func TestPersonPage(t *testing.T) {
 	}
 }
 
+func TestAPageInPlaceOfTheAnswerIsAFailure(t *testing.T) {
+	c := testClient(t, "tenrai-person", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "<html>Just a moment...</html>") })
+	if _, err := c.PersonPage(t.Context(), 1); err == nil || err == ErrNoPerson {
+		t.Errorf("err = %v, want a failure that isn't 'no such person'", err)
+	}
+}
+
 func TestNoSuchPerson(t *testing.T) {
 	c := testClient(t, "tenrai-person", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"data":{}}`) })
 	if _, err := c.PersonPage(context.Background(), 1); err != ErrNoPerson {

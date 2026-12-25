@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -42,6 +43,27 @@ func TestADownloadThatKeepsUpIsLeftToFinish(t *testing.T) {
 	c := progressing(t, 50<<20, 10<<20)
 	if err := c.AwaitPaced(context.Background(), 1, time.Minute, Pace{MinRate: 100 << 10, Window: 100 * time.Millisecond}); err != nil {
 		t.Fatalf("a fast download was cut short: %v", err)
+	}
+}
+
+func TestSleepDoesNotCountAgainstADownload(t *testing.T) {
+	oldPoll, oldGap := AwaitPoll, sampleGap
+	AwaitPoll, sampleGap = 20*time.Millisecond, 400*time.Millisecond
+	t.Cleanup(func() { AwaitPoll, sampleGap = oldPoll, oldGap })
+	polls := int64(0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		polls++
+		if polls == 4 {
+			time.Sleep(time.Second)
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"state": "live", "progress_bytes": polls * 1000, "total_bytes": 15000, "finished": polls >= 15,
+		})
+	}))
+	defer srv.Close()
+	err := NewClient(srv.URL).AwaitPaced(t.Context(), 1, time.Minute, Pace{MinRate: 12_000, Window: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("a download at a good speed was given up after a pause: %v", err)
 	}
 }
 
@@ -94,16 +116,16 @@ func TestNoPaceMeansNoSlowError(t *testing.T) {
 
 func busyPack(t *testing.T, lead int) *Client {
 	t.Helper()
-	start := time.Now()
+	var asked atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mine := int64(0)
-		if time.Since(start) > 400*time.Millisecond {
+		n, mine := asked.Add(1), int64(0)
+		if n > 40 {
 			mine = 100
 		}
 		json.NewEncoder(w).Encode(map[string]any{
 			"state": "live", "progress_bytes": 50 + mine, "total_bytes": 200, "finished": false,
 			"file_progress": []int64{50, mine}, "file_included": []bool{true, true}, "lead": lead,
-			"live": map[string]any{"snapshot": map[string]any{"useful_bytes": time.Since(start).Milliseconds() << 20}},
+			"live": map[string]any{"snapshot": map[string]any{"useful_bytes": n << 20}},
 		})
 	}))
 	t.Cleanup(srv.Close)

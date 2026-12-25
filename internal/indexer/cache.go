@@ -9,7 +9,10 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const searchTTL = 3 * time.Minute
+const (
+	searchTTL = 3 * time.Minute
+	emptyTTL  = 30 * time.Second
+)
 
 type cachedSearch struct {
 	results []Torrent
@@ -22,10 +25,58 @@ type Cached struct {
 	mu       sync.Mutex
 	entries  map[string]cachedSearch
 	inflight singleflight.Group
+
+	asking   int
+	heard    time.Time
+	failures int
 }
 
 func NewCached(source Source) *Cached {
 	return &Cached{source: source, entries: map[string]cachedSearch{}}
+}
+
+const (
+	sitePatience    = 4 * time.Second
+	failingPatience = time.Second
+	failuresToDoubt = 2
+	doubtsForgotten = 5 * time.Minute
+)
+
+func (c *Cached) patience() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.asking == 0 {
+		return sitePatience
+	}
+	limit := sitePatience
+	if c.failures >= failuresToDoubt {
+		limit = failingPatience
+	}
+	return limit - time.Since(c.heard)
+}
+
+func (c *Cached) asked() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.asking == 0 {
+		if time.Since(c.heard) > doubtsForgotten {
+			c.failures = 0
+		}
+		c.heard = time.Now()
+	}
+	c.asking++
+}
+
+func (c *Cached) answered(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.asking--
+	c.heard = time.Now()
+	if err != nil {
+		c.failures++
+	} else {
+		c.failures = 0
+	}
 }
 
 func (c *Cached) Name() string { return c.source.Name() }
@@ -43,11 +94,20 @@ func (c *Cached) Search(ctx context.Context, q Query) ([]Torrent, error) {
 	if ok {
 		return entry.results, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	ch := c.inflight.DoChan(key, func() (any, error) {
+	flight := key
+	if inBackground(ctx) {
+		flight += "\x00background"
+	}
+	ch := c.inflight.DoChan(flight, func() (any, error) {
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedSearchTimeout)
 		defer cancel()
+		c.asked()
 		results, err := c.source.Search(sctx, q)
+		c.answered(err)
 		if err == nil {
 			c.store(key, results)
 		}
@@ -66,14 +126,16 @@ const sharedSearchTimeout = 2 * time.Minute
 
 func (c *Cached) store(key string, results []Torrent) {
 	c.mu.Lock()
-	if len(c.entries) > 500 {
-		now := time.Now()
-		for k, e := range c.entries {
-			if now.After(e.expires) {
-				delete(c.entries, k)
-			}
+	now := time.Now()
+	for k, e := range c.entries {
+		if now.After(e.expires) {
+			delete(c.entries, k)
 		}
 	}
-	c.entries[key] = cachedSearch{results: results, expires: time.Now().Add(searchTTL)}
+	keep := searchTTL
+	if len(results) == 0 {
+		keep = emptyTTL
+	}
+	c.entries[key] = cachedSearch{results: results, expires: now.Add(keep)}
 	c.mu.Unlock()
 }

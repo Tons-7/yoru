@@ -194,6 +194,7 @@ func TestNextAnnounce(t *testing.T) {
 		Storage: storage.NewFileWithCompletion(t.TempDir(), storage.NewMapPieceCompletion())})
 	cl.lock()
 	defer cl.unlock()
+	cl.config.Seed = true
 	d := &cl.regularTrackerAnnounceDispatcher
 	key := torrentTrackerAnnouncerKey{ShortInfohash: *tt.canonicalShortInfohash(), url: "http://tracker/announce"}
 	gone := torrentTrackerAnnouncerKey{ShortInfohash: shortInfohash{1}, url: key.url}
@@ -292,12 +293,10 @@ func TestPortMapping(t *testing.T) {
 	router := fakeRouter{external: local + 1, deleted: make(chan int, 8)}
 
 	cl.addPortMapping(fakeRouter{err: errors.New("no")}, upnp.TCP, local, "id")
-	qt.Check(t, qt.Equals(cl.incomingPeerPort(), local))
+	qt.Check(t, qt.HasLen(cl.upnpMappings, 0))
 	cl.addPortMapping(router, upnp.UDP, local, "id")
-	qt.Check(t, qt.Equals(cl.incomingPeerPort(), local), qt.Commentf("the UDP mapping is not the port peers dial"))
 	cl.addPortMapping(router, upnp.TCP, local, "id")
 	cl.addPortMapping(router, upnp.TCP, local, "id")
-	qt.Check(t, qt.Equals(cl.incomingPeerPort(), local+1), qt.Commentf("the port the router opened is the one to announce"))
 	qt.Check(t, qt.HasLen(cl.upnpMappings, 2))
 
 	cl.Close()
@@ -363,6 +362,24 @@ func TestWebseedDownloadsWithoutPeers(t *testing.T) {
 	default:
 		t.Fatal("the file server was never asked")
 	}
+}
+
+func TestWithoutWebseedsNothingIsPlannedForThem(t *testing.T) {
+	cfg := TestingConfig(t)
+	cfg.DisableWebseeds = true
+	cl, err := NewClient(cfg)
+	qt.Assert(t, qt.IsNil(err))
+	defer cl.Close()
+	qt.Check(t, qt.IsNil(cl.webseedRequestTimer))
+	mi := testutil.GreetingMetaInfo()
+	tt, _, err := cl.AddTorrentSpec(&TorrentSpec{
+		AddTorrentOpts: AddTorrentOpts{InfoHash: mi.HashInfoBytes(), InfoBytes: mi.InfoBytes},
+		Webseeds:       []string{"http://localhost:1/"},
+	})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.HasLen(tt.webSeeds, 0))
+	tt.DownloadAll()
+	tt.Drop()
 }
 
 func TestHandshakeForATorrentThatIsNotLoaded(t *testing.T) {

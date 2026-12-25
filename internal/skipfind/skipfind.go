@@ -9,14 +9,28 @@ import (
 	"os/exec"
 
 	"yoru/internal/proc"
+	"yoru/internal/transcode"
 )
 
-const Point = 1365.0 / 11025.0
+const (
+	Point = 1365.0 / 11025.0
+	Heard = 28666.0 / 11025.0
+)
 
 const (
 	OpeningWindow = 10 * 60.0
 	EndingWindow  = 4 * 60.0
 )
+
+const openingShare = 0.45
+
+func Window(part string, duration float64) (start, length float64) {
+	if part == "ed" {
+		start = max(duration*openingShare, duration-EndingWindow)
+		return start, duration - start
+	}
+	return 0, min(OpeningWindow, duration*openingShare)
+}
 
 const (
 	minSpan = 20.0
@@ -30,9 +44,10 @@ const maxBitErrors = 6
 const maxGap = 28
 
 func Fingerprint(ctx context.Context, ffmpeg, path string, start, length float64) ([]uint32, error) {
-	cmd := proc.Background(exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error",
-		"-ss", fmt.Sprintf("%.3f", max(0, start)), "-t", fmt.Sprintf("%.3f", length), "-i", path,
-		"-vn", "-sn", "-ac", "1", "-f", "chromaprint", "-fp_format", "raw", "pipe:1"))
+	args := append([]string{"-hide_banner", "-loglevel", "error",
+		"-ss", fmt.Sprintf("%.3f", max(0, start)), "-t", fmt.Sprintf("%.3f", length)}, transcode.Input(path)...)
+	cmd := proc.Background(exec.CommandContext(ctx, ffmpeg, append(args,
+		"-vn", "-sn", "-ac", "1", "-f", "chromaprint", "-fp_format", "raw", "pipe:1")...))
 	var out, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	if err := cmd.Run(); err != nil {

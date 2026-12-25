@@ -41,19 +41,39 @@ check(clip.includes('==== This run'), 'the log is on the clipboard', clip.slice(
 
 await page.goto(`${BASE}/settings?tab=Computer`, { waitUntil: 'domcontentloaded' })
 const closing = page.locator('[data-row]', { has: page.getByText('When the window closes', { exact: true }) })
-if (process.platform === 'win32') {
-  check(await until(() => closing.isVisible(), 15_000), 'Playback says what closing the window does')
-  check(await until(() => closing.getByText('stop with it').isVisible(), 5000), 'by default Yoru exits with it')
+const closes = async (tray) => {
+  check(await until(() => closing.isVisible(), 15_000), 'This computer says what closing the window does')
+  check(await until(() => closing.getByText(/stop (with it|when you quit)/).isVisible(), 5000), 'by default Yoru exits with it')
   await closing.getByRole('combobox').click()
-  await page.getByRole('option', { name: 'Keep running in the tray', exact: true }).click()
-  check(await until(async () => (await prefs())['window.on_close'] === 'tray'), 'keeping it in the tray is saved')
-  check(await until(() => closing.getByText(/tray icon opens or exits Yoru/).isVisible()), 'and says where Yoru then is')
+  await page.getByRole('option', { name: tray ? 'Keep running in the tray' : 'Keep running', exact: true }).click()
+  check(await until(async () => (await prefs())['window.on_close'] === 'tray'), 'keeping it running is saved')
+  check(await until(() => closing.getByText(tray ? /tray icon, .*opens or exits Yoru/ : /Open Yoru again to get back to it/).isVisible()), 'and says where Yoru then is')
   await closing.getByRole('combobox').click()
   await page.getByRole('option', { name: 'Exit Yoru', exact: true }).click()
   check(await until(async () => (await prefs())['window.on_close'] === 'exit'), 'back to exiting')
-} else {
-  check(!(await closing.isVisible()), 'no tray choice where there is no tray')
 }
+await closes(process.platform === 'win32')
+if (process.platform === 'win32') {
+  await page.route('**/api/app/startup', async (route) => {
+    const now = await (await route.fetch()).json()
+    return route.fulfill({ json: { ...now, tray: false, startMenu: { on: false, other: 'C:/Other/yoru.exe' } } })
+  })
+  const menuAsks = []
+  await page.route('**/api/app/start-menu', (route) => {
+    menuAsks.push(route.request().postDataJSON().on)
+    return route.fulfill({ json: { on: false, tray: false, startMenu: { on: true, other: '' } } })
+  })
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  const inMenu = page.locator('[data-row]', { has: page.getByText('Yoru in the Start menu', { exact: true }) })
+  check(await until(() => inMenu.getByText(/Another copy of Yoru is there: .*Other/).isVisible(), 15_000), 'the Start menu switch is here too, naming the copy that is there')
+  await inMenu.getByRole('switch').click()
+  check(await until(() => inMenu.getByText('Open the Start menu and type Yoru.').isVisible()) && menuAsks.join() === 'true',
+    'and turning it on says how to find this one', menuAsks.join())
+}
+check(await until(() => page.getByText('Start Yoru when I sign in, in the background', { exact: true }).isVisible(), 15_000),
+  'where there is no tray, Yoru starts in the background')
+await closes(false)
+await page.unroute('**/api/app/startup')
 
 const openMenu = () => page.getByRole('button', { name: 'Profile and settings' }).click()
 const exitItem = page.getByRole('menuitem', { name: /^Exit Yoru/ })
@@ -70,6 +90,7 @@ check(await until(() => dialog.isVisible()), 'something would stop, so it asks, 
 check(await dialog.getByText('Chrome on Android is watching Frieren, episode 5').isVisible(), 'naming what stops')
 check(await dialog.getByRole('button', { name: 'Cancel' }).evaluate((b) => b === document.activeElement),
   'with Cancel, the safe answer, focused')
+check(await until(async () => Math.round((await dialog.boundingBox())?.width ?? 0) === 384), 'as wide as the other questions')
 await page.screenshot({ path: `${process.env.SHOTS ?? '.'}/exit-dialog.png` })
 await dialog.getByRole('button', { name: 'Cancel' }).click()
 check(await until(async () => !(await dialog.isVisible())) && (await alive()), 'Cancel leaves Yoru running')
@@ -81,7 +102,7 @@ check(await until(() => exitItem.isVisible()), 'the menu again')
 check(!(await exitItem.getByText(/watching|downloading/).isVisible()), 'with nothing running, nothing said')
 await exitItem.click()
 check(!(await dialog.isVisible()), 'and no question asked')
-check(await until(() => page.getByText('Yoru is exiting…').isVisible()), 'it says Yoru is exiting')
+check(await until(() => page.getByText('Yoru is closed', { exact: true }).isVisible()), 'it says Yoru is closed')
 check(await until(async () => !(await alive()), 20_000), 'and Yoru stops')
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))

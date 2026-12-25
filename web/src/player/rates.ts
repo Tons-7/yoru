@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 
-const COMMON_RATES = [48, 50, 60, 72, 75, 90, 100, 120, 144, 160, 165, 170, 175, 180, 185, 200, 240, 280, 300, 360, 390, 480]
+const COMMON_RATES = [48, 50, 60, 72, 75, 90, 100, 120, 144, 155, 160, 165, 170, 175, 180, 185, 200, 240, 280, 288, 300, 360, 390, 480, 500, 540]
 
-export function nearestRate(hz: number): number {
+function nearestRate(hz: number): number {
   const near = COMMON_RATES.reduce((a, b) => (Math.abs(b - hz) < Math.abs(a - hz) ? b : a))
   return Math.abs(near - hz) / hz < 0.04 ? near : Math.round(hz)
 }
@@ -28,7 +28,7 @@ export function useScreenHz(active: boolean): number {
         raf = requestAnimationFrame(tick)
         return
       }
-      const median = gaps.sort((a, b) => a - b)[gaps.length >> 1]
+      const median = gaps.toSorted((a, b) => a - b)[gaps.length >> 1]
       setHz(nearestRate(1000 / median))
     }
     raf = requestAnimationFrame(tick)

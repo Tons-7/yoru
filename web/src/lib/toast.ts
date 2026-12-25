@@ -1,3 +1,5 @@
+import { sentence } from './format'
+
 export interface Toast {
   id: number
   message: string
@@ -18,7 +20,7 @@ let dismissers: Array<(id: number) => void> = []
 let next = 1
 
 export function toast(message: string, tone: Toast['tone'] = 'error', action?: ToastAction) {
-  const t = { id: next++, message, tone, action }
+  const t = { id: next++, message: tone === 'error' ? sentence(message) : message, tone, action }
   for (const l of listeners) l(t)
   return t.id
 }

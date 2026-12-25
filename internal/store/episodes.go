@@ -32,6 +32,9 @@ type EpisodeRow struct {
 	Planned bool `json:"planned,omitempty"`
 	Found   bool `json:"found,omitempty"`
 
+	Missing   bool  `json:"missing,omitempty"`
+	CheckedAt int64 `json:"checkedAt,omitempty"`
+
 	Filler    string   `json:"filler,omitempty"`
 	Recap     bool     `json:"recap"`
 	Watched   bool     `json:"watched"`
@@ -109,7 +112,8 @@ func (s *Store) SaveFillers(ctx context.Context, rows []metadata.Filler) (int, e
 
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO filler (mal_id, number, kind, source) VALUES (?,?,?,'anifiller')
-		ON CONFLICT(mal_id, number) DO UPDATE SET kind=excluded.kind, source=excluded.source`)
+		ON CONFLICT(mal_id, number) DO UPDATE SET kind=excluded.kind, source=excluded.source
+		WHERE excluded.kind NOT IN ('', 'unknown') OR filler.kind IN ('', 'unknown')`)
 	if err != nil {
 		return 0, err
 	}
@@ -174,7 +178,7 @@ func (s *Store) SaveFillerGaps(ctx context.Context, malID int, rows []metadata.F
 }
 
 func (s *Store) SaveFlags(ctx context.Context, malID int, flags []metadata.EpisodeFlags) (int, error) {
-	if malID == 0 || len(flags) == 0 {
+	if malID == 0 {
 		return 0, nil
 	}
 
@@ -183,6 +187,14 @@ func (s *Store) SaveFlags(ctx context.Context, malID int, flags []metadata.Episo
 		return 0, err
 	}
 	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE filler SET
+		    recap = CASE WHEN recap_source = 'mal' THEN 0 ELSE recap END,
+		    kind = CASE WHEN source = 'mal' AND kind = 'filler' THEN 'unknown' ELSE kind END
+		WHERE mal_id = ? AND (recap_source = 'mal' AND recap <> 0 OR source = 'mal' AND kind = 'filler')`, malID); err != nil {
+		return 0, err
+	}
 
 	var recaps int
 	for _, f := range flags {
@@ -200,6 +212,7 @@ func (s *Store) SaveFlags(ctx context.Context, malID int, flags []metadata.Episo
 			ON CONFLICT(mal_id, number) DO UPDATE SET
 			    recap=excluded.recap,
 			    recap_source=excluded.recap_source,
+			    source=CASE WHEN filler.kind IN ('', 'unknown') THEN excluded.source ELSE filler.source END,
 			    kind=CASE WHEN filler.kind IN ('', 'unknown') THEN excluded.kind ELSE filler.kind END`,
 			malID, f.Episode, kind, boolInt(f.Recap)); err != nil {
 			return 0, err
@@ -255,16 +268,15 @@ func scoresKey(malID int) string {
 }
 
 func (s *Store) SaveSkips(ctx context.Context, malID, episode int, skips []metadata.SkipTime) error {
-	if len(skips) == 0 {
-		return nil
-	}
-
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
+	if _, err := tx.ExecContext(ctx, `DELETE FROM skip_time WHERE mal_id = ? AND number = ?`, malID, episode); err != nil {
+		return err
+	}
 	for _, k := range skips {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO skip_time (mal_id, number, kind, start_s, end_s, skip_id)
@@ -281,7 +293,7 @@ func (s *Store) SaveSkips(ctx context.Context, malID, episode int, skips []metad
 const episodeListQuery = `
 SELECT e.anime_id, e.ep_key, e.number, e.absolute,
        e.title_en, e.title_ja, e.overview, e.still_url, e.air_date, e.runtime,
-       coalesce(f.user_kind, f.kind, ''), coalesce(f.recap, 0),
+       coalesce(f.kind, ''), coalesce(f.recap, 0),
        coalesce(p.watched, 0) OR e.number <= coalesce(l.progress, 0),
        coalesce(p.position_s, 0), coalesce(p.duration_s, 0),
        EXISTS (SELECT 1 FROM torrent_file tf
@@ -348,19 +360,35 @@ func (s *Store) markSpoilers(ctx context.Context, animeID int, out []EpisodeRow)
 	if mode == SpoilersOff {
 		return out
 	}
+	if total, _ := s.EpisodeCount(ctx, animeID); total == 1 {
+		return out
+	}
+	skip := false
+	if prefs, err := s.Prefs(ctx, animeID); err == nil {
+		skip = prefs.Bool("playback.skip_filler")
+	}
 	now := time.Now().Unix()
-	next := 0
+	first, next := 0, 0
 	for _, e := range out {
-		if !e.Watched && (e.AirDate == nil || *e.AirDate <= now) {
+		if e.Watched || e.AirDate != nil && *e.AirDate > now {
+			continue
+		}
+		if first == 0 {
+			first = e.Number
+		}
+		if !skip || e.Filler != "filler" && !e.Recap {
 			next = e.Number
 			break
 		}
+	}
+	if next == 0 {
+		next = first
 	}
 	if next == 0 && len(out) > 0 {
 		next = out[len(out)-1].Number + 1
 	}
 	for i := range out {
-		out[i].Spoiler = HidesSpoilers(mode, out[i].Number, next, out[i].Watched)
+		out[i].Spoiler = HidesSpoilers(mode, out[i].Number, next, out[i].Watched || out[i].Resumable)
 	}
 	return out
 }
@@ -368,47 +396,79 @@ func (s *Store) markSpoilers(ctx context.Context, animeID int, out []EpisodeRow)
 func (s *Store) asScheduled(ctx context.Context, animeID int, out []EpisodeRow) []EpisodeRow {
 	var next int
 	var at int64
+	var status, ends string
 	if err := s.r.QueryRowContext(ctx,
-		`SELECT coalesce(next_episode, 0), coalesce(next_airing_at, 0) FROM anime WHERE id = ?`,
-		animeID).Scan(&next, &at); err != nil || next <= 0 || at <= 0 {
+		`SELECT coalesce(next_episode, 0), coalesce(next_airing_at, 0), coalesce(status, ''), coalesce(end_date, '') FROM anime WHERE id = ?`,
+		animeID).Scan(&next, &at, &status, &ends); err != nil {
 		return out
 	}
+	if next <= 0 || at <= 0 {
+		out = withoutUndated(out, s.undatedFrom(ctx, animeID))
+		return s.listThrough(ctx, animeID, out, s.outThrough(ctx, animeID, status, ends))
+	}
 	now := time.Now().Unix()
+	var was *int64
 	for i := range out {
 		e := &out[i]
 		switch {
 		case e.Number == next:
-			e.AirDate = &at
+			was, e.AirDate = e.AirDate, &at
 		case e.Number < next && e.AirDate != nil && *e.AirDate > now:
 			aired := airedBefore(at, now, next-e.Number)
 			e.AirDate = &aired
-		case e.Number > next && at <= now:
-			if e.AirDate == nil {
-				expected := expectedAir(at, now, e.Number-next)
-				e.AirDate = &expected
+		case e.Number > next && e.AirDate == nil:
+			expected := expectedAir(at, now, e.Number-next)
+			e.AirDate = &expected
+		case e.Number > next && (at > now || was != nil) && *e.AirDate < at:
+			moved := at
+			if was != nil {
+				moved += max(*e.AirDate-*was, 0)
 			}
-		case e.Number > next && (e.AirDate == nil || *e.AirDate < at):
-			e.AirDate = &at
+			e.AirDate = &moved
 		}
 	}
+	out = s.listThrough(ctx, animeID, out, next)
+	if n := len(out); n > 0 && out[n-1].Number == next {
+		out[n-1].AirDate = &at
+	}
+	return out
+}
+
+func (s *Store) outThrough(ctx context.Context, animeID int, status, ends string) int {
+	limit, firm := s.EpisodeLimit(ctx, animeID)
+	if !firm {
+		return 0
+	}
+	switch {
+	case status == "FINISHED", status == "RELEASING" && ends != "" && ends <= time.Now().UTC().Format(time.DateOnly):
+		return limit
+	case status != "RELEASING" && status != "HIATUS":
+		return 0
+	}
+	var newest int
+	if err := s.r.QueryRowContext(ctx,
+		`SELECT coalesce(max(episode), 0) FROM notified_release WHERE anime_id = ?`, animeID).Scan(&newest); err != nil {
+		return 0
+	}
+	return min(newest, limit)
+}
+
+func (s *Store) listThrough(ctx context.Context, animeID int, out []EpisodeRow, through int) []EpisodeRow {
 	if len(out) == 0 {
 		return out
 	}
 	last := out[len(out)-1].Number
-	if next <= last || next-last > maxScheduledGap {
+	if through <= last || through-last > maxScheduledGap {
 		return out
 	}
-	if limit, firm := s.EpisodeLimit(ctx, animeID); firm && next > limit {
+	if limit, firm := s.EpisodeLimit(ctx, animeID); firm && through > limit {
 		return out
 	}
-	for n := last + 1; n <= next; n++ {
-		row := EpisodeRow{AnimeID: animeID, EpKey: strconv.Itoa(n), Number: n, Display: n, Planned: true}
-		if n == next {
-			row.AirDate = &at
-		}
-		out = append(out, row)
+	added, err := s.plannedRows(ctx, animeID, last+1, through)
+	if err != nil {
+		return out
 	}
-	return out
+	return append(out, s.markLocal(ctx, animeID, added)...)
 }
 
 const (
@@ -508,29 +568,44 @@ func (s *Store) padToCount(ctx context.Context, animeID int, out []EpisodeRow) [
 		}
 	}
 
-	total, _ := s.EpisodeLimit(ctx, animeID)
+	total, firm := s.EpisodeLimit(ctx, animeID)
 	if total <= 0 {
 		return out
 	}
 
+	total = min(total, 5000)
 	last := out[len(out)-1].Number
 	first := out[0].Number
-	for n := last + 1; n-first+1 <= total && n-last <= 5000; n++ {
-		out = append(out, EpisodeRow{
-			AnimeID: animeID,
-			EpKey:   strconv.Itoa(n),
-			Number:  n,
-			Planned: true,
-		})
+	from, through := 1, total
+	if first < 1 || last > total+Slack(firm) {
+		from, through = last+1, first+total-1
 	}
+	if from > through {
+		return out
+	}
+	rows, err := s.plannedRows(ctx, animeID, from, through)
+	if err != nil {
+		return out
+	}
+	have := map[int]bool{}
+	for _, e := range out {
+		have[e.Number] = true
+	}
+	for _, row := range rows {
+		if !have[row.Number] {
+			out = append(out, row)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b EpisodeRow) int { return a.Number - b.Number })
 	return out
 }
 
 func (s *Store) EpisodeLimit(ctx context.Context, animeID int) (limit int, firm bool) {
-	if total, _ := s.EpisodeCount(ctx, animeID); total > 0 {
+	if total := s.LastEpisode(ctx, animeID); total > 0 {
 		return total, true
 	}
-	return s.scheduledThrough(ctx, animeID), false
+	guess, _ := s.EpisodeCount(ctx, animeID)
+	return max(s.scheduledThrough(ctx, animeID), guess), false
 }
 
 func Slack(firm bool) int {
@@ -545,10 +620,10 @@ func (s *Store) plannedEpisodes(ctx context.Context, animeID int) ([]EpisodeRow,
 	if total <= 0 {
 		return []EpisodeRow{}, nil
 	}
-	if total > 5000 {
-		total = 5000
-	}
+	return s.plannedRows(ctx, animeID, 1, min(total, 5000))
+}
 
+func (s *Store) plannedRows(ctx context.Context, animeID, from, through int) ([]EpisodeRow, error) {
 	played, err := s.playbackByEpisode(ctx, animeID)
 	if err != nil {
 		return nil, err
@@ -563,8 +638,8 @@ func (s *Store) plannedEpisodes(ctx context.Context, animeID int) ([]EpisodeRow,
 	}
 
 	threshold := s.thresholdFor(ctx, animeID)
-	out := make([]EpisodeRow, 0, total)
-	for n := 1; n <= total; n++ {
+	out := make([]EpisodeRow, 0, through-from+1)
+	for n := from; n <= through; n++ {
 		key := strconv.Itoa(n)
 		row := EpisodeRow{AnimeID: animeID, EpKey: key, Number: n, Display: n, Planned: true}
 		if p, ok := played[key]; ok {
@@ -641,7 +716,7 @@ func (s *Store) NextEpisode(ctx context.Context, animeID, after int) (int, error
 	if err != nil {
 		return 0, err
 	}
-	total, _ := s.EpisodeCount(ctx, animeID)
+	total := s.LastEpisode(ctx, animeID)
 
 	if !prefs.Bool("playback.skip_filler") {
 		if total > 0 && after+1 > total {
@@ -656,7 +731,7 @@ func (s *Store) NextEpisode(ctx context.Context, animeID, after int) (int, error
 		LEFT JOIN anime a  ON a.id = e.anime_id
 		LEFT JOIN filler f ON f.mal_id = a.mal_id AND f.number = e.number
 		WHERE e.anime_id = ? AND e.is_special = 0 AND e.number > ?
-		  AND coalesce(f.user_kind, f.kind, '') <> 'filler' AND coalesce(f.recap, 0) = 0`,
+		  AND coalesce(f.kind, '') <> 'filler' AND coalesce(f.recap, 0) = 0`,
 		animeID, after).Scan(&next)
 	if err != nil {
 		return 0, err
@@ -688,24 +763,67 @@ func (s *Store) onceAired(ctx context.Context, animeID, episode int) (int, error
 	if !aired(episode, nextEpisode, airingAt, time.Now().Unix()) {
 		return 0, nil
 	}
+	if from := s.undatedFrom(ctx, animeID); from > 0 && episode >= from {
+		return 0, nil
+	}
+	if s.onBreak(ctx, animeID, episode) {
+		return 0, nil
+	}
 	return episode, nil
+}
+
+const breakShows = `
+	SELECT ba.id AS anime_id, le.number + 1 AS episode
+	FROM anime ba
+	JOIN episode le ON le.anime_id = ba.id AND le.is_special = 0
+	 AND le.number = (SELECT max(m.number) FROM episode m
+	                  WHERE m.anime_id = ba.id AND m.is_special = 0 AND m.air_date <= unixepoch())
+	WHERE ba.status IN ('RELEASING', 'HIATUS') AND (ba.next_episode IS NULL OR ba.next_airing_at IS NULL)
+	  AND (le.air_date <= coalesce((SELECT cs.refreshed_at FROM corpus_source cs
+	                                WHERE cs.name = 'episodes:' || ba.id), unixepoch()) - 14 * 86400
+	       OR EXISTS (SELECT 1 FROM episode u WHERE u.anime_id = ba.id AND u.is_special = 0
+	                  AND u.number = le.number + 1 AND u.air_date > unixepoch() + 86400))
+	  AND NOT EXISTS (SELECT 1 FROM episode b WHERE b.anime_id = ba.id AND b.is_special = 0 AND b.number > le.number
+	                  AND b.season_number IS NULL AND b.tvdb_number IS NULL AND ` + bareEpisode + `)
+	  AND NOT EXISTS (SELECT 1 FROM list_entry l WHERE l.anime_id = ba.id AND l.progress > le.number)
+	  AND NOT EXISTS (SELECT 1 FROM notified_release n WHERE n.anime_id = ba.id AND n.episode > le.number)
+	  AND NOT EXISTS (SELECT 1 FROM local_file lf WHERE lf.anime_id = ba.id AND lf.episode > le.number AND lf.missing = 0)
+	  AND NOT EXISTS (SELECT 1 FROM torrent_file tf WHERE tf.anime_id = ba.id AND tf.selected = 1
+	                  AND CAST(tf.ep_key AS INTEGER) > le.number)`
+
+func breakEpisode(animeID, episode string) string {
+	return `EXISTS (` + breakShows + ` AND ba.id = ` + animeID + ` AND le.number < ` + episode + `)`
+}
+
+func (s *Store) onBreak(ctx context.Context, animeID, episode int) bool {
+	var held bool
+	s.r.QueryRowContext(ctx, `SELECT `+breakEpisode("?1", "?2"), animeID, episode).Scan(&held)
+	return held
+}
+
+func (s *Store) undatedFrom(ctx context.Context, animeID int) int {
+	var from int
+	s.r.QueryRowContext(ctx, `
+		SELECT coalesce(min(d.episode), 0) FROM airing_delay d
+		WHERE d.anime_id = ? AND d.now_at IS NULL AND `+undatedEpisode("d.anime_id", "d.episode"), animeID).Scan(&from)
+	return from
+}
+
+func withoutUndated(out []EpisodeRow, from int) []EpisodeRow {
+	if from <= 1 {
+		return out
+	}
+	return slices.DeleteFunc(out, func(e EpisodeRow) bool {
+		return e.Number >= from && !e.Watched && !e.OnDisk && !e.Local && e.Position == 0
+	})
 }
 
 type EpisodeAlias struct {
 	Tvdb                       int
 	Absolute                   int
 	TvdbSeason                 int
+	ListedSeason               int
 	StatedTvdb, StatedAbsolute bool
-}
-
-func (a EpisodeAlias) Numbers() []int {
-	var out []int
-	for _, n := range []int{a.Tvdb, a.Absolute} {
-		if n > 0 && !slices.Contains(out, n) {
-			out = append(out, n)
-		}
-	}
-	return out
 }
 
 func (s *Store) EpisodeAlias(ctx context.Context, animeID, episode int) (EpisodeAlias, error) {
@@ -721,6 +839,9 @@ func (s *Store) EpisodeAlias(ctx context.Context, animeID, episode int) (Episode
 		tvdb = nil
 	}
 	out := EpisodeAlias{StatedTvdb: tvdb != nil, StatedAbsolute: absolute != nil}
+	if tvdb != nil {
+		out.ListedSeason = *season
+	}
 	if tvdb != nil && *tvdb != episode {
 		out.Tvdb, out.TvdbSeason = *tvdb, *season
 	}
@@ -756,6 +877,8 @@ SELECT (SELECT count(*) FROM episode WHERE anime_id = ?),
        coalesce((SELECT status FROM anime WHERE id = ?), ''),
        coalesce((SELECT episode_count FROM anime WHERE id = ?), 0)`
 
+const settledRefresh = 30 * 24 * time.Hour
+
 func (s *Store) EpisodesStale(ctx context.Context, animeID int, maxAge time.Duration) bool {
 	var stored, incomplete, expected int
 	var status string
@@ -766,7 +889,8 @@ func (s *Store) EpisodesStale(ctx context.Context, animeID int, maxAge time.Dura
 	if stored > 0 {
 		airing := status == "RELEASING" || status == "NOT_YET_RELEASED"
 		if incomplete == 0 && stored >= expected && !airing {
-			return false
+			at, err := s.SourceRefreshedAt(ctx, episodesKey(animeID))
+			return err == nil && !at.IsZero() && time.Since(at) >= settledRefresh
 		}
 	}
 	if maxAge <= 0 {
@@ -1046,8 +1170,29 @@ func listingKey(animeID int) string {
 }
 
 func (s *Store) EpisodesDerived(ctx context.Context, animeID int) bool {
-	at, err := s.SourceRefreshedAt(ctx, derivedKey(animeID))
-	return err == nil && !at.IsZero() && time.Since(at) < 24*time.Hour
+	var at int64
+	var found int
+	if err := s.r.QueryRowContext(ctx,
+		`SELECT refreshed_at, records FROM corpus_source WHERE name = ?`,
+		derivedKey(animeID)).Scan(&at, &found); err != nil {
+		return false
+	}
+	settled := 24 * time.Hour
+	if found == 0 || s.newestUnlisted(ctx, animeID) {
+		settled = time.Hour
+	}
+	return time.Since(time.Unix(at, 0)) < settled
+}
+
+func (s *Store) newestUnlisted(ctx context.Context, animeID int) bool {
+	newest := s.LatestAired(ctx, animeID)
+	if newest == 0 || !s.AiredSince(ctx, animeID, newest, time.Now().Add(-48*time.Hour)) {
+		return false
+	}
+	var listed bool
+	err := s.r.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM episode WHERE anime_id = ? AND ep_key = ?)`,
+		animeID, strconv.Itoa(newest)).Scan(&listed)
+	return err == nil && !listed
 }
 
 func derivedKey(animeID int) string {
@@ -1062,9 +1207,12 @@ func episodesKey(animeID int) string {
 	return "episodes:" + strconv.Itoa(animeID)
 }
 
-const flagsRetry = 7 * 24 * time.Hour
+const (
+	flagsRetry = 7 * 24 * time.Hour
+	flagsRest  = 12 * time.Hour
+)
 
-func (s *Store) FlagsFetched(ctx context.Context, malID int) bool {
+func (s *Store) FlagsFetched(ctx context.Context, animeID, malID int) bool {
 	if malID == 0 {
 		return true
 	}
@@ -1075,7 +1223,12 @@ func (s *Store) FlagsFetched(ctx context.Context, malID int) bool {
 		flagsKey(malID)).Scan(&at, &final); err != nil {
 		return false
 	}
-	return final > 0 || time.Since(time.Unix(at, 0)) < flagsRetry
+	read := time.Unix(at, 0)
+	if final > 0 || time.Since(read) < flagsRest {
+		return true
+	}
+	newest := s.LatestAired(ctx, animeID)
+	return time.Since(read) < flagsRetry && (newest == 0 || !s.AiredSince(ctx, animeID, newest, read))
 }
 
 func (s *Store) MarkFlagsFetched(ctx context.Context, malID int, final bool) error {

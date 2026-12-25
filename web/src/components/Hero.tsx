@@ -1,36 +1,41 @@
 import { useEffect, useId, useRef, useState, type CSSProperties } from 'react'
 import { Link } from 'react-router-dom'
 import type { DiscoverItem } from '../lib/api'
-import { cx, playLabel, tint } from '../lib/format'
+import { formatName } from '../lib/cards'
+import { cx, episodeCount, isFilm, playLabel, tint } from '../lib/format'
+import { useHalfWatched, useNow } from '../lib/queries'
 import { focusRing } from '../lib/ui'
 import { useMediaQuery } from '../lib/hooks'
+import { caughtUp, heroSlides } from './heroSlides'
 import { PlayIcon } from './PosterCard'
 import { StatusMenu } from './StatusMenu'
 import { Skeleton } from './ui'
 
 const ROTATE_MS = 9000
-const MAX_SLIDES = 5
 const SETTLE_MS = 350
 const FADE = 'opacity 700ms var(--ease-standard)'
 const SLIDE = `transform ${SETTLE_MS}ms var(--ease-standard)`
-const HEIGHT = 'min-h-[min(27rem,64svh)] sm:min-h-[clamp(24rem,30vw,30rem)]'
+const HEIGHT = 'min-h-[min(27rem,64svh)] sm:min-h-[clamp(24rem,30vw,30rem)] sm:[@media(max-height:32rem)]:min-h-64'
 const BLEED = 'left-[calc(50%_-_min(50vw,1425px))] right-[calc(50%_-_min(50vw,1425px))]'
 
-type Slide = { anime: DiscoverItem; rank: number }
 type Drag = { dx: number; dir: number; to: number }
 type Settle = { other: number; at: number }
 type Touch = { id: number; x: number; y: number; t: number; dx: number; axis?: 'x' | 'y' }
 
 export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boolean }) {
-  const slides = pick(items)
+  const now = useNow(600_000) / 1000
+  const slides = heroSlides(items, now)
   const n = slides.length
   const [pickedId, setPickedId] = useState<number | null>(null)
   const found = pickedId == null ? -1 : slides.findIndex((s) => s.anime.id === pickedId)
-  const picked = found >= 0 ? found : 0
+  const picked = Math.max(found, 0)
   const setPicked = (to: number) => setPickedId(slides[to]?.anime.id ?? null)
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
+  const [pressed, setPressed] = useState(false)
   const [stopped, setStopped] = useState(false)
+  const [section, setSection] = useState<HTMLElement | null>(null)
+  const [inView, setInView] = useState(true)
   const [drag, setDrag] = useState<Drag | null>(null)
   const [settle, setSettle] = useState<Settle | null>(null)
   const [gone, setGone] = useState<number | null>(null)
@@ -42,7 +47,14 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
   const tabs = useRef<(HTMLButtonElement | null)[]>([])
   const slideId = useId()
   const index = picked < n ? picked : 0
-  const rotating = n > 1 && !hovered && !focused && !stopped && !calm && !drag
+  const rotating = n > 1 && inView && !hovered && !focused && !pressed && !stopped && !calm && !drag
+
+  useEffect(() => {
+    if (!section) return
+    const watcher = new IntersectionObserver((entries) => setInView(entries.at(-1)!.isIntersecting))
+    watcher.observe(section)
+    return () => watcher.disconnect()
+  }, [section])
 
   const nextId = n > 0 ? (slides[(index + 1) % n]?.anime.id ?? null) : null
   useEffect(() => {
@@ -66,6 +78,9 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
   const near = n ? [0, 1, 2, -1].map((step) => slides[(index + step + n) % n].anime.id) : []
   if (near.some((id) => !fetched.includes(id))) setFetched([...new Set([...fetched, ...near])])
 
+  const showing = slides[index]?.anime
+  const halfway = useHalfWatched(showing?.id ?? 0, showing && (showing.progress ?? 0) + 1)
+
   if (loading) return <HeroSkeleton />
   if (n === 0) return null
 
@@ -76,7 +91,8 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
   }
 
   const onPointerDown = (e: React.PointerEvent<HTMLElement>) => {
-    if (e.pointerType === 'mouse' || n < 2) return
+    if (e.pointerType === 'mouse' || !e.isPrimary || n < 2) return
+    setPressed(true)
     if (settle) {
       setGone(settle.other)
       setSettle(null)
@@ -104,6 +120,7 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
     const start = touch.current
     if (!start || start.id !== e.pointerId) return
     touch.current = null
+    setPressed(false)
     if (start.axis !== 'x') return
     swipedAt.current = e.timeStamp
     const dir = start.dx < 0 ? 1 : -1
@@ -145,14 +162,14 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
   }
 
   const { anime: active, rank } = slides[index]
-  const name = titleOf(active)
   const next = (active.progress ?? 0) + 1
-  const done = caughtUp(active)
+  const done = caughtUp(active, now)
   const button =
     `press flex h-11 items-center justify-center rounded-xl px-5 text-[15px] whitespace-nowrap transition-[background-color,transform] pointer-coarse:h-12 max-sm:px-4 ${focusRing}`
 
   return (
     <section
+      ref={setSection}
       aria-roledescription="carousel"
       aria-label="Trending"
       className={cx('relative -mx-4 -mt-4 flex flex-col justify-end sm:-mx-6', HEIGHT, n > 1 && 'touch-pan-y touch-pinch-zoom')}
@@ -162,9 +179,11 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
       onPointerLeave={(e) => {
         if (e.pointerType === 'mouse') setHovered(false)
       }}
-      onFocus={() => setFocused(true)}
+      onFocus={(e) => {
+        if (e.target.tagName !== 'H1') setFocused(true)
+      }}
       onBlur={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false)
+        if (!e.currentTarget.contains(e.relatedTarget)) setFocused(false)
       }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -195,7 +214,7 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
         ))}
       </div>
 
-      <div className="relative px-4 pt-24 pb-1 sm:px-6 sm:pt-16 sm:pb-5">
+      <div className="relative px-4 pt-24 pb-1 sm:px-6 sm:pt-16 sm:pb-5 sm:[@media(max-height:32rem)]:pt-6 sm:[@media(max-height:32rem)]:pb-1">
         <div aria-live={rotating ? 'off' : 'polite'}>
           <div
             key={active.id}
@@ -212,30 +231,30 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
           >
             <p className="mb-2 text-[13px] font-semibold text-base-300 tabular-nums">Trending #{rank}</p>
 
-            <h1 className={cx('font-display leading-[1.1] font-bold tracking-tight text-balance text-base-100 drop-shadow-lg', titleSize(name))}>
-              {name}
+            <h1 className={cx('line-clamp-3 pb-1 font-display leading-[1.1] font-bold tracking-tight text-balance text-base-100 drop-shadow-lg', titleSize(active.title))}>
+              {active.title}
             </h1>
 
             <p className="mt-3 flex flex-wrap items-center gap-x-2 text-sm font-medium text-base-200 tabular-nums">
-              {[active.format?.replace('_', ' '), active.episodes ? `${active.episodes} eps` : null, ...(active.Genres ?? []).slice(0, 3)]
+              {[formatName(active.format), episodeCount({ episodes: active.episodes }), ...(active.Genres ?? []).slice(0, 3)]
                 .filter(Boolean)
                 .join(' · ')}
               {active.score ? <span className="text-amber-300">★ {(active.score / 10).toFixed(1)}</span> : null}
             </p>
             {active.description && (
-              <p className="mt-2 line-clamp-2 max-w-[35rem] text-sm leading-relaxed text-base-300 max-sm:hidden">
+              <p className="mt-2 line-clamp-2 max-w-[35rem] text-sm leading-relaxed text-base-300 max-sm:hidden [@media(max-height:32rem)]:hidden">
                 {active.description.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()}
               </p>
             )}
 
-            <div className="mt-5 flex flex-wrap items-center gap-2 sm:mt-6">
+            <div className="mt-5 flex flex-wrap items-center gap-2 sm:mt-6 sm:[@media(max-height:32rem)]:mt-3">
               {!done && (
                 <Link
                   to={`/watch/${active.id}/${next}`}
                   className={cx(button, 'gap-2 bg-accent-500 font-semibold text-on-accent hover:bg-accent-600 max-sm:flex-1')}
                 >
                   <PlayIcon />
-                  {playLabel(next, !!active.progress)}
+                  {playLabel(next, halfway, isFilm(active))}
                 </Link>
               )}
               <Link
@@ -256,7 +275,7 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
                     : '[&_button]:size-12 [&_button]:rounded-xl [&_button]:bg-base-800 [&_button]:text-base-100 hover:[&_button]:bg-base-750'
                 }
               >
-                <StatusMenu animeId={active.id} current={active.listStatus ?? null} compact={!wide} quiet />
+                <StatusMenu animeId={active.id} title={active.title} current={active.listStatus ?? null} compact={!wide} quiet />
               </div>
             </div>
           </div>
@@ -274,7 +293,7 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
                   role="tab"
                   aria-selected={i === index}
                   aria-controls={slideId}
-                  aria-label={titleOf(anime)}
+                  aria-label={anime.title}
                   tabIndex={i === index ? 0 : -1}
                   onClick={() => go(i)}
                   className="group grid h-8 w-7 place-items-center pointer-coarse:h-11 pointer-coarse:w-8"
@@ -293,7 +312,6 @@ export function Hero({ items, loading }: { items?: DiscoverItem[]; loading?: boo
               {!calm && (
                 <button
                   aria-label={stopped ? 'Play slideshow' : 'Pause slideshow'}
-                  aria-pressed={stopped}
                   onClick={() => setStopped((v) => !v)}
                   className="tap relative rounded-full bg-base-950/50 p-2 text-white/70 backdrop-blur-sm transition-colors hover:bg-base-950/80 hover:text-white"
                 >
@@ -376,34 +394,12 @@ function Arrow({ label, next, onClick }: { label: string; next?: boolean; onClic
   )
 }
 
-function pick(items?: DiscoverItem[]): Slide[] {
-  const ranked = (items ?? []).map((anime, i) => ({ anime, rank: i + 1 })).filter(({ anime }) => anime.cover)
-  const watching = ranked.find(
-    ({ anime }) =>
-      (anime.listStatus === 'CURRENT' || anime.listStatus === 'REPEATING') && (anime.progress ?? 0) > 0 && !caughtUp(anime),
-  )
-  return (watching ? [watching, ...ranked.filter((slide) => slide !== watching)] : ranked).slice(0, MAX_SLIDES)
-}
-
-function caughtUp(anime: DiscoverItem) {
-  const aired = anime.nextEpisode ? anime.nextEpisode - 1 : anime.episodes
-  return (
-    anime.listStatus === 'COMPLETED' ||
-    anime.status === 'NOT_YET_RELEASED' ||
-    (anime.status === 'RELEASING' && !aired) ||
-    (!!aired && (anime.progress ?? 0) >= aired)
-  )
-}
-
-function titleOf(anime: DiscoverItem) {
-  return anime.english && anime.title.length > 40 && anime.english.length < anime.title.length ? anime.english : anime.title
-}
-
 function titleSize(name: string) {
   const n = name.length
   return cx(
     n <= 24 ? 'text-[32px]' : n <= 56 ? 'text-[28px]' : 'text-2xl',
     n <= 24 ? 'sm:text-5xl' : n <= 44 ? 'sm:text-[2.5rem]' : n <= 60 ? 'sm:text-[2.125rem]' : 'sm:text-[1.75rem]',
     n <= 30 ? 'lg:text-[3.5rem]' : n <= 54 ? 'lg:text-[2.75rem]' : n <= 70 ? 'lg:text-[2.25rem]' : 'lg:text-3xl',
+    'sm:[@media(max-height:32rem)]:text-[1.75rem]',
   )
 }

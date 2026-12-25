@@ -109,6 +109,7 @@ await sleep(400)
 check((await profile()).version === first, 'cancelling the editor keeps the picture as it was')
 
 await row.getByRole('button', { name: 'Remove' }).click()
+await row.getByRole('button', { name: 'Remove picture' }).click()
 check(await until(async () => (await profile()).avatar === ''), 'Remove takes it off')
 
 const nameBox = page.getByRole('textbox', { name: 'My own name', exact: true })

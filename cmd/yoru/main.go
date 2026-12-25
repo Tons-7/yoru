@@ -1,9 +1,10 @@
 package main
 
-//go:generate go run github.com/tc-hib/go-winres@v0.3.3 simply --arch amd64,arm64 --manifest gui --icon ../../web/public/icon-512.png --out rsrc
+//go:generate go run github.com/tc-hib/go-winres@v0.3.3 simply --arch amd64,arm64 --product-name Yoru --file-description Yoru --manifest gui --icon ../../web/public/icon-512.png --out rsrc
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -15,8 +16,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -61,6 +64,10 @@ func windowWanted() bool {
 	return !slices.ContainsFunc(os.Args[1:], func(arg string) bool {
 		return arg == "--no-window" || arg == "-no-window"
 	})
+}
+
+func screenHere(system string) bool {
+	return system != "linux" || os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
 }
 
 func startedInTray() bool {
@@ -140,15 +147,7 @@ func anilistClientID(ctx context.Context, st *store.Store, cfg config.Config) st
 }
 
 func newMAL(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logger) *mal.Client {
-	id, _ := st.Setting(ctx, "mal.client_id")
-	secret, _ := st.Setting(ctx, "mal.client_secret")
-	if id == "" {
-		id, secret = cfg.MAL.ClientID, cfg.MAL.ClientSecret
-	}
-	if id == "" && mal.YoruClientID != "" && cfg.MALRedirectURI() == mal.YoruRedirectURI {
-		id, secret = mal.YoruClientID, ""
-	}
-
+	id, secret := server.MALCredentials(ctx, st, cfg)
 	client := mal.New(log,
 		mal.WithCredentials(id, secret),
 		mal.OnToken(func(t mal.Token) {
@@ -188,15 +187,37 @@ func newMAL(ctx context.Context, cfg config.Config, st *store.Store, log *slog.L
 	return client
 }
 
+const fromAppArg = "--from-app"
+
+func opensAsApp(goos, exe string, args []string) bool {
+	return goos == "darwin" && len(args) == 0 && strings.HasSuffix(filepath.ToSlash(filepath.Dir(exe)), ".app/Contents/MacOS")
+}
+
+func leaveTheApp() bool {
+	exe, err := os.Executable()
+	if err != nil || !opensAsApp(runtime.GOOS, exe, os.Args[1:]) {
+		return false
+	}
+	cmd := exec.Command(exe, fromAppArg)
+	config.Detach(cmd)
+	return cmd.Start() == nil
+}
+
 func main() {
+	if leaveTheApp() {
+		return
+	}
 	update.WaitFor(os.Args[1:], time.Minute)
 	out := &logSink{earlyDir: config.DefaultDataDir()}
 	log := slog.New(slog.NewTextHandler(out, nil))
 	slog.SetDefault(log)
 	if err := run(log, out); err != nil {
-		log.Error("fatal", "err", err)
+		plain, _ := errors.AsType[told](err)
+		log.Error("fatal", "err", err, "cause", plain.cause)
 		out.keepEarly()
-		proc.Alert("Yoru could not start", err.Error())
+		if _, back := errors.AsType[steppedBack](err); !back {
+			proc.Alert(cmp.Or(plain.title, "Yoru could not start"), err.Error())
+		}
 		os.Exit(1)
 	}
 }
@@ -217,10 +238,14 @@ const handoverLockWait = 3 * time.Minute
 
 func (s *logSink) rotate() {
 	path := s.file.Name()
+	debug.SetCrashOutput(nil, debug.CrashOptions{})
 	s.file.Close()
 	s.file, s.wrote = nil, 0
-	os.Rename(path, path+".1")
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	mode := os.O_WRONLY | os.O_CREATE | os.O_APPEND
+	if err := os.Rename(path, path+".1"); err != nil {
+		mode |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(path, mode, 0o644)
 	if err != nil {
 		s.closed = true
 		return
@@ -281,8 +306,49 @@ func (s *logSink) keepEarly() {
 	s.early.Reset()
 }
 
-func run(log *slog.Logger, out *logSink) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+func stopSignals() []os.Signal {
+	out := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		out = append(out, syscall.SIGHUP)
+	}
+	return out
+}
+
+func lockOrAnswer(ctx context.Context, path string, wait time.Duration, answers func() bool) (func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	answered := make(chan struct{})
+	go func() {
+		for !answers() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+		close(answered)
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-answered:
+			return nil, nil
+		case <-time.After(250 * time.Millisecond):
+		}
+		if unlock, err := proc.Lock(path); err == nil {
+			return unlock, nil
+		}
+	}
+}
+
+func cannotListen(cfg config.Config) error {
+	return fmt.Errorf("Yoru can't open its address, %s. Another program may be using it, or it isn't an address of this computer with a port, "+
+		"such as 127.0.0.1:4321. Change addr in %s, or close the other program, then start Yoru again.", cfg.Addr, cfg.ConfigPath())
+}
+
+func run(log *slog.Logger, out *logSink) (failed error) {
+	ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
 	defer stop()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -290,23 +356,8 @@ func run(log *slog.Logger, out *logSink) error {
 	defer close(stopped)
 
 	exe, _ := os.Executable()
-	serving, locked := false, false
-	if exe != "" && update.Handover(os.Args[1:]) {
-		defer func() {
-			if serving || !locked || !update.HasPrevious(exe) {
-				return
-			}
-			if err := update.Rollback(exe); err != nil {
-				log.Error("restore the previous version", "err", err)
-				return
-			}
-			update.RememberFailed(exe)
-			log.Warn("this version failed to start; the previous one is back")
-			if err := update.Relaunch(exe); err != nil {
-				log.Error("start the previous version", "err", err)
-			}
-		}()
-	}
+	start := newAttempt(exe, update.Handover(os.Args[1:]), log)
+	defer func() { failed = start.ended(ctx.Err() != nil, failed) }()
 	log.Info("Yoru", "version", update.Version)
 	config.FinderPath()
 
@@ -316,28 +367,22 @@ func run(log *slog.Logger, out *logSink) error {
 	}
 	out.earlyDir = cfg.DataDir()
 
-	showRunning := func(wait time.Duration) error {
-		deadline := time.Now().Add(wait)
-		answers := yoruAnswers(cfg.LocalURL())
-		for !answers && time.Now().Before(deadline) {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Second):
+	answers := func() bool { return yoruAnswers(cfg.LocalURL()) != "" }
+	showRunning := func() error {
+		shows := windowWanted() && !startedInTray()
+		if shows {
+			if err := olderRunning(yoruAnswers(cfg.LocalURL())); err != nil {
+				return err
 			}
-			answers = yoruAnswers(cfg.LocalURL())
-		}
-		if !answers {
-			return fmt.Errorf("Yoru is already running on this data folder, or another program holds %s", cfg.Addr)
 		}
 		log.Info("Yoru is already running; showing it", "url", cfg.LocalURL())
-		if windowWanted() && !startedInTray() && !askToShow(cfg.LocalURL()) {
+		if shows && !askToShow(cfg.LocalURL()) {
 			config.OpenApp(ctx, cfg.LocalURL(), cfg.ProfileDir(), log)
 		}
 		return nil
 	}
-	unlock, err := proc.Lock(cfg.LockPath())
-	for deadline := time.Now().Add(handoverLockWait); err != nil && update.Handover(os.Args[1:]) && time.Now().Before(deadline); {
+	unlock, err := lockSoon(ctx, cfg.LockPath(), 5*time.Second)
+	for deadline := time.Now().Add(handoverLockWait); errors.Is(err, proc.ErrHeld) && update.Handover(os.Args[1:]) && time.Now().Before(deadline); {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -345,31 +390,54 @@ func run(log *slog.Logger, out *logSink) error {
 		}
 		unlock, err = proc.Lock(cfg.LockPath())
 	}
+	if err != nil && !errors.Is(err, proc.ErrHeld) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return cannotUse(cfg.DataDir(), err)
+	}
 	if err != nil {
 		out.earlyDir = ""
-		return showRunning(time.Minute)
+		unlock, err = lockOrAnswer(ctx, cfg.LockPath(), time.Minute, answers)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return errors.New("Another Yoru is using the same data folder. If it is still starting, which can take a few minutes after an update, wait for it. Otherwise exit it, then start Yoru again.")
+		}
+		if err != nil {
+			return err
+		}
+		if unlock == nil {
+			return showRunning()
+		}
+		out.earlyDir = cfg.DataDir()
 	}
-	locked = true
 	defer unlock()
 	out.open(cfg.DataDir())
 	cacheWait := time.Duration(0)
 	if update.Handover(os.Args[1:]) {
 		cacheWait = 30 * time.Second
 	}
-	unlockCache, err := lockCache(cfg.CacheDir, cacheWait)
+	foreign := library.ForeignFiles(cfg.CacheDir)
+	unlockCache, err := lockCache(cfg.CacheDir, cacheWait, log)
 	if err != nil {
 		return err
 	}
 	defer unlockCache()
 	claim, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
-		return showRunning(0)
+		log.Error("open the address", "addr", cfg.Addr, "err", err)
+		if answers() {
+			return takenByAnother(cfg)
+		}
+		return cannotListen(cfg)
 	}
 	defer func() {
-		if !serving {
+		if !start.serving {
 			claim.Close()
 		}
 	}()
+	if err := start.claim(); err != nil {
+		return err
+	}
 
 	if err := proc.KillChildrenOnExit(); err != nil {
 		log.Warn("helpers may outlive an abrupt exit", "err", err)
@@ -378,27 +446,56 @@ func run(log *slog.Logger, out *logSink) error {
 		log.Warn("config.toml lines ignored", "keys", keys)
 	}
 	if err := cfg.UnwrittenConfig(); err != nil {
-		log.Warn("config.toml could not be written; using defaults, with downloads and tools in the data folder", "err", err)
+		log.Warn("Yoru's folder can't be written to; what doesn't fit there is kept in the data folder",
+			"cache", cfg.CacheDir, "bin", cfg.BinDir, "err", err)
+	}
+	if oneAddressOnly(cfg.Addr) {
+		log.Warn("addr in config.toml names one address of this computer, so Yoru's own window may not open",
+			"addr", cfg.Addr, "fix", "use 127.0.0.1 and turn on Settings > Devices > Allow other devices")
 	}
 	warnSlowDisk(log, cfg.BinDir, cfg.CacheDir, cfg.DataDir())
 
-	if restored, err := db.ApplyPendingRestore(cfg.DatabasePath()); err != nil {
-		log.Error("restore the backup", "err", err)
+	restored, restoreErr := db.ApplyPendingRestore(cfg.DatabasePath())
+	if restoreErr != nil {
+		log.Error("restore the backup", "err", restoreErr)
 	} else if restored {
-		log.Info("restored a backup; the previous database is kept beside it", "path", cfg.DatabasePath()+".before-restore")
+		log.Info("restored a backup; the previous database is kept beside it", "path", cfg.DatabasePath()+".before-restore-*")
 	}
-	conn, err := db.Open(cfg.DatabasePath())
+	_, statErr := os.Stat(cfg.DatabasePath())
+	freshDatabase := errors.Is(statErr, fs.ErrNotExist)
+	ask := func(context.Context, string, string, string, string) (chose, asked bool) { return false, false }
+	if windowWanted() && screenHere(runtime.GOOS) {
+		ask = proc.Ask
+	}
+	data, err := openOrRecover(ctx, cfg.DatabasePath(), config.DownloadsFolder(), ask, log)
+	if errors.Is(err, errLeftDamaged) {
+		log.Info("closing; the damaged database was left as it is")
+		cancel()
+		return nil
+	}
 	if err != nil {
 		return err
 	}
+	conn := data.conn
 	defer conn.Close()
-
-	if err := conn.Migrate(); err != nil {
-		return err
-	}
+	restored = restored || data.copied
+	freshDatabase = freshDatabase || data.anew
 	log.Info("database ready", "path", cfg.DatabasePath())
+	if err := conn.UnpackSubtitles(filepath.Join(cfg.DataDir(), "subtitles")); err != nil {
+		log.Warn("put the backup's subtitle files back; trying again at the next start", "err", err)
+	}
 
 	st := store.New(conn)
+	if freshDatabase {
+		if err := st.SetSetting(ctx, db.PreviousSetting, "none"); err != nil {
+			log.Warn("note that the database is new", "err", err)
+		}
+	}
+	if restoreErr != nil {
+		if err := tellRestoreFailed(ctx, st, restoreErr); err != nil {
+			log.Warn("tell that the restore failed", "err", err)
+		}
+	}
 	finishMove := func() {}
 	defer func() { finishMove() }()
 	go st.PruneOldAnswers(ctx)
@@ -447,7 +544,7 @@ func run(log *slog.Logger, out *logSink) error {
 	} else {
 		pusher = push.NewSender(keys, st, log)
 		st.OnNotification(func(n store.Notification) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), push.SendTime)
 			defer cancel()
 			if alert, ok := server.ReleaseAlert(ctx, st, n); ok {
 				pusher.Send(ctx, alert)
@@ -480,7 +577,7 @@ func run(log *slog.Logger, out *logSink) error {
 	malSync := library.NewMALSync(st, malClient, log)
 	sync := library.NewSync(st, al, log).WithMAL(malSync).WithImporter(importer).
 		WithPulls(func(ctx context.Context) bool { return syncPulls(ctx, st) })
-	watcher := library.NewWatcher(st, finder, sites.General(), log)
+	watcher := library.NewWatcher(st, finder, log)
 	scheduler := jobs.New(log)
 
 	torrentEngine, err := newTorrentEngine(cfg, log)
@@ -518,10 +615,11 @@ func run(log *slog.Logger, out *logSink) error {
 		}()
 	}
 
-	mpv := player.New(cfg.Tool("mpv"), "", log).WithShaders(filepath.Join(cfg.BinDir, "shaders"))
+	desktop := player.Desktop{InFront: config.WindowInFront, Raise: config.PlayerRaiser}
+	mpv := player.New(func() string { return cfg.Tool("mpv") }, "", log).WithShaders(filepath.Join(cfg.BinDir, "shaders")).WithDesktop(desktop)
 	mpv.Warm()
-	vlcBinary := player.ResolveVLC(cfg.VLCPath())
-	if want := cfg.VLCPath(); want != "" && vlcBinary == "" {
+	findVLC := func() string { return player.ResolveVLC(cfg.VLCPath()) }
+	if want := cfg.VLCPath(); want != "" && findVLC() == "" {
 		log.Warn("vlc_path does not exist", "path", want)
 	}
 	prefetcher := library.NewPrefetcher(st, finder, torrents, log)
@@ -529,14 +627,14 @@ func run(log *slog.Logger, out *logSink) error {
 	ingester.Relations = relations
 	finder.WithFranchise(relations.Ensure)
 
+	prober := transcode.NewProber(cfg.Tool("ffprobe"))
 	playback := library.NewPlayback(st, finder, torrents, mpv, cfg.CacheDir, log).
 		WithSync(sync).
 		WithEnricher(enricher).
 		WithPrefetcher(prefetcher).
-		WithProber(transcode.NewProber(cfg.Tool("ffprobe"))).
-		WithRelations(relations).
+		WithProber(prober).
 		WithPresence(presence).
-		WithPlayer("vlc", player.NewVLC(vlcBinary, log))
+		WithPlayer("vlc", player.NewVLC(findVLC, log).WithDesktop(desktop))
 
 	downloader := library.NewDownloader(st, prefetcher, func(ctx context.Context, animeID int) score.Preferences {
 		prefs, err := st.Prefs(ctx, animeID)
@@ -551,6 +649,7 @@ func run(log *slog.Logger, out *logSink) error {
 	downloader.Quiet(ctx)
 
 	watcher.WithDownloader(downloader)
+	playback.WithQueue(downloader)
 
 	if live, err := torrents.Live(ctx); err != nil {
 		log.Warn("list torrents for reconcile", "err", err)
@@ -561,6 +660,8 @@ func run(log *slog.Logger, out *logSink) error {
 	}
 	cache := library.NewCache(st, torrents, cfg.CacheDir, log).WithClaimed(prefetcher.Claimed).
 		WithProtected(filepath.Dir(cfg.ConfigPath()), cfg.DataDir(), cfg.BinDir)
+	cache.CarryKept(ctx)
+	cache.LeaveAlone(ctx, foreign)
 	playback.WithCache(cache)
 	prefetcher.WithRoom(cache.MakeRoom)
 	go downloader.Run(ctx)
@@ -569,19 +670,23 @@ func run(log *slog.Logger, out *logSink) error {
 		Run: func(ctx context.Context) error { _, err := cache.Tidy(ctx); return err },
 	})
 	scheduler.Add(jobs.Job{
-		Name: "readied-sweep", Every: 5 * time.Minute, OnStart: true,
+		Name: "readied-sweep", Every: time.Minute, OnStart: true,
 		Run: func(ctx context.Context) error { _, err := playback.TidyReadied(ctx); return err },
 	})
 
+	var upToDate firstRuns
 	scheduler.Add(jobs.Job{
-		Name: "anilist-sync", Every: 15 * time.Minute,
+		Name: "anilist-sync", Every: 15 * time.Minute, OnStart: true,
 		Interval: func() time.Duration { return syncEvery(st) },
-		Run:      func(ctx context.Context) error { _, err := sync.Run(ctx); return err },
+		Run:      upToDate.of(func(ctx context.Context) error { _, err := sync.Run(ctx); return err }),
 	})
 	scheduler.Add(jobs.Job{
-		Name: "release-watch", Every: 30 * time.Minute, OnStart: true,
-		Interval: func() time.Duration { return interval(st, "notify.poll_seconds", 30*time.Minute) },
-		Run:      func(ctx context.Context) error { _, err := watcher.Poll(ctx); return err },
+		Name: "release-watch", Every: 30 * time.Minute, OnStart: true, Steady: true,
+		Run: func(ctx context.Context) error {
+			upToDate.wait(ctx, 30*time.Second)
+			_, err := watcher.Poll(indexer.Background(ctx))
+			return err
+		},
 	})
 	scheduler.Add(jobs.Job{
 		Name: "filler-data", Every: 24 * time.Hour, OnStart: true,
@@ -596,22 +701,27 @@ func run(log *slog.Logger, out *logSink) error {
 		Run: func(ctx context.Context) error { _, err := enricher.GroupTiers(ctx, false); return err },
 	})
 	scheduler.Add(jobs.Job{
-		Name: "mal-sync", Every: 15 * time.Minute,
+		Name: "mal-sync", Every: 15 * time.Minute, OnStart: true,
 		Interval: func() time.Duration { return syncEvery(st) },
-		Run: func(ctx context.Context) error {
+		Run: upToDate.of(func(ctx context.Context) error {
 			var pullErr error
-			if syncPulls(ctx, st) {
+			if malPullDue(ctx, st) {
 				_, pullErr = malSync.Pull(ctx)
 			}
 			_, runErr := malSync.Run(ctx)
 			return errors.Join(pullErr, runErr)
-		},
+		}),
 	})
 
 	var updater *update.Updater
 	if exe != "" && update.Version != "dev" {
 		updater = update.New(st, exe, filepath.Join(cfg.CacheDir, "update"), log).
 			WithRestart(cancel)
+		if restored {
+			if err := keepRunningVersion(ctx, st); err != nil {
+				log.Warn("remember the running version", "err", err)
+			}
+		}
 		updater.Started(ctx)
 		scheduler.Add(jobs.Job{
 			Name: "update-check", Every: 6 * time.Hour, OnStart: true,
@@ -645,8 +755,14 @@ func run(log *slog.Logger, out *logSink) error {
 			log.Info("newer video formats for devices that play them", "encoders", newer)
 		}
 	}
-	go detectEncoder(ctx)
+	settled := streams.Settling()
+	go func() {
+		defer settled()
+		detectEncoder(ctx)
+	}()
 
+	subtitles := transcode.NewSubtitles(cfg.Tool("ffmpeg"))
+	thumbs := transcode.NewThumbnails(ctx, cfg.Tool("ffmpeg"), log)
 	depsManager := deps.New(cfg.BinDir, log)
 	if removed := depsManager.RemoveObsolete(); len(removed) > 0 {
 		log.Info("removed tools Yoru no longer uses", "files", removed)
@@ -655,18 +771,34 @@ func run(log *slog.Logger, out *logSink) error {
 		if name != "ffmpeg" {
 			return
 		}
+		ffmpeg, ffprobe := cfg.Tool("ffmpeg"), cfg.Tool("ffprobe")
+		streams.UseTools(ffmpeg, ffprobe)
+		prober.UseTool(ffprobe)
+		subtitles.UseTool(ffmpeg)
+		thumbs.UseTool(ffmpeg)
 		detect, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		detectEncoder(detect)
 	})
+
+	var api *server.Server
+	behind := func(ctx context.Context, sessionID string, animeID, episode int) (string, int, bool) {
+		if api != nil {
+			if hash, file, ok := api.DownloadBehind(ctx, sessionID); ok {
+				return hash, file, true
+			}
+		}
+		hash, file, err := st.CachedFile(ctx, animeID, strconv.Itoa(episode))
+		return hash, file, err == nil && hash != ""
+	}
 
 	streams.OnArriving(func(ctx context.Context, sessionID string) int64 {
 		animeID, episode, ok := parseStreamID(sessionID)
 		if !ok {
 			return 0
 		}
-		hash, _, err := st.CachedFile(ctx, animeID, strconv.Itoa(episode))
-		if err != nil || hash == "" {
+		hash, _, ok := behind(ctx, sessionID, animeID, episode)
+		if !ok {
 			return 0
 		}
 		return cache.Downloaded(ctx, hash)
@@ -680,8 +812,8 @@ func run(log *slog.Logger, out *logSink) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		hash, index, err := st.CachedFile(ctx, animeID, strconv.Itoa(episode))
-		if err != nil || hash == "" {
+		hash, index, ok := behind(ctx, sessionID, animeID, episode)
+		if !ok {
 			return
 		}
 		live, err := torrents.Live(ctx)
@@ -697,7 +829,6 @@ func run(log *slog.Logger, out *logSink) error {
 		}
 	})
 
-	var api *server.Server
 	streams.OnIdle(func(sessionID string) {
 		if api == nil {
 			downloader.Release(sessionID)
@@ -706,6 +837,12 @@ func run(log *slog.Logger, out *logSink) error {
 		api.SessionIdle(sessionID)
 	})
 
+	leaver := &leaving{
+		stops: func() []string { return api.ExitStops(ctx) },
+		ask:   proc.Ask,
+		exit:  cancel,
+		log:   log,
+	}
 	window := &config.Window{
 		Profile: cfg.ProfileDir(),
 		Log:     log,
@@ -715,28 +852,26 @@ func run(log *slog.Logger, out *logSink) error {
 		},
 		Closed: func() {
 			if mode, _ := st.Setting(context.Background(), "window.on_close"); mode == "tray" && (!tray.Available || tray.Shown()) {
-				log.Info("window closed; Yoru keeps running in the tray")
+				log.Info("window closed; Yoru keeps running")
 				return
 			}
-			log.Info("window closed; exiting")
-			cancel()
+			leaver.leave(ctx, "window closed")
 		},
 	}
 
 	var showWindow func()
-	if windowWanted() {
+	if windowWanted() && screenHere(runtime.GOOS) {
 		showWindow = func() { window.Show(ctx, cfg.LocalURL()) }
 	}
 
 	api = server.New(server.Deps{
 		Config:     cfg,
 		Streams:    streams,
-		Subtitles:  transcode.NewSubtitles(cfg.Tool("ffmpeg")),
-		Thumbs:     transcode.NewThumbnails(cfg.Tool("ffmpeg"), log),
+		Subtitles:  subtitles,
+		Thumbs:     thumbs,
 		Store:      st,
 		AniList:    al,
 		Importer:   importer,
-		Ingester:   ingester,
 		Playback:   playback,
 		Watcher:    watcher,
 		Enricher:   enricher,
@@ -760,7 +895,6 @@ func run(log *slog.Logger, out *logSink) error {
 		ShowWindow: showWindow,
 		Token:      token,
 		Player:     mpv,
-		Indexer:    sites.General(),
 		Sites:      sites,
 		Push:       pusher,
 		Finder:     finder,
@@ -781,7 +915,12 @@ func run(log *slog.Logger, out *logSink) error {
 			if rep.Seeded == 0 && rep.Fetched == 0 {
 				return err
 			}
-			return errors.Join(err, api.RebuildIndex(ctx))
+			err = errors.Join(err, api.RebuildIndex(ctx))
+			if rep.Seeded > 0 && syncPulls(ctx, st) {
+				_, pullErr := malSync.Pull(ctx)
+				err = errors.Join(err, pullErr)
+			}
+			return err
 		},
 	})
 	importer.OnNewTitles = debounce(2*time.Minute, func() {
@@ -795,16 +934,23 @@ func run(log *slog.Logger, out *logSink) error {
 	})
 	scheduler.Add(jobs.Job{
 		Name: "airing-refresh", Every: 5 * time.Minute, OnStart: true,
-		Run: func(ctx context.Context) error {
+		Run: upToDate.of(func(ctx context.Context) error {
 			_, err := importer.Refresh(anilist.Background(ctx), 150)
 			return err
-		},
+		}),
 	})
+	if err := enricher.UseGroupTiers(ctx); err != nil {
+		log.Warn("read the saved release group lists", "err", err)
+	}
 	scheduler.Start(ctx)
 
 	go func() {
 		if err := api.RebuildIndex(ctx); err != nil {
 			log.Warn("match index unavailable", "err", err)
+			return
+		}
+		if err := api.ScanLibrary(ctx); err != nil {
+			log.Warn("library scan", "err", err)
 		}
 	}()
 	go api.WarmRankings(anilist.Background(ctx))
@@ -822,7 +968,12 @@ func run(log *slog.Logger, out *logSink) error {
 	if cert, key := cfg.TLSFiles(); cert != "" {
 		if err := secure.UseFiles(cert, key); err != nil {
 			log.Error("tls_cert / tls_key not usable", "cert", cert, "err", err)
+			api.SetTLSProblem("The HTTPS certificate files named in config.toml can't be used. Check tls_cert and tls_key, then restart Yoru.")
 		}
+	}
+	if problem := tlsProblem(cfg); problem != "" {
+		log.Warn(problem)
+		api.SetTLSProblem(problem)
 	}
 	binder.tls = secure.TLSConfig()
 	api.SetCerts(secure)
@@ -849,25 +1000,36 @@ func run(log *slog.Logger, out *logSink) error {
 		}
 	}()
 
-	addr := cfg.Addr
-	if open, _ := st.Setting(ctx, "access.lan"); open == "true" {
-		addr = server.LANAddr(cfg.Addr)
-	}
+	allowed, _ := st.Setting(ctx, "access.lan")
+	addr := server.ListenAddr(cfg.Addr, allowed)
 	if err := binder.bind(addr); err != nil {
-		if addr == cfg.Addr {
+		if addr == cfg.Addr || allowed == "false" {
 			return err
 		}
 		log.Warn("network access could not start; this computer only for now", "addr", addr, "err", err)
 		if err := binder.bind(cfg.Addr); err != nil {
 			return err
 		}
+		api.NetworkFailed()
 	}
-	serving = true
+	start.serving = true
 	if updater != nil {
 		updater.Serving(ctx)
 	}
 	if exe != "" {
 		update.Cleanup(exe)
+		if !cfg.Temporary() {
+			if moved, err := shortcut.FollowMove(exe); err != nil {
+				log.Warn("starting at sign-in still points to the old folder", "err", err)
+			} else if moved {
+				log.Info("Yoru moved; starting at sign-in follows it", "exe", exe)
+			}
+			if moved, err := shortcut.FollowMoveInStartMenu(exe); err != nil {
+				log.Warn("the Start menu still points to the old folder", "err", err)
+			} else if moved {
+				log.Info("Yoru moved; the Start menu follows it", "exe", exe)
+			}
+		}
 	}
 	if len(api.PairingURLs()) > 0 {
 		go api.LogFirewall(ctx)
@@ -883,10 +1045,7 @@ func run(log *slog.Logger, out *logSink) error {
 		Tip:    "Yoru",
 		Hidden: !windowWanted(),
 		Open:   func() { window.Show(ctx, cfg.LocalURL()) },
-		Exit: func() {
-			log.Info("exit chosen in the tray")
-			cancel()
-		},
+		Exit:   func() { leaver.leave(ctx, "exit chosen in the tray") },
 		Ending: func() {
 			log.Info("Windows is ending the session; stopping")
 			ending.Store(true)
@@ -910,11 +1069,22 @@ func run(log *slog.Logger, out *logSink) error {
 		log.Warn("tray icon", "err", err)
 	}
 	defer icon.Close()
-	if windowWanted() && (!startedInTray() || err != nil) {
+	switch {
+	case !windowWanted():
+	case !startedInTray() || icon == nil:
 		go window.Open(ctx, cfg.LocalURL())
+	case err != nil:
+		go func() {
+			if !iconAppears(ctx, tray.Shown, 35*time.Second) && ctx.Err() == nil {
+				window.Open(ctx, cfg.LocalURL())
+			}
+		}()
 	}
 
 	<-ctx.Done()
+	if !ending.Load() {
+		playback.ClosePlayers(3 * time.Second)
+	}
 	<-drained
 	if !ending.Load() {
 		if !scheduler.Wait(5 * time.Second) {
@@ -959,10 +1129,22 @@ func (b *binder) bind(addr string) error {
 			}
 			previous.Close()
 			if ln, err = net.Listen("tcp", addr); err != nil {
+				back := previous.Addr().String()
+				old, oldErr := net.Listen("tcp", back)
+				if oldErr == nil {
+					oldErr = b.serve(old, back)
+				}
+				if oldErr != nil {
+					b.log.Error("listen on the previous address again", "addr", back, "err", oldErr)
+				}
 				return err
 			}
 		}
 	}
+	return b.serve(ln, addr)
+}
+
+func (b *binder) serve(ln net.Listener, addr string) error {
 	if b.tls != nil {
 		ln = server.DualListener(ln, b.tls)
 	}
@@ -1028,9 +1210,11 @@ func relaunchSelf(exe string, cancel context.CancelFunc, log *slog.Logger) func(
 	}
 }
 
+var endsWithThePage = map[string]bool{"/api/play": true, "/api/stream/open": true, "/api/setup/pick": true}
+
 func writesFinish(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !endsWithThePage[r.URL.Path] {
 			r = r.WithContext(context.WithoutCancel(r.Context()))
 		}
 		next.ServeHTTP(w, r)
@@ -1048,20 +1232,25 @@ func askToShow(base string) bool {
 	return res.StatusCode == http.StatusNoContent
 }
 
-func yoruAnswers(base string) bool {
+func yoruAnswers(base string) string {
 	client := http.Client{Timeout: 2 * time.Second}
 	res, err := client.Get(strings.TrimSuffix(base, "/") + "/api/health")
 	if err != nil {
-		return false
+		return ""
 	}
 	defer res.Body.Close()
 	var body struct {
 		Version string `json:"version"`
 	}
-	return res.StatusCode == http.StatusOK && json.NewDecoder(res.Body).Decode(&body) == nil && body.Version != ""
+	if res.StatusCode != http.StatusOK || json.NewDecoder(res.Body).Decode(&body) != nil {
+		return ""
+	}
+	return body.Version
 }
 
-func lockCache(dir string, wait time.Duration) (func(), error) {
+var lockFile = proc.Lock
+
+func lockCache(dir string, wait time.Duration, log *slog.Logger) (func(), error) {
 	path := filepath.Join(dir, torrent.CacheLockName)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
@@ -1070,9 +1259,13 @@ func lockCache(dir string, wait time.Duration) (func(), error) {
 	f.Close()
 	deadline := time.Now().Add(wait)
 	for {
-		unlock, err := proc.Lock(path)
+		unlock, err := lockFile(path)
 		if err == nil {
 			return unlock, nil
+		}
+		if !errors.Is(err, proc.ErrHeld) {
+			log.Warn("this drive can't lock the cache folder; starting without the lock", "path", dir, "err", err)
+			return func() {}, nil
 		}
 		if !time.Now().Before(deadline) {
 			return nil, fmt.Errorf("another Yoru is using the cache folder %s", dir)

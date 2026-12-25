@@ -20,7 +20,7 @@ const until = async (fn, ms = 30_000) => {
   return false
 }
 const api = async (path, init) => {
-  const res = await fetch(BASE + path, { ...init, headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) } })
+  const res = await fetch(BASE + path, { ...init, headers: { 'content-type': 'application/json', ...init?.headers } })
   return { status: res.status, body: await res.json().catch(() => null) }
 }
 const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body) })
@@ -56,6 +56,28 @@ const carriesOn = async (label) => {
   check(await until(() => video.evaluate((v, t) => v.readyState >= 3 && v.currentTime > t + 1 && !v.paused, from), 60_000), label)
 }
 check(await until(playing, 60_000), 'the episode plays')
+
+const asked = []
+page.on('request', (r) => {
+  if (/\/audio\?track=\d|playlist\.m3u8\?a=/.test(r.url())) asked.push(r.url().replace(/^.*(audio\?|playlist)/, '$1'))
+})
+const tracks = page.getByRole('dialog', { name: 'Audio & subtitles' })
+const pickAudio = async (name) => {
+  await video.hover()
+  await page.getByRole('region', { name: 'Video player' }).getByRole('button', { name: 'Audio & subtitles' }).click()
+  await tracks.getByRole('radiogroup', { name: 'Audio track' }).getByRole('radio', { name }).click()
+  await tracks.getByRole('button', { name: 'Done', exact: true }).click()
+}
+await video.evaluate((v) => (v.currentTime = 60))
+await until(() => video.evaluate((v) => v.readyState >= 3 && v.currentTime > 60.5))
+for (const [name, track] of [[/English/, 1], [/Japanese/, 0]]) {
+  asked.length = 0
+  const from = await video.evaluate((v) => v.currentTime)
+  await pickAudio(name)
+  check(await until(() => asked.includes(`audio?track=${track}`) && asked.some((a) => a.startsWith('playlist'))), `audio track ${track + 1} is asked for and loaded`, asked.join(' | '))
+  check(await until(() => video.evaluate((v, t) => v.readyState >= 3 && !v.paused && v.currentTime > t + 1 && v.currentTime < t + 30, from)),
+    'and the episode plays on from the same place', `${from.toFixed(1)} → ${await video.evaluate((v) => v.currentTime.toFixed(1))}`)
+}
 
 const button = page.getByRole('button', { name: /^Sound: / })
 check(await button.isVisible(), 'the player offers the sound menu', await button.getAttribute('aria-label'))
@@ -102,8 +124,11 @@ await page.keyboard.press('v')
 check(await until(() => posts.at(-1) === 'voice=off'), 'V rounds the voice back to Off', posts.at(-1))
 check(await until(async () => (await pref('playback.voice')) === 'off'), 'Off is remembered')
 
+const reopened = page.waitForResponse((r) => r.url().includes('/api/stream/open') && r.ok(), { timeout: 60_000 }).then((r) => r.json(), () => null)
 await page.reload({ waitUntil: 'domcontentloaded' })
 check(await until(playing, 60_000), 'the episode plays again after a reload')
+const sound = (await reopened)?.sound
+check(sound?.night === true && sound?.mono === true && sound?.boost === 'high' && !sound?.voice, 'opened with the remembered sound', JSON.stringify(sound))
 check(await until(() => button.getAttribute('aria-label').then((l) => l === 'Sound: Night, Mono, Boost high')), 'the remembered choices are in effect on open', await button.getAttribute('aria-label'))
 
 for (const [key, value] of [['playback.night', 'false'], ['playback.mono', 'false'], ['playback.boost', 'off']]) await post('/api/prefs', { key, value })

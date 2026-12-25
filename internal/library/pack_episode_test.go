@@ -2,12 +2,15 @@ package library
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"yoru/internal/score"
 	"yoru/internal/store"
+	"yoru/internal/torrent"
 )
 
 func recordPack(t *testing.T, st *store.Store, hash string, eps ...string) {
@@ -77,6 +80,27 @@ func TestRemovingADownloadForgetsItsLineAndPauses(t *testing.T) {
 	}
 	if keys, _ := st.HandPaused(ctx); len(keys) != 0 || d.PausedByHand(otherHash) || d.PausedByHand(FileKey(otherHash, 2)) {
 		t.Errorf("pauses still remembered: %v; a later copy of this release would count as paused", keys)
+	}
+}
+
+func TestRemovingAnOldCopyKeepsTheNewChoiceInLine(t *testing.T) {
+	d, st, _ := workerQueueWith(t)
+	ctx := context.Background()
+	recordPack(t, st, otherHash, "2", "3")
+	for ep, hash := range map[int]string{2: thirdHash, 3: otherHash} {
+		if err := st.EnqueueRelease(ctx, 1, 1, ep, hash, "[Pick] Show [1080p]"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	episodes, err := st.ReleaseEpisodes(ctx, otherHash, -1)
+	if err != nil || len(episodes) != 2 {
+		t.Fatalf("episodes %v, %v", episodes, err)
+	}
+
+	d.Forget(ctx, otherHash, -1, episodes)
+
+	if rows := queued(t, st); len(rows) != 1 || rows[0].Episode != 2 || rows[0].InfoHash != thirdHash {
+		t.Errorf("queue %+v; want only episode 2, still waiting for the release chosen for it", rows)
 	}
 }
 
@@ -211,6 +235,87 @@ func TestDownloadNowLiftsAPauseByHand(t *testing.T) {
 	}
 	if rows := queued(t, st); len(rows) != 1 || rows[0].State != "pending" || rows[0].RetryAt != 0 {
 		t.Errorf("queue %+v; want it first in line, no longer paused", rows)
+	}
+}
+
+func TestRemovingAPackEpisodeBringsBackTheFinishedOlderCopy(t *testing.T) {
+	_, st, _ := workerQueueWith(t)
+	ctx := context.Background()
+	recordPack(t, st, otherHash, "1", "2")
+	if rec, _, _ := st.TorrentForEpisode(ctx, 1, "1"); !strings.EqualFold(rec.InfoHash, otherHash) {
+		t.Fatalf("the pack did not take over episode 1: %+v", rec)
+	}
+	c := NewCache(st, nil, t.TempDir(), discard())
+
+	if _, err := c.RemoveFile(ctx, otherHash, 2); err != nil {
+		t.Fatal(err)
+	}
+	if rec, ok, _ := st.TorrentForEpisode(ctx, 1, "1"); !ok || !strings.EqualFold(rec.InfoHash, goodHash) {
+		t.Errorf("episode 1 is %+v (%v); want the finished copy held before the pack", rec, ok)
+	}
+
+	if err := st.RecordTorrent(ctx, store.TorrentRecord{InfoHash: thirdHash, EngineID: 51,
+		Name: "[Third] Show - 02.mkv", AnimeID: 1, EpKey: "2", FilePath: "Show - 02.mkv", TotalSize: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DropTorrentFile(ctx, otherHash, 3); err != nil {
+		t.Fatal(err)
+	}
+	if rec, ok, _ := st.TorrentForEpisode(ctx, 1, "2"); !ok || !strings.EqualFold(rec.InfoHash, thirdHash) {
+		t.Errorf("episode 2 is %+v (%v); dropping a copy not in use must leave the chosen one", rec, ok)
+	}
+}
+
+func TestRemovingAnEpisodeOfALostPackTakesOnlyItsOwnFile(t *testing.T) {
+	const pack = "[Pack] Show (01-12) [1080p][Batch]"
+	for name, folder := range map[string]string{"tagged": torrent.Tagged(pack, otherHash), "plain": pack} {
+		t.Run(name, func(t *testing.T) {
+			_, st, _ := workerQueueWith(t)
+			ctx := context.Background()
+			if err := st.RecordTorrent(ctx, store.TorrentRecord{InfoHash: thirdHash, EngineID: 51,
+				Name: "Show - 02.mkv", AnimeID: 1, EpKey: "2", FilePath: "Show - 02.mkv", TotalSize: 100}); err != nil {
+				t.Fatal(err)
+			}
+			recordPack(t, st, otherHash, "2", "3")
+			dir := t.TempDir()
+			single := filepath.Join(dir, "Show - 02.mkv")
+			mine, other := filepath.Join(dir, folder, "Show - 02.mkv"), filepath.Join(dir, folder, "Show - 03.mkv")
+			if err := os.MkdirAll(filepath.Join(dir, folder), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{single, mine, other} {
+				if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if _, err := NewCache(st, nil, dir, discard()).RemoveFile(ctx, otherHash, 2); err != nil {
+				t.Fatal(err)
+			}
+			for path, want := range map[string]bool{single: true, mine: false, other: true} {
+				if _, err := os.Stat(path); (err == nil) != want {
+					t.Errorf("%s still there: %v, want %v", path, err == nil, want)
+				}
+			}
+		})
+	}
+}
+
+func TestNothingIsRemovedWhileTheDriveIsAway(t *testing.T) {
+	_, st, _ := workerQueueWith(t)
+	ctx := context.Background()
+	recordPack(t, st, otherHash, "2", "3")
+	c := NewCache(st, nil, filepath.Join(t.TempDir(), "away"), discard())
+	if _, err := c.RemoveFile(ctx, otherHash, 2); err == nil {
+		t.Error("an episode on a missing drive was removed from the list")
+	}
+	if _, err := c.Remove(ctx, otherHash); err == nil {
+		t.Error("a download on a missing drive was removed from the list")
+	}
+	for _, ep := range []string{"2", "3"} {
+		if _, ok, _ := st.TorrentForEpisode(ctx, 1, ep); !ok {
+			t.Errorf("episode %s is forgotten though its file is still on the drive", ep)
+		}
 	}
 }
 

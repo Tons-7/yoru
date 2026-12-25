@@ -1,13 +1,14 @@
 import { Fragment, useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { api, query, statusLabel, type DiscoverItem, type LibraryItem } from '../lib/api'
 import { cx, tint } from '../lib/format'
 import { useDebounced, useDismiss } from '../lib/hooks'
-import { rememberSearch } from '../lib/recentSearches'
-import { fromLocal, libraryFirst, rowFacts, type SearchRow } from '../lib/searchRows'
+import { forgetAllSearches, forgetSearch, rememberSearch, useRecentSearches } from '../lib/recentSearches'
+import { fromDiscover, fromLocal, libraryFirst, rowFacts, type SearchRow } from '../lib/searchRows'
 import { openableLink, openLinkPath, openLinkWords } from '../lib/showLink'
 import { plainKey } from './keys'
+import { RecentMenu } from './SearchStart'
 import { Badge } from './ui'
 
 const LIBRARY_ROWS = 3
@@ -20,11 +21,11 @@ export function SearchBox() {
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (plainKey(e) !== '/') return
+      if (plainKey(e) !== '/' || document.fullscreenElement || document.querySelector('[aria-modal="true"]')) return
       e.preventDefault()
       const field = document.getElementById('yoru-page-search') ?? document.getElementById('yoru-search')
       if (field?.offsetParent) field.focus()
-      else navigate('/browse')
+      else navigate('/browse', { state: { focusSearch: true } })
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -32,18 +33,23 @@ export function SearchBox() {
 
   const q = useDebounced(value.trim(), 350)
   const [open, setOpen] = useState(false)
-  const [active, setActive] = useState(-1)
+  const [marked, setMarked] = useState<number | 'all' | null>(null)
   const close = useCallback(() => setOpen(false), [])
   const box = useDismiss<HTMLFormElement>(close, open)
   const link = openableLink(value)
   const searching = q.length >= 2 && !link
+  const sameSearch = (term: unknown) => {
+    if (typeof term !== 'string') return false
+    const [was, is] = [term.toLowerCase(), q.toLowerCase()]
+    return was.length >= 2 && (is.startsWith(was) || was.startsWith(is))
+  }
 
   const local = useQuery({
     enabled: searching,
     queryKey: ['search', 'library', q],
     queryFn: ({ signal }) => api.get<{ results: LibraryItem[] }>(`/api/search/local${query({ q, limit: 8 })}`, signal),
     staleTime: 30_000,
-    placeholderData: keepPreviousData,
+    placeholderData: (before, from) => (sameSearch(from?.queryKey[2]) ? before : undefined),
   })
   const all = useQuery({
     enabled: searching,
@@ -51,16 +57,20 @@ export function SearchBox() {
     queryFn: ({ signal }) => api.get<{ items: DiscoverItem[] }>(`/api/browse${query({ q, perPage: 8 })}`, signal),
     staleTime: 60_000,
     retry: 1,
-    placeholderData: keepPreviousData,
+    placeholderData: (before, from) => (sameSearch(from?.queryKey[2]) ? before : undefined),
   })
 
   const library: SearchRow[] = []
   const rest: SearchRow[] = []
   if (searching) {
-    const shaped = libraryFirst(all.data?.items ?? [], local.data?.results, 1)
+    const found = all.data?.items ?? []
+    const shaped = libraryFirst(found, local.data?.results, 1)
+    const mine = new Map(shaped.mine.map((r) => [r.id, r]))
     library.push(...shaped.mine.slice(0, LIBRARY_ROWS))
     const shown = new Set(library.map((r) => r.id))
-    const pool = all.isError ? (local.data?.results ?? []).map(fromLocal) : [...shaped.mine.slice(LIBRARY_ROWS), ...shaped.rest]
+    const pool = all.isError
+      ? (local.data?.results ?? []).map(fromLocal)
+      : [...found.map((a) => mine.get(a.id) ?? fromDiscover(a)), ...shaped.mine.slice(LIBRARY_ROWS)]
     for (const row of pool) {
       if (rest.length >= ALL_ROWS) break
       if (!shown.has(row.id)) {
@@ -71,8 +81,26 @@ export function SearchBox() {
   }
   const hits = [...library, ...rest]
   const last = hits.length
+  const active = marked === 'all' ? last : hits.findIndex((row) => row.id === marked)
+  const mark = (i: number) => setMarked(i < 0 ? null : (hits[i]?.id ?? 'all'))
   const showMenu = open && (searching || (!!link && value.trim().length >= 2))
-  const waiting = searching && all.isPending
+  useEffect(() => {
+    if (!showMenu || active < 0) return
+    const row = document.getElementById(`yoru-search-opt-${active}`)
+    if (active === 0) row?.closest('[role="listbox"]')?.scrollTo({ top: 0 })
+    else row?.scrollIntoView({ block: 'nearest' })
+  }, [active, showMenu])
+  const waiting =
+    searching && (all.isPending || (hits.length === 0 && !all.isError && (all.isPlaceholderData || local.isPlaceholderData)))
+  const tally = hits.length === 0 ? 'No results' : hits.length === 1 ? '1 result shown' : `${hits.length} results shown`
+  const said = useDebounced(!showMenu || !searching || waiting ? '' : `${all.isError ? "Couldn't search AniList. " : ''}${tally} for ${q}`, 600)
+
+  const recent = useRecentSearches()
+  const showRecent = open && !value.trim() && recent.length > 0
+  const field = () => document.getElementById('yoru-search')
+  const holdPlace = () => {
+    if (box.current?.contains(document.activeElement)) field()?.focus()
+  }
 
   const browse = () => {
     if (!value.trim()) return
@@ -149,7 +177,7 @@ export function SearchBox() {
         else browse()
       }}
       onBlur={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOpen(false)
+        if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false)
       }}
     >
       <div className="relative w-full">
@@ -167,20 +195,23 @@ export function SearchBox() {
           onChange={(e) => {
             setValue(e.target.value)
             setOpen(true)
-            setActive(-1)
+            setMarked(null)
           }}
           onFocus={() => setOpen(true)}
           onKeyDown={(e) => {
-            if (e.key === 'ArrowDown') {
+            if (e.key === 'ArrowDown' && showRecent) {
+              e.preventDefault()
+              box.current?.querySelector<HTMLButtonElement>('[data-pick]')?.focus()
+            } else if (e.key === 'ArrowDown') {
               e.preventDefault()
               setOpen(true)
-              setActive((a) => Math.min(last, a + 1))
+              mark(Math.min(last, active + 1))
             } else if (e.key === 'ArrowUp') {
               e.preventDefault()
-              setActive((a) => Math.max(-1, a - 1))
+              mark(active - 1)
             } else if (e.key === 'Escape') {
               setOpen(false)
-              setActive(-1)
+              setMarked(null)
             }
           }}
           role="combobox"
@@ -207,7 +238,7 @@ export function SearchBox() {
             aria-label="Clear search"
             onClick={() => {
               setValue('')
-              setActive(-1)
+              setMarked(null)
               document.getElementById('yoru-search')?.focus()
             }}
             className="tap absolute top-1/2 right-1 grid size-6 -translate-y-1/2 place-items-center rounded text-base-500 transition-colors hover:text-base-100"
@@ -217,7 +248,32 @@ export function SearchBox() {
             </svg>
           </button>
         )}
+        {showRecent && (
+          <RecentMenu
+            searches={recent}
+            onPick={(search) => {
+              rememberSearch(search)
+              setOpen(false)
+              navigate(`/browse?q=${encodeURIComponent(search)}`)
+            }}
+            onForget={(search) => {
+              holdPlace()
+              forgetSearch(search)
+            }}
+            onForgetAll={() => {
+              holdPlace()
+              forgetAllSearches()
+            }}
+            onLeave={(shut) => {
+              field()?.focus()
+              setOpen(!shut)
+            }}
+          />
+        )}
       </div>
+      <p role="status" className="sr-only">
+        {said}
+      </p>
 
       {showMenu && (
         <ul
@@ -237,15 +293,23 @@ export function SearchBox() {
           )}
           {all.isError && (
             <li role="presentation" className="flex items-center justify-between gap-2 px-2 py-1.5 text-xs text-base-400">
-              <span>Couldn't search AniList. Showing what Yoru has saved.</span>
+              <span>
+                {hits.length > 0
+                  ? "Couldn't search AniList. Showing what Yoru has saved."
+                  : local.isSuccess && !local.isPlaceholderData
+                    ? "Couldn't search AniList, and nothing saved matches."
+                    : "Couldn't search AniList."}
+              </span>
               <button
                 type="button"
-                tabIndex={-1}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => void all.refetch()}
+                onClick={() => {
+                  document.getElementById('yoru-search')?.focus()
+                  void all.refetch()
+                }}
                 className="tap relative shrink-0 rounded px-1.5 py-0.5 font-medium text-accent-300 hover:bg-base-800"
               >
-                Retry
+                Try again
               </button>
             </li>
           )}

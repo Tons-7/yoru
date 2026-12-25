@@ -50,21 +50,22 @@ func TestVoiceForcesAnEncodeAndShapesTheFilterByLayout(t *testing.T) {
 	}
 }
 
-func TestSetVoiceAcceptsOnlyTheLevelsAndNotesAChange(t *testing.T) {
+func TestSetSoundAcceptsOnlyTheVoiceLevelsAndNotesAChange(t *testing.T) {
 	s := &Session{Info: &MediaInfo{Audio: []Stream{{Codec: "aac", Channels: 2}}}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	if s.SetVoice("loud") {
+	set := func(level string) bool { return s.SetSound(sound.Options{Voice: level}) }
+	if set("loud") {
 		t.Error("an unknown level was accepted")
 	}
-	if s.SetVoice("off") {
+	if set("off") {
 		t.Error("off when already off is a change")
 	}
-	if !s.SetVoice("medium") || s.Voice() != "medium" || s.Plan.AudioCopy {
-		t.Errorf("medium did not take: voice=%q plan=%+v", s.Voice(), s.Plan)
+	if !set("medium") || s.Sound().Level() != "medium" || s.Plan.AudioCopy {
+		t.Errorf("medium did not take: voice=%q plan=%+v", s.Sound().Level(), s.Plan)
 	}
-	if s.SetVoice("medium") {
+	if set("medium") {
 		t.Error("the same level again is a change")
 	}
-	if !s.SetVoice("off") || s.Voice() != "off" {
+	if !set("off") || s.Sound().Level() != "off" {
 		t.Error("off did not take")
 	}
 }
@@ -96,7 +97,7 @@ func firstSegment(t *testing.T, ffmpeg, ffprobe, clip, level string) string {
 		t.Fatal(err)
 	}
 	defer m.Close(id)
-	session.SetVoice(level)
+	session.SetSound(sound.Options{Voice: level})
 	if err := session.WaitSegment(ctx, 0, 90*time.Second); err != nil {
 		t.Fatalf("segment 0 at %s: %v", level, err)
 	}
@@ -178,7 +179,7 @@ func TestVoiceKeepsSoundInStepWithThePicture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close("voice-sync")
-	session.SetVoice("high")
+	session.SetSound(sound.Options{Voice: "high"})
 	for n := range 3 {
 		if err := session.WaitSegment(ctx, n, 90*time.Second); err != nil {
 			t.Fatalf("segment %d: %v", n, err)

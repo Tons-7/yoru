@@ -54,6 +54,10 @@ var (
 	setTimer              = user32.NewProc("SetTimer")
 	killTimer             = user32.NewProc("KillTimer")
 	getSystemMetrics      = user32.NewProc("GetSystemMetrics")
+	metricsForDpi         = user32.NewProc("GetSystemMetricsForDpi")
+	dpiForWindow          = user32.NewProc("GetDpiForWindow")
+	findWindow            = user32.NewProc("FindWindowW")
+	destroyIcon           = user32.NewProc("DestroyIcon")
 	privateExtractIcons   = user32.NewProc("PrivateExtractIconsW")
 	shellNotifyIcon       = shell32.NewProc("Shell_NotifyIconW")
 	extractIconEx         = shell32.NewProc("ExtractIconExW")
@@ -204,7 +208,7 @@ func (t *Tray) loop(opts Options, ready chan<- error) {
 
 	r := &running{opts: opts}
 	r.icon = notifyIconData{Wnd: t.hwnd, ID: 1, Flags: nifMessage | nifIcon | nifTip, CallbackMessage: wmIcon,
-		Icon: appIcon()}
+		Icon: loadAppIcon()}
 	r.icon.Size = uint32(unsafe.Sizeof(r.icon))
 	tip, _ := windows.UTF16FromString(opts.Tip)
 	copy(r.icon.Tip[:len(r.icon.Tip)-1], tip)
@@ -232,10 +236,33 @@ func (t *Tray) loop(opts Options, ready chan<- error) {
 	}
 }
 
+func iconSize() uintptr {
+	if metricsForDpi.Find() == nil && dpiForWindow.Find() == nil {
+		class, _ := windows.UTF16PtrFromString("Shell_TrayWnd")
+		taskbar, _, _ := findWindow.Call(uintptr(unsafe.Pointer(class)), 0)
+		if dpi, _, _ := dpiForWindow.Call(taskbar); dpi > 0 {
+			if size, _, _ := metricsForDpi.Call(smCxSmIcon, dpi); size > 0 {
+				return size
+			}
+		}
+	}
+	size, _, _ := getSystemMetrics.Call(smCxSmIcon)
+	return size
+}
+
+var loadAppIcon = appIcon
+
+func (r *running) reloadIcon() {
+	old := r.icon.Icon
+	if r.icon.Icon = loadAppIcon(); r.icon.Icon != old {
+		destroyIcon.Call(uintptr(old))
+	}
+}
+
 func appIcon() windows.Handle {
 	if exe, err := os.Executable(); err == nil {
 		path, _ := windows.UTF16PtrFromString(exe)
-		size, _, _ := getSystemMetrics.Call(smCxSmIcon)
+		size := iconSize()
 		if size > 0 {
 			var icon windows.Handle
 			var id uint32
@@ -286,9 +313,15 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		postQuitMessage.Call(0)
 		return 0
 	case uint32(message) == taskbarCreated && !r.opts.Hidden:
+		shellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&r.icon)))
+		r.reloadIcon()
 		if ok, _, _ := shellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&r.icon))); ok != 0 {
 			shown.Store(true)
 			killTimer.Call(hwnd, iconRetryTimer)
+		} else {
+			shown.Store(false)
+			retries = 0
+			setTimer.Call(hwnd, iconRetryTimer, 5000, 0)
 		}
 		return 0
 	case message == wmTimer && wParam == iconRetryTimer:

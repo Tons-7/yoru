@@ -5,6 +5,9 @@ import (
 	_ "crypto/sha1"
 	"errors"
 	"net"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/log"
@@ -67,51 +70,59 @@ var DefaultGlobalBootstrapHostPorts = []string{
 	"router.bittorrent.cloud:42069",
 }
 
-func GlobalBootstrapAddrs(network string) ([]Addr, error) {
+func GlobalBootstrapAddrs() ([]Addr, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	addrs, err := ResolveHostPortsVia(ctx, net.DefaultResolver, DefaultGlobalBootstrapHostPorts)
-	return AddrsForNetwork(network, addrs), err
-}
-
-func AddrsForNetwork(network string, addrs []Addr) []Addr {
-	if network != "udp4" && network != "udp6" {
-		return addrs
-	}
-	kept := addrs[:0]
-	for _, a := range addrs {
-		if (a.IP().To4() != nil) == (network == "udp4") {
-			kept = append(kept, a)
-		}
-	}
-	return kept
+	return ResolveHostPortsVia(ctx, net.DefaultResolver, DefaultGlobalBootstrapHostPorts)
 }
 
 func ResolveHostPortsVia(ctx context.Context, r *net.Resolver, hostPorts []string) ([]Addr, error) {
 	return resolveHostPorts(ctx, r.LookupHost, hostPorts)
 }
 
+const lookupPatience = 3 * time.Second
+
 func resolveHostPorts(
 	ctx context.Context, lookup func(context.Context, string) ([]string, error), hostPorts []string,
 ) (addrs []Addr, err error) {
-	for _, s := range hostPorts {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	start := time.Now()
+	var answered atomic.Bool
+	late := time.AfterFunc(lookupPatience, func() {
+		if answered.Load() {
+			cancel()
+		}
+	})
+	defer late.Stop()
+	found := make([][]Addr, len(hostPorts))
+	var wg sync.WaitGroup
+	for i, s := range hostPorts {
 		host, port, err := net.SplitHostPort(s)
 		if err != nil {
 			panic(err)
 		}
-		hostAddrs, err := lookup(ctx, host)
-		if err != nil {
-			continue
-		}
-		for _, a := range hostAddrs {
-			ua, err := net.ResolveUDPAddr("udp", net.JoinHostPort(a, port))
+		wg.Go(func() {
+			hostAddrs, err := lookup(ctx, host)
 			if err != nil {
-				log.Printf("error resolving %q: %v", a, err)
-				continue
+				return
 			}
-			addrs = append(addrs, NewAddr(ua))
-		}
+			answered.Store(true)
+			if time.Since(start) >= lookupPatience {
+				cancel()
+			}
+			for _, a := range hostAddrs {
+				ua, err := net.ResolveUDPAddr("udp", net.JoinHostPort(a, port))
+				if err != nil {
+					log.Printf("error resolving %q: %v", a, err)
+					continue
+				}
+				found[i] = append(found[i], NewAddr(ua))
+			}
+		})
 	}
+	wg.Wait()
+	addrs = slices.Concat(found...)
 	if len(addrs) == 0 {
 		err = errors.New("nothing resolved")
 	}

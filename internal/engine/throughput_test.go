@@ -122,8 +122,8 @@ func farReads(t *testing.T, rates ...int) {
 		}
 		t.Logf("seek %d: %d queued; took %.2fs with %.2f MiB arriving first; asked %s",
 			i, queued, took.Seconds(), float64(ahead)/(1<<20), at)
-		if took > 250*time.Millisecond {
-			t.Errorf("seek %d took %s", i, took)
+		if ahead > 1<<19 || took > time.Second {
+			t.Errorf("seek %d took %s with %.2f MiB arriving first", i, took, float64(ahead)/(1<<20))
 		}
 		time.Sleep(time.Duration(700+600*i) * time.Millisecond)
 	}

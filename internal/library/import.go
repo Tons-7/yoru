@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
+	"sync"
 	"time"
 
 	"yoru/internal/anilist"
@@ -16,8 +18,30 @@ type Importer struct {
 	al     *anilist.Client
 	log    *slog.Logger
 	recent recentIDs
+	saving sync.WaitGroup
+
+	removed removals
 
 	OnNewTitles func()
+}
+
+type removals struct {
+	mu sync.Mutex
+	at map[int]time.Time
+}
+
+func (r *removals) note(animeID int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.at == nil {
+		r.at = map[int]time.Time{}
+	}
+	r.at[animeID] = time.Now()
+}
+
+func (r *removals) since(animeID int, asked time.Time) bool {
+	at, ok := r.at[animeID]
+	return ok && !at.Before(asked)
 }
 
 func NewImporter(s *store.Store, al *anilist.Client, log *slog.Logger) *Importer {
@@ -25,7 +49,14 @@ func NewImporter(s *store.Store, al *anilist.Client, log *slog.Logger) *Importer
 }
 
 func (i *Importer) Run(ctx context.Context, userID int, mode store.ImportMode) (store.ImportResult, error) {
+	asked := time.Now()
 	entries, err := i.al.List(ctx, userID)
+	if errors.Is(err, anilist.ErrIncomplete) {
+		if mode == store.ImportReplace {
+			return store.ImportResult{}, errors.New("AniList sent only part of your list, so nothing was replaced. Try again later.")
+		}
+		err = nil
+	}
 	if err != nil {
 		return store.ImportResult{}, err
 	}
@@ -33,10 +64,18 @@ func (i *Importer) Run(ctx context.Context, userID int, mode store.ImportMode) (
 	if anilist.UsedSaved(ctx) {
 		return store.ImportResult{}, errors.New("AniList isn't answering; the list wasn't imported")
 	}
+	return i.take(ctx, entries, mode, asked)
+}
 
+func (i *Importer) take(ctx context.Context, entries []anilist.ListEntry, mode store.ImportMode, asked time.Time) (store.ImportResult, error) {
 	anime := make([]store.Anime, 0, len(entries))
 	rows := make([]store.Entry, 0, len(entries))
+	i.removed.mu.Lock()
+	defer i.removed.mu.Unlock()
 	for _, e := range entries {
+		if i.removed.since(e.MediaID, asked) {
+			continue
+		}
 		anime = append(anime, toAnime(e.Media))
 		rows = append(rows, toEntry(e))
 	}
@@ -76,6 +115,7 @@ func (i *Importer) Hydrate(ctx context.Context, ids []int) (int, error) {
 			return saved, err
 		}
 		saved += n
+		i.savedLive(ctx, media)
 
 		returned := make(map[int]bool, len(media))
 		for _, m := range media {
@@ -92,6 +132,18 @@ func (i *Importer) Hydrate(ctx context.Context, ids []int) (int, error) {
 		}
 	}
 	return saved, nil
+}
+
+func (i *Importer) savedLive(ctx context.Context, media []anilist.Media) {
+	ids := make([]int, len(media))
+	for n, m := range media {
+		ids[n] = m.ID
+	}
+	unknown, err := i.store.NotInCorpus(ctx, ids)
+	if err != nil {
+		return
+	}
+	i.recent.note(slices.DeleteFunc(ids, func(id int) bool { return slices.Contains(unknown, id) }), time.Now())
 }
 
 func (i *Importer) Save(ctx context.Context, media []anilist.Media) (int, error) {
@@ -118,6 +170,9 @@ func (i *Importer) checked(ctx context.Context, rows []store.Anime) {
 	if err := i.store.MarkSynced(ctx, ids, time.Now()); err != nil {
 		i.log.Warn("mark shows checked", "count", len(ids), "err", err)
 	}
+	if err := i.store.Revive(ctx, ids); err != nil {
+		i.log.Warn("bring back shows anilist answers for", "count", len(ids), "err", err)
+	}
 }
 
 func toAnime(m anilist.Media) store.Anime {
@@ -125,7 +180,7 @@ func toAnime(m anilist.Media) store.Anime {
 		ID: m.ID, MalID: m.IDMal,
 		English: m.Title.English, Native: m.Title.Native,
 		Synonyms: jsonArray(m.Synonyms), Genres: jsonArray(m.Genres),
-		Studios: jsonArray(m.Studios.Names()), Tags: jsonOf(m.Tags), Links: jsonOf(m.Links),
+		Studios: jsonArray(m.Studios.Names()), Tags: jsonOf(m.Tags),
 		Format: m.Format, Status: m.Status, Episodes: m.Episodes, Duration: m.Duration,
 		Season: m.Season, SeasonYear: m.SeasonYear, Country: m.CountryOfOrigin,
 		IsAdult: m.IsAdult, Description: m.Description, Source: m.Source,

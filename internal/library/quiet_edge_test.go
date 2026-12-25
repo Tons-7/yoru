@@ -62,8 +62,34 @@ func TestQuietGivesUpAfterTheDeadline(t *testing.T) {
 		quietDownloader(t, checkingEngine(&polls)).Quiet(context.Background())
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if n := polls.Load(); n != 1+6 {
-			t.Fatalf("%d passes, want the first and one every 10ms for 60ms", n)
+		if n := polls.Load(); n != 1+5 {
+			t.Fatalf("%d passes, want the first and five ever further apart within 60ms", n)
+		}
+	})
+}
+
+func TestADownloadStillCheckedAfterAnHourIsPausedToo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var polls, paused atomic.Int32
+		checked := time.Now().Add(time.Hour)
+		checking := checkingEngine(&polls)
+		quietDownloader(t, roundTrip(func(r *http.Request) (*http.Response, error) {
+			res, err := checking.RoundTrip(r)
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/pause"):
+				paused.Add(1)
+			case strings.HasSuffix(r.URL.Path, "/stats/v1") && time.Now().After(checked):
+				res.Body = io.NopCloser(strings.NewReader(`{"state":"live","finished":false,"progress_bytes":1,"total_bytes":10000}`))
+			}
+			return res, err
+		})).Quiet(context.Background())
+		time.Sleep(time.Hour + 2*time.Minute)
+		synctest.Wait()
+		if paused.Load() != 1 {
+			t.Errorf("paused %d times; a download nobody asked for goes on once its check ends", paused.Load())
+		}
+		if n := polls.Load(); n > 100 {
+			t.Errorf("%d passes in an hour", n)
 		}
 	})
 }

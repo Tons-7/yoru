@@ -93,9 +93,6 @@ func TestDeleteFileRemovesAnUnsharedFile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		was := freeRetry
-		freeRetry = 50 * time.Millisecond
-		t.Cleanup(func() { freeRetry = was })
 		if err := f.client.DeleteFile(c, added.ID, 2); err != nil {
 			t.Fatalf("a file in use: %v", err)
 		}

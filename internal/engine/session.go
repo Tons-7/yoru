@@ -16,6 +16,8 @@ import (
 
 	"yoru/internal/bt"
 	"yoru/internal/bt/metainfo"
+	"yoru/internal/bt/storage"
+	"yoru/internal/torrent"
 )
 
 type record struct {
@@ -23,13 +25,16 @@ type record struct {
 	Trackers     []string `json:"trackers,omitempty"`
 	OutputFolder string   `json:"output_folder,omitempty"`
 	OnlyFiles    []int    `json:"only_files"`
+	Resting      []int    `json:"resting,omitempty"`
+	Freeing      []int    `json:"freeing,omitempty"`
 	Paused       bool     `json:"is_paused"`
 	Verify       bool     `json:"verify,omitempty"`
 	Top          string   `json:"top,omitempty"`
 }
 
 type sessionDoc struct {
-	Torrents []record `json:"torrents"`
+	Torrents []record          `json:"torrents"`
+	Doomed   map[string]string `json:"doomed,omitempty"`
 }
 
 func (e *Engine) saveSession() { e.writeSession(false) }
@@ -46,13 +51,17 @@ func (e *Engine) writeSession(last bool) bool {
 	e.mu.Unlock()
 
 	for _, t := range withInfo {
-		path := filepath.Join(e.opts.SessionDir, t.InfoHash().HexString()+".torrent")
-		if _, err := os.Stat(path); err == nil {
+		if e.kept[t.InfoHash()] {
 			continue
 		}
-		if err := writeMetainfo(path, t.Metainfo()); err != nil {
-			e.log.Warn("save torrent metainfo", "hash", t.InfoHash().HexString(), "err", err)
+		path := filepath.Join(e.opts.SessionDir, t.InfoHash().HexString()+".torrent")
+		if !exists(path) {
+			if err := writeMetainfo(path, t.Metainfo()); err != nil {
+				e.log.Warn("save torrent metainfo", "hash", t.InfoHash().HexString(), "err", err)
+				continue
+			}
 		}
+		e.kept[t.InfoHash()] = true
 	}
 
 	body, err := json.MarshalIndent(doc, "", "  ")
@@ -83,10 +92,18 @@ func (e *Engine) sessionLocked() (sessionDoc, []*bt.Torrent) {
 			}
 		}
 		slices.Sort(r.OnlyFiles)
+		r.Resting = slices.Sorted(maps.Keys(en.resting))
+		r.Freeing = slices.Sorted(maps.Keys(en.freeing))
 		doc.Torrents = append(doc.Torrents, r)
 		if en.t.Info() != nil {
 			withInfo = append(withInfo, en.t)
 		}
+	}
+	for path, d := range e.doomed {
+		if doc.Doomed == nil {
+			doc.Doomed = map[string]string{}
+		}
+		doc.Doomed[path] = d.folder
 	}
 	slices.SortFunc(doc.Torrents, func(a, b record) int { return strings.Compare(a.InfoHash, b.InfoHash) })
 	return doc, withInfo
@@ -146,15 +163,30 @@ func (e *Engine) restore() error {
 		e.log.Warn("torrent session unreadable; rebuilt from the saved torrents", "err", err, "torrents", len(doc.Torrents))
 	}
 
-	for _, r := range doc.Torrents {
-		var hash metainfo.Hash
-		if err := hash.FromHexString(strings.ToLower(r.InfoHash)); err != nil {
+	e.saveMu.Lock()
+	clear(e.kept)
+	e.saveMu.Unlock()
+	hashes := make([]metainfo.Hash, len(doc.Torrents))
+	for i, r := range doc.Torrents {
+		if err := hashes[i].FromHexString(strings.ToLower(r.InfoHash)); err != nil {
 			e.log.Warn("restore torrent: bad info hash", "hash", r.InfoHash, "err", err)
+			hashes[i] = metainfo.Hash{}
 			continue
 		}
-		e.names.claim(hash, r.Top)
-		var t *bt.Torrent
+		if r.Top != "" {
+			e.names.claim(hashes[i], r.Top)
+		}
+	}
+	for i, r := range doc.Torrents {
+		hash := hashes[i]
+		if hash.IsZero() {
+			continue
+		}
 		path := filepath.Join(e.opts.SessionDir, hash.HexString()+".torrent")
+		if r.Top == "" && exists(path) {
+			e.names.claim(hash, "")
+		}
+		var t *bt.Torrent
 		mi, err := metainfo.LoadFromFile(path)
 		if err == nil {
 			var spec *bt.TorrentSpec
@@ -184,6 +216,12 @@ func (e *Engine) restore() error {
 		for _, i := range r.OnlyFiles {
 			en.selected[i] = true
 		}
+		for _, i := range r.Resting {
+			en.resting[i] = true
+		}
+		for _, i := range r.Freeing {
+			en.freeing[i] = false
+		}
 		en.paused = r.Paused
 		en.verifying = r.Verify
 		if e.unclean && !e.crashChecked[hash] {
@@ -194,6 +232,14 @@ func (e *Engine) restore() error {
 		}
 		e.mu.Unlock()
 		go e.resume(en)
+	}
+	for path, folder := range doc.Doomed {
+		e.mu.Lock()
+		_, known := e.doomed[path]
+		e.mu.Unlock()
+		if !known && torrent.Within(e.opts.CacheDir, path) && torrent.Within(e.opts.CacheDir, folder) {
+			e.doom(path, folder, nil)
+		}
 	}
 	e.saveSession()
 	return nil
@@ -209,20 +255,15 @@ func (e *Engine) resume(en *entry) {
 	e.forgetMissing(en.t)
 	e.mu.Lock()
 	unclean, selected := e.firstSinceCrashLocked(en.t.InfoHash()), maps.Clone(en.selected)
+	maps.Copy(selected, en.resting)
 	e.mu.Unlock()
 	recheck := unclean && !verified(en.t, selected)
 	e.mu.Lock()
-	whole := en.verifying
 	en.verifying = en.verifying || recheck
 	verify := en.verifying
 	e.mu.Unlock()
 	if verify {
-		var err error
-		if whole {
-			err = en.t.VerifyDataContext(context.Background())
-		} else {
-			err = verifyUnfinished(context.Background(), en.t, selected)
-		}
+		err := verifyUnfinished(context.Background(), en.t, selected)
 		e.mu.Lock()
 		en.verifying = false
 		if err != nil && !errors.Is(err, context.Canceled) {
@@ -271,6 +312,9 @@ func (e *Engine) rebuildSession() sessionDoc {
 	path := sessionFile(e.opts.SessionDir)
 	os.Rename(path, path+".bad")
 	entries, _ := os.ReadDir(e.opts.SessionDir)
+	store := e.pieceStore()
+	var kept []*saved
+	owner := map[string]*saved{}
 	for _, d := range entries {
 		name := d.Name()
 		if !strings.HasSuffix(name, ".torrent") {
@@ -284,27 +328,44 @@ func (e *Engine) rebuildSession() sessionDoc {
 		if err != nil || info.Validate() != nil {
 			continue
 		}
-		hash := mi.HashInfoBytes()
-		r := record{InfoHash: hash.HexString(), Paused: true}
-		own, tagged := safeName(info.BestName()), suffixed(safeName(info.BestName()), hash)
-		pack := packParts(&info)
-		for _, at := range []struct {
+		s := &saved{info: &info, hash: mi.HashInfoBytes()}
+		s.readPieces(store)
+		kept = append(kept, s)
+		plain := safeName(info.BestName())
+		if exists(filepath.Join(e.opts.CacheDir, suffixed(plain, s.hash))) {
+			continue
+		}
+		if best := owner[strings.ToLower(plain)]; best == nil || s.done > best.done {
+			owner[strings.ToLower(plain)] = s
+		}
+	}
+	for _, s := range kept {
+		name := s.info.BestName()
+		r := record{InfoHash: s.hash.HexString(), Paused: true}
+		own, tagged := safeName(name), suffixed(safeName(name), s.hash)
+		pack := packParts(s.info)
+		places := []struct {
 			dir, top string
 			safe     bool
-		}{{tagged, tagged, true}, {own, own, true}, {info.BestName(), own, false}} {
-			for i, fi := range info.UpvertedFiles() {
+		}{{tagged, tagged, true}, {own, own, true}, {name, own, false}}
+		if o := owner[strings.ToLower(own)]; o != nil && o != s {
+			places = places[:1]
+			r.Top = tagged
+		}
+		for _, at := range places {
+			for i, fi := range s.info.UpvertedFiles() {
 				path := filepath.Join(e.opts.CacheDir, at.dir)
-				if parts := fi.BestPath(); info.IsDir() && at.safe {
+				if parts := fi.BestPath(); s.info.IsDir() && at.safe {
 					path = filepath.Join(append([]string{path}, pack[pathKey(parts)]...)...)
-				} else if info.IsDir() {
+				} else if s.info.IsDir() {
 					path = filepath.Join(append([]string{path}, parts...)...)
 				}
-				if st, err := os.Stat(path); err == nil && st.Size() > 0 {
+				if st, err := os.Stat(path); err == nil && st.Size() > 0 && s.wanted(fi, st.Size()) {
 					r.OnlyFiles = append(r.OnlyFiles, i)
 				}
 			}
 			if len(r.OnlyFiles) > 0 {
-				if at.top != info.BestName() {
+				if at.top != name {
 					r.Top = at.top
 				}
 				break
@@ -315,8 +376,49 @@ func (e *Engine) rebuildSession() sessionDoc {
 	return doc
 }
 
+type saved struct {
+	info  *metainfo.Info
+	hash  metainfo.Hash
+	have  []bool
+	known bool
+	done  int
+}
+
+func (s *saved) readPieces(store storage.PieceCompletion) {
+	s.have = make([]bool, s.info.NumPieces())
+	if store == nil {
+		return
+	}
+	for i := range s.have {
+		c, err := store.Get(metainfo.PieceKey{InfoHash: s.hash, Index: i})
+		if err != nil || !c.Ok {
+			continue
+		}
+		s.known = true
+		if c.Complete {
+			s.have[i] = true
+			s.done++
+		}
+	}
+}
+
+func (s *saved) wanted(fi metainfo.FileInfo, size int64) bool {
+	if !s.known {
+		return true
+	}
+	pieceLen, end := s.info.PieceLength, fi.TorrentOffset+fi.Length
+	first, last := int((fi.TorrentOffset+pieceLen-1)/pieceLen), int(end/pieceLen)
+	if end == s.info.TotalLength() {
+		last = len(s.have)
+	}
+	if first >= last {
+		return size >= fi.Length
+	}
+	return slices.Contains(s.have[first:min(last, len(s.have))], true)
+}
+
 func savedTorrents(dir string) bool {
-	m, _ := filepath.Glob(filepath.Join(dir, "*.torrent"))
+	m, _ := fs.Glob(os.DirFS(dir), "*.torrent")
 	return len(m) > 0
 }
 

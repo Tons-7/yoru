@@ -9,19 +9,12 @@ import (
 
 type addrMaybeId = types.AddrMaybeId
 
-type AddrMaybeIdsByDistance interface {
-	Add(addrMaybeId) AddrMaybeIdsByDistance
-	Next() addrMaybeId
-	Delete(addrMaybeId) AddrMaybeIdsByDistance
-	Len() int
-}
-
-type byDistance struct {
+type AddrMaybeIdsByDistance struct {
 	target int160.T
 	items  []addrMaybeId
 }
 
-func (me byDistance) find(x addrMaybeId) (int, bool) {
+func (me *AddrMaybeIdsByDistance) find(x addrMaybeId) (int, bool) {
 	return slices.BinarySearchFunc(me.items, x, func(l, r addrMaybeId) int {
 		switch {
 		case l.CloserThan(r, me.target):
@@ -34,30 +27,26 @@ func (me byDistance) find(x addrMaybeId) (int, bool) {
 	})
 }
 
-func (me byDistance) Next() addrMaybeId {
+func (me *AddrMaybeIdsByDistance) Next() addrMaybeId {
 	return me.items[0]
 }
 
-func (me byDistance) Delete(x addrMaybeId) AddrMaybeIdsByDistance {
-	i, ok := me.find(x)
-	if !ok {
-		return me
+func (me *AddrMaybeIdsByDistance) Delete(x addrMaybeId) {
+	if i, ok := me.find(x); ok {
+		me.items = slices.Delete(me.items, i, i+1)
 	}
-	return byDistance{me.target, slices.Delete(slices.Clone(me.items), i, i+1)}
 }
 
-func (me byDistance) Len() int {
+func (me *AddrMaybeIdsByDistance) Len() int {
 	return len(me.items)
 }
 
-func (me byDistance) Add(x addrMaybeId) AddrMaybeIdsByDistance {
-	i, ok := me.find(x)
-	if ok {
-		return me
+func (me *AddrMaybeIdsByDistance) Add(x addrMaybeId) {
+	if i, ok := me.find(x); !ok {
+		me.items = slices.Insert(me.items, i, x)
 	}
-	return byDistance{me.target, slices.Insert(slices.Clone(me.items), i, x)}
 }
 
-func NewImmutableAddrMaybeIdsByDistance(target int160.T) AddrMaybeIdsByDistance {
-	return byDistance{target: target}
+func NewAddrMaybeIdsByDistance(target int160.T) AddrMaybeIdsByDistance {
+	return AddrMaybeIdsByDistance{target: target}
 }

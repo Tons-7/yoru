@@ -1,11 +1,14 @@
 package db
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/pressly/goose/v3"
 )
 
 func open(t *testing.T) *DB {
@@ -226,6 +229,43 @@ func TestAnUpdateKeepsACopyOfTheDatabaseUntilTheNextCleanStart(t *testing.T) {
 	}
 	if _, err := os.Stat(snapshot); !os.IsNotExist(err) {
 		t.Errorf("the copy outlived a clean start: %v", err)
+	}
+}
+
+func TestTheOldVersionKeepsTheCopyAFailedUpdateNamed(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "Yoru [data]")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "test.db")
+	conn, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	all, err := goose.CollectMigrations("migrations", 0, goose.MaxVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last, _ := all.Last()
+	named := fmt.Sprintf("%s.pre-%d.bak", path, last.Version)
+	older := path + ".pre-30.bak"
+	for _, p := range []string{named, older} {
+		if err := os.WriteFile(p, []byte("copy"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := conn.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(named); err != nil {
+		t.Errorf("the copy the error message names is gone: %v", err)
+	}
+	if _, err := os.Stat(older); !os.IsNotExist(err) {
+		t.Errorf("a copy from an earlier update stays: %v", err)
 	}
 }
 

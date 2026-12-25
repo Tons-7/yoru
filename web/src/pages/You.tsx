@@ -90,7 +90,7 @@ function IconChip({ color, children }: { color: string; children: ReactNode }) {
 }
 
 function AccountRow() {
-  const { user, signedIn, attention } = useAccount()
+  const { user, title, line, attention } = useAccount()
   return (
     <Link
       to="/settings?tab=Accounts"
@@ -98,15 +98,11 @@ function AccountRow() {
     >
       <Avatar name={user} className="size-14" letter="text-2xl" />
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-lg font-semibold text-base-100">
-          {user ?? (signedIn.length > 0 ? 'Signed in' : 'Not signed in')}
-        </span>
+        <span className="block truncate text-lg font-semibold text-base-100">{title}</span>
         {attention ? (
           <span className="block truncate text-sm text-amber-300">Reconnect to resume syncing</span>
         ) : (
-          <span className="block truncate text-sm text-base-400">
-            {signedIn.length > 0 ? signedIn.map((t) => t.name).join(' · ') : 'Connect AniList to sync your list'}
-          </span>
+          <span className="block truncate text-sm text-base-400">{line}</span>
         )}
       </span>
       <Chevron />
@@ -134,7 +130,8 @@ function DownloadsRow({ useLine }: { useLine: () => DownloadsLine }) {
 }
 
 function NotificationsRow() {
-  const unread = useNotifications().data?.unread ?? 0
+  const { data } = useNotifications()
+  const unread = data?.unread ?? 0
   return (
     <li>
       <Row
@@ -145,7 +142,7 @@ function NotificationsRow() {
           </IconChip>
         }
         title="Notifications"
-        sub={unread > 0 ? `${unread} new` : 'Nothing new'}
+        sub={data && (unread > 0 ? `${unread} new` : 'Nothing new')}
         end={unread > 0 && <Badge tone="sky">{unread}</Badge>}
       />
     </li>
@@ -174,16 +171,13 @@ function TitlesRow() {
   const { japanese, settling, choose } = useTitleLanguage()
   return (
     <li className="flex min-h-14 items-center gap-3 px-4 py-2">
-      <span className="min-w-0 flex-1">
-        <span id="you-titles" className="block text-[15px] font-medium text-base-100">
-          Titles
-        </span>
-        <span className="block text-sm text-base-400">How show names are written</span>
+      <span id="you-titles" className="min-w-0 flex-1 text-[15px] font-medium text-base-100">
+        Show names in
       </span>
       <span
         role="radiogroup"
         aria-labelledby="you-titles"
-        className="grid w-32 shrink-0 grid-cols-2 gap-0.5 rounded-xl bg-base-800 p-1"
+        className="grid w-44 shrink-0 grid-cols-2 gap-0.5 rounded-xl bg-base-800 p-1"
         onKeyDown={(e) => {
           if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key) || settling) return
           e.preventDefault()
@@ -191,8 +185,8 @@ function TitlesRow() {
           e.currentTarget.querySelector<HTMLElement>(`[aria-checked="false"]`)?.focus()
         }}
       >
-        {(['EN', 'JP'] as const).map((label) => {
-          const on = (label === 'JP') === japanese
+        {(['English', 'Romaji'] as const).map((label) => {
+          const on = (label === 'Romaji') === japanese
           return (
             <button
               key={label}
@@ -200,9 +194,8 @@ function TitlesRow() {
               role="radio"
               aria-checked={on}
               tabIndex={on ? 0 : -1}
-              aria-label={label === 'EN' ? 'English' : 'Japanese (romaji)'}
               disabled={settling}
-              onClick={() => !on && choose(label === 'JP')}
+              onClick={() => !on && choose(label === 'Romaji')}
               className={cx(
                 'tap relative h-8 rounded-lg text-sm font-semibold transition-colors pointer-coarse:h-9',
                 on ? 'bg-base-750 text-white' : 'text-base-400 hover:text-base-100',
@@ -222,7 +215,7 @@ function installNote(state: InstallState, wide: boolean): string {
     case 'ready':
       return wide ? 'Opens in its own window, like an app' : 'Opens from your home screen, like an app'
     case 'share-sheet':
-      return 'In Safari, tap Share, then Add to Home Screen'
+      return 'Tap Share, then Add to Home Screen'
     case 'https':
       return "Needs Yoru's secure address first"
     default:
@@ -252,13 +245,13 @@ function InstallRow() {
 }
 
 function ExitRow({ onAsk }: { onAsk: (stops: ExitStops) => void }) {
-  const { summary, choose, exiting, checking, failed } = useExitCheck(onAsk)
+  const { summary, choose, exiting, done, checking, failed } = useExitCheck(onAsk)
   return (
     <li>
       <button type="button" onClick={() => void choose()} disabled={exiting || checking} className={rowClass}>
         <RowBody
-          title={exiting ? 'Yoru is exiting…' : 'Exit Yoru'}
-          sub={failed || (!exiting && summary) || undefined}
+          title={done ? 'Yoru is closed' : exiting ? 'Yoru is exiting…' : 'Exit Yoru'}
+          sub={done ? 'Open it again to carry on.' : failed || (!exiting && summary) || undefined}
           subTone={failed ? 'text-red-300' : undefined}
         />
       </button>

@@ -66,6 +66,7 @@ export function ScrollButtons() {
         overMini
           ? 'bottom-[17.75rem] max-sm:bottom-[calc(9.75rem+env(safe-area-inset-bottom))]'
           : 'bottom-4 max-sm:bottom-[calc(4.75rem+env(safe-area-inset-bottom))]',
+        '[html:has([role=toolbar])_&]:hidden',
         shown ? 'opacity-100' : 'pointer-events-none opacity-0',
       )}
     >

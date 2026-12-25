@@ -37,7 +37,6 @@ type Media struct {
 	EndDate         FuzzyDate `json:"endDate"`
 	Studios         Studios   `json:"studios"`
 	Tags            []Tag     `json:"tags"`
-	Links           []Link    `json:"externalLinks"`
 	Trailer         *Trailer  `json:"trailer"`
 	NextAiring      *Airing   `json:"nextAiringEpisode"`
 }
@@ -58,23 +57,12 @@ func (s Studios) Names() []string {
 }
 
 type Tag struct {
-	Name           string `json:"name"`
-	Rank           int    `json:"rank"`
-	GeneralSpoiler bool   `json:"isGeneralSpoiler"`
-	MediaSpoiler   bool   `json:"isMediaSpoiler"`
-}
-
-type Link struct {
-	Site     string  `json:"site"`
-	URL      string  `json:"url"`
-	Type     *string `json:"type"`
-	Language *string `json:"language"`
+	Name string `json:"name"`
 }
 
 type Trailer struct {
-	ID        *string `json:"id"`
-	Site      *string `json:"site"`
-	Thumbnail *string `json:"thumbnail"`
+	ID   *string `json:"id"`
+	Site *string `json:"site"`
 }
 
 type Title struct {
@@ -118,9 +106,8 @@ const mediaFields = `
   startDate { year month day }
   endDate { year month day }
   studios(isMain: true) { nodes { id name } }
-  tags { name rank isGeneralSpoiler isMediaSpoiler }
-  externalLinks { site url type language }
-  trailer { id site thumbnail }
+  tags { name }
+  trailer { id site }
   nextAiringEpisode { episode airingAt timeUntilAiring }
 `
 
@@ -139,13 +126,6 @@ func (c *Client) Search(ctx context.Context, q string, limit int) ([]Media, erro
 	err := c.Query(ctx, searchQuery, map[string]any{"q": q, "perPage": limit}, &out)
 	return out.Page.Media, err
 }
-
-const seasonQuery = `query Season($season: MediaSeason!, $year: Int!, $perPage: Int!) {
-  Page(page: 1, perPage: $perPage) {
-    pageInfo { hasNextPage }
-    media(season: $season, seasonYear: $year, type: ANIME, sort: POPULARITY_DESC) {` + mediaFields + `}
-  }
-}`
 
 const relationsQuery = `query Relations($ids: [Int]!) {
   Page(page: 1, perPage: 25) {
@@ -197,7 +177,26 @@ func (c *Client) Relations(ctx context.Context, ids []int) ([]RelatedMedia, erro
 		} `json:"Page"`
 	}
 	err := c.Query(ctx, relationsQuery, map[string]any{"ids": ids}, &out)
-	return out.Page.Media, err
+	media := out.Page.Media
+	if err != nil || !c.Authenticated() {
+		return media, err
+	}
+	id := func(m RelatedMedia) int { return m.ID }
+	hidden := slices.DeleteFunc(notIn(ids, media, id), c.gone.has)
+	if len(hidden) == 0 {
+		return media, nil
+	}
+	out.Page.Media = nil
+	if err := c.queryAnonymous(ctx, relationsQuery, map[string]any{"ids": hidden}, &out); err != nil {
+		c.log.Debug("ask signed out for hidden relations", "err", err)
+		return media, nil
+	}
+	if !UsedSaved(ctx) {
+		for _, gone := range notIn(hidden, out.Page.Media, id) {
+			c.gone.note(gone)
+		}
+	}
+	return append(media, out.Page.Media...), nil
 }
 
 const scheduleQuery = `query Schedule($start: Int!, $end: Int!, $page: Int!) {
@@ -266,7 +265,8 @@ func (c *Client) MediaByIDs(ctx context.Context, ids []int) ([]Media, error) {
 	if err != nil || !c.Authenticated() {
 		return out.Page.Media, err
 	}
-	hidden := slices.DeleteFunc(notIn(ids, out.Page.Media), c.gone.has)
+	id := func(m Media) int { return m.ID }
+	hidden := slices.DeleteFunc(notIn(ids, out.Page.Media, id), c.gone.has)
 	if len(hidden) == 0 {
 		return out.Page.Media, nil
 	}
@@ -276,8 +276,8 @@ func (c *Client) MediaByIDs(ctx context.Context, ids []int) ([]Media, error) {
 		return out.Page.Media, fmt.Errorf("%w: %v", ErrIncomplete, err)
 	}
 	if !UsedSaved(ctx) {
-		for _, id := range notIn(hidden, anon.Page.Media) {
-			c.gone.note(id)
+		for _, gone := range notIn(hidden, anon.Page.Media, id) {
+			c.gone.note(gone)
 		}
 	}
 	return append(out.Page.Media, anon.Page.Media...), nil
@@ -315,11 +315,22 @@ func (m *missingIDs) note(id int) {
 	m.at[id] = time.Now()
 }
 
+const aliasesPerQuery = 8
+
 func (c *Client) Recommendations(ctx context.Context, ids []int, per int) ([]Recommended, error) {
 	ids = slices.DeleteFunc(slices.Clone(ids), c.notFound.has)
-	if len(ids) == 0 {
-		return nil, nil
+	var recs []Recommended
+	for some := range slices.Chunk(ids, aliasesPerQuery) {
+		more, err := c.recommendationsOf(ctx, some, per)
+		if err != nil {
+			return nil, err
+		}
+		recs = append(recs, more...)
 	}
+	return recs, nil
+}
+
+func (c *Client) recommendationsOf(ctx context.Context, ids []int, per int) ([]Recommended, error) {
 	recs, err := c.recommendations(ctx, ids, per)
 	errs, ok := errors.AsType[Errors](err)
 	if !ok || !errs.NotFound() {
@@ -327,7 +338,7 @@ func (c *Client) Recommendations(ctx context.Context, ids []int, per int) ([]Rec
 	}
 	if len(ids) < 2 {
 		c.notFound.note(ids[0])
-		return recs, err
+		return nil, nil
 	}
 	recs = nil
 	for _, id := range ids {
@@ -392,10 +403,13 @@ func (c *Client) IDForMal(ctx context.Context, malID int) (int, error) {
 	vars := map[string]any{"mal": malID}
 	err := c.Query(ctx, query, vars, &out)
 	if errs, ok := errors.AsType[Errors](err); ok && errs.NotFound() {
-		if !c.Authenticated() || c.queryAnonymous(ctx, query, vars, &out) != nil || out.Media == nil {
+		if !c.Authenticated() {
 			return 0, nil
 		}
-		return out.Media.ID, nil
+		err = c.queryAnonymous(ctx, query, vars, &out)
+		if errs, ok := errors.AsType[Errors](err); ok && errs.NotFound() {
+			return 0, nil
+		}
 	}
 	if err != nil || out.Media == nil {
 		return 0, err
@@ -405,10 +419,10 @@ func (c *Client) IDForMal(ctx context.Context, malID int) (int, error) {
 
 var ErrIncomplete = errors.New("anilist: some titles could not be checked")
 
-func notIn(ids []int, got []Media) []int {
+func notIn[T any](ids []int, got []T, idOf func(T) int) []int {
 	have := make(map[int]bool, len(got))
 	for _, m := range got {
-		have[m.ID] = true
+		have[idOf(m)] = true
 	}
 	return slices.DeleteFunc(slices.Clone(ids), func(id int) bool { return have[id] })
 }
@@ -416,13 +430,11 @@ func notIn(ids []int, got []Media) []int {
 type StreamingEpisode struct {
 	Title     string `json:"title"`
 	Thumbnail string `json:"thumbnail"`
-	URL       string `json:"url"`
-	Site      string `json:"site"`
 }
 
 const streamingQuery = `query Streaming($id: Int!) {
   Media(id: $id, type: ANIME) {
-    streamingEpisodes { title thumbnail url site }
+    streamingEpisodes { title thumbnail }
   }
 }`
 
@@ -438,13 +450,4 @@ func (c *Client) StreamingEpisodes(ctx context.Context, id int) ([]StreamingEpis
 		}
 	}
 	return out.Media.StreamingEpisodes, nil
-}
-
-func (c *Client) Season(ctx context.Context, season string, year, limit int) ([]Media, error) {
-	if limit <= 0 || limit > 50 {
-		limit = 50
-	}
-	var out page
-	err := c.Query(ctx, seasonQuery, map[string]any{"season": season, "year": year, "perPage": limit}, &out)
-	return out.Page.Media, err
 }

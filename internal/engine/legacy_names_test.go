@@ -5,7 +5,34 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"yoru/internal/bt/hybridtest"
+	"yoru/internal/bt/metainfo"
 )
+
+func TestLegacyMoveLeavesTheCaseTwinAlone(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+		t.Skip("names differing only in case are two files here")
+	}
+	f := newFixture(t)
+	if err := f.engine.Ensure(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	info := metainfo.Info{Name: "Pack", PieceLength: 64 << 10, Pieces: make([]byte, 20), Files: []metainfo.FileInfo{
+		{Path: []string{"Fonts", "ARIAL.TTF"}, Length: 5}, {Path: []string{"Fonts", "arial.ttf"}, Length: 6},
+	}}
+	tt, err := f.engine.cl.AddTorrent(hybridtest.MetaInfo(info, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := f.engine.names.filePath(tt, tt.Files()[0])
+	os.MkdirAll(filepath.Dir(first), 0o755)
+	os.WriteFile(first, []byte("first"), 0o644)
+	f.engine.migrateLegacyNames(tt)
+	if body, err := os.ReadFile(first); err != nil || string(body) != "first" {
+		t.Errorf("the first font was moved to its case twin's name: %q, %v", body, err)
+	}
+}
 
 func TestLegacyNamesMove(t *testing.T) {
 	cache := t.TempDir()

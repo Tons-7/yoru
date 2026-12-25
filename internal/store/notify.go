@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -18,11 +19,17 @@ type Notification struct {
 	Payload   map[string]any `json:"payload,omitempty"`
 	CreatedAt int64          `json:"createdAt"`
 	Read      bool           `json:"read"`
+	Releases  map[int]string `json:"-"`
+}
+
+func (s *Store) NewestNotification(ctx context.Context) int64 {
+	var id int64
+	s.r.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM notification`).Scan(&id)
+	return id
 }
 
 const (
 	NotifyRelease = "release"
-	NotifyAiring  = "airing"
 	NotifyUpdate  = "update"
 
 	NotifyDelay = "delay"
@@ -42,7 +49,12 @@ func (s *Store) AddNotification(ctx context.Context, n Notification) (int64, err
 	if n.CreatedAt <= 0 || n.CreatedAt > now || n.CreatedAt < now-30*24*3600 {
 		n.CreatedAt = now
 	}
-	res, err := s.w.ExecContext(ctx, `
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO notification (kind, anime_id, episode, title, body, payload, created_at)
 		VALUES (?,?,?,?,?,?,?)`,
 		n.Kind, nullableInt(deref(n.AnimeID)), nullableInt(deref(n.Episode)),
@@ -51,11 +63,22 @@ func (s *Store) AddNotification(ctx context.Context, n Notification) (int64, err
 		return 0, err
 	}
 	id, err := res.LastInsertId()
-	if err == nil && s.onNotify != nil {
+	if err != nil {
+		return 0, err
+	}
+	for episode, infoHash := range n.Releases {
+		if err := recordRelease(ctx, tx, infoHash, deref(n.AnimeID), episode, true); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if s.onNotify != nil {
 		n.ID = id
 		go s.onNotify(n)
 	}
-	return id, err
+	return id, nil
 }
 
 func (s *Store) Notifications(ctx context.Context, unreadOnly bool, limit int) ([]Notification, error) {
@@ -111,6 +134,21 @@ func (s *Store) MarkRead(ctx context.Context, id int64) error {
 	return err
 }
 
+func (s *Store) MarkReadThrough(ctx context.Context, last int64) error {
+	_, err := s.w.ExecContext(ctx,
+		`UPDATE notification SET read_at = ? WHERE id <= ? AND read_at IS NULL`, time.Now().Unix(), last)
+	return err
+}
+
+func (s *Store) DeleteNotificationsThrough(ctx context.Context, last int64) (int, error) {
+	res, err := s.w.ExecContext(ctx, `DELETE FROM notification WHERE id <= ?`, last)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 func (s *Store) DeleteNotification(ctx context.Context, id int64) (int, error) {
 	var (
 		res interface{ RowsAffected() (int64, error) }
@@ -149,11 +187,11 @@ func (s *Store) AlreadyNotified(ctx context.Context, infoHash string, animeID, e
 }
 
 func (s *Store) RecordNotified(ctx context.Context, infoHash string, animeID, episode int) error {
-	return s.recordRelease(ctx, infoHash, animeID, episode, true)
+	return recordRelease(ctx, s.w, infoHash, animeID, episode, true)
 }
 
 func (s *Store) RecordFetched(ctx context.Context, infoHash string, animeID, episode int) error {
-	return s.recordRelease(ctx, infoHash, animeID, episode, false)
+	return recordRelease(ctx, s.w, infoHash, animeID, episode, false)
 }
 
 func (s *Store) ReleasesStamp(ctx context.Context) string {
@@ -163,6 +201,30 @@ func (s *Store) ReleasesStamp(ctx context.Context) string {
 		return ""
 	}
 	return strconv.FormatInt(count, 10) + "-" + strconv.FormatInt(newest, 10)
+}
+
+func (s *Store) ListStamp(ctx context.Context) string {
+	return s.stamp(ctx, `
+		SELECT count(*) || '-' || coalesce(sum(local_updated_at), 0) || '-' || coalesce(sum(remote_updated_at), 0)
+		       || '-' || coalesce(sum(progress), 0) || '-' || coalesce(sum(score), 0)
+		       || '-' || (SELECT count(*) FROM playback WHERE watched = 1)
+		       || '-' || (SELECT count(*) || '-' || coalesce(max(updated_at), 0) FROM user_anime)
+		FROM list_entry`)
+}
+
+func (s *Store) FilesStamp(ctx context.Context) string {
+	return s.stamp(ctx, `
+		SELECT count(*) || '-' || coalesce(max(id), 0) || '-' || coalesce(sum(missing), 0)
+		       || '-' || coalesce(sum(coalesce(anime_id, 0) * 10000 + coalesce(episode, 0)), 0)
+		FROM local_file`)
+}
+
+func (s *Store) stamp(ctx context.Context, query string) string {
+	var stamp string
+	if err := s.r.QueryRowContext(ctx, query).Scan(&stamp); err != nil {
+		return ""
+	}
+	return stamp
 }
 
 func (s *Store) EpisodeFetched(ctx context.Context, animeID, episode int) bool {
@@ -178,7 +240,10 @@ type AiringDelay struct {
 }
 
 func (s *Store) UnannouncedDelays(ctx context.Context) ([]AiringDelay, error) {
-	rows, err := s.r.QueryContext(ctx, `SELECT anime_id, episode, was_at, now_at FROM airing_delay WHERE announced = 0`)
+	rows, err := s.r.QueryContext(ctx, `
+		SELECT d.anime_id, d.episode, d.was_at, d.now_at FROM airing_delay d JOIN anime a ON a.id = d.anime_id
+		WHERE d.announced = 0 AND (d.now_at IS NULL OR d.now_at > unixepoch())
+		  AND coalesce(a.status, '') <> 'FINISHED' AND (a.next_episode IS NULL OR a.next_episode <= d.episode)`)
 	if err != nil {
 		return nil, err
 	}
@@ -196,6 +261,14 @@ func (s *Store) UnannouncedDelays(ctx context.Context) ([]AiringDelay, error) {
 
 func (s *Store) MarkDelayAnnounced(ctx context.Context, animeID, episode int) error {
 	_, err := s.w.ExecContext(ctx, `UPDATE airing_delay SET announced = 1 WHERE anime_id = ? AND episode = ?`, animeID, episode)
+	return err
+}
+
+func (s *Store) CorrectDelayAlerts(ctx context.Context, animeID, episode int, body string, nowAt *int64) error {
+	_, err := s.w.ExecContext(ctx, `
+		UPDATE notification SET body = ?1, read_at = coalesce(read_at, unixepoch()),
+		  payload = CASE WHEN ?2 IS NULL THEN json_remove(payload, '$.nowAt') ELSE json_set(payload, '$.nowAt', ?2) END
+		WHERE kind = ?3 AND anime_id = ?4 AND episode = ?5`, body, nowAt, NotifyDelay, animeID, episode)
 	return err
 }
 
@@ -238,7 +311,8 @@ func (s *Store) Notified(ctx context.Context, kind string, animeID int) bool {
 func (s *Store) HeldEpisode(ctx context.Context, animeID, episode int) bool {
 	var one int
 	return s.r.QueryRowContext(ctx, `
-		SELECT 1 FROM torrent_file WHERE anime_id = ? AND ep_key = ? AND selected = 1
+		SELECT 1 FROM torrent_file f LEFT JOIN torrent t ON t.info_hash = f.info_hash
+		WHERE f.anime_id = ? AND f.ep_key = ? AND f.selected = 1 AND t.readied_at IS NULL AND f.readied_at IS NULL
 		UNION ALL
 		SELECT 1 FROM local_file WHERE anime_id = ? AND episode = ? AND missing = 0
 		LIMIT 1`, animeID, strconv.Itoa(episode), animeID, episode).Scan(&one) == nil
@@ -307,8 +381,8 @@ func (s *Store) FirstRecorded(ctx context.Context, animeID int) int {
 	return int(ep.Int64)
 }
 
-func (s *Store) recordRelease(ctx context.Context, infoHash string, animeID, episode int, announced bool) error {
-	_, err := s.w.ExecContext(ctx, `
+func recordRelease(ctx context.Context, db execer, infoHash string, animeID, episode int, announced bool) error {
+	_, err := db.ExecContext(ctx, `
 		INSERT INTO notified_release (info_hash, anime_id, episode, created_at, announced)
 		VALUES (?,?,?,?,?) ON CONFLICT DO UPDATE SET announced = max(announced, excluded.announced)`,
 		infoHash, animeID, max(episode, 0), time.Now().Unix(), boolInt(announced))
@@ -324,10 +398,15 @@ type Follow struct {
 	NextEpisode  int
 	NextAiringAt int64
 	EndDate      string
+	FollowedAt   int64
 }
 
-func (f Follow) Aired(episode int, now int64) bool {
-	return aired(episode, f.NextEpisode, f.NextAiringAt, now)
+func (f Follow) Ended(now int64) (time.Duration, bool) {
+	ended, err := time.Parse("2006-01-02", f.EndDate)
+	if err != nil || f.NextEpisode > 0 || now < ended.Unix() {
+		return 0, false
+	}
+	return time.Duration(now-ended.Unix()) * time.Second, true
 }
 
 func (f Follow) Latest(now int64) int {
@@ -357,10 +436,18 @@ func aired(episode, nextEpisode int, airingAt, now int64) bool {
 
 func (s *Store) EpisodeAired(ctx context.Context, animeID, episode int) (bool, int64) {
 	var next, at *int
+	var status string
 	err := s.r.QueryRowContext(ctx,
-		`SELECT next_episode, next_airing_at FROM anime WHERE id = ?`, animeID).Scan(&next, &at)
-	if err != nil || next == nil || at == nil {
+		`SELECT next_episode, next_airing_at, coalesce(status, '') FROM anime WHERE id = ?`, animeID).Scan(&next, &at, &status)
+	if err != nil {
 		return true, 0
+	}
+	if next == nil || at == nil {
+		if status == "NOT_YET_RELEASED" {
+			return false, 0
+		}
+		from := s.undatedFrom(ctx, animeID)
+		return (from == 0 || episode < from) && !s.onBreak(ctx, animeID, episode), 0
 	}
 	ok := aired(episode, *next, int64(*at), time.Now().Unix())
 	if episode != *next {
@@ -369,16 +456,68 @@ func (s *Store) EpisodeAired(ctx context.Context, animeID, episode int) (bool, i
 	return ok, int64(*at)
 }
 
+func (s *Store) AiredSince(ctx context.Context, animeID, episode int, since time.Time) bool {
+	var next, last int
+	var at, airDate int64
+	var ended string
+	if err := s.r.QueryRowContext(ctx, `
+		SELECT coalesce(a.next_episode, 0), coalesce(a.next_airing_at, 0), coalesce(a.end_date, ''), coalesce(a.episode_count, 0),
+		       coalesce((SELECT max(air_date) FROM episode WHERE anime_id = a.id AND ep_key = ?), 0)
+		FROM anime a WHERE a.id = ?`, strconv.Itoa(episode), animeID).Scan(&next, &at, &ended, &last, &airDate); err != nil {
+		return false
+	}
+	now := time.Now().Unix()
+	recent := func(aired int64) bool { return aired >= since.Unix() && aired <= now }
+	if next >= episode && at > 0 && recent(at-int64(next-episode)*airingWeek) {
+		return true
+	}
+	if day, err := time.Parse("2006-01-02", ended); err == nil && episode == last && recent(day.Unix()) {
+		return true
+	}
+	return recent(airDate)
+}
+
+func (s *Store) DubMissing(ctx context.Context, animeID, after int, since time.Time) ([]int, error) {
+	rows, err := s.r.QueryContext(ctx, `
+		SELECT episode FROM notified_release WHERE anime_id = ? AND episode > ?
+		GROUP BY episode HAVING max(announced) = 0 AND max(created_at) >= ?
+		ORDER BY episode DESC`, animeID, after, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int
+	for rows.Next() {
+		var ep int
+		if err := rows.Scan(&ep); err != nil {
+			return nil, err
+		}
+		out = append(out, ep)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) LatestAired(ctx context.Context, animeID int) int {
+	var f Follow
+	if err := s.r.QueryRowContext(ctx, `
+		SELECT coalesce(next_episode, 0), coalesce(next_airing_at, 0), coalesce(end_date, ''), coalesce(episode_count, 0)
+		FROM anime WHERE id = ?`, animeID).Scan(&f.NextEpisode, &f.NextAiringAt, &f.EndDate, &f.Episodes); err != nil {
+		return 0
+	}
+	return f.Latest(time.Now().Unix())
+}
+
 const followQuery = `
 	SELECT anime_id, max(episode_count), max(progress),
-	       max(next_episode), max(next_airing_at), max(end_date)
+	       max(next_episode), max(next_airing_at), max(end_date), max(followed_at)
 	FROM (
 		SELECT f.anime_id AS anime_id,
 		       coalesce(a.episode_count,0) AS episode_count,
 		       coalesce(e.progress,0) AS progress,
 		       coalesce(a.next_episode,0) AS next_episode,
 		       coalesce(a.next_airing_at,0) AS next_airing_at,
-		       coalesce(a.end_date,'') AS end_date
+		       coalesce(a.end_date,'') AS end_date,
+		       f.created_at AS followed_at
 		FROM follow f
 		LEFT JOIN anime a ON a.id = f.anime_id
 		LEFT JOIN list_entry e ON e.anime_id = f.anime_id
@@ -388,18 +527,19 @@ const followQuery = `
 
 		SELECT p.anime_id,
 		       coalesce(a.episode_count,0), coalesce(e.progress,0),
-		       coalesce(a.next_episode,0), coalesce(a.next_airing_at,0), coalesce(a.end_date,'')
+		       coalesce(a.next_episode,0), coalesce(a.next_airing_at,0), coalesce(a.end_date,''), 0
 		FROM anime_pref p
 		LEFT JOIN anime a ON a.id = p.anime_id
 		LEFT JOIN list_entry e ON e.anime_id = p.anime_id
-		WHERE (p.key = 'autodownload.enabled' AND p.value = 'true' OR p.key = 'autodownload.want' AND p.value <> '')
-		  AND coalesce(e.status, '') NOT IN ('COMPLETED', 'DROPPED')
+		WHERE (p.key = 'autodownload.enabled' AND p.value = 'true' AND coalesce(e.status, '') <> 'COMPLETED'
+		       OR p.key = 'autodownload.want' AND p.value <> '')
+		  AND coalesce(e.status, '') <> 'DROPPED'
 
 		UNION ALL
 
 		SELECT e.anime_id,
 		       coalesce(a.episode_count,0), coalesce(e.progress,0),
-		       coalesce(a.next_episode,0), coalesce(a.next_airing_at,0), coalesce(a.end_date,'')
+		       coalesce(a.next_episode,0), coalesce(a.next_airing_at,0), coalesce(a.end_date,''), 0
 		FROM list_entry e
 		LEFT JOIN anime a ON a.id = e.anime_id
 		WHERE e.status IN ('CURRENT', 'REPEATING')
@@ -416,7 +556,7 @@ func (s *Store) Follows(ctx context.Context) ([]Follow, error) {
 	var out []Follow
 	for rows.Next() {
 		var f Follow
-		if err := rows.Scan(&f.AnimeID, &f.Episodes, &f.Progress, &f.NextEpisode, &f.NextAiringAt, &f.EndDate); err != nil {
+		if err := rows.Scan(&f.AnimeID, &f.Episodes, &f.Progress, &f.NextEpisode, &f.NextAiringAt, &f.EndDate, &f.FollowedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -449,6 +589,7 @@ type FollowState struct {
 	On      bool   `json:"on"`
 	Because string `json:"because,omitempty"`
 	Wanted  int    `json:"wanted,omitempty"`
+	Tracked bool   `json:"tracked,omitempty"`
 }
 
 func (s *Store) FollowOf(ctx context.Context, animeID int) (FollowState, error) {
@@ -497,18 +638,24 @@ func followColumns(id string) string {
 
 func followState(followed bool, status, mute, auto, want string) FollowState {
 	var out FollowState
-	out.Wanted, _ = strconv.Atoi(want)
+	if status != "DROPPED" {
+		out.Wanted, _ = strconv.Atoi(want)
+	}
 	listed := status != "COMPLETED" && status != "DROPPED"
+	watching := status == "CURRENT" || status == "REPEATING"
+	out.Tracked = watching || listed && (followed || auto == "true") || status != "DROPPED" && want != ""
 	switch {
 	case mute == "false":
 	case followed && listed:
 		out.On, out.Because = true, "followed"
-	case status == "CURRENT" || status == "REPEATING":
+	case watching:
 		out.On, out.Because = true, "watching"
 	case auto == "true" && listed:
 		out.On, out.Because = true, "auto"
 	case out.Wanted > 0:
 		out.On, out.Because = true, "followed"
+	case followed:
+		out.Because = strings.ToLower(status)
 	}
 	return out
 }
@@ -519,7 +666,15 @@ func (s *Store) SetNotify(ctx context.Context, animeID int, on bool) error {
 	}
 	mute := ""
 	if !on {
-		mute = "false"
+		var followed int
+		var status, was, auto, want string
+		if err := s.r.QueryRowContext(ctx, `SELECT `+followColumns("?1"), animeID).
+			Scan(&followed, &status, &was, &auto, &want); err != nil {
+			return err
+		}
+		if status != "" && status != "PLANNING" || followState(false, status, "", auto, want).On {
+			mute = "false"
+		}
 	}
 	return s.SetAnimePref(ctx, animeID, "notify.enabled", mute)
 }

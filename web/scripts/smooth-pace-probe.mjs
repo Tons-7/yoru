@@ -1,7 +1,6 @@
 import { chromium } from 'playwright'
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { prepareLocalEpisode } from './harness-lib.mjs'
@@ -19,7 +18,7 @@ const post = (path, body) =>
 if (!(await prepareLocalEpisode({ base: BASE, lib: process.env.YORU_LIB, anime: ANIME }))) throw new Error('no test episode')
 let episode = 1
 if (REAL) {
-  const dir = join(tmpdir(), 'yoru-e2e', 'real')
+  const dir = join(process.env.YORU_LIB, '..', 'real')
   mkdirSync(dir, { recursive: true })
   const out = join(dir, 'Yoru Real Show - 02.mkv')
   const ffmpeg = join(repo, 'bin', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg')
@@ -111,10 +110,8 @@ async function measure(label, prefs, rateMode) {
   const precise = await page.evaluate(() => document.querySelector('video')?.previousElementSibling?.dataset?.precise ?? '')
   const from = await video.evaluate((v) => v.currentTime)
   await page.evaluate(() => (window.__shown = []))
-  if (process.env.PROBE_TRACE) await page.evaluate(() => (window.__trace = []))
   await sleep(SECONDS * 1000)
   const times = await page.evaluate(() => window.__shown)
-  const trace = process.env.PROBE_TRACE ? await page.evaluate(() => window.__trace ?? []) : []
   const to = await video.evaluate((v) => v.currentTime)
   const gaveUp = await page.getByText('Smooth motion turned itself off').first().isVisible().catch(() => false)
   const stillShown = await page.evaluate(() => {
@@ -123,7 +120,7 @@ async function measure(label, prefs, rateMode) {
   })
   await context.close()
   if (process.env.PROBE_DUMP) mkdirSync(process.env.PROBE_DUMP, { recursive: true })
-  if (process.env.PROBE_DUMP) writeFileSync(join(process.env.PROBE_DUMP, `${label.replace(/\W+/g, '-')}.json`), JSON.stringify({ target, times, trace }))
+  if (process.env.PROBE_DUMP) writeFileSync(join(process.env.PROBE_DUMP, `${label.replace(/\W+/g, '-')}.json`), JSON.stringify({ target, times }))
 
   const gaps = times.slice(1).map((t, i) => t - times[i])
   const sorted = [...gaps].sort((a, b) => a - b)
@@ -164,25 +161,6 @@ async function measure(label, prefs, rateMode) {
   if (process.env.PROBE_DETAIL) {
     console.log('per second: ' + perSecond.join(' '))
     console.log('said: ' + (said.length ? said.slice(0, 12).join(' | ') : 'nothing'))
-  }
-  if (trace.length) {
-    const by = {}
-    const row = (s) => (by[s] ??= { motion: 0, cut: 0, hold: 0, made: 0, orig: 0, motions: [] })
-    for (const e of trace) {
-      if ('f' in e) {
-        const r = row(Math.floor(e.f / 1000))
-        r[e.kind] = (r[e.kind] ?? 0) + 1
-        if (e.kind === 'cut') r.motions.push(`${['?', 'cut', 'flash', 'afterHold'][e.c.why ?? 0]}(mean${(e.c.mean ?? 0).toFixed(3)} flash${e.c.flash ?? '-'} before${(e.c.before ?? -1).toFixed(3)})`)
-      } else {
-        const r = row(Math.floor(e.v))
-        if (e.o) r.made++
-        else r.orig++
-      }
-    }
-    for (const s of Object.keys(by).map(Number).sort((a, b) => a - b)) {
-      const r = by[s]
-      console.log(`clip ${s}s (ep ${s + Number(process.env.YORU_REAL_AT ?? 0)}s): frames motion ${r.motion} hold ${r.hold} cut ${r.cut} | shown made ${r.made} original ${r.orig} ${r.motions.join(' ')}`)
-    }
   }
 }
 

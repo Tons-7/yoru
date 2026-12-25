@@ -1,5 +1,5 @@
 import { spawn, spawnSync, execFileSync } from 'node:child_process'
-import { appendFileSync, copyFileSync, mkdirSync, rmSync,readFileSync, statSync, writeFileSync, existsSync, openSync, readdirSync } from 'node:fs'
+import { appendFileSync, copyFileSync, cpSync, mkdirSync, rmSync, readFileSync, statSync, writeFileSync, existsSync, openSync, readdirSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -146,8 +146,8 @@ function killTree(child) {
 function makeEpisode() {
   const cues = []
   for (let t = 2; t < 178; t += 5) {
-    const a = new Date(t * 1000).toISOString().substr(11, 8)
-    const b = new Date((t + 4) * 1000).toISOString().substr(11, 8)
+    const a = new Date(t * 1000).toISOString().slice(11, 19)
+    const b = new Date((t + 4) * 1000).toISOString().slice(11, 19)
     cues.push(`Dialogue: 0,${a}.00,${b}.00,Default,,0,0,0,,cue at ${t}s`)
   }
   const ass = `[Script Info]
@@ -281,7 +281,7 @@ function makePictureEpisode() {
 function makeMarkerEpisode() {
   const cues = []
   for (let i = 0; i < 90; i++) {
-    const at = (s) => new Date(s * 1000).toISOString().substr(11, 11).replace(/0$/, '')
+    const at = (s) => new Date(s * 1000).toISOString().slice(11, 22).replace(/0$/, '')
     cues.push(
       `Dialogue: 0,${at(2 * i)},${at(2 * i + 1.9)},Default,,0,0,0,,{\\an7\\pos(${40 + 12 * i},300)\\p1}m 0 0 l 10 0 l 10 40 l 0 40{\\p0}`,
     )
@@ -324,11 +324,11 @@ async function waitForServer() {
     } catch {
     }
     if (server.exitCode !== null) {
-      throw new Error(`server exited early (code ${server.exitCode}); see ${serverLog}`)
+      throw new Error(`server exited early (code ${server.exitCode})`)
     }
     await new Promise((r) => setTimeout(r, 1000))
   }
-  throw new Error(`server did not answer on ${URL} in time; see ${serverLog}`)
+  throw new Error(`server did not answer on ${URL} in time`)
 }
 
 try {
@@ -406,6 +406,7 @@ try {
   const check = spawnSync(process.execPath, [...hook, join(scriptDir, CHECK)], {
     cwd: webDir,
     stdio: 'inherit',
+    timeout: Number(process.env.CHECK_MINUTES ?? 20) * 60_000,
     env: {
       ...process.env,
       YORU_URL: URL, YORU_LIB: lib, YORU_ANIME: ANIME, SHOTS: shots,
@@ -413,6 +414,12 @@ try {
     },
   })
   process.exitCode = check.status ?? 1
+  if (check.error?.code === 'ETIMEDOUT') console.log(`FAIL ${CHECK} timed out (CHECK_MINUTES sets the limit)`)
+  const crashed = readFileSync(serverLog, 'utf8').split('\n').filter((line) => line.includes('page crashed'))
+  if (crashed.length) {
+    console.log(`FAIL a page crashed: ${crashed[0].slice(0, 600)}`)
+    process.exitCode = 1
+  }
 } catch (err) {
   console.error(`\n✗ ${err.message}`)
   process.exitCode = 1
@@ -420,11 +427,23 @@ try {
   await flushCoverage(server)
   killTree(server)
   killTree(anilist)
-  if (process.exitCode && existsSync(serverLog)) {
+  if (process.exitCode && !KEEP) {
     const kept = join(tmpdir(), 'yoru-release-check')
+    const name = basename(CHECK, '.mjs')
     try {
-      if (existsSync(kept)) copyFileSync(serverLog, join(kept, CHECK.replace(/\.mjs$/, '.server.log')))
-    } catch {
+      mkdirSync(kept, { recursive: true })
+      if (existsSync(serverLog)) {
+        copyFileSync(serverLog, join(kept, `${name}.server.log`))
+        console.log(`\nserver log kept at ${join(kept, `${name}.server.log`)}`)
+      }
+      const pictures = join(kept, `${name}-shots`)
+      rmSync(pictures, { recursive: true, force: true })
+      if (existsSync(shots) && readdirSync(shots).length) {
+        cpSync(shots, pictures, { recursive: true })
+        console.log(`pictures kept at ${pictures}`)
+      }
+    } catch (err) {
+      console.warn(`could not keep the log and pictures: ${err.message}`)
     }
   }
   if (KEEP) {

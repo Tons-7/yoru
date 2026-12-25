@@ -2,6 +2,9 @@ package library
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -199,6 +202,115 @@ func TestTheOnlySeededReleaseIsNeverSwappedForDeadOnes(t *testing.T) {
 	)
 	if !better.prefetch.alternative(ctx, 1, 2, 1, prefs, otherHash) {
 		t.Error("a release with more seeders should still be a replacement for a crawling one")
+	}
+}
+
+func TestWhenASlowDownloadIsSwapped(t *testing.T) {
+	inFile := func(n int64) func(*testing.T, *Downloader, *store.Store, *fakeEngine) {
+		return func(_ *testing.T, _ *Downloader, _ *store.Store, engine *fakeEngine) {
+			engine.progress = map[int][]int64{50: {n}}
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		percent float64
+		setup   func(*testing.T, *Downloader, *store.Store, *fakeEngine)
+		want    bool
+	}{
+		{"a quarter is there", 25, nil, true},
+		{"half is there", 50, nil, false},
+		{"the torrent has little but the episode over half", 10, inFile(60), false},
+		{"the torrent has most but the episode little", 80, inFile(5), true},
+		{"something is playing", 25, func(t *testing.T, _ *Downloader, st *store.Store, _ *fakeEngine) {
+			if err := st.PinCache(t.Context(), goodHash, 0, true); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"nothing else is listed", 25, func(_ *testing.T, d *Downloader, _ *store.Store, _ *fakeEngine) {
+			d.prefetch.ruleOut(1, 9, thirdHash)
+		}, false},
+		{"the engine does not answer", 25, func(_ *testing.T, d *Downloader, _ *store.Store, _ *fakeEngine) {
+			d.prefetch.torrent.WithTransport(roundTrip(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("connection refused")
+			}))
+		}, false},
+		{"it is outside the cache folder", 25, func(t *testing.T, d *Downloader, _ *store.Store, engine *fakeEngine) {
+			d.prefetch.torrent.WithCacheDir(t.TempDir())
+			engine.folder = t.TempDir()
+		}, false},
+		{"it is inside the cache folder", 25, func(t *testing.T, d *Downloader, _ *store.Store, engine *fakeEngine) {
+			dir := t.TempDir()
+			d.prefetch.torrent.WithCacheDir(dir)
+			engine.folder = filepath.Join(dir, "held")
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, st, engine := crawlingDownload(t)
+			if tc.setup != nil {
+				tc.setup(t, d, st, engine)
+			}
+
+			got := d.prefetch.switchAway(t.Context(), 1, 2, 1, score.DefaultPreferences(), &torrent.SlowError{ID: 50, Percent: tc.percent})
+
+			if got != tc.want {
+				t.Fatalf("swapped: %v, want %v", got, tc.want)
+			}
+			if deleted := engine.wasDeleted(otherHash); deleted != tc.want {
+				t.Errorf("deleted: %v, want %v", deleted, tc.want)
+			}
+			if _, held, err := st.TorrentForEpisode(t.Context(), 1, "2"); err != nil || held == tc.want {
+				t.Errorf("still on record: %v (err %v), want %v", held, err, !tc.want)
+			}
+			if out := d.prefetch.ruledOut(otherHash); out != tc.want || (d.prefetch.switches(1, 2) == 1) != tc.want {
+				t.Errorf("ruled out: %v after %d switches, want %v", out, d.prefetch.switches(1, 2), tc.want)
+			}
+		})
+	}
+}
+
+func crawlingDownload(t *testing.T) (*Downloader, *store.Store, *fakeEngine) {
+	t.Helper()
+	d, st, engine := workerQueueWith(t,
+		release(otherHash, "[Crawl] Show - 02 [1080p].mkv", 500),
+		release(thirdHash, "[Quick] Show - 02 [1080p].mkv", 80),
+	)
+	if err := st.RecordTorrent(t.Context(), store.TorrentRecord{InfoHash: otherHash, EngineID: 50,
+		Name: "[Crawl] Show - 02 [1080p].mkv", AnimeID: 1, EpKey: "2", FilePath: "Show - 02.mkv", TotalSize: 100}); err != nil {
+		t.Fatal(err)
+	}
+	engine.ids[50] = otherHash
+	return d, st, engine
+}
+
+func TestAReleaseAlreadyFoundSlowIsNotSwappedAgain(t *testing.T) {
+	d, _, _ := crawlingDownload(t)
+	if !d.prefetch.replaceable(t.Context(), 1, 2) {
+		t.Fatal("a release not found slow before could not be swapped")
+	}
+	d.prefetch.ruleOut(1, 9, otherHash)
+	if d.prefetch.replaceable(t.Context(), 1, 2) {
+		t.Error("a release taken although it is known to be slow would be swapped once more")
+	}
+}
+
+func TestASlowReleaseAnotherEpisodeDownloadsFromIsNotDeleted(t *testing.T) {
+	d, _, engine := crawlingDownload(t)
+	d.prefetch.torrent.WithCacheDir(t.TempDir())
+	engine.folder = t.TempDir()
+	defer d.prefetch.claimWhile(otherHash)()
+
+	if !d.prefetch.switchAway(t.Context(), 1, 2, 1, score.DefaultPreferences(), &torrent.SlowError{ID: 50, Percent: 10}) {
+		t.Fatal("the episode was not switched to the other release")
+	}
+	if engine.wasDeleted(otherHash) || engine.isPaused(50) {
+		t.Error("the release another episode downloads from was deleted or paused")
+	}
+	if engine.mu.Lock(); !slices.Equal(engine.filed, []string{"50/0 exclude"}) {
+		t.Errorf("file changes %v, want only episode 2's file left out", engine.filed)
+	}
+	engine.mu.Unlock()
+	if !d.prefetch.ruledOut(otherHash) {
+		t.Error("the slow release could be picked again")
 	}
 }
 

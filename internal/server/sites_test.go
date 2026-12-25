@@ -39,6 +39,31 @@ func sendJSON(t *testing.T, h *harness, method, target string, body any) (*http.
 	return res, out
 }
 
+func TestOnlyThePCSeesWhereTheConfigFileIs(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	h.server.token = "s3cret"
+	path := func(raw []byte) string {
+		t.Helper()
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		return body["configPath"].(string)
+	}
+	if path(h.host(t, "GET", "/api/sites", "").Body.Bytes()) == "" {
+		t.Error("the PC isn't told where its config file is")
+	}
+	phone := newDevice(t, h)
+	phone.get("/?token=s3cret", false)
+	raw, err := io.ReadAll(phone.get("/api/sites", false).Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := path(raw); got != "" {
+		t.Errorf("a phone was sent %q", got)
+	}
+}
+
 func TestReleaseSitesSavedInTheApp(t *testing.T) {
 	sites := indexer.NewSites()
 	h := newHarness(t, config.Config{Indexers: []config.Indexer{{Type: "nyaa", URL: "https://from-config.example"}}}, nil,
@@ -94,5 +119,18 @@ func TestReleaseSiteTest(t *testing.T) {
 	if res, body := sendJSON(t, h, "POST", "/api/sites/test", indexer.Site{Type: "tokyotosho", URL: empty.URL}); res.StatusCode != 502 ||
 		!strings.Contains(body["error"].(string), "no results") {
 		t.Errorf("an empty answer: HTTP %d %v, want it named", res.StatusCode, body)
+	}
+	for status, says := range map[int]string{403: "turned Yoru away", 404: "has no search at that address", 503: "is having trouble right now"} {
+		failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+		t.Cleanup(failing.Close)
+		host := strings.TrimPrefix(failing.URL, "http://")
+		if res, body := sendJSON(t, h, "POST", "/api/sites/test", indexer.Site{Type: "tokyotosho", URL: failing.URL}); res.StatusCode != 502 ||
+			body["error"] != host+" "+says {
+			t.Errorf("a site answering %d: HTTP %d %v, want %q", status, res.StatusCode, body, host+" "+says)
+		}
+	}
+	if res, body := sendJSON(t, h, "POST", "/api/sites/test", indexer.Site{Type: "nyaa", URL: "nyaa"}); res.StatusCode != 400 ||
+		!strings.Contains(body["error"].(string), "Type the full address, starting with https://") {
+		t.Errorf("half an address: HTTP %d %v", res.StatusCode, body)
 	}
 }

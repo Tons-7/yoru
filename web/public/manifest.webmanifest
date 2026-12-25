@@ -18,8 +18,10 @@
     { "name": "Search", "url": "/browse", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] }
   ],
   "screenshots": [
-    { "src": "/screenshots/home.jpg", "sizes": "1280x790", "type": "image/jpeg", "form_factor": "wide", "label": "Home" },
-    { "src": "/screenshots/player.jpg", "sizes": "1280x800", "type": "image/jpeg", "form_factor": "wide", "label": "Player" }
+    { "src": "/screenshots/home.jpg", "sizes": "1280x800", "type": "image/jpeg", "form_factor": "wide", "label": "Home" },
+    { "src": "/screenshots/player.jpg", "sizes": "1280x800", "type": "image/jpeg", "form_factor": "wide", "label": "Player" },
+    { "src": "/screenshots/phone-home.jpg", "sizes": "780x1688", "type": "image/jpeg", "form_factor": "narrow", "label": "Home" },
+    { "src": "/screenshots/phone-series.jpg", "sizes": "780x1688", "type": "image/jpeg", "form_factor": "narrow", "label": "A series" }
   ],
   "icons": [
     { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },

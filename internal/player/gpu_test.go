@@ -3,6 +3,7 @@ package player
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -103,8 +104,12 @@ func TestTheScaleNeverFallsShortOfTheScreen(t *testing.T) {
 
 func TestHostReportsWhatItsCardsCanDo(t *testing.T) {
 	onThisMachine(t, []Card{uhd, rtx}, true)
+	if got := *GPUVideoHere(); got != (GPUVideo{Upscale: "nvidia", VLC: true, RTX: true, HDR: true, RTXSecond: true}) {
+		t.Errorf("rtx laptop, screen on the intel chip: %+v", got)
+	}
+	onThisMachine(t, []Card{rtx, uhd}, true)
 	if got := *GPUVideoHere(); got != (GPUVideo{Upscale: "nvidia", VLC: true, RTX: true, HDR: true}) {
-		t.Errorf("rtx laptop: %+v", got)
+		t.Errorf("rtx laptop, screen on the rtx card: %+v", got)
 	}
 	var asked string
 	rtxSwitches = func(card string) (rtxSwitch, rtxSwitch) {
@@ -152,6 +157,13 @@ func TestMPVHandsTheVideoToTheCard(t *testing.T) {
 	if hdrOnly := argsOf(t, Options{GPUHDR: true}); !slices.Contains(hdrOnly, "--gpu-api=d3d11") {
 		t.Errorf("hdr alone needs the card too: %q", hdrOnly)
 	}
+	displayHDR = func() bool { return false }
+	if normal := argsOf(t, Options{GPUHDR: true}); has(normal, "--gpu-api") {
+		t.Errorf("a normal screen has no use for the card: %q", normal)
+	}
+	if both := argsOf(t, Options{GPUUpscale: true, GPUHDR: true}); !slices.Contains(both, "--gpu-api=d3d11") {
+		t.Errorf("upscaling needs the card on any screen: %q", both)
+	}
 
 	onThisMachine(t, []Card{radeon}, false)
 	if amd := argsOf(t, Options{GPUUpscale: true, GPUHDR: true}); has(amd, "--gpu-api") || has(amd, "--d3d11") {
@@ -169,12 +181,17 @@ func TestDriverUpscalingTakesOverFromAnime4KInMPV(t *testing.T) {
 	for _, name := range Anime4KChain("A", "M") {
 		os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644)
 	}
-	m := New(filepath.Join(dir, "mpv.exe"), "sock", discardLog()).WithShaders(dir)
+	m := New(at(filepath.Join(dir, "mpv.exe")), "sock", discardLog()).WithShaders(dir)
 	m.options, m.profiles = " ", "high-quality"
 
 	if got := m.args(Options{URL: "x", Anime4K: true, GPUUpscale: true}); slices.ContainsFunc(got, func(a string) bool { return strings.HasPrefix(a, "--glsl") }) {
 		t.Errorf("both upscalers at once: %q", got)
 	}
+	rtxSwitches = func(string) (rtxSwitch, rtxSwitch) { return rtxSwitch{known: true}, rtxSwitch{} }
+	if off := m.args(Options{URL: "x", Anime4K: true, GPUUpscale: true}); !slices.ContainsFunc(off, func(a string) bool { return strings.HasPrefix(a, "--glsl") }) || slices.Contains(off, "--gpu-api=d3d11") {
+		t.Errorf("super resolution is off in the NVIDIA App, so Anime4K stays: %q", off)
+	}
+	onThisMachine(t, []Card{rtx}, true)
 	got := m.args(Options{URL: "x", Anime4K: true, GPUHDR: true})
 	if !slices.ContainsFunc(got, func(a string) bool { return strings.HasPrefix(a, "--glsl") }) || strings.Count(strings.Join(got, " "), "--vo=") != 1 {
 		t.Errorf("hdr keeps Anime4K, one --vo: %q", got)
@@ -186,7 +203,7 @@ func TestDriverUpscalingTakesOverFromAnime4KInMPV(t *testing.T) {
 }
 
 func TestVLCGetsDriverSwitchesItKnows(t *testing.T) {
-	v := NewVLC("vlc.exe", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	v := NewVLC(at("vlc.exe"), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	version := func(have [3]int, ok bool) {
 		was := vlcVersion
 		vlcVersion = func(string) ([3]int, bool) { return have, ok }
@@ -239,8 +256,33 @@ func TestVLCGetsDriverSwitchesItKnows(t *testing.T) {
 	}
 }
 
+func TestVLCSaysWhichDriverVideoItIsNewEnoughFor(t *testing.T) {
+	onThisMachine(t, []Card{radeon}, false)
+	was := vlcVersion
+	t.Cleanup(func() { vlcVersion = was })
+	for name, c := range map[string]struct {
+		have         [3]int
+		ok           bool
+		upscale, hdr bool
+	}{
+		"3.0.18":  {[3]int{3, 0, 18}, true, false, false},
+		"3.0.19":  {[3]int{3, 0, 19}, true, true, false},
+		"3.0.21":  {[3]int{3, 0, 21}, true, true, true},
+		"unknown": {[3]int{}, false, false, false},
+	} {
+		vlcVersion = func(string) ([3]int, bool) { return c.have, c.ok }
+		if upscale, hdr := VLCDriverVideo("vlc.exe"); upscale != c.upscale || hdr != c.hdr {
+			t.Errorf("%s: upscale %v, hdr %v", name, upscale, hdr)
+		}
+	}
+	vlcVersion = func(string) ([3]int, bool) { return [3]int{3, 0, 21}, true }
+	if upscale, hdr := VLCDriverVideo(""); upscale || hdr {
+		t.Errorf("no VLC: upscale %v, hdr %v", upscale, hdr)
+	}
+}
+
 func TestMPVRetunesAsTheVideoAndScreenArrive(t *testing.T) {
-	m := New(t.TempDir()+"/mpv.exe", "sock", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	m := New(at(t.TempDir()+"/mpv.exe"), "sock", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	sent, mine := net.Pipe()
 	feed, theirs := net.Pipe()
 	t.Cleanup(func() { sent.Close(); mine.Close(); feed.Close(); theirs.Close() })
@@ -304,12 +346,33 @@ func TestMPVRetunesAsTheVideoAndScreenArrive(t *testing.T) {
 	expect(`"vf","remove","@yoru-gpu"`)
 	say("video-params", `null`)
 	quiet()
+
+	answer := func(said string) {
+		t.Helper()
+		if _, err := fmt.Fprintf(feed, `{"data":null,"request_id":%d,"error":%q}`+"\n", m.reqID.Load(), said); err != nil {
+			t.Fatal(err)
+		}
+	}
+	say("video-params", `{"w":1280,"h":720,"gamma":"bt.1886"}`)
+	expect(`"vf","add","@yoru-gpu:d3d11vpp=scaling-mode=nvidia:scale=2.0000:nvidia-true-hdr"`)
+	answer("success")
+	quiet()
+	say("video-params", `{"w":640,"h":400,"gamma":"bt.1886"}`)
+	expect(`"vf","add","@yoru-gpu:d3d11vpp=scaling-mode=nvidia:scale=4.0000:nvidia-true-hdr"`)
+	answer("error running command")
+	expect(`"vf","add","@yoru-gpu:d3d11vpp=scaling-mode=nvidia:scale=4.0000"`)
+	answer("error running command")
+	quiet()
 }
 
 func TestMPVUpscalesOnTheCard(t *testing.T) {
 	mpv, ffmpeg := binaries(t)
-	if mode, _ := mpvDriver(graphicsCards()); mode != "nvidia" {
+	mode, card := mpvDriver(graphicsCards())
+	if mode != "nvidia" {
 		t.Skip("needs an NVIDIA RTX card")
+	}
+	if super, _ := rtxSwitches(card); super.known && !super.on {
+		t.Skip("RTX Super Resolution is off in the NVIDIA App")
 	}
 	clip := testClip(t, ffmpeg, 20)
 	logFile := filepath.Join(t.TempDir(), "mpv.log")
@@ -365,7 +428,7 @@ func TestMPVKeepsRTXHDROnAnHDRScreen(t *testing.T) {
 	}
 	clip := testClip(t, ffmpeg, 20)
 	logs := &lineLog{}
-	p := New(mpv, socketName(t.Name()), slog.New(slog.NewTextHandler(logs, nil)))
+	p := New(at(mpv), socketName(t.Name()), slog.New(slog.NewTextHandler(logs, nil)))
 	t.Cleanup(p.Stop)
 	if err := p.Play(t.Context(), Options{URL: clip, GPUUpscale: true, GPUHDR: true, Extra: []string{"--mute=yes"}}); err != nil {
 		t.Fatal(err)

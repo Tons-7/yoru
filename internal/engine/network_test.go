@@ -32,6 +32,121 @@ func TestKeepsTheBoundAddress(t *testing.T) {
 			t.Errorf("%v keeps %v: %v, want %v", c.now.all, bound, got, c.want)
 		}
 	}
+	only6 := bindAddrs{v6: v6}
+	if (bindAddrs{v4: v4, v6: v6}).keeps(only6) {
+		t.Error("an IPv4 address that came later is never used")
+	}
+	if !only6.keeps(only6) || !(bindAddrs{v4: v4, v6: v6}).keeps(bindAddrs{v4: v4}) {
+		t.Error("a network that did not lose or gain IPv4 restarts the engine")
+	}
+}
+
+func TestAnIPv4AddressThatIsNotReadyIsTriedAgain(t *testing.T) {
+	if pc, err := net.ListenPacket("udp6", "[::1]:0"); err != nil {
+		t.Skip("no IPv6 here")
+	} else {
+		pc.Close()
+	}
+	e, err := New(Options{CacheDir: t.TempDir(), SessionDir: t.TempDir()}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Stop)
+	v4 := net.IPv4(192, 0, 2, 7).To4()
+	e.resolve = func(string) (bindAddrs, error) { return bindAddrs{v4: v4, v6: net.IPv6loopback}, nil }
+	e.configure = func(cfg *bt.ClientConfig) { cfg.NoDHT, cfg.DisableTrackers = true, true }
+	e.mu.Lock()
+	e.limits.Adapter = "vpn"
+	e.mu.Unlock()
+	bound := func() net.IP {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.bound.v4
+	}
+	for try := range maxV4Retries {
+		e.rebind("test")
+		if got := bound(); got != nil {
+			t.Fatalf("try %d: counts %v as bound though nothing listens on it", try+1, got)
+		}
+	}
+	e.rebind("test")
+	if bound() == nil {
+		t.Fatal("an address that never works restarts the engine for ever")
+	}
+}
+
+func TestASilentDNSServerIsPassedOver(t *testing.T) {
+	port, _ := fakeDNS(t, net.IPv4(10, 9, 8, 7))
+	quiet, err := net.ListenPacket("udp4", "127.0.0.3:"+port)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer quiet.Close()
+	old := dnsPort
+	dnsPort = port
+	t.Cleanup(func() { dnsPort = old })
+	res := bindAddrs{v4: net.IPv4(127, 0, 0, 2).To4(), dns: []net.IP{net.IPv4(127, 0, 0, 3).To4(), net.IPv4(127, 0, 0, 1).To4()}}.resolver()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	if ips, err := res.LookupHost(ctx, "tracker.example"); err != nil || len(ips) != 1 || ips[0] != "10.9.8.7" {
+		t.Fatalf("lookup = %v, %v", ips, err)
+	}
+	began := time.Now()
+	if _, err := res.LookupHost(ctx, "other.example"); err != nil || time.Since(began) > 2*time.Second {
+		t.Fatalf("the next lookup asked the silent server first (%s, %v)", time.Since(began), err)
+	}
+}
+
+func TestLookupsFollowTheNetworksNewDNS(t *testing.T) {
+	port, _ := fakeDNS(t, net.IPv4(10, 9, 8, 7))
+	oldPort, oldServers, oldEvery := dnsPort, serversOf, dnsReadEvery
+	dnsPort, dnsReadEvery = port, 0
+	t.Cleanup(func() { dnsPort, serversOf, dnsReadEvery = oldPort, oldServers, oldEvery })
+	var now []net.IP
+	serversOf = func(string) []net.IP { return now }
+	res := bindAddrs{adapter: "vpn", v4: net.IPv4(127, 0, 0, 2).To4(), dns: []net.IP{net.IPv4(127, 0, 0, 3).To4()}}.servers()
+	if got := res(); len(got) != 1 || !got[0].Equal(net.IPv4(127, 0, 0, 3)) {
+		t.Errorf("with no servers listed for a moment it asks %v", got)
+	}
+	now = []net.IP{net.IPv4(127, 0, 0, 1).To4()}
+	if got := res(); len(got) != 1 || !got[0].Equal(now[0]) {
+		t.Errorf("after a reconnect it still asks %v", got)
+	}
+}
+
+func TestANetworkWhoseDNSComesLateIsUsed(t *testing.T) {
+	was, servers := networkEvery, serversOf
+	networkEvery = 50 * time.Millisecond
+	var ready atomic.Bool
+	serversOf = func(string) []net.IP {
+		if ready.Load() {
+			return []net.IP{net.IPv4(127, 0, 0, 1).To4()}
+		}
+		return nil
+	}
+	e, err := New(Options{CacheDir: t.TempDir(), SessionDir: t.TempDir()}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		e.Stop()
+		time.Sleep(4 * networkEvery)
+		networkEvery, serversOf = was, servers
+	})
+	e.configure = quietConfig
+	e.resolve = func(string) (bindAddrs, error) { return bindAddrs{v4: net.IPv4(127, 0, 0, 2).To4()}, nil }
+	e.mu.Lock()
+	e.limits.Adapter = "vpn"
+	e.mu.Unlock()
+	if err := e.Ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ready.Store(true)
+	eventually(t, "the network's own DNS servers", func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return len(e.bound.dns) == 1
+	})
 }
 
 func fakeDNS(t *testing.T, answer net.IP) (port string, from <-chan net.Addr) {
@@ -96,7 +211,7 @@ func TestBoundLookupsAskTheNetworksDNS(t *testing.T) {
 	if err != nil || len(ips) != 1 || ips[0] != "10.9.8.7" {
 		t.Fatalf("lookup = %v, %v", ips, err)
 	}
-	nodes, err := cfg.DhtStartingNodes("udp")()
+	nodes, err := cfg.DhtStartingNodes()
 	if err != nil || len(nodes) == 0 {
 		t.Fatalf("DHT routers = %v, %v", nodes, err)
 	}
@@ -133,6 +248,34 @@ func TestUnstartedEngineLeftAlone(t *testing.T) {
 	}
 	if n := e.Network(); n.Waiting {
 		t.Errorf("network = %+v; nothing is waiting", n)
+	}
+}
+
+func TestAnAdapterChosenDuringTheStartIsUsedAtOnce(t *testing.T) {
+	for _, c := range []struct{ from, to, address string }{{"", "vpn", "127.0.0.2"}, {"vpn", "", ""}} {
+		e, err := New(Options{CacheDir: t.TempDir(), SessionDir: t.TempDir()}, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(e.Stop)
+		e.resolve = func(string) (bindAddrs, error) { return bindAddrs{v4: net.IPv4(127, 0, 0, 2).To4()}, nil }
+		e.SetLimits(torrent.Limits{Adapter: c.from})
+		starts := 0
+		e.configure = func(cfg *bt.ClientConfig) {
+			quietConfig(cfg)
+			if starts++; starts == 1 {
+				e.SetLimits(torrent.Limits{Adapter: c.to})
+			}
+		}
+		if err := e.Ensure(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		e.mu.Lock()
+		bound := e.bound
+		e.mu.Unlock()
+		if bound.adapter != c.to || bound.String() != c.address || starts != 2 {
+			t.Errorf("from %q to %q: bound to %q %q after %d starts", c.from, c.to, bound.adapter, bound.String(), starts)
+		}
 	}
 }
 

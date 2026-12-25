@@ -17,6 +17,8 @@ import (
 
 func (s *Server) SetCerts(src *certs.Source) { s.certs = src }
 
+func (s *Server) SetTLSProblem(text string) { s.tlsProblem = text }
+
 func (s *Server) httpsNames() []string {
 	if s.certs == nil {
 		return nil
@@ -182,6 +184,10 @@ func (s *Server) setAccessHTTPS(w http.ResponseWriter, r *http.Request) {
 	}
 	oldDomain, _ := s.store.Setting(r.Context(), duckDomainSetting)
 	oldToken, _ := s.store.Setting(r.Context(), duckTokenSetting)
+	if !s.certs.DuckAccepts(r.Context(), body.Domain, token) {
+		send(w, http.StatusBadRequest, map[string]any{"error": "DuckDNS refused the name or token, so nothing changed. Check both on duckdns.org."})
+		return
+	}
 	if err := s.certs.UseDuckDNS(body.Domain, token); err != nil {
 		send(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return

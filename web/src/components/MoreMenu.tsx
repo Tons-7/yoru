@@ -10,6 +10,7 @@ export interface MoreItem {
   run?: () => void
   href?: string
   to?: string
+  replace?: boolean
   disabled?: boolean
   danger?: boolean
   icon?: ReactNode
@@ -54,7 +55,7 @@ export function MoreMenu({
     8 +
     (title ? 62 : 0) +
     items.length * 44 +
-    items.filter((item) => item.note).length * 18 +
+    items.filter((item) => !!item.note).length * 18 +
     items.filter((item, i) => item.divider && i > 0).length * 9
   const below = !!box && box.bottom + 6 + height <= window.innerHeight - 8
 
@@ -116,7 +117,7 @@ export function MoreMenu({
               {body(item)}
             </a>
           ) : item.to && !item.disabled ? (
-            <Link role="menuitem" to={item.to} onClick={close} className={row(item)}>
+            <Link role="menuitem" to={item.to} replace={item.replace} onClick={close} className={row(item)}>
               {body(item)}
             </Link>
           ) : (

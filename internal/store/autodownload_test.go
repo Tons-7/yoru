@@ -63,6 +63,57 @@ func TestAutoDownloadIsNotDuplicatedForAFollowedShow(t *testing.T) {
 	}
 }
 
+func TestAShowSaysWhetherYoruLooksForIt(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	id := 0
+	for _, status := range []string{"", "CURRENT", "REPEATING", "PLANNING", "PAUSED", "COMPLETED", "DROPPED"} {
+		for _, followed := range []bool{false, true} {
+			for _, auto := range []string{"", "true", "false"} {
+				for _, want := range []string{"", "4"} {
+					for _, mute := range []string{"", "false"} {
+						id++
+						seedAnime(t, s, id)
+						if status != "" {
+							if _, err := s.w.Exec(`INSERT INTO list_entry (id, anime_id, status) VALUES (?, ?, ?)`, id, id, status); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if err := s.SetFollow(ctx, id, followed); err != nil {
+							t.Fatal(err)
+						}
+						for key, value := range map[string]string{
+							"autodownload.enabled": auto, "autodownload.want": want, "notify.enabled": mute,
+						} {
+							if err := s.SetAnimePref(ctx, id, key, value); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	looked := map[int]bool{}
+	for _, f := range mustFollows(t, s) {
+		looked[f.AnimeID] = true
+	}
+	for i := 1; i <= id; i++ {
+		got, err := s.FollowOf(ctx, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Tracked != looked[i] {
+			var status string
+			s.r.QueryRow(`SELECT coalesce((SELECT status FROM list_entry WHERE anime_id = ?), '')`, i).Scan(&status)
+			t.Errorf("show %d (%s): tracked %v, but the watcher looks for it: %v", i, status, got.Tracked, looked[i])
+		}
+	}
+	if len(looked) == 0 || len(looked) == id {
+		t.Fatalf("%d of %d shows are looked for, which tests nothing", len(looked), id)
+	}
+}
+
 func TestPerAnimeAutoDownloadOverridesTheGlobal(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

@@ -22,6 +22,10 @@ func NewUtpSocket(network, addr string, _ log.Logger) (utpSocket, error) {
 	if err != nil {
 		return nil, err
 	}
+	if u, ok := pc.(*net.UDPConn); ok {
+		u.SetReadBuffer(4 << 20)
+		u.SetWriteBuffer(1 << 20)
+	}
 	s, err := utp.NewSocketFromPacketConn(skipTransientReads{pc})
 	if s == nil {
 		return nil, err

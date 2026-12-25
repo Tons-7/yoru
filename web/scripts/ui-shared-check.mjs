@@ -53,6 +53,10 @@ if (await signOut.waitFor({ timeout: 8000 }).then(() => true, () => false)) {
   await page.keyboard.press('Escape')
   check(await until(() => signOut.isVisible()), 'Escape backs out of the confirm')
   check(rotated === 0, 'backing out signs nobody out')
+  await signOut.click()
+  await page.getByRole('button', { name: 'Sign them out' }).click()
+  check(await until(() => page.getByText(/^Every device was signed out/).isVisible()), 'agreeing signs them out and says so')
+  check(rotated === 1, 'with one request', String(rotated))
 } else {
   check(false, 'the Access tab offers to sign every device out')
 }
@@ -63,7 +67,7 @@ await page.route('**/api/jobs/*', (route) =>
   route.request().method() === 'POST' ? route.fulfill({ status: 500, json: { error: 'job exploded' } }) : route.fallback(),
 )
 await tab('About').click()
-const run = page.getByRole('button', { name: 'Run', exact: true }).first()
+const run = page.getByRole('button', { name: /^Run / }).first()
 await run.waitFor({ timeout: 8000 })
 await run.click()
 check(await until(() => page.getByText("Didn't start: job exploded").isVisible()), 'a refused job run is said, not swallowed')
@@ -75,13 +79,29 @@ await folder.waitFor({ timeout: 8000 })
 const bad = 'Z:\\no\\such\\folder\\yoru-check'
 await folder.fill(bad)
 await page.getByRole('button', { name: 'Add folder', exact: true }).click()
-check(await until(() => page.getByText(`${bad}: not readable`).isVisible()), 'the refused folder is named with its reason')
+check(await until(() => page.getByText(`${bad}: this folder doesn't exist`).isVisible()), 'the refused folder is named with its reason')
 check((await folder.inputValue()) === bad, 'the refused path stays in the box to fix')
 
-for (const path of ['/library?page=5', '/history?page=4']) {
-  await page.goto(`${BASE}${path}`, { waitUntil: 'domcontentloaded' })
-  check(await until(async () => new URL(page.url()).searchParams.get('page') === '1'), `${path.split('?')[0]} steps back to a page with something`, page.url())
+const pageOf = (route) => Number(new URL(route.request().url()).searchParams.get('page') ?? 1)
+const inLibrary = {
+  id: 1, title: 'Library Page Show', romaji: 'Library Page Show', english: null, cover: null, color: null, episodes: 12,
+  status: 'CURRENT', progress: 2, score: 0, nextEpisode: null, nextAiringAt: null, format: 'TV', airing: 'FINISHED',
 }
+const inHistory = {
+  animeId: 1, title: 'History Page Show', epKey: '2', episode: 2, position: 0, duration: 1440, percent: 100, watched: true,
+  finished: true, dismissed: false, playCount: 1, lastPlayed: Math.floor(Date.now() / 1000) - 3600, progress: 2,
+}
+await page.route(/\/api\/library\?/, (route) =>
+  route.fulfill({ json: { items: pageOf(route) > 3 ? [] : [inLibrary], total: 130, page: pageOf(route), perPage: 60, hasMore: pageOf(route) < 3 } }))
+await page.route(/\/api\/history\?/, (route) =>
+  route.fulfill({ json: { items: pageOf(route) > 2 ? [] : [inHistory], total: 60, page: pageOf(route), perPage: 40, hasMore: pageOf(route) < 2 } }))
+for (const [path, last, name] of [['/library?status=CURRENT&page=5', '3', inLibrary.title], ['/history?page=4', '2', inHistory.title]]) {
+  await page.goto(`${BASE}${path}`, { waitUntil: 'domcontentloaded' })
+  check(await until(async () => new URL(page.url()).searchParams.get('page') === last), `${path.split('?')[0]} steps back to its last page`, page.url())
+  check(await until(() => page.getByText(name).first().isVisible()), 'which has something on it')
+}
+await page.unroute(/\/api\/library\?/)
+await page.unroute(/\/api\/history\?/)
 
 let deleted = 0
 const now = Math.floor(Date.now() / 1000)
@@ -101,11 +121,11 @@ await page.route('**/api/notifications*', (route) => {
   })
 })
 await page.goto(`${BASE}/notifications`, { waitUntil: 'domcontentloaded' })
-await page.getByRole('button', { name: 'Clear all', exact: true }).click()
+await page.getByRole('button', { name: 'Clear', exact: true }).click()
 check(await page.getByRole('button', { name: 'Mark all read' }).isVisible(), 'Mark all read stays while the clear is asked')
 check(await page.getByRole('heading', { name: 'Notifications', level: 1 }).isVisible(), 'the page has the shared header')
-await page.getByRole('button', { name: 'Delete all' }).click()
-check(await until(async () => deleted === 1), 'Delete all deletes, once')
+await page.getByRole('button', { name: 'Clear all', exact: true }).click()
+check(await until(async () => deleted === 1), 'Clear all deletes, once')
 
 await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
 await page.getByRole('button', { name: /notifications/i }).first().click()
@@ -118,6 +138,18 @@ await page.unroute('**/api/notifications*')
 
 const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
 phone.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
+const longName = 'An Extraordinarily Long Show Name That Keeps Going Well Past the Edge of Any Phone Screen Season 2 Part 3'
+await phone.route('**/api/notifications*', (route) => route.fulfill({ json: { unread: 1, items: [
+  { id: 1, kind: 'release', animeId: 1, episode: 3, title: longName, show: longName, body: 'Episode 3 is out', createdAt: now, read: false },
+  { id: 2, kind: 'release', animeId: 2, episode: 1, title: 'Show Two', show: 'Show Two', body: 'Episode 1 is out', createdAt: now, read: true },
+] } }))
+await phone.goto(`${BASE}/notifications`, { waitUntil: 'domcontentloaded' })
+check(await until(() => phone.getByText(/Extraordinarily Long/).first().isVisible()), 'Notifications opens on a phone')
+const past = await phone.evaluate(() => [...document.querySelectorAll('main a, main button, main p, main h1, main li')]
+  .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 1 && (r.right > innerWidth + 1 || r.left < -1) })
+  .map((el) => el.textContent.trim().slice(0, 40)))
+check(past.length === 0, 'and nothing on it runs off the side', past.join(' | '))
+await phone.unroute('**/api/notifications*')
 await phone.goto(`${BASE}/settings`, { waitUntil: 'domcontentloaded' })
 const menu = phone.getByRole('navigation', { name: 'Settings sections' })
 check(await menu.waitFor({ timeout: 8000 }).then(() => true, () => false), 'a phone gets a section menu')

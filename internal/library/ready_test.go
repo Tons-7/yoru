@@ -255,6 +255,34 @@ func TestAnEpisodeReadiedAheadGoesIfItIsNotPlayed(t *testing.T) {
 		t.Errorf("a download paused by hand was removed or still shows as loaded ahead: deleted %v", engine.deleted)
 	}
 
+	p, engine = readied(t)
+	age(t, p)
+	stays := func(why string) {
+		t.Helper()
+		if n, _ := p.TidyReadied(ctx); n != 0 || len(engine.deleted) != 0 || len(marked(t, p)) != 1 {
+			t.Errorf("%s: removed %d, deleted %v, marked %+v; want it kept for a later try", why, n, engine.deleted, marked(t, p))
+		}
+		if _, held, _ := p.store.TorrentForEpisode(ctx, 1, "2"); !held {
+			t.Errorf("%s: the download is no longer recorded for episode 2", why)
+		}
+	}
+	p.EnterStage(1, 2, Stage{Step: "search"})
+	stays("episode 2 is being opened")
+	p.ClearStage(1, 2)
+	release := p.prefetch.claimWhile(otherHash)
+	stays("another job is using the download")
+	release()
+	engine.mu.Lock()
+	engine.refuses = true
+	engine.mu.Unlock()
+	stays("the engine refused to delete it")
+	engine.mu.Lock()
+	engine.refuses = false
+	engine.mu.Unlock()
+	if n, err := p.TidyReadied(ctx); err != nil || n != 1 || !slices.Contains(engine.deleted, otherHash) {
+		t.Errorf("removed %d (%v), deleted %v once nothing held it back; want it gone", n, err, engine.deleted)
+	}
+
 	engine = newFakeEngine()
 	p = newPlayback(t, engine, nil)
 	p = p.WithPrefetcher(NewPrefetcher(p.store, p.finder, p.torrent, discard()))

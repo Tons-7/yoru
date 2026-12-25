@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,39 @@ type Stream struct {
 	FieldOrder string  `json:"fieldOrder,omitempty"`
 	DVProfile  int     `json:"dvProfile,omitempty"`
 	FPS        float64 `json:"fps,omitempty"`
+	PixelShape float64 `json:"-"`
+	WrittenFPS float64 `json:"-"`
+	UnevenRate bool    `json:"-"`
+	FullColour bool    `json:"-"`
+}
+
+func (s Stream) Aspect() float64 {
+	if s.Width <= 0 || s.Height <= 0 {
+		return 0
+	}
+	shape := s.PixelShape
+	if shape <= 0 {
+		shape = 1
+	}
+	return shape * float64(s.Width) / float64(s.Height)
+}
+
+func pixelShape(ratio string) float64 {
+	num, den, _ := strings.Cut(ratio, ":")
+	n, errN := strconv.ParseFloat(num, 64)
+	d, errD := strconv.ParseFloat(den, 64)
+	if errN != nil || errD != nil || !(n > 0) || !(d > 0) {
+		return 1
+	}
+	return n / d
+}
+
+func writtenRate(base, avg string, interlaced bool) float64 {
+	b, a := frameRate(base), frameRate(avg)
+	if b == 0 || b > 210 && a > 0 && a < 70 || interlaced && a > 0 && a < 0.7*b {
+		return a
+	}
+	return b
 }
 
 func frameRate(rates ...string) float64 {
@@ -51,9 +85,20 @@ func frameRate(rates ...string) float64 {
 	return 0
 }
 
-func (s Stream) HDR() bool {
-	return s.Transfer == "smpte2084" || s.Transfer == "arib-std-b67" || s.DVProfile > 0
+func unevenRate(written, seconds float64, tags map[string]string) bool {
+	for k, v := range tags {
+		if strings.HasPrefix(strings.ToUpper(k), "NUMBER_OF_FRAMES") {
+			frames, err := strconv.ParseFloat(v, 64)
+			even := written * seconds
+			return err == nil && frames > 0 && even > 0 && math.Abs(frames-even) > 0.005*even+1
+		}
+	}
+	return false
 }
+
+func (s Stream) HDR() bool { return s.HDRCurve() || s.DVProfile > 0 }
+
+func (s Stream) HDRCurve() bool { return s.Transfer == "smpte2084" || s.Transfer == "arib-std-b67" }
 
 func (s Stream) Interlaced() bool {
 	switch s.FieldOrder {
@@ -76,7 +121,7 @@ type Chapter struct {
 	Kind  string  `json:"kind"`
 }
 
-func chapterKind(title string) string {
+func songKind(title string) string {
 	t := strings.ToLower(strings.TrimSpace(title))
 	var head string
 	if fields := strings.FieldsFunc(t, func(r rune) bool {
@@ -84,12 +129,45 @@ func chapterKind(title string) string {
 	}); len(fields) > 0 {
 		head = strings.TrimRight(fields[0], "0123456789")
 	}
-
 	switch {
-	case head == "op", strings.Contains(t, "opening"), strings.Contains(t, "intro"):
+	case head == "op", strings.Contains(t, "opening"):
 		return "op"
-	case head == "ed", strings.Contains(t, "ending"),
-		strings.Contains(t, "credits"), strings.Contains(t, "outro"):
+	case head == "ed", strings.Contains(t, "ending"):
+		return "ed"
+	}
+	return ""
+}
+
+func dropLinked(chapters []Chapter) {
+	for i, c := range chapters {
+		if (c.Kind == "op" || c.Kind == "ed") && slices.ContainsFunc(chapters, func(o Chapter) bool {
+			return o.Start == c.Start && chapterKind(o.Title) != c.Kind
+		}) {
+			chapters[i].Kind = ""
+		}
+	}
+}
+
+func dropLookalikes(chapters []Chapter) {
+	for _, kind := range []string{"op", "ed"} {
+		if !slices.ContainsFunc(chapters, func(c Chapter) bool { return c.Kind == kind && songKind(c.Title) == kind }) {
+			continue
+		}
+		for i, c := range chapters {
+			if c.Kind == kind && songKind(c.Title) != kind {
+				chapters[i].Kind = ""
+			}
+		}
+	}
+}
+
+func chapterKind(title string) string {
+	t := strings.ToLower(strings.TrimSpace(title))
+	song := songKind(title)
+	switch {
+	case song == "op", strings.Contains(t, "intro"):
+		return "op"
+	case song == "ed", strings.Contains(t, "credits"), strings.Contains(t, "outro"):
 		return "ed"
 	case containsAny(t, "recap", "previously", "前回"):
 		return "recap"
@@ -154,6 +232,7 @@ type ffprobeOutput struct {
 		FieldOrder string `json:"field_order"`
 		AvgRate    string `json:"avg_frame_rate"`
 		BaseRate   string `json:"r_frame_rate"`
+		PixelShape string `json:"sample_aspect_ratio"`
 		SideData   []struct {
 			Type      string `json:"side_data_type"`
 			DVProfile int    `json:"dv_profile"`
@@ -181,20 +260,26 @@ func firstLine(s string) string {
 }
 
 type Prober struct {
-	ffprobe string
+	ffprobe *tool
 }
 
-func NewProber(ffprobe string) *Prober { return &Prober{ffprobe: ffprobe} }
+func NewProber(ffprobe string) *Prober { return &Prober{ffprobe: newTool(ffprobe)} }
 
 var probeLimit = 3 * time.Minute
 
-var ErrProbeTimeout = errors.New("the start of the file didn't arrive")
+var (
+	ErrProbeTimeout = errors.New("the start of the file didn't arrive")
+	ErrUnreadable   = errors.New("the file can't be read as a video")
+	ErrNoLength     = errors.New("the file doesn't say how long it is")
+)
+
+const longestVideo = 100 * 3600.0
 
 func (p *Prober) Probe(ctx context.Context, url string) (*MediaInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeLimit)
 	defer cancel()
 
-	cmd := proc.Hide(exec.CommandContext(ctx, p.ffprobe,
+	cmd := proc.Hide(exec.CommandContext(ctx, p.ffprobe.path(), append([]string{
 		"-v", "error",
 		"-print_format", "json",
 		"-show_format",
@@ -202,18 +287,24 @@ func (p *Prober) Probe(ctx context.Context, url string) (*MediaInfo, error) {
 		"-show_chapters",
 		"-analyzeduration", "2M",
 		"-probesize", "8M",
-		url,
-	))
+	}, Input(url)...)...))
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
 	out, err := cmd.Output()
+	if err != nil && ctx.Err() != nil {
+		return nil, fmt.Errorf("ffprobe: %w within %s", ErrProbeTimeout, probeLimit)
+	}
+	reason := strings.TrimSpace(stderr.String())
+	if err != nil && strings.Contains(reason, "not on whitelist") || startsAsText(ctx, url) {
+		return nil, fmt.Errorf("ffprobe: %w: %s", ErrNotVideo, firstLine(reason))
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("ffprobe: %w within %s", ErrProbeTimeout, probeLimit)
+		if strings.Contains(reason, "Invalid data found") {
+			err = fmt.Errorf("%w: %w", ErrUnreadable, err)
 		}
-		if reason := strings.TrimSpace(stderr.String()); reason != "" {
+		if reason != "" {
 			return nil, fmt.Errorf("ffprobe: %w: %s", err, firstLine(reason))
 		}
 		return nil, fmt.Errorf("ffprobe: %w", err)
@@ -229,7 +320,7 @@ func (p *Prober) Probe(ctx context.Context, url string) (*MediaInfo, error) {
 	info.Bitrate, _ = strconv.ParseInt(raw.Format.BitRate, 10, 64)
 
 	var mediaEnd float64
-	lengthsKnown := true
+	lengthsKnown, pictures := true, 0
 	media := func(duration string, tags map[string]string) {
 		n := streamSeconds(duration, tags)
 		lengthsKnown = lengthsKnown && n > 0
@@ -253,6 +344,10 @@ func (p *Prober) Probe(ctx context.Context, url string) (*MediaInfo, error) {
 		if s.CodecType == "video" {
 			stream.Transfer, stream.FieldOrder = s.Transfer, s.FieldOrder
 			stream.FPS = frameRate(s.AvgRate, s.BaseRate)
+			stream.WrittenFPS = writtenRate(s.BaseRate, s.AvgRate, stream.Interlaced())
+			stream.UnevenRate = !stream.Interlaced() && unevenRate(stream.WrittenFPS, streamSeconds(s.Duration, s.Tags), s.Tags)
+			stream.FullColour = containsAny(s.PixFmt, "422", "440", "444")
+			stream.PixelShape = pixelShape(s.PixelShape)
 			for _, d := range s.SideData {
 				if d.DVProfile > 0 {
 					stream.DVProfile = d.DVProfile
@@ -265,7 +360,7 @@ func (p *Prober) Probe(ctx context.Context, url string) (*MediaInfo, error) {
 			if s.Disposition.Attached == 1 {
 				continue
 			}
-			if info.Video == nil {
+			if pictures++; info.Video == nil {
 				info.Video = &stream
 			}
 			media(s.Duration, s.Tags)
@@ -298,15 +393,28 @@ func (p *Prober) Probe(ctx context.Context, url string) (*MediaInfo, error) {
 			Title: title, Start: start, End: end, Kind: kind,
 		})
 	}
+	dropLinked(info.Chapters)
+	dropLookalikes(info.Chapters)
 
 	if info.Video == nil {
-		return nil, fmt.Errorf("no video stream in %s", url)
+		return nil, fmt.Errorf("%w: no picture in %s", ErrNotVideo, url)
 	}
 	if lengthsKnown && mediaEnd > 0 && mediaEnd < info.Duration && info.Duration-mediaEnd <= maxSubtitleOverhang {
 		info.Duration = mediaEnd
 	}
-	info.Audio = dropMirror(info.Audio)
-	info.Subtitles = dropMirror(info.Subtitles)
+	if info.Duration <= 0 {
+		info.Duration = mediaEnd
+	}
+	if !(info.Duration <= longestVideo) {
+		if !(mediaEnd > 0 && mediaEnd <= longestVideo) {
+			return nil, fmt.Errorf("%w: it claims to run %.0f hours", ErrUnreadable, info.Duration/3600)
+		}
+		info.Duration = mediaEnd
+	}
+	if pictures > 1 {
+		info.Audio = dropMirror(info.Audio)
+		info.Subtitles = dropMirror(info.Subtitles)
+	}
 	return info, nil
 }
 
@@ -420,6 +528,8 @@ func planWith(info *MediaInfo, encoder string, track int, snd sound.Options, cap
 
 	switch v := info.Video; {
 	case v == nil:
+	case v.Codec == "h264" && v.BitDepth <= 8 && v.FullColour:
+		plan.VideoCopy = caps.Decodes("h264-444", 0)
 	case caps != nil:
 		plan.VideoCopy = caps.Decodes(v.Codec, v.BitDepth)
 	case v.Codec == "h264" && v.BitDepth <= 8:
@@ -455,7 +565,7 @@ func planWith(info *MediaInfo, encoder string, track int, snd sound.Options, cap
 		}
 	}
 	if !plan.VideoCopy {
-		plan.VideoCodec = orDefault(encoder, "libx264")
+		plan.VideoCodec = cmp.Or(encoder, softwareEncoder)
 		if caps != nil && caps.encoder != "" && usesHardware(encoder) {
 			plan.VideoCodec = caps.encoder
 		}
@@ -475,7 +585,7 @@ func planWith(info *MediaInfo, encoder string, track int, snd sound.Options, cap
 				plan.AudioCopy = false
 			}
 		}
-		if want.Rate > 0 && (a.Codec == "flac" || lossless(a)) {
+		if want.Rate > 0 && (a.Codec == "flac" || lossless(a) || a.Channels > 2 && want.Rate <= Steps["480"][1]) {
 			plan.AudioCopy = false
 		}
 		if !plan.AudioCopy {
@@ -527,11 +637,4 @@ func lossless(a Stream) bool {
 		return strings.Contains(strings.ToUpper(a.Profile), "HD MA")
 	}
 	return strings.HasPrefix(a.Codec, "pcm_")
-}
-
-func orDefault(v, fallback string) string {
-	if v == "" {
-		return fallback
-	}
-	return v
 }

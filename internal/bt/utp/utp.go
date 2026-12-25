@@ -15,12 +15,24 @@ const (
 	backlog = 50
 
 	minMTU         = 1438
-	maxHeaderSize  = 20 + 2 + (((maxUnackedInbound+7)/8)+3)/4*4
+	maxHeaderSize  = 20 + 2 + (((maxSelectiveAckBits+7)/8)+3)/4*4
 	maxPayloadSize = minMTU - maxHeaderSize
 	maxRecvSize    = 0x2000
 
-	maxUnackedInbound = 256
-	maxUnackedSends   = 256
+	maxUnackedInbound   = 1024
+	maxUnackedSends     = 256
+	maxSelectiveAckBits = 256
+
+	startSendWindow = 16 * maxPayloadSize
+	minSendWindow   = 4 * maxPayloadSize
+	maxSendWindow   = maxUnackedSends * maxPayloadSize
+
+	packetsPerRoundTrip = 4
+
+	minResendTimeout = 500 * time.Millisecond
+
+	resetsPerSecond = 50
+	resetsAtOnce    = 100
 
 	readBufferLen = 1 << 20
 

@@ -1,9 +1,22 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { Link } from 'react-router-dom'
-import { statusLabel } from '../lib/api'
-import { cx, personName } from '../lib/format'
+import { Link, useNavigate } from 'react-router-dom'
+import { ApiError, statusLabel } from '../lib/api'
+import { cx, motion, personName } from '../lib/format'
 import { initials, realImage } from '../lib/people'
-import { Skeleton } from './ui'
+import { Button, Empty, ErrorState, Skeleton } from './ui'
+
+export function PeopleError({ error, retry }: { error: unknown; retry: () => void }) {
+  const navigate = useNavigate()
+  if (!(error instanceof ApiError) || error.status !== 404) return <ErrorState error={error} retry={retry} />
+  const back = () => ((window.history.state as { idx?: number } | null)?.idx ? navigate(-1) : navigate('/'))
+  return <Empty title={error.message} action={<Button onClick={back}>Go back</Button>} />
+}
+
+function usePicture(image?: string) {
+  const [broken, setBroken] = useState<string>()
+  const url = realImage(image)
+  return { picture: url === broken ? undefined : url, onError: () => setBroken(url) }
+}
 
 export function PortraitCard({
   to,
@@ -20,26 +33,30 @@ export function PortraitCard({
   under?: ReactNode
   lines?: 2 | 3
 }) {
-  const picture = realImage(image)
+  const { picture, onError } = usePicture(image)
   return (
     <div className="group/portrait min-w-0">
-      <Link to={to} tabIndex={-1} aria-hidden className="relative block overflow-hidden rounded-card bg-base-850 shadow-card">
-        {picture ? (
-          <img
-            src={picture}
-            alt=""
-            loading="lazy"
-            className="aspect-2/3 w-full object-cover transition-transform duration-300 group-hover/portrait:scale-105"
-          />
-        ) : (
-          <div className="grid aspect-2/3 w-full place-items-center font-display text-2xl font-semibold text-base-600">
-            {initials(personName(name))}
-          </div>
-        )}
+      <div className="relative">
+        <Link to={to} tabIndex={-1} aria-hidden className="block overflow-hidden rounded-card bg-base-850 shadow-card">
+          {picture ? (
+            <img
+              src={picture}
+              alt=""
+              loading="lazy"
+              onError={onError}
+              className="aspect-2/3 w-full object-cover transition-transform duration-300 group-hover/portrait:scale-105"
+            />
+          ) : (
+            <div className="grid aspect-2/3 w-full place-items-center font-display text-2xl font-semibold text-base-600">
+              {initials(personName(name))}
+            </div>
+          )}
+        </Link>
         {badge && <span className="pointer-events-none absolute top-1.5 left-1.5">{badge}</span>}
-      </Link>
+      </div>
       <Link
         to={to}
+        title={name}
         className={cx(
           'mt-2 text-[13px] leading-snug font-medium text-base-100 transition-colors hover:text-white',
           lines === 3 ? 'line-clamp-3' : 'line-clamp-2',
@@ -53,9 +70,9 @@ export function PortraitCard({
 }
 
 export function Face({ image, name, className }: { image?: string; name: string; className: string }) {
-  const picture = realImage(image)
+  const { picture, onError } = usePicture(image)
   return picture ? (
-    <img src={picture} alt="" loading="lazy" className={cx('shrink-0 rounded-full object-cover', className)} />
+    <img src={picture} alt="" loading="lazy" onError={onError} className={cx('shrink-0 rounded-full object-cover', className)} />
   ) : (
     <span className={cx('grid shrink-0 place-items-center rounded-full bg-base-800 text-xs font-semibold text-base-400', className)}>
       {initials(name)}
@@ -110,16 +127,28 @@ export function PeopleSection<T>({
   children: (items: T[]) => ReactNode
 }) {
   const [all, setAll] = useState(false)
+  const section = useRef<HTMLElement>(null)
+  const toFirstNew = useRef(false)
+  useLayoutEffect(() => {
+    if (!all || !toFirstNew.current) return
+    toFirstNew.current = false
+    section.current?.children[1]?.children[cap]?.querySelector<HTMLElement>('a[href]:not([tabindex="-1"])')?.focus()
+  }, [all, cap])
+  const toggle = (byKey: boolean) => {
+    toFirstNew.current = byKey && !all
+    setAll(!all)
+    if (all) section.current?.scrollIntoView({ block: 'start', behavior: motion() })
+  }
   if (items.length === 0) return null
   return (
-    <section className="space-y-3">
+    <section ref={section} className="scroll-mt-24 space-y-3">
       <h2 className="flex items-baseline gap-2 section-title">
         {title}
         <span className="text-sm font-normal text-base-500">{items.length}</span>
       </h2>
       {children(all ? items : items.slice(0, cap))}
       {items.length > cap && (
-        <button onClick={() => setAll((v) => !v)} className="tap relative text-sm text-accent-300 hover:underline">
+        <button onClick={(e) => toggle(e.detail === 0)} aria-expanded={all} className="tap relative text-sm text-accent-300 hover:underline">
           {all ? 'Show fewer' : `Show all ${items.length}`}
         </button>
       )}
@@ -140,6 +169,7 @@ export function PeopleHeader({
   facts: string[]
   about?: string
 }) {
+  const { picture, onError } = usePicture(image)
   const [open, setOpen] = useState(false)
   const text = useRef<HTMLParagraphElement>(null)
   const [clamped, setClamped] = useState(false)
@@ -155,8 +185,8 @@ export function PeopleHeader({
   return (
     <header className="flex flex-col gap-5 sm:flex-row sm:items-start">
       <div className="w-36 shrink-0 overflow-hidden rounded-card bg-base-850 shadow-card sm:w-44">
-        {realImage(image) ? (
-          <img src={image} alt="" className="aspect-2/3 w-full object-cover" />
+        {picture ? (
+          <img src={picture} alt="" onError={onError} className="aspect-2/3 w-full object-cover" />
         ) : (
           <div className="grid aspect-2/3 w-full place-items-center font-display text-4xl font-semibold text-base-600">
             {initials(personName(name))}
@@ -173,7 +203,7 @@ export function PeopleHeader({
               {about.replace(/\n\s*\n+/g, '\n')}
             </p>
             {(open || clamped) && (
-              <button onClick={() => setOpen((v) => !v)} className="tap relative mt-1 text-sm text-accent-300 hover:underline">
+              <button onClick={() => setOpen((v) => !v)} aria-expanded={open} className="tap relative mt-1 text-sm text-accent-300 hover:underline">
                 {open ? 'Show less' : 'Show more'}
               </button>
             )}
@@ -187,7 +217,7 @@ export function PeopleHeader({
 export function PeopleSkeleton() {
   return (
     <div className="space-y-8">
-      <div className="flex gap-5">
+      <div className="flex flex-col gap-5 sm:flex-row">
         <Skeleton className="aspect-2/3 w-36 shrink-0 sm:w-44" />
         <div className="flex-1 space-y-3">
           <Skeleton className="h-9 w-64" />

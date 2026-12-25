@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"time"
 
 	"yoru/internal/player"
@@ -10,7 +11,7 @@ import (
 
 func (s *Store) OwnSkips(ctx context.Context, animeID, episode int) ([]player.SkipRange, error) {
 	rows, err := s.r.QueryContext(ctx, `
-		SELECT kind, start_s, end_s, source FROM skip_own
+		SELECT kind, start_s, end_s, source, coalesce(length_s, 0) FROM skip_own
 		WHERE anime_id = ? AND episode = ? ORDER BY start_s`, animeID, episode)
 	if err != nil {
 		return nil, err
@@ -19,7 +20,7 @@ func (s *Store) OwnSkips(ctx context.Context, animeID, episode int) ([]player.Sk
 	var out []player.SkipRange
 	for rows.Next() {
 		var r player.SkipRange
-		if err := rows.Scan(&r.Kind, &r.Start, &r.End, &r.Source); err != nil {
+		if err := rows.Scan(&r.Kind, &r.Start, &r.End, &r.Source, &r.Length); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -29,16 +30,54 @@ func (s *Store) OwnSkips(ctx context.Context, animeID, episode int) ([]player.Sk
 
 func (s *Store) SaveOwnSkip(ctx context.Context, animeID, episode int, r player.SkipRange) error {
 	_, err := s.w.ExecContext(ctx, `
-		INSERT INTO skip_own (anime_id, episode, kind, start_s, end_s, source) VALUES (?,?,?,?,?,?)
-		ON CONFLICT(anime_id, episode, kind, source) DO UPDATE SET start_s = excluded.start_s, end_s = excluded.end_s`,
-		animeID, episode, r.Kind, r.Start, r.End, r.Source)
+		INSERT INTO skip_own (anime_id, episode, kind, start_s, end_s, source, length_s) VALUES (?,?,?,?,?,?,nullif(?, 0.0))
+		ON CONFLICT(anime_id, episode, kind, source) DO UPDATE SET
+		    start_s = excluded.start_s, end_s = excluded.end_s, length_s = excluded.length_s`,
+		animeID, episode, r.Kind, r.Start, r.End, r.Source, r.Length)
 	return err
 }
 
 func (s *Store) ForgetMarks(ctx context.Context, animeID, episode int) error {
-	_, err := s.w.ExecContext(ctx, `DELETE FROM skip_own WHERE anime_id = ? AND episode = ? AND source = 'marked'`,
-		animeID, episode)
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM skip_print WHERE anime_id = ? AND kind IN (
+			SELECT kind FROM skip_own WHERE anime_id = ? AND episode = ? AND source = 'marked')`,
+		animeID, animeID, episode); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM skip_own WHERE anime_id = ? AND episode = ? AND source = 'marked'`,
+		animeID, episode); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) RejectSkip(ctx context.Context, skipID string) error {
+	_, err := s.MarkShared(ctx, "wrong:"+skipID)
 	return err
+}
+
+func rejectedFound(animeID, episode int, part string) string {
+	return fmt.Sprintf("wrong-found:%d:%d:%s", animeID, episode, part)
+}
+
+func (s *Store) RejectFound(ctx context.Context, animeID, episode int, part string) error {
+	if _, err := s.MarkShared(ctx, rejectedFound(animeID, episode, part)); err != nil {
+		return err
+	}
+	_, err := s.w.ExecContext(ctx, `
+		DELETE FROM skip_own WHERE anime_id = ? AND episode = ? AND kind = ? AND source = 'found'`, animeID, episode, part)
+	return err
+}
+
+func (s *Store) FoundRejected(ctx context.Context, animeID, episode int, part string) bool {
+	var n int
+	err := s.r.QueryRowContext(ctx, `SELECT count(*) FROM skip_shared WHERE key = ?`, rejectedFound(animeID, episode, part)).Scan(&n)
+	return err == nil && n > 0
 }
 
 func (s *Store) SkipPrint(ctx context.Context, animeID int, kind string) ([]uint32, bool) {
@@ -77,5 +116,5 @@ func (s *Store) MarkShared(ctx context.Context, key string) (bool, error) {
 }
 
 func (s *Store) UnmarkShared(ctx context.Context, key string) {
-	s.w.ExecContext(ctx, `DELETE FROM skip_shared WHERE key = ?`, key)
+	s.w.ExecContext(context.WithoutCancel(ctx), `DELETE FROM skip_shared WHERE key = ?`, key)
 }

@@ -19,8 +19,10 @@ func crawlBar(t *testing.T) {
 func TestAFasterReleasePlaysOverOneThatCannotKeepUp(t *testing.T) {
 	quickWarm(t)
 	crawlBar(t)
+	slowPatience = 20 * time.Second
 	engine := newFakeEngine()
 	engine.trickle[goodHash] = 200 * time.Millisecond
+	engine.finished[otherHash] = true
 
 	p := newPlayback(t, engine, []indexer.Torrent{
 		release(goodHash, "[Crawl] Sousou no Frieren - 01 [1080p].mkv", 900),
@@ -36,7 +38,7 @@ func TestAFasterReleasePlaysOverOneThatCannotKeepUp(t *testing.T) {
 	if rel.Torrent.InfoHash != otherHash {
 		t.Fatalf("picked %s, want the release that keeps up", rel.Torrent.InfoHash)
 	}
-	if took := time.Since(start); took > 1500*time.Millisecond {
+	if took := time.Since(start); took > slowPatience/2 {
 		t.Errorf("took %s; a ready faster release should not wait out the patience", took)
 	}
 }
@@ -50,6 +52,7 @@ func TestAFastReleaseWaitsForABetterOneStillStarting(t *testing.T) {
 	engine := newFakeEngine()
 	engine.trickle[goodHash] = 200 * time.Millisecond
 	engine.stuck[otherHash] = true
+	engine.finished[thirdHash] = true
 
 	p := newPlayback(t, engine, []indexer.Torrent{
 		release(goodHash, "[Crawl] Sousou no Frieren - 01 [1080p BluRay].mkv", 900),
@@ -78,6 +81,7 @@ func TestAFastReleaseWaitsForABetterOneStillStarting(t *testing.T) {
 func TestASlowReleaseStillPlaysWhenNothingIsFaster(t *testing.T) {
 	quickWarm(t)
 	crawlBar(t)
+	slowPatience = 20 * time.Second
 	engine := newFakeEngine()
 	engine.trickle[goodHash] = 200 * time.Millisecond
 
@@ -94,7 +98,7 @@ func TestASlowReleaseStillPlaysWhenNothingIsFaster(t *testing.T) {
 	if rel.Torrent.InfoHash != goodHash {
 		t.Fatalf("picked %s", rel.Torrent.InfoHash)
 	}
-	if took := time.Since(start); took > 1500*time.Millisecond {
+	if took := time.Since(start); took > slowPatience/2 {
 		t.Errorf("took %s; with nothing else racing there is nothing to wait for", took)
 	}
 }

@@ -3,10 +3,19 @@ set -eu
 
 version="__VERSION__"
 base="https://github.com/Tons-7/yoru/releases/download/v$version"
-case "$(uname -m)" in
+macos="$(sw_vers -productVersion)"
+if [ "${macos%%.*}" -lt 13 ]; then
+  echo "Yoru: it needs macOS 13 or later, and this Mac has $macos; nothing was installed." >&2
+  exit 1
+fi
+machine="$(uname -m)"
+if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then
+  machine=arm64
+fi
+case "$machine" in
   arm64) arch=arm64 ;;
   x86_64) arch=amd64 ;;
-  *) echo "Yoru: there is no build for this Mac ($(uname -m))." >&2; exit 1 ;;
+  *) echo "Yoru: there is no build for this Mac ($machine)." >&2; exit 1 ;;
 esac
 zip="Yoru-$version-mac-$arch.zip"
 tmp="$(mktemp -d)"

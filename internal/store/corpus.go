@@ -53,8 +53,20 @@ ON CONFLICT(anime_id) DO UPDATE SET
 
 const coverFromCorpus = `
 UPDATE anime SET cover_url = (SELECT picture FROM corpus_anime c WHERE c.anime_id = anime.id)
-WHERE id < 0 AND coalesce(cover_url, '') = ''
-  AND EXISTS (SELECT 1 FROM corpus_anime c WHERE c.anime_id = anime.id AND coalesce(c.picture, '') <> '')`
+WHERE id < 0
+  AND EXISTS (SELECT 1 FROM corpus_anime c
+              WHERE c.anime_id = anime.id AND coalesce(c.picture, '') <> '' AND c.picture IS NOT anime.cover_url)`
+
+const nameFromCorpus = `
+UPDATE anime SET
+    title_romaji = (SELECT t.text FROM title t WHERE t.anime_id = anime.id ORDER BY (t.kind != 'primary'), t.id LIMIT 1),
+    mal_id = coalesce(anime.mal_id, c.mal_id),
+    format = coalesce(anime.format, nullif(upper(c.kind), 'UNKNOWN')),
+    episode_count = coalesce(anime.episode_count, c.episodes),
+    season_year = coalesce(anime.season_year, c.year)
+FROM corpus_anime c
+WHERE anime.id < 0 AND anime.title_romaji = 'Unknown' AND c.anime_id = anime.id
+  AND EXISTS (SELECT 1 FROM title t WHERE t.anime_id = anime.id)`
 
 const insertTitle = `
 INSERT INTO title (anime_id, text, norm, kind, lang) VALUES (?,?,?,?,?)
@@ -111,8 +123,10 @@ func (s *Store) SaveCorpus(ctx context.Context, entries []CorpusEntry) (int, err
 			written++
 		}
 	}
-	if _, err := tx.ExecContext(ctx, coverFromCorpus); err != nil {
-		return 0, err
+	for _, repair := range []string{coverFromCorpus, nameFromCorpus} {
+		if _, err := tx.ExecContext(ctx, repair); err != nil {
+			return 0, err
+		}
 	}
 
 	return written, tx.Commit()
@@ -247,6 +261,55 @@ func (s *Store) KnownIDs(ctx context.Context) (map[int]struct{}, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) QueueSeasonCheck(ctx context.Context, ids []int) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if at, err := s.SourceRefreshedAt(ctx, "animeapi"); err != nil || at.IsZero() {
+		return err
+	}
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO season_check (anime_id) VALUES (?) ON CONFLICT DO NOTHING`, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SeasonChecks(ctx context.Context) ([]int, error) {
+	rows, err := s.r.QueryContext(ctx, `SELECT anime_id FROM season_check ORDER BY anime_id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Store) SeasonChecked(ctx context.Context, ids []int) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	_, err := s.w.ExecContext(ctx, `DELETE FROM season_check WHERE anime_id IN (`+placeholders(len(ids))+`)`, args...)
+	return err
+}
+
 func (s *Store) MarkDead(ctx context.Context, ids []int) error {
 	if len(ids) == 0 {
 		return nil
@@ -317,6 +380,11 @@ func (s *Store) BuildIndex(ctx context.Context) (*match.Index, error) {
 		       t.text, t.kind
 		FROM corpus_anime c
 		JOIN title t ON t.anime_id = c.anime_id
+		WHERE c.anime_id > 0
+		   OR c.anime_id IN (SELECT anime_id FROM list_entry)
+		   OR NOT EXISTS (SELECT 1 FROM corpus_anime p
+		                  WHERE p.mal_id = c.mal_id AND p.anime_id > 0
+		                    AND p.anime_id NOT IN (SELECT anime_id FROM dead_anime))
 		ORDER BY c.anime_id, (t.kind != 'primary'), t.id`)
 	if err != nil {
 		return nil, err
@@ -495,13 +563,14 @@ func (s *Store) GroupTiers(ctx context.Context) ([]metadata.GroupTier, error) {
 
 type SeaDexPick struct {
 	InfoHash, Group, Tracker, URL string
-	DualAudio                     bool
+	DualAudio, Broken             bool
 	Files                         []metadata.SeaDexFile
 }
 
 func (s *Store) SeaDexBests(ctx context.Context, animeID int) ([]SeaDexPick, error) {
 	rows, err := s.r.QueryContext(ctx, `
-		SELECT info_hash, coalesce(release_group, ''), coalesce(tracker, ''), coalesce(url, ''), dual_audio, files
+		SELECT info_hash, coalesce(release_group, ''), coalesce(tracker, ''), coalesce(url, ''), dual_audio, files,
+		       coalesce(tags, '')
 		FROM seadex WHERE anime_id = ? AND is_best = 1 AND info_hash <> ''
 		ORDER BY lower(info_hash)`, animeID)
 	if err != nil {
@@ -511,11 +580,12 @@ func (s *Store) SeaDexBests(ctx context.Context, animeID int) ([]SeaDexPick, err
 	var out []SeaDexPick
 	for rows.Next() {
 		var p SeaDexPick
-		var files string
-		if err := rows.Scan(&p.InfoHash, &p.Group, &p.Tracker, &p.URL, &p.DualAudio, &files); err != nil {
+		var files, tags string
+		if err := rows.Scan(&p.InfoHash, &p.Group, &p.Tracker, &p.URL, &p.DualAudio, &files, &tags); err != nil {
 			return nil, err
 		}
 		json.Unmarshal([]byte(files), &p.Files)
+		p.Broken = strings.Contains(strings.ToLower(tags), `"broken"`)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -527,19 +597,24 @@ type KeptCopy struct {
 	Name, Path      string
 	Title           string
 	Cover           *string
+	Size            int64
 }
 
-func (s *Store) KeptCopies(ctx context.Context) ([]KeptCopy, error) {
+func (s *Store) KeptCopies(ctx context.Context, animeID int) ([]KeptCopy, error) {
 	mode := s.TitleMode(ctx, 0)
+	which, args := "f.anime_id IS NOT NULL", []any{WholeTorrent}
+	if animeID != 0 {
+		which, args = "f.anime_id = ?", append(args, animeID)
+	}
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT DISTINCT f.anime_id, f.ep_key, f.info_hash, coalesce(t.name, ''), coalesce(f.path, ''),
-		       coalesce(a.title_romaji, ''), a.title_english, a.cover_url
+		       coalesce(a.title_romaji, ''), a.title_english, a.cover_url, f.size_bytes
 		FROM cache_entry c
 		JOIN torrent_file f ON f.info_hash = c.info_hash AND f.selected = 1 AND (c.file_index = f.file_index OR c.file_index = ?)
 		JOIN torrent t ON t.info_hash = f.info_hash
 		LEFT JOIN anime a ON a.id = f.anime_id
-		WHERE c.kept = 1 AND f.anime_id IS NOT NULL AND f.ep_key IS NOT NULL
-		ORDER BY f.anime_id, f.ep_key`, WholeTorrent)
+		WHERE c.kept = 1 AND `+which+` AND f.ep_key IS NOT NULL
+		ORDER BY f.anime_id, f.ep_key`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -549,7 +624,7 @@ func (s *Store) KeptCopies(ctx context.Context) ([]KeptCopy, error) {
 		var k KeptCopy
 		var romaji string
 		var english *string
-		if err := rows.Scan(&k.AnimeID, &k.EpKey, &k.InfoHash, &k.Name, &k.Path, &romaji, &english, &k.Cover); err != nil {
+		if err := rows.Scan(&k.AnimeID, &k.EpKey, &k.InfoHash, &k.Name, &k.Path, &romaji, &english, &k.Cover, &k.Size); err != nil {
 			return nil, err
 		}
 		k.Title = PickTitle(mode, romaji, english)
@@ -561,7 +636,7 @@ func (s *Store) KeptCopies(ctx context.Context) ([]KeptCopy, error) {
 func (s *Store) QueuedPins(ctx context.Context, animeID int) (map[string]string, error) {
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT ep_key, lower(info_hash) FROM download_queue
-		WHERE anime_id = ? AND state IN ('pending', 'active') AND info_hash IS NOT NULL AND info_hash <> ''`, animeID)
+		WHERE anime_id = ? AND state IN ('pending', 'active', 'paused') AND info_hash IS NOT NULL AND info_hash <> ''`, animeID)
 	if err != nil {
 		return nil, err
 	}
@@ -639,12 +714,6 @@ func (s *Store) SeaDexFor(ctx context.Context, animeID int) (byHash, byGroup map
 		}
 	}
 	return byHash, byGroup, rows.Err()
-}
-
-func (s *Store) SeaDexCount(ctx context.Context) (int, error) {
-	var n int
-	err := s.r.QueryRowContext(ctx, `SELECT count(*) FROM seadex`).Scan(&n)
-	return n, err
 }
 
 func zeroToNull(v int) any {

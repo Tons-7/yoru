@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -8,14 +10,18 @@ import {
   type ReactNode,
 } from 'react'
 import { copyText } from '../lib/downloads'
-import { cx } from '../lib/format'
-import { useDismiss, walkMenu, menuItems } from '../lib/hooks'
-import { keyHint } from '../lib/keymap'
+import { cx, motion } from '../lib/format'
+import { focusOpener, useDismiss, useMediaQuery, useModalFocus, walkMenu, menuItems } from '../lib/hooks'
+import { keyHint, keyScope } from '../lib/keymap'
 import {
   isMine,
   memberState,
   memberStatus,
+  NOT_REACHED,
+  setDraft,
   setOverlay,
+  UNREACHABLE,
+  useDraft,
   useOverlay,
   type LineReact,
   type Room,
@@ -40,10 +46,12 @@ const EMOJI = [
 ]
 
 const orSay = (did: Promise<unknown>) =>
-  void did.catch((e: unknown) => toast(e instanceof Error ? e.message : "That didn't reach the room."))
+  void did.catch((e: unknown) => toast(e instanceof Error ? e.message : NOT_REACHED))
 
 const names = (all: string[]) =>
   all.length <= 2 ? all.join(' and ') : `${all.slice(0, 2).join(', ')} and ${all.length - 2} more`
+
+const connected = (members: RoomMember[]) => members.filter((m) => m.connected).length
 
 export type HideIcon = 'x' | 'right' | 'down'
 
@@ -54,10 +62,12 @@ export interface RoomPanelProps {
   unshared?: boolean
   onPickRelease?: () => void
   onLeave: () => void
+  onAskAgain?: () => Promise<unknown>
   onBrowse: () => void
   onPlayPick: (pick: RoomPick) => void
   onHide?: () => void
   hideIcon?: HideIcon
+  title?: string
   label?: string
   now?: boolean
   footer?: ReactNode
@@ -75,10 +85,12 @@ export function RoomPanel({
   unshared = false,
   onPickRelease,
   onLeave,
+  onAskAgain,
   onBrowse,
   onPlayPick,
   onHide,
   hideIcon,
+  title,
   label = 'Watch together',
   now = false,
   footer,
@@ -87,11 +99,28 @@ export function RoomPanel({
   style,
 }: RoomPanelProps) {
   const [pop, setPop] = useState<Pop>('')
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useState('')
   const [allPicks, setAllPicks] = useState(false)
+  const [asking, setAsking] = useState(false)
+  const sharesHere = useMediaQuery('(pointer: coarse)') && 'share' in navigator
   const overlay = useOverlay()
-  const header = useDismiss<HTMLDivElement>(() => setPop(''), pop === 'people' || pop === 'invite' || pop === 'menu')
-  const dialog = useDismiss<HTMLDivElement>(() => setPop(''), pop === 'settings' || pop === 'leave')
+  const header = useDismiss<HTMLDivElement>(() => {
+    focusOpener(header.current)
+    setPop('')
+  }, pop === 'people' || pop === 'invite' || pop === 'menu')
+  const modal = pop === 'settings' || pop === 'leave'
+  const dialog = useDismiss<HTMLDivElement>(() => setPop(''), modal)
+  useModalFocus(dialog, modal)
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(''), 2000)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+  const options = useRef<HTMLButtonElement>(null)
+  const openModal = (p: 'settings' | 'leave') => {
+    options.current?.focus({ preventScroll: true })
+    setPop(p)
+  }
   const menu = useRef<HTMLDivElement>(null)
   const byKey = useRef(false)
   useEffect(() => {
@@ -100,27 +129,43 @@ export function RoomPanel({
 
   const view = room.view
   const box = cx('@container relative flex flex-col overflow-hidden bg-base-900', className)
-  const notice = (text: string, action: string) => (
+  const notice = (text: string, action: string, askAgain?: () => Promise<unknown>) => (
     <section aria-label={label} className={cx(box, 'justify-center gap-3 p-4 text-sm text-base-300')} style={style}>
-      <p>{text}</p>
-      <Button size="sm" variant="secondary" className="self-start" onClick={onLeave}>
-        {action}
-      </Button>
+      <p role="status">{text}</p>
+      <div className="flex flex-wrap gap-2">
+        {askAgain && (
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={asking}
+            onClick={() => {
+              setAsking(true)
+              orSay(askAgain().finally(() => setAsking(false)))
+            }}
+          >
+            {asking ? 'Asking…' : 'Ask again'}
+          </Button>
+        )}
+        <Button size="sm" variant="secondary" onClick={onLeave} disabled={!!askAgain && asking}>
+          {action}
+        </Button>
+      </div>
       {footer}
     </section>
   )
   if (room.status === 'pending') return notice('Waiting for the host to let you in…', 'Cancel')
-  if (room.status === 'refused') return notice("The host didn't let you in this time.", 'Watch on my own')
+  if (room.status === 'refused') return notice("The host didn't let you in this time.", 'Watch on my own', onAskAgain)
   if (room.status === 'ended') return notice("The room has ended, or its Yoru can't be reached.", 'Leave room')
-  if (!view) return notice('Connecting to the room…', 'Leave room')
+  if (!view) return notice(room.unreachable ? UNREACHABLE : 'Connecting to the room…', 'Leave room')
 
   const host = !!room.me?.host
   const hostName = view.members.find((m) => m.host)?.name
   const away = room.status === 'connecting'
+  const watching = connected(view.members)
   const sub = now
     ? [view.title, `Episode ${view.state.episode}`].filter(Boolean).join(' · ')
-    : `${view.members.length} watching · ${host ? 'you host' : hostName ? `${hostName} hosts` : 'no host'}`
-  const playing = [view.title, `Episode ${view.state.episode}`, view.state.audio === 'dub' ? 'English dub' : 'Japanese audio']
+    : `${watching} watching · ${host ? 'you host' : hostName ? `${hostName} hosts` : 'no host'}`
+  const playing = [title || view.title, `Episode ${view.state.episode}`, view.state.audio === 'dub' ? 'English dub' : 'Japanese audio']
     .filter(Boolean)
     .join(' · ')
   const open = (p: Pop) => (e: React.MouseEvent) => {
@@ -143,7 +188,7 @@ export function RoomPanel({
             onClick={open('people')}
             aria-expanded={pop === 'people'}
             aria-haspopup="dialog"
-            aria-label={`People in the room, ${view.members.length} watching`}
+            aria-label={`People in the room, ${watching} watching`}
             className="tap flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-1.5 text-left transition-colors hover:bg-base-850"
           >
             <Faces room={room} members={view.members} />
@@ -166,6 +211,7 @@ export function RoomPanel({
             </button>
           )}
           <button
+            ref={options}
             type="button"
             onClick={open('menu')}
             aria-expanded={pop === 'menu'}
@@ -231,12 +277,25 @@ export function RoomPanel({
               </span>
               <Button
                 size="sm"
-                variant={copied ? 'secondary' : 'primary'}
-                onClick={() => void copyText(invite).then((ok) => ok && setCopied(true))}
+                variant={copied === invite || sharesHere ? 'secondary' : 'primary'}
+                onClick={() => void copyText(invite).then((ok) => (ok ? setCopied(invite) : toast("Couldn't copy the link")))}
               >
-                {copied ? 'Copied' : 'Copy link'}
+                {copied === invite ? 'Copied' : 'Copy link'}
               </Button>
             </div>
+            {sharesHere && (
+              <Button
+                variant="primary"
+                className="w-full"
+                onClick={() =>
+                  void navigator.share({ title: 'Watch together on Yoru', url: invite }).catch((e: unknown) => {
+                    if (!(e instanceof DOMException && e.name === 'AbortError')) toast("Couldn't open the share menu")
+                  })
+                }
+              >
+                Share link
+              </Button>
+            )}
             <p className="text-xs text-base-400">Anyone with this link can join from their own Yoru.</p>
           </div>
         )}
@@ -249,7 +308,7 @@ export function RoomPanel({
             onKeyDown={walkMenu}
             className="absolute top-[3.75rem] right-2 z-20 max-h-[calc(100%-4.25rem)] w-64 max-w-[calc(100%-1rem)] animate-rise overflow-y-auto rounded-xl bg-base-800 p-1.5 shadow-panel ring-1 ring-white/10"
           >
-            <MenuItem onClick={() => setPop('settings')}>{host ? 'Room settings…' : 'Settings…'}</MenuItem>
+            <MenuItem onClick={() => openModal('settings')}>{host ? 'Room settings…' : 'Settings…'}</MenuItem>
             <MenuItem
               hint={canPick ? 'Play any episode and everyone follows.' : 'Open an episode to suggest it.'}
               onClick={() => {
@@ -273,7 +332,7 @@ export function RoomPanel({
             <MenuItem
               danger
               onClick={() => {
-                if (host) setPop('leave')
+                if (host) openModal('leave')
                 else {
                   setPop('')
                   onLeave()
@@ -290,7 +349,7 @@ export function RoomPanel({
         <div className="max-h-[45%] shrink-0 space-y-2 overflow-y-auto px-2.5 pt-2.5 scrollbar-thin">
           {away && (
             <p role="status" className="rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
-              Reconnecting to the room…
+              {room.unreachable && !host ? UNREACHABLE : 'Reconnecting to the room…'}
             </p>
           )}
           {unshared && (
@@ -351,7 +410,7 @@ export function RoomPanel({
               </span>
               <span className="flex gap-2">
                 {(host || p.member === room.me?.id) && (
-                  <Button size="sm" onClick={() => void room.act('unsuggest', { pick: p.id }).catch(() => {})}>
+                  <Button size="sm" onClick={() => orSay(room.act('unsuggest', { pick: p.id }))}>
                     {p.member === room.me?.id ? 'Take back' : 'Dismiss'}
                   </Button>
                 )}
@@ -380,7 +439,7 @@ export function RoomPanel({
       <Composer room={room} away={away} />
       {footer}
 
-      {(pop === 'settings' || pop === 'leave') && (
+      {modal && (
         <div className="absolute inset-0 z-30 grid animate-fade-in place-items-center bg-base-950/75 p-3">
           <div
             ref={dialog}
@@ -393,7 +452,7 @@ export function RoomPanel({
               <>
                 <div className="flex items-center justify-between gap-3">
                   <h3 className="text-sm font-semibold text-white">{host ? 'Room settings' : 'Settings'}</h3>
-                  <Button size="sm" onClick={() => setPop('')} autoFocus>
+                  <Button size="sm" onClick={() => setPop('')}>
                     Done
                   </Button>
                 </div>
@@ -435,7 +494,7 @@ export function RoomPanel({
                   {nextHost ? `${nextHost.name} hosts after you leave.` : 'The room ends when everyone leaves.'}
                 </p>
                 <div className="flex justify-end gap-2">
-                  <Button onClick={() => setPop('')} autoFocus>
+                  <Button onClick={() => setPop('')}>
                     Stay
                   </Button>
                   <Button variant="danger" onClick={onLeave}>
@@ -529,7 +588,7 @@ function MenuItem({ children, hint, danger, onClick }: { children: ReactNode; hi
       role="menuitem"
       onClick={onClick}
       className={cx(
-        'tap flex min-h-11 w-full flex-col justify-center rounded-lg px-3 py-1.5 text-left text-sm transition-colors hover:bg-base-750 focus-visible:bg-base-750 focus-visible:outline-none',
+        'tap flex min-h-11 w-full flex-col justify-center rounded-lg px-3 py-1.5 text-left text-sm transition-colors hover:bg-base-750 focus-visible:bg-base-750 focus-visible:ring-2 focus-visible:ring-accent-400 focus-visible:outline-none focus-visible:ring-inset',
         danger ? 'text-red-300' : 'text-base-100',
       )}
     >
@@ -565,13 +624,14 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
     if (atEnd.current) feed.current?.scrollTo({ top: feed.current.scrollHeight })
   }, [room.lines])
   const [picking, setPicking] = useState<number | null>(null)
+  const pickLine = useCallback((line: RoomLine) => setPicking(line.id), [])
   const picked = picking === null ? undefined : room.lines.find((l) => l.id === picking)
   const lastReactable = room.lines.findLast((l) => l.kind === 'chat' && l.ref !== undefined)?.id
   const heard = room.lines.findLast((l) => l.kind === 'chat' && !isMine(room, l))
   const below = leftAt === null ? 0 : room.lines.filter((l) => l.id > leftAt && l.kind !== 'event' && !isMine(room, l)).length
   const sender = (l: RoomLine) => (l.kind === 'event' ? '' : (l.member ?? l.from ?? ''))
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 flex-1 flex-col">
       <ol
         ref={feed}
         aria-label="Room messages"
@@ -611,8 +671,8 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
                 src={room.avatarOf(l.member)}
                 cont={cont}
                 me={room.me?.id}
-                onReact={(emoji) => room.reactTo(l, emoji)}
-                onPick={() => setPicking(l.id)}
+                onReact={room.reactTo}
+                onPick={pickLine}
                 picking={picking === l.id}
                 tabbable={l.id === lastReactable}
               />
@@ -622,13 +682,18 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
       </ol>
       {picked && <ReactSheet line={picked} me={room.me?.id} onReact={(emoji) => room.reactTo(picked, emoji)} onClose={() => setPicking(null)} />}
       {below > 0 && (
-        <button
-          type="button"
-          onClick={() => feed.current?.scrollTo({ top: feed.current.scrollHeight, behavior: 'smooth' })}
-          className="press absolute bottom-2 left-1/2 min-h-9 -translate-x-1/2 rounded-full bg-accent-500 px-3 text-xs font-semibold text-on-accent shadow-lg pointer-coarse:min-h-11"
-        >
-          {below} new {below === 1 ? 'message' : 'messages'} ↓
-        </button>
+        <div className="relative">
+          <button
+            type="button"
+            onClick={(e) => {
+              feed.current?.scrollTo({ top: feed.current.scrollHeight, behavior: motion() })
+              if (e.detail === 0) [...(feed.current?.querySelectorAll<HTMLElement>('[data-react-more]') ?? [])].at(-1)?.focus({ preventScroll: true })
+            }}
+            className="press absolute bottom-2 left-1/2 min-h-9 -translate-x-1/2 rounded-full bg-accent-500 px-3 text-xs font-semibold text-on-accent shadow-lg pointer-coarse:min-h-11"
+          >
+            {below} new {below === 1 ? 'message' : 'messages'} ↓
+          </button>
+        </div>
       )}
       {!quiet && (
         <p className="sr-only" aria-live="polite">
@@ -714,7 +779,19 @@ function Pills({ reacts, me, onReact }: { reacts: LineReact[]; me?: string; onRe
   )
 }
 
-function HoverBar({ onReact, onPick, shown, tabbable }: { onReact: (emoji: string) => void; onPick: () => void; shown: boolean; tabbable: boolean }) {
+function HoverBar({
+  label,
+  onReact,
+  onPick,
+  shown,
+  tabbable,
+}: {
+  label: string
+  onReact: (emoji: string) => void
+  onPick: () => void
+  shown: boolean
+  tabbable: boolean
+}) {
   return (
     <span
       className={cx(
@@ -741,7 +818,7 @@ function HoverBar({ onReact, onPick, shown, tabbable }: { onReact: (emoji: strin
         data-react-more
         tabIndex={tabbable ? 0 : -1}
         onClick={onPick}
-        aria-label="Add a reaction"
+        aria-label={label}
         aria-haspopup="dialog"
         className={cx('grid size-8 place-items-center rounded-md text-base-300 transition-colors hover:bg-base-750 hover:text-white', focusRing)}
       >
@@ -751,29 +828,31 @@ function HoverBar({ onReact, onPick, shown, tabbable }: { onReact: (emoji: strin
   )
 }
 
-export function Line({
+const Line = memo(function Line({
   line,
   mine,
   src,
-  cont = false,
+  cont,
   me,
   onReact,
   onPick,
-  picking = false,
-  tabbable = false,
+  picking,
+  tabbable,
 }: {
   line: RoomLine
   mine: boolean
   src?: string
-  cont?: boolean
+  cont: boolean
   me?: string
-  onReact?: (emoji: string) => void
-  onPick?: () => void
-  picking?: boolean
-  tabbable?: boolean
+  onReact: (line: RoomLine, emoji: string) => void
+  onPick: (line: RoomLine) => void
+  picking: boolean
+  tabbable: boolean
 }) {
-  const reactable = line.kind === 'chat' && line.ref !== undefined && !!onReact && !!onPick
-  const hold = useHold(reactable ? onPick : undefined)
+  const reactable = line.kind === 'chat' && line.ref !== undefined
+  const react = (emoji: string) => onReact(line, emoji)
+  const pick = () => onPick(line)
+  const hold = useHold(reactable ? pick : undefined)
   if (line.kind === 'event') return <li className="py-1 text-center text-sm text-base-500">{line.text}</li>
   const body =
     line.kind === 'react' ? (
@@ -781,8 +860,11 @@ export function Line({
     ) : (
       <span className="break-words text-base-100">{line.text}</span>
     )
-  const pills = reactable && line.reacts?.length ? <Pills reacts={line.reacts} me={me} onReact={onReact} /> : null
-  const bar = reactable ? <HoverBar onReact={onReact} onPick={onPick} shown={picking} tabbable={tabbable} /> : null
+  const pills = reactable && line.reacts?.length ? <Pills reacts={line.reacts} me={me} onReact={react} /> : null
+  const said = line.text.length > 60 ? `${line.text.slice(0, 60)}…` : line.text
+  const bar = reactable ? (
+    <HoverBar label={`React to ${line.from ?? 'this message'}: ${said}`} onReact={react} onPick={pick} shown={picking} tabbable={tabbable} />
+  ) : null
   const shell = cx(
     'group relative -mx-1.5 rounded-lg px-1.5',
     reactable && 'hover:bg-white/[0.03] pointer-coarse:select-none [-webkit-touch-callout:none]',
@@ -807,7 +889,7 @@ export function Line({
       {bar}
     </li>
   )
-}
+})
 
 function ReactSheet({
   line,
@@ -858,7 +940,7 @@ function ReactSheet({
       ref={ref}
       role="dialog"
       aria-label={`React to ${line.from ?? 'this'}'s message`}
-      className="absolute inset-x-2 bottom-2 z-20 animate-rise space-y-2 rounded-xl bg-base-800 p-2 shadow-panel ring-1 ring-white/10"
+      className="absolute inset-x-2 bottom-2 z-20 max-h-[calc(100%-1rem)] animate-rise space-y-2 overflow-y-auto overscroll-contain rounded-xl bg-base-800 p-2 shadow-panel ring-1 ring-white/10 scrollbar-thin"
     >
       <p className="truncate px-1 text-sm text-base-400">
         <span className="font-semibold text-base-200">{line.from}</span> {line.text}
@@ -916,7 +998,10 @@ function insertAt(box: HTMLInputElement | null, text: string, add: string, set: 
 
 function EmojiButton({ onPick, disabled = false, dark = false }: { onPick: (emoji: string) => void; disabled?: boolean; dark?: boolean }) {
   const [open, setOpen] = useState(false)
-  const ref = useDismiss<HTMLDivElement>(() => setOpen(false), open)
+  const ref = useDismiss<HTMLDivElement>(() => {
+    focusOpener(ref.current)
+    setOpen(false)
+  }, open)
   return (
     <div ref={ref} className="contents">
       <button
@@ -938,7 +1023,7 @@ function EmojiButton({ onPick, disabled = false, dark = false }: { onPick: (emoj
         <div
           role="dialog"
           aria-label="Emoji"
-          className="absolute bottom-full left-2 z-20 mb-2 grid max-h-[13rem] animate-rise grid-cols-6 gap-1 overflow-y-auto overscroll-contain rounded-xl bg-base-800 p-1.5 shadow-panel ring-1 ring-white/10 scrollbar-thin [scrollbar-gutter:stable]"
+          className="absolute bottom-full left-2 z-20 mb-2 grid max-h-[min(13rem,calc(100dvh-12rem))] w-[min(19.5rem,calc(100%-1rem))] animate-rise grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 overflow-y-auto overscroll-contain rounded-xl bg-base-800 p-1.5 shadow-panel ring-1 ring-white/10 scrollbar-thin [scrollbar-gutter:stable]"
         >
           {EMOJI.map((e) => (
             <button
@@ -946,7 +1031,7 @@ function EmojiButton({ onPick, disabled = false, dark = false }: { onPick: (emoj
               type="button"
               onClick={() => onPick(e)}
               aria-label={e}
-              className="tap grid size-11 place-items-center rounded-lg text-2xl transition-colors hover:bg-base-750"
+              className="tap grid h-11 min-w-0 place-items-center rounded-lg text-2xl transition-colors hover:bg-base-750"
             >
               {e}
             </button>
@@ -957,14 +1042,20 @@ function EmojiButton({ onPick, disabled = false, dark = false }: { onPick: (emoj
   )
 }
 
-export function Composer({ room, away = false, reactions = true }: { room: Room; away?: boolean; reactions?: boolean }) {
-  const [text, setText] = useState('')
+function Composer({ room, away = false, reactions = true }: { room: Room; away?: boolean; reactions?: boolean }) {
+  const text = useDraft()
   const box = useRef<HTMLInputElement>(null)
   const say = () => {
     const t = text.trim()
     if (!t || away) return
-    setText('')
-    void room.act('chat', { text: t }).catch(() => setText((now) => now || t))
+    setDraft('')
+    void room.act('chat', { text: t }).catch(() => {
+      toast(NOT_REACHED)
+      setDraft((now) => {
+        const both = now ? `${t} ${now}` : t
+        return both.length <= 500 ? both : now
+      })
+    })
   }
   return (
     <div className="relative shrink-0 space-y-2 border-t border-line px-2.5 py-2.5">
@@ -991,16 +1082,15 @@ export function Composer({ room, away = false, reactions = true }: { room: Room;
           say()
         }}
       >
-        <EmojiButton disabled={away} onPick={(e) => insertAt(box.current, text, e, setText)} />
+        <EmojiButton disabled={away} onPick={(e) => insertAt(box.current, text, e, setDraft)} />
         <input
           ref={box}
           value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder={away ? "Messages send once you're back" : 'Message the room'}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder={away ? "You can send once you're back" : 'Message the room'}
           aria-label="Message"
           data-composer
           maxLength={500}
-          disabled={away}
           className={cx(inputClass.replace('text-sm', 'text-base'), 'min-w-0 flex-1')}
         />
         <button
@@ -1062,20 +1152,23 @@ export function RoomRow({
 }) {
   const view = room.view
   if (!view) return null
+  const watching = connected(view.members)
   const latest = room.lines.findLast((l) => l.kind !== 'event')
   return (
     <section aria-label="Watch together" className={cx('rounded-xl bg-base-900', className)}>
       <button
         type="button"
         onClick={onOpen}
-        aria-label={`${label}, ${view.members.length} watching${unread ? `, ${unread} new` : ''}`}
+        aria-label={`${label}, ${watching} watching${unread ? `, ${unread} new` : ''}`}
         className="tap flex min-h-16 w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors hover:bg-base-850"
       >
         <Faces room={room} members={view.members} />
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-xs text-base-400">Watch together · {view.members.length} watching</span>
+          <span className="block truncate text-xs text-base-400">Watch together · {watching} watching</span>
           <span className="block truncate text-sm text-base-100">
-            {latest ? (
+            {room.knocks.length > 0 ? (
+              `${names(room.knocks.map((k) => k.name))} ${room.knocks.length === 1 ? 'wants' : 'want'} to join`
+            ) : latest ? (
               <>
                 <span className="font-semibold text-base-300">{latest.from}</span> {latest.text}
               </>
@@ -1118,6 +1211,13 @@ export function QuickSay({ room, onDone }: { room: Room; onDone: () => void }) {
   const box = useRef<HTMLInputElement>(null)
   const [sending, setSending] = useState(false)
   const keyboard = useKeyboardHeight()
+  useEffect(() => {
+    const player = ref.current?.closest<HTMLElement>('[role="region"]')
+    return () => {
+      const lost = !document.activeElement || document.activeElement === document.body
+      if (lost && keyScope() === 'player') player?.focus({ preventScroll: true })
+    }
+  }, [ref])
   const send = (kind: 'chat' | 'react', t: string, more = false) => {
     if (!t.trim() || sending) return
     const sent = room.act(kind, { text: t.trim() })
@@ -1171,7 +1271,7 @@ export function QuickSay({ room, onDone }: { room: Room; onDone: () => void }) {
         type="submit"
         aria-label="Send"
         disabled={!text.trim() || sending}
-        className="tap grid size-11 shrink-0 place-items-center rounded-full bg-accent-500 text-on-accent transition-[background-color,opacity] hover:bg-accent-400 disabled:bg-white/15 disabled:text-white/60"
+        className="tap grid size-11 shrink-0 place-items-center rounded-full bg-accent-500 text-on-accent transition-[background-color,opacity] hover:bg-accent-600 disabled:bg-white/15 disabled:text-white/60"
       >
         <SendIcon />
       </button>

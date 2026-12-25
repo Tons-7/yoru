@@ -9,18 +9,18 @@ import (
 	"yoru/internal/torrent"
 )
 
-func quickQueue(t *testing.T, retries int) {
+func quickQueue(t *testing.T, retries int, warmCap time.Duration) {
 	t.Helper()
 	idle, stall, tries, delay, warm, poll := queueIdle, queueStall, queueRetries, queueRetryDelay, prefetchWarmCap, torrent.AwaitPoll
 	queueIdle, queueStall, queueRetries, queueRetryDelay, prefetchWarmCap, torrent.AwaitPoll =
-		20*time.Millisecond, 10*time.Millisecond, retries, 200*time.Millisecond, 60*time.Millisecond, 2*time.Millisecond
+		20*time.Millisecond, 10*time.Millisecond, retries, 200*time.Millisecond, warmCap, 2*time.Millisecond
 	t.Cleanup(func() {
 		queueIdle, queueStall, queueRetries, queueRetryDelay, prefetchWarmCap, torrent.AwaitPoll = idle, stall, tries, delay, warm, poll
 	})
 }
 
 func TestWorkerTriesADeadSwarmAgainBeforeGivingUp(t *testing.T) {
-	quickQueue(t, 2)
+	quickQueue(t, 2, 60*time.Millisecond)
 	d, st, engine := workerQueueWith(t, release(otherHash, "[Group] Show - 02 [1080p].mkv", 500))
 	engine.stuck[otherHash] = true
 	ctx := context.Background()
@@ -80,7 +80,7 @@ func (f *fakeEngine) isPausedHash(hash string) bool {
 }
 
 func TestWorkerSaysAStallInWords(t *testing.T) {
-	quickQueue(t, 0)
+	quickQueue(t, 0, 3*time.Second)
 	d, st, _ := workerQueueWith(t, release(otherHash, "[Group] Show - 02 [1080p].mkv", 500))
 	ctx := context.Background()
 	if _, err := st.Enqueue(ctx, 1, 1, []int{2}); err != nil {

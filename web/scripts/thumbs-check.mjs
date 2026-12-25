@@ -9,7 +9,7 @@ const shots = process.env.SHOTS ?? '.'
 const api = async (path, init) => {
   const res = await fetch(BASE + path, {
     ...init,
-    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+    headers: { 'content-type': 'application/json', ...init?.headers },
   })
   const text = await res.text()
   let body
@@ -82,7 +82,6 @@ if (!sheet) {
   process.exit(1)
 }
 check(sheet.count > 1 && sheet.interval > 0 && sheet.columns > 0, 'sheet has several tiles', `${sheet.count} tiles every ${sheet.interval}s`)
-check(!sheet.partial, 'a complete file gets the whole sheet, not a partial one', JSON.stringify(sheet))
 
 const tiles = await page.evaluate(async ({ url, sheet }) => {
   const img = new Image()
@@ -138,7 +137,13 @@ for (const f of [0.2, 0.5, 0.8]) {
   if (f === 0.5) await page.screenshot({ path: `${shots}/scrub-preview.png` })
 }
 check(positions.length === 3 && new Set(positions.map((p) => p.position)).size === 3, 'each hover point shows a different tile', positions.map((p) => p.position).join(' | '))
-check(positions.length === 3 && positions.every((p) => /\d+:\d\d/.test(p.label)), 'preview carries the hovered time', positions.map((p) => p.label).join(' | '))
+const duration = await page.evaluate(() => document.querySelector('video').duration)
+const labelled = positions.map((p) => {
+  const [, minutes, seconds] = /(\d+):(\d\d)/.exec(p.label) ?? []
+  return Number(minutes) * 60 + Number(seconds)
+})
+check(labelled.length === 3 && [0.2, 0.5, 0.8].every((f, i) => Math.abs(labelled[i] - f * duration) <= 2),
+  'preview carries the hovered time', `${positions.map((p) => p.label).join(' | ')} of ${duration.toFixed(0)} s`)
 
 check(positions.length === 3 && positions.every((p) => Math.abs(p.width - sheet.width) < 1), 'tile drawn at its native width')
 

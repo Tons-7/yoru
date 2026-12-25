@@ -213,8 +213,8 @@ await runOut()
 const finale = page.getByRole('dialog', { name: 'Season finale' })
 check(await until(() => finale.isVisible(), 20_000), 'the finale names the season to come')
 check(await finale.getByText('Show Season 2 · coming 2027').isVisible(), 'with when', await finale.innerText().catch(() => ''))
-check(await finale.getByRole('button', { name: 'Add to Planning' }).isVisible(), 'offering Plan to watch')
-check(await finale.getByRole('button', { name: "Alert me when it's out" }).isVisible(), 'and an alert')
+check(await finale.getByRole('button', { name: 'Add to Plan to watch' }).isVisible(), 'offering Plan to watch')
+check(await finale.getByRole('button', { name: 'Tell me when it starts' }).isVisible(), 'and an alert')
 const rate = page.getByRole('dialog', { name: /^How was / })
 const stars = rate.getByRole('slider', { name: 'Your score' })
 check(await until(() => stars.isVisible()), 'a score question opens with ten stars')
@@ -265,7 +265,9 @@ check(Math.abs(hoveredBox.y - starBox.y) < 1 && await rate.getByText('9.5', { ex
   'the number takes the hint\'s place without moving the stars', JSON.stringify({ before: starBox.y, after: hoveredBox.y }))
 const topLine = await rate.getByText('9.5', { exact: true }).locator('xpath=../..').innerText()
 check(/9\.5\s*\/10\s*\S+/.test(topLine), 'with its word beside it on the same line', topLine)
-check(await rate.getByText('9.5', { exact: true }).isVisible(), 'and the number follows the pointer')
+await page.mouse.move(...overStar(0.33))
+check(await until(async () => (await stars.getAttribute('aria-valuenow')) === '3.5' && (await rate.getByText('3.5', { exact: true }).isVisible())),
+  'and the number follows the pointer', await stars.getAttribute('aria-valuenow'))
 let scored = page.waitForRequest((r) => r.url().endsWith('/api/score'))
 await page.mouse.click(...overStar(0.73))
 check((await scored).postDataJSON().score === 75, "a star's left half gives a half point: 7.5 saves as 75")
@@ -326,7 +328,7 @@ check(await stars.isVisible(), 'and the stars stay for this time')
 await page.screenshot({ path: `${SHOTS}/watching-finale-quiet.png` })
 await rate.getByRole('button', { name: 'Not now' }).click()
 check(await until(async () => !(await rate.isVisible())), 'Not now closes the question')
-check(await finale.getByRole('button', { name: 'Add to Planning' }).isVisible(), 'leaving the finale card in the player')
+check(await finale.getByRole('button', { name: 'Add to Plan to watch' }).isVisible(), 'leaving the finale card in the player')
 await page.screenshot({ path: `${SHOTS}/watching-finale.png` })
 await api('/api/prefs', { key: 'playback.ask_score', value: 'true' })
 
@@ -422,7 +424,7 @@ await api('/api/prefs', { key: 'playback.ask_score', value: 'true' })
 
 const due = Math.floor(Date.now() / 1000) + 3 * 86400
 await page.unroute(`**/api/episodes?id=${ANIME}`)
-await page.route(`**/api/episodes?id=${ANIME}`, (r) => r.fulfill({ json: { items: [...lastAired, ep(6, { airDate: due })], count: 3 } }))
+await page.route(`**/api/episodes?id=${ANIME}`, (r) => r.fulfill({ json: { items: [...lastAired, ep(6, { airDate: due, local: false })], count: 3 } }))
 await page.goto(`${BASE}/watch/${ANIME}/5`, { waitUntil: 'domcontentloaded' })
 await playing()
 await runOut()
@@ -439,6 +441,69 @@ check(
   'and its popover offers an alert and a download for when it is out',
   await notOut.innerText().catch(() => ''),
 )
+await page.close()
+
+const viewer = async (path, prepare) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } })
+  if (prepare) await prepare(context)
+  const on = await context.newPage()
+  on.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
+  await on.goto(`${BASE}${path}`, { waitUntil: 'domcontentloaded' })
+  const plays = () => until(() => on.locator('video').evaluate((v) => !v.paused && v.currentTime > 0), 60_000)
+  const toEnd = () => on.locator('video').evaluate((v) => {
+    v.currentTime = v.duration - 0.6
+    void v.play()
+  })
+  const reaches = (n) => until(() => on.url().endsWith(`/watch/${ANIME}/${n}`), 30_000)
+  return { context, on, plays, toEnd, reaches, asks: on.getByRole('dialog', { name: 'Still watching?' }) }
+}
+
+const there = await viewer(`/anime/${ANIME}`)
+await there.on.locator(`a[href="/watch/${ANIME}/1"]`).first().click()
+for (const n of [1, 2, 3]) {
+  check((await there.reaches(n)) && (await there.plays()), `someone there watches episode ${n}`, there.on.url())
+  await there.on.mouse.move(400 + 20 * n, 400)
+  await there.on.mouse.move(420 + 20 * n, 410)
+  await sleep(300)
+  await there.toEnd()
+}
+check(await until(() => there.on.getByRole('region', { name: 'Up next' }).isVisible(), 20_000), 'at the end of the third they get the usual Up next card')
+check((await there.asks.count()) === 0, 'and are not asked if they are still watching')
+await there.on.goBack()
+check(await until(() => there.on.url().endsWith(`/anime/${ANIME}`)), 'after three episodes one press of Back leaves the player', there.on.url())
+await there.context.close()
+
+const gone = await viewer(`/watch/${ANIME}/1`)
+for (const n of [1, 2, 3]) {
+  await gone.reaches(n)
+  await gone.plays()
+  await gone.toEnd()
+}
+check(await until(() => gone.asks.isVisible(), 20_000), 'left alone again, it asks')
+await gone.asks.getByRole('button', { name: 'Stop here' }).click()
+check(await until(async () => (await gone.asks.count()) === 0), 'Stop here puts the question away')
+await sleep(7000)
+check(gone.on.url().endsWith(`/watch/${ANIME}/3`), 'and stays on the episode', gone.on.url())
+await gone.context.close()
+
+const sleeper = await viewer(`/watch/${ANIME}/1`, (context) => context.clock.install())
+await sleeper.plays()
+const timerButton = sleeper.on.getByRole('button', { name: /^Player settings/ })
+await sleeper.on.mouse.move(640, 400)
+await timerButton.click()
+await sleeper.on.getByRole('menuitem', { name: /^Sleep timer/ }).click()
+await sleeper.on.getByRole('menuitemradio', { name: '15 minutes' }).click()
+check(await until(async () => /15 min left/.test(await timerButton.getAttribute('aria-label'))), 'a timer of 15 minutes is set')
+await sleeper.on.clock.fastForward('15:05')
+const stopped = () => sleeper.on.locator('video').evaluate((v) => v.paused)
+check(await until(stopped), 'when the 15 minutes are up the episode pauses')
+check(await until(() => sleeper.on.getByText('Paused by the sleep timer').last().isVisible()), 'saying why')
+await sleeper.on.keyboard.press('k')
+check(await sleeper.plays(), 'and plays on when asked')
+await sleep(1000)
+check(!(await stopped()) && !(await sleeper.on.getByText('Paused by the sleep timer').isVisible()) && !/min left/.test(await timerButton.getAttribute('aria-label')),
+  'with the timer cleared', await timerButton.getAttribute('aria-label'))
+await sleeper.context.close()
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

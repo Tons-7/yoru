@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -85,6 +86,8 @@ func (s *Server) pushUnsubscribe(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, map[string]any{"subscribed": false})
 }
 
+const alertsAgain = "This device stopped getting alerts. Turn alerts off and on again on this device."
+
 func (s *Server) pushTest(w http.ResponseWriter, r *http.Request) {
 	var body pushBody
 	if s.push == nil {
@@ -109,13 +112,18 @@ func (s *Server) pushTest(w http.ResponseWriter, r *http.Request) {
 		if err := s.push.SendTo(ctx, sub, push.Alert{
 			Title: "Yoru", Body: "Alerts reach this device, even with Yoru closed.", Tag: "yoru-test", Path: "/",
 		}); err != nil {
-			send(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			s.log.Warn("send a test alert", "err", err)
+			why := "The alert couldn't be sent. Check the connection of the computer running Yoru and try again."
+			if errors.Is(err, push.ErrGone) {
+				why = alertsAgain
+			}
+			send(w, http.StatusBadGateway, map[string]any{"error": why})
 			return
 		}
 		send(w, http.StatusOK, map[string]any{"sent": true})
 		return
 	}
-	send(w, http.StatusNotFound, map[string]any{"error": "this device is not subscribed"})
+	send(w, http.StatusNotFound, map[string]any{"error": alertsAgain})
 }
 
 func requestOrigin(r *http.Request) string {
@@ -140,7 +148,7 @@ func ReleaseAlert(ctx context.Context, st *store.Store, n store.Notification) (p
 		return push.Alert{}, false
 	}
 	switch n.Kind {
-	case store.NotifyRelease, store.NotifyAiring:
+	case store.NotifyRelease:
 	case store.NotifyDelay, store.NotifySeason:
 		unread, _ := st.UnreadCount(ctx)
 		a := push.Alert{
@@ -149,6 +157,9 @@ func ReleaseAlert(ctx context.Context, st *store.Store, n store.Notification) (p
 		}
 		if n.Kind == store.NotifySeason {
 			a.Actions, a.AnimeID = []string{"follow", "plan"}, *n.AnimeID
+		}
+		if at, ok := n.Payload["nowAt"].(int64); ok && n.Kind == store.NotifyDelay {
+			a.NewDate = at
 		}
 		return a, true
 	default:
@@ -163,13 +174,10 @@ func ReleaseAlert(ctx context.Context, st *store.Store, n store.Notification) (p
 		title = "Yoru"
 	}
 	unread, _ := st.UnreadCount(ctx)
-	a := push.Alert{
+	return push.Alert{
 		Title: title, Body: n.Title, Tag: fmt.Sprintf("yoru-%d", n.ID),
 		Path:  fmt.Sprintf("/watch/%d/%d", *n.AnimeID, episode),
 		Image: st.BannerOf(ctx, *n.AnimeID), Badge: unread,
-	}
-	if n.Kind == store.NotifyRelease {
-		a.Actions, a.AnimeID, a.Episode = []string{"download", "upnext"}, *n.AnimeID, episode
-	}
-	return a, true
+		Actions: []string{"download", "upnext"}, AnimeID: *n.AnimeID, Episode: episode,
+	}, true
 }

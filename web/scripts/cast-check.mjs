@@ -35,7 +35,6 @@ const fakeSdk = `(() => {
         mediaInfo: { contentId: req.media.contentId } })
       fire('anyChanged')
     },
-    // A whole queue: the TV plays the first, and __castNextItem() moves it on as its autoplay would.
     getSessionObj: () => ({
       queueLoad: (req, done) => {
         window.__castQueued = JSON.parse(JSON.stringify(req))
@@ -53,12 +52,15 @@ const fakeSdk = `(() => {
       },
     }),
   }
-  // The TV's time and length change on their own, as when the next item's arrive before its media info.
   window.__castTVAt = (currentTime, duration) => {
     Object.assign(player, { currentTime, duration: duration ?? player.duration })
     fire('anyChanged')
   }
-  // Another sender's stream on the TV.
+  window.__castTVEnds = () => {
+    Object.assign(player, { currentTime: 0, isPaused: false, mediaInfo: null })
+    fire('anyChanged')
+  }
+  window.__castTVPaused = () => player.isPaused
   window.__castOther = () => {
     Object.assign(player, { currentTime: 999, duration: 1400, mediaInfo: { contentId: 'http://elsewhere/other.m3u8' } })
     fire('anyChanged')
@@ -67,7 +69,6 @@ const fakeSdk = `(() => {
     setOptions: (o) => (window.__castOptions = o),
     getCastState: () => state,
     getCurrentSession: () => (state === 'CONNECTED' ? session : null),
-    // Chrome's own list: it searches, and a TV picked connects; window.__castCancel closes it without one.
     requestSession: async () => {
       if (window.__castCancel) {
         window.__castClosed = true
@@ -223,6 +224,81 @@ try {
   await video.waitFor({ timeout: 30_000 })
   await page.waitForFunction(() => (document.querySelector('video')?.readyState ?? 0) >= 2, null, { timeout: 30_000 }).catch(() => {})
 
+  await page.route('**/api/play', (route) => route.continue({ postData: JSON.stringify({ ...route.request().postDataJSON(), episode: 1 }) }))
+  const player = page.getByRole('region', { name: 'Video player' })
+  const nextButton = player.getByRole('button', { name: /^(Next|Up next)/ })
+  const sentToTV = async (n) =>
+    (await until(() => page.evaluate(() => !!window.__castQueued), 30_000)) && new RegExp(`/api/stream/${ANIME}-${n}[^/]*/cast`).test(castAsked)
+  const silent = () => page.evaluate(() => [...document.querySelectorAll('video')].every((v) => v.paused))
+  await video.hover()
+  await castButton.click()
+  check(await until(() => panel.isVisible()), 'casting episode 1 again')
+  await page.evaluate(() => (window.__castQueued = undefined))
+  await nextButton.first().click({ timeout: 5000 }).catch(() => {})
+  check(await until(async () => page.url().endsWith(`/watch/${ANIME}/2`)), 'Next can be pressed while the TV plays', page.url())
+  check(await sentToTV(2), 'and sends episode 2 to the TV', castAsked)
+  check((await until(() => panel.isVisible())) && (await silent()), 'the page stays its remote and plays nothing here')
+  await page.evaluate(() => {
+    window.__castQueued = undefined
+    window.__castTVEnds()
+  })
+  check(await until(async () => !(await panel.isVisible())), 'an episode over on the TV closes the remote')
+  await player.hover()
+  await nextButton.first().click({ timeout: 5000 }).catch(() => {})
+  check((await sentToTV(3)) && (await until(() => panel.isVisible())) && (await silent()), 'Next after it still goes to the TV', castAsked)
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  const minimize = player.getByRole('button', { name: 'Minimize' })
+  check(await until(() => minimize.isVisible()), 'on a phone the cast screen keeps Minimize')
+  await sleep(400)
+  await page.screenshot({ path: `${SHOTS}/cast-panel-phone.png` })
+  for (const width of [390, 360]) {
+    await page.setViewportSize({ width, height: 844 })
+    await sleep(300)
+    const frame = await player.boundingBox()
+    const spots = {
+      Minimize: await minimize.boundingBox(),
+      'Audio & subtitles': await player.getByRole('button', { name: 'Audio & subtitles' }).boundingBox(),
+      More: await player.getByRole('button', { name: /^More/ }).boundingBox(),
+      'Back 10': await page.getByRole('button', { name: 'Back 10 seconds on the TV' }).boundingBox(),
+      Pause: await page.getByRole('button', { name: 'Pause on the TV' }).boundingBox(),
+      Next: await nextButton.last().boundingBox(),
+      'Stop casting': await page.getByRole('button', { name: 'Stop casting', exact: true }).boundingBox(),
+    }
+    const names = Object.keys(spots)
+    const wrong = names.filter((n) => {
+      const b = spots[n]
+      return !b || b.width < 40 || b.height < 40 || b.x < frame.x || b.x + b.width > frame.x + frame.width || b.y < frame.y || b.y + b.height > frame.y + frame.height + 1
+    })
+    const cross = names.flatMap((a, i) => names.slice(i + 1).filter((b) => {
+      const [p, q] = [spots[a], spots[b]]
+      return p && q && p.x < q.x + q.width - 1 && q.x < p.x + p.width - 1 && p.y < q.y + q.height - 1 && q.y < p.y + p.height - 1
+    }).map((b) => `${a} on ${b}`))
+    check(wrong.length === 0 && cross.length === 0, `at ${width}px every button of the cast screen fits and none covers another`, [...wrong, ...cross].join(', '))
+  }
+  await page.setViewportSize({ width: 390, height: 844 })
+  await player.getByRole('button', { name: 'Audio & subtitles' }).click({ timeout: 5000 }).catch(() => {})
+  const tracks = page.getByRole('dialog', { name: 'Audio & subtitles' })
+  check(await until(() => tracks.isVisible()), 'Audio & subtitles opens over it')
+  await tracks.getByText('Off', { exact: true }).first().click({ timeout: 5000 }).catch(() => {})
+  check(await until(() => page.getByText('The TV keeps its subtitles until you cast again').first().isVisible()), 'and says the TV keeps its subtitles')
+  await tracks.getByRole('button', { name: 'Done' }).click({ timeout: 5000 }).catch(() => {})
+  await player.getByRole('button', { name: /^More/ }).click({ timeout: 5000 }).catch(() => {})
+  check(await until(() => page.getByRole('menu', { name: 'Player settings' }).isVisible()), 'and so does More')
+  await page.keyboard.press('Escape')
+  await minimize.click({ timeout: 5000 }).catch(() => {})
+  check(await until(async () => !page.url().includes('/watch/')), 'Minimize leaves the page', page.url())
+  await page.getByRole('button', { name: 'Pause', exact: true }).last().click({ timeout: 5000 }).catch(() => {})
+  check((await until(() => page.evaluate(() => window.__castTVPaused()))) && (await silent()), "the small player's Pause pauses the TV, and nothing plays here")
+  await page.getByRole('button', { name: 'Expand the player' }).first().click({ timeout: 5000 }).catch(() => {})
+  check(await until(() => panel.isVisible()), 'opened again, it is the remote')
+  await page.unroute('**/api/play')
+  await page.evaluate(() => window.cast.framework.CastContext.getInstance().endCurrentSession(true))
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+  await video.waitFor({ timeout: 30_000 })
+  await page.waitForFunction(() => (document.querySelector('video')?.readyState ?? 0) >= 2, null, { timeout: 30_000 }).catch(() => {})
+
   await fetch(`${BASE}/api/prefs`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ key: 'cast.burn_subtitles', value: 'true' }),
@@ -299,6 +375,49 @@ try {
   check(await until(() => page.evaluate(() => !!window.__castLoaded), 8000), 'a TV picked from that list gets the episode')
   await page.getByRole('button', { name: 'Stop casting', exact: true }).click()
   check(await until(async () => !(await panel.isVisible())), 'and Stop casting hands it back')
+
+  const setPref = (key, value) => fetch(`${BASE}/api/prefs`, { method: 'POST', body: JSON.stringify({ key, value, animeId: ANIME }) })
+  const audioWas = (await (await fetch(`${BASE}/api/prefs?anime=${ANIME}`)).json()).effective?.['audio.prefer'] ?? 'sub'
+  await setPref('audio.prefer', 'either')
+  await page.route('**/api/play', async (route) => {
+    const body = route.request().postDataJSON()
+    delete body.infoHash
+    const res = await route.fetch({ postData: JSON.stringify(body) })
+    await route.fulfill({ response: res, json: { ...(await res.json()), infoHash: 'ab'.repeat(20), source: 'torrent' } })
+  })
+  await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+  await video.waitFor({ timeout: 30_000 })
+  await page.waitForFunction(() => (document.querySelector('video')?.readyState ?? 0) >= 2, null, { timeout: 30_000 }).catch(() => {})
+  await until(() => page.evaluate(() => !!window.__castOptions))
+  await page.evaluate(() => window.__castFound())
+  await sleep(500)
+  await video.hover()
+  await castButton.click()
+  check(await until(() => panel.isVisible()), 'an episode is on the TV before a room opens', (await needs.innerText().catch(() => '')).replace(/\n/g, ' | '))
+  await page.evaluate(() => window.__castTVAt(90))
+  const opens = []
+  page.on('request', (r) => {
+    if (r.method() === 'POST' && /\/api\/(play|stream\/open)(\?|$)/.test(r.url())) opens.push(new URL(r.url()).pathname)
+  })
+  const roomAsked = page.waitForRequest((r) => r.url().endsWith('/api/together') && r.method() === 'POST')
+  await page.getByRole('button', { name: 'Watch together' }).click()
+  await page.getByRole('button', { name: 'Open room' }).click()
+  const roomStart = (await roomAsked).postDataJSON()
+  check(Math.abs(roomStart.position - 90) < 2, 'the room starts where the TV had got to', String(roomStart.position))
+  check(await until(async () => !(await panel.isVisible())), 'and the TV lets go of the episode')
+  check(await until(() => page.getByText(/^Casting stopped\. It isn't possible in a room yet\.$/).first().isVisible()), 'saying why')
+  await sleep(3000)
+  check(opens.length === 0, 'with "Whichever is ready first", opening the room loads nothing again', opens.join(', '))
+  await page.evaluate(() => { window.__castLoaded = null; const v = document.querySelector('video'); v.muted = true; return v.play().catch(() => {}) })
+  await video.hover()
+  await castButton.click()
+  check(await until(() => page.getByText(/^Casting isn't possible in a room yet\. Leave the room to cast\.$/).first().isVisible()), 'Cast in a room says it is not possible yet')
+  await sleep(1000)
+  check(await page.evaluate(() => !window.__castLoaded && !document.querySelector('video').paused), 'and the room plays on')
+  await setPref('audio.prefer', audioWas)
+  await page.unroute('**/api/play')
+  await page.evaluate(() => sessionStorage.clear())
+  await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
 
   await page.unroute('https://www.gstatic.com/cv/js/sender/**')
   await page.route('https://www.gstatic.com/cv/js/sender/**', (route) =>

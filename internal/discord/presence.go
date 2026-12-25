@@ -203,7 +203,8 @@ func (p *Presence) step() {
 
 func (p *Presence) same(c *card) bool {
 	o := p.want
-	if o == nil || o.w.Title != c.w.Title || o.w.Episode != c.w.Episode || o.w.Paused != c.w.Paused {
+	if o == nil || o.w.Title != c.w.Title || o.w.Episode != c.w.Episode || o.w.Paused != c.w.Paused ||
+		(o.w.Duration > 0) != (c.w.Duration > 0) {
 		return false
 	}
 	return c.w.Paused || math.Abs(o.start.Sub(c.start).Seconds()) < drift.Seconds()

@@ -83,6 +83,25 @@ func TestPausingTheQueueStopsEveryDownloadInFlight(t *testing.T) {
 	}
 }
 
+func TestNoEpisodeReadsAsDownloadingOncePauseAllAnswers(t *testing.T) {
+	d, st, engine := workerQueueWith(t, release(otherHash, "[Group] Show - 02 [1080p].mkv", 500))
+	engine.stuck[otherHash] = true
+	ctx := context.Background()
+	if _, err := st.Enqueue(ctx, 1, 1, []int{2}); err != nil {
+		t.Fatal(err)
+	}
+	runUntil(t, d, func() bool { _, ok := d.prefetch.peekFetching(1, 2); return ok })
+	if rows := queued(t, st); len(rows) != 1 || rows[0].State != "active" {
+		t.Fatalf("queue %+v; want episode 2 downloading", rows)
+	}
+	if err := d.SetPaused(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if rows := queued(t, st); len(rows) != 1 || rows[0].State != "pending" {
+		t.Errorf("queue %+v; want episode 2 back in line by the time the page asks again", rows)
+	}
+}
+
 func TestPausedQueueStaysPausedAcrossARestart(t *testing.T) {
 	d, st := pausableQueue(t)
 	ctx := context.Background()

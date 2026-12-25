@@ -38,13 +38,12 @@ import (
 	utHolepunch "yoru/internal/bt/peer_protocol/ut-holepunch"
 )
 
-type PeerStatus struct {
-	Id  PeerID
-	Ok  bool
-	Err string
-}
-
-const maxDhtPingsPerPeer = 3
+const (
+	maxDhtPingsPerPeer    = 3
+	maxPeerExtensions     = 100
+	maxPeerExtensionName  = 100
+	maxUnsentRepliesBytes = 1 << 20
+)
 
 type PeerConn struct {
 	Peer
@@ -53,10 +52,11 @@ type PeerConn struct {
 	ownMetadataHave   []bool
 	holepunchConnects *rate.Limiter
 
-	holepunchRendezvous *rate.Limiter
-	gaveMetadataSize    bool
-	pingedDhtPort       int
-	dhtPings            int
+	holepunchRendezvous   *rate.Limiter
+	announcedMetadataSize int
+	metadataPiecesSent    int
+	pingedDhtPort         int
+	dhtPings              int
 
 	metadataRequests   []bool
 	sentHaves          bitmap.Bitmap
@@ -91,8 +91,6 @@ type PeerConn struct {
 
 	requestState requestStrategy.PeerRequestState
 
-	outstandingHolepunchingRendezvous map[netip.AddrPort]struct{}
-
 	sentHashRequests   map[hashRequest]struct{}
 	receivedHashPieces map[[32]byte][][32]byte
 
@@ -104,6 +102,7 @@ type PeerConn struct {
 	peerRequestServerRunning      bool
 
 	reconciledHandshakeStats bool
+	lost                     bool
 }
 
 func (*PeerConn) allConnStatsImplField(stats *AllConnStats) *ConnStats {
@@ -532,9 +531,9 @@ func (c *PeerConn) saveOwnMetadata(index int, data []byte) error {
 	if t.haveInfo() {
 		return nil
 	}
-	if len(c.ownMetadata) != t.metadataSize() {
-		c.ownMetadata = make([]byte, t.metadataSize())
-		c.ownMetadataHave = make([]bool, t.metadataPieceCount())
+	if size := c.metadataSize(); len(c.ownMetadata) != size {
+		c.ownMetadata = make([]byte, size)
+		c.ownMetadataHave = make([]bool, metadataPieceCount(size))
 	}
 	copy(c.ownMetadata[(1<<14)*index:], data)
 	c.ownMetadataHave[index] = true
@@ -544,10 +543,19 @@ func (c *PeerConn) saveOwnMetadata(index int, data []byte) error {
 	b := c.ownMetadata
 	c.ownMetadata, c.ownMetadataHave = nil, nil
 	if !t.infoBytesMatchAHash(b) {
-		t.cl.banPeerIP(c.remoteIp())
+		if c.announcedMetadataSize != 0 {
+			t.cl.banPeerIP(c.remoteIp())
+		}
 		return errors.New("peer's metadata matches no expected infohash")
 	}
 	return t.setInfoBytesLocked(b)
+}
+
+func (c *PeerConn) metadataSize() int {
+	if c.announcedMetadataSize != 0 && !c.t.haveInfo() {
+		return c.announcedMetadataSize
+	}
+	return c.t.metadataSize()
 }
 
 func (c *PeerConn) requestPendingMetadata() {
@@ -558,7 +566,7 @@ func (c *PeerConn) requestPendingMetadata() {
 		return
 	}
 	var pending []int
-	for index := 0; index < c.t.metadataPieceCount(); index++ {
+	for index := range metadataPieceCount(c.metadataSize()) {
 		have := c.t.haveMetadataPiece(index)
 		if c.t.metadataApart {
 			have = index < len(c.ownMetadataHave) && c.ownMetadataHave[index]
@@ -634,6 +642,12 @@ func (c *PeerConn) onReadRequest(r Request, startFetch bool) error {
 		return err
 	}
 	if !c.t.havePiece(pieceIndex(r.Index)) {
+		if c.sentHaves.Get(bitmap.BitIndex(r.Index)) {
+			if c.fastEnabled() {
+				c.reject(r)
+			}
+			return nil
+		}
 		return fmt.Errorf("peer requested piece we don't have: %v", r.Index.Int())
 	}
 	pieceLength := c.t.pieceLength(pieceIndex(r.Index))
@@ -806,11 +820,12 @@ func (f *requestFifo) front(live func(Request, uint64) bool) (Request, bool) {
 
 func (c *PeerConn) peerRequestDataReadFailed(err error, r Request) {
 	logLevel := log.Warning
-	if c.t.hasStorageCap() || c.t.closed.IsSet() {
+	if c.t.closed.IsSet() {
 		logLevel = log.Debug
 	}
 	c.logger.Levelf(logLevel, "error reading chunk for peer Request %v: %v", r, err)
 	if c.t.closed.IsSet() {
+		c.deletePeerRequest(r)
 		return
 	}
 	i := pieceIndex(r.Index)
@@ -887,9 +902,6 @@ func (c *PeerConn) mainReadLoop() (err error) {
 				err = fmt.Errorf("decoding message: %w", err)
 			}
 		}()
-		if cb := c.callbacks.ReadMessage; cb != nil && err == nil {
-			cb(c, &msg)
-		}
 		if t.closed.IsSet() || c.closed.IsSet() {
 			return nil
 		}
@@ -1014,6 +1026,9 @@ func (c *PeerConn) mainReadLoop() (err error) {
 		if err != nil {
 			return err
 		}
+		if c.messageWriter.unsentReplies() > maxUnsentRepliesBytes+2*t.metadataSize() {
+			return errors.New("peer does not read our replies")
+		}
 	}
 }
 
@@ -1055,11 +1070,16 @@ func (c *PeerConn) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte) (err
 		c.PeerListenPort = d.Port
 		c.PeerPrefersEncryption = d.Encryption
 		for name, id := range d.M {
+			if !MapContains(c.PeerExtensionIDs, name) &&
+				(len(c.PeerExtensionIDs) >= maxPeerExtensions || len(name) > maxPeerExtensionName) {
+				continue
+			}
 			c.PeerExtensionIDs[name] = id
 		}
-		if d.MetadataSize != 0 && !c.gaveMetadataSize {
-			c.gaveMetadataSize = true
+		if d.MetadataSize != 0 && c.announcedMetadataSize == 0 {
+			c.announcedMetadataSize = d.MetadataSize
 			if err = t.setMetadataSize(d.MetadataSize); err != nil {
+				c.announcedMetadataSize = 0
 				return fmt.Errorf("setting metadata size to %d: %w", d.MetadataSize, err)
 			}
 		}
@@ -1232,6 +1252,16 @@ func (c *PeerConn) LocalAddr() net.Addr {
 	return c.conn.LocalAddr()
 }
 
+func (c *PeerConn) DialAddr() (addr PeerRemoteAddr, ok bool) {
+	c.locker().RLock()
+	defer c.locker().RUnlock()
+	return c.dialAddr(), c.dialable()
+}
+
+func (c *PeerConn) dialable() bool {
+	return c.outgoing || c.utp() || (c.PeerListenPort > 0 && c.PeerListenPort <= 65535)
+}
+
 func (c *PeerConn) dialAddr() PeerRemoteAddr {
 	if c.outgoing || c.PeerListenPort <= 0 || c.PeerListenPort > 65535 {
 		return c.RemoteAddr
@@ -1363,22 +1393,17 @@ func (pc *PeerConn) requestMissingHashes() {
 	if !pc.shouldRequestHashes() {
 		return
 	}
-	info := pc.t.info
 	baseLayer := pp.Integer(merkle.Log2RoundingUp(merkle.RoundUpToPowerOfTwo(
 		uint((pc.t.usualPieceSize() + merkle.BlockSize - 1) / merkle.BlockSize)),
 	))
-	nextFileBeginPiece := 0
 file:
-	for _, file := range info.UpvertedFiles() {
-		fileNumPieces := int((file.Length + info.PieceLength - 1) / info.PieceLength)
+	for _, file := range *pc.t.files {
+		fileNumPieces := file.numPieces()
 		if fileNumPieces <= 1 {
 			continue
 		}
-		curFileBeginPiece := nextFileBeginPiece
-		nextFileBeginPiece += fileNumPieces
 		haveAllHashes := true
-		for i := range fileNumPieces {
-			torrentPieceIndex := curFileBeginPiece + i
+		for torrentPieceIndex := range file.PieceIndices() {
 			if !pc.peerHasPiece(torrentPieceIndex) {
 				continue file
 			}
@@ -1389,16 +1414,10 @@ file:
 		if haveAllHashes {
 			continue
 		}
-		piecesRoot := file.PiecesRoot.Unwrap()
+		piecesRoot := file.piecesRoot.Unwrap()
 		proofLayers := pp.Integer(0)
 		for index := 0; index < fileNumPieces; index += 512 {
-			length := merkle.RoundUpToPowerOfTwo(uint(min(512, fileNumPieces-index)))
-			if length < 2 {
-				panic(length)
-			}
-			if length%2 != 0 {
-				pc.protocolLogger.Levelf(log.Warning, "requesting odd hashes length %d", length)
-			}
+			length := max(2, merkle.RoundUpToPowerOfTwo(uint(min(512, fileNumPieces-index))))
 			msg := pp.Message{
 				Type:        pp.HashRequest,
 				PiecesRoot:  piecesRoot,
@@ -1858,11 +1877,6 @@ func (c *PeerConn) checkReceivedChunk(req RequestIndex, msg *pp.Message, ppReq R
 	c.decExpectedChunkReceive(req)
 
 	{
-		if c.requestState.Requests.Contains(req) {
-			for _, f := range c.callbacks.ReceivedRequested {
-				f(PeerMessageEvent{c.peerPtr(), msg})
-			}
-		}
 		if c.deleteRequest(req) || c.requestState.Cancelled.CheckedRemove(req) {
 			intended = true
 			if c.isLowOnRequests() {

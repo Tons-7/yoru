@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
   type RefObject,
 } from 'react'
@@ -15,6 +16,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import {
   api,
+  ApiError,
+  beacon,
   type AudioTrack,
   type SkipMarkResult,
   type SkipRange,
@@ -34,15 +37,18 @@ import { toast } from '../lib/toast'
 import { SHOW_SHORTCUTS } from '../components/keys'
 import { PlayIcon } from '../components/PosterCard'
 import { CloseButton, Spinner, SwitchTrack } from '../components/ui'
-import { menuItems, pressCloses, useDismiss, useMediaQuery, useMenuButton, useModalFocus, useRoomAbove, walkMenu } from '../lib/hooks'
+import { menuItems, pressCloses, useDismiss, useEscapeLayer, useMediaQuery, useMenuButton, useModalFocus, useRoomAbove, useSidewaysPhone, useSwipeDown, walkMenu } from '../lib/hooks'
+import { useDeviceWord } from '../lib/shelf'
 import { readKey, writeKey } from '../lib/storage'
 import { buttonClass } from '../lib/ui'
 import { copyText } from '../lib/downloads'
-import { attachVideo, detachVideo } from '../lib/miniplayer'
+import { attachVideo, detachVideo, setTV } from '../lib/miniplayer'
 import { jump } from '../lib/seekIntent'
+import { heldByRoom, keepApart } from '../lib/together'
 import { actionFor, keyHint, keyScope, useKeymap, type KeyAction } from '../lib/keymap'
-import { getSleep, noteInput, setSleep, useSleep, type Sleep } from '../lib/watching'
-import { useAnime4K, type UpscaleTier } from './anime4k'
+import { reach } from '../lib/reach'
+import { getSleep, noteInput, setSleep, unattendedRun, useSleep, type Sleep } from '../lib/watching'
+import { useAnime4K, webgpuAvailable, type UpscaleTier } from './anime4k'
 import { audioDelayed, releaseAudio, watchAudioDelay } from './audioDelay'
 import {
   rateLabel,
@@ -57,11 +63,10 @@ import { formatFps } from './rates'
 import { useTouchGestures } from './gestures'
 import { castImpossible, episodeKey, useCast, type CastPhase, type CastSdk, type QueuedMedia } from './cast'
 import { useAirPlay } from './airplay'
-import { saveScreenshot } from './screenshot'
+import { drawStill, saveScreenshot } from './screenshot'
 import {
   SKIPPED_GUARD,
   skipKind,
-  untilWatching,
   useAutoSkip,
   useDocumentPiP,
   useEmbeddedFonts,
@@ -70,16 +75,18 @@ import {
   useKeepAlive,
   useSeekRecovery,
   useSlowLink,
+  useSteadyLink,
   useStallWatchdog,
   useSubtitles,
   useSystemFullscreen,
   useThumbnails,
+  useDrawnSheet,
   useVideoPiP,
   type AutoSkip,
   type Sheet,
 } from './hooks'
 import { useNativeCaptions } from './captions'
-import { QUALITIES, setDeviceQuality, useNetwork } from './network'
+import { QUALITIES, pickQuality, useNetwork } from './network'
 import { ENCODERS } from './encoders'
 import { readSubtitleFile } from './ownSubs'
 import { castStyle, previewStyle, SUB_LOOKS, subLookLabel, type SubLook } from './subLook'
@@ -102,7 +109,8 @@ function toggleFullscreen(shell: HTMLElement | null, video: HTMLVideoElement | n
       })
       .catch(() => {})
   } else {
-    ;(video as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null)?.webkitEnterFullscreen?.()
+    const phone: (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null = video
+    phone?.webkitEnterFullscreen?.()
   }
 }
 
@@ -118,8 +126,10 @@ function dropResume(video: HTMLVideoElement | null) {
 function resumeAfterRebuild(video: HTMLVideoElement | null, wasPlaying: boolean) {
   if (!video || !wasPlaying) return
   dropResume(video)
+  const slept = getSleep().kind === 'fired'
   const resume = () => {
     pendingResume.delete(video)
+    if (heldByRoom(video) || (!slept && getSleep().kind === 'fired')) return
     void video.play().catch(() => {})
   }
   pendingResume.set(video, resume)
@@ -140,19 +150,46 @@ const LANGUAGE_TAGS: Record<string, string[]> = {
   id: ['id', 'ind', 'indonesian'],
   vi: ['vi', 'vie', 'vietnamese'],
   th: ['th', 'tha', 'thai'],
+  ja: ['ja', 'jpn', 'jap', 'japanese'],
 }
+
+function trackLanguage(t: { language?: string; title?: string }): string {
+  const tag = t.language?.trim().toLowerCase() ?? ''
+  if (tag && tag !== 'und') return tag
+  for (const word of t.title?.toLowerCase().match(/[a-z]{3,}/g) ?? []) {
+    const named = Object.entries(LANGUAGE_TAGS).find(([, tags]) => tags.includes(word))
+    if (named) return named[0]
+  }
+  return ''
+}
+
+function speaks(t: SubtitleTrack, code: string): boolean {
+  const tags = LANGUAGE_TAGS[code] ?? [code]
+  const language = trackLanguage(t)
+  return tags.includes(language) || tags.includes(language.split(/[-_]/)[0])
+}
+
 const SIGNS = /\b(signs?|songs?|s&s|forced)\b/i
+const FULL = /\b(full|dialog(ue)?|complete)\b/i
+const TELLING = /\b(signs?|songs?|s&s|forced|commentary|sdh)\b/i
+
+const signsTitle = (title = '') => SIGNS.test(title) && !FULL.test(title)
+
+function signsOnly(t: SubtitleTrack, tracks: SubtitleTrack[]): boolean {
+  if (signsTitle(t.title)) return true
+  if (!t.forced || FULL.test(t.title ?? '')) return false
+  return tracks.some((o) => !o.forced && !signsTitle(o.title) && languageName(o.language) === languageName(t.language))
+}
 
 function chooseTrack(tracks: SubtitleTrack[], languages: string[] = ['en']): SubtitleTrack {
-  const dialogue = (t: SubtitleTrack) => !SIGNS.test(t.title ?? '')
-  const speaks = (code: string) => (t: SubtitleTrack) =>
-    (LANGUAGE_TAGS[code] ?? [code]).includes((t.language ?? '').toLowerCase())
+  const dialogue = (t: SubtitleTrack) => !signsOnly(t, tracks)
 
   for (const code of languages) {
-    const is = speaks(code)
+    const is = (t: SubtitleTrack) => speaks(t, code)
     const found =
       tracks.find((t) => is(t) && dialogue(t) && t.default) ??
       tracks.find((t) => is(t) && dialogue(t)) ??
+      tracks.find((t) => is(t) && t.default) ??
       tracks.find((t) => is(t))
     if (found) return found
   }
@@ -174,12 +211,17 @@ function chooseWithDub(
   if (!understood || withDub === 'same') return chooseTrack(tracks, languages)
   if (withDub === 'off') return null
   for (const code of languages) {
-    const tags = LANGUAGE_TAGS[code] ?? [code]
-    const signs = tracks.find((t) => tags.includes((t.language ?? '').toLowerCase()) && SIGNS.test(t.title ?? ''))
+    const signs = tracks.find((t) => speaks(t, code) && signsOnly(t, tracks))
     if (signs) return signs
   }
   return null
 }
+
+const pausedOnPicture = (video: HTMLVideoElement | null) =>
+  !!video?.paused && video.readyState >= HTMLMediaElement.HAVE_METADATA
+
+const missingGPU = () =>
+  window.isSecureContext ? "needs WebGPU, which this browser doesn't have" : "needs Yoru's HTTPS address"
 
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2]
 
@@ -207,6 +249,7 @@ const SUBTITLE_WAIT = 5000
 const OWN_TRACK = -1
 const JIMAKU_TRACK = -100
 const NO_TRACKS: SubtitleTrack[] = []
+const NO_AUTO_SKIP: AutoSkip = { op: false, ed: false, recap: false, preview: false, chapter: false }
 
 interface JimakuFile {
   index: number
@@ -250,6 +293,7 @@ export interface PlaybackSettings {
 export interface PlayerControls {
   fullscreen: () => void
   settings: (open: boolean) => void
+  carryOn: () => void
 }
 
 export interface PlayerFacts {
@@ -274,7 +318,10 @@ export interface PlayerProps {
   onFacts?: (facts: PlayerFacts) => void
   nextLabel?: string
   onSkipVote?: (id: string, up: boolean) => void
-  skipMarks?: { mark: (kind: 'op' | 'ed', start: number, end: number) => Promise<SkipMarkResult>; forget: () => void }
+  onWrongSkip?: (kind: 'op' | 'ed') => void
+  skipsFinding?: boolean
+  onAudioPicked?: (track: number) => void
+  skipMarks?: { mark: (kind: 'op' | 'ed', start: number, end: number) => Promise<SkipMarkResult>; forget: () => Promise<void> }
   autoPlay: boolean
   subLanguages?: string[]
   withDub?: 'signs' | 'off' | 'same'
@@ -290,19 +337,33 @@ export interface PlayerProps {
   title: string
   subtitle?: string
   artwork?: string
-  onProgress: (position: number, duration: number, played: number, final: boolean, paused: boolean) => void
+  onProgress: (
+    position: number,
+    duration: number,
+    played: number,
+    final: boolean,
+    paused: boolean,
+    still?: boolean,
+    closing?: boolean,
+  ) => void
   onEnded: () => void
   onNext?: (by: 'button' | 'key' | 'media') => void
   onPrevious?: () => void
   onTVMovedOn?: (animeId: number, episode: number) => void
   onResume?: (by: 'play' | 'seek') => void
   onEndStuck?: (detail: Record<string, unknown>) => void
-  onSessionLost?: () => Promise<unknown>
+  onSessionLost?: () => Promise<string | undefined>
   onUndecodable?: () => boolean
   onSlowLink?: () => void
+  onSteadyLink?: (bitsPerSecond: number, playedSeconds: number) => void
+  switching?: string
+  held?: { card: ReactNode; ask: () => void }
   onPickRelease?: () => void
   overlay?: ReactNode
+  says?: string
   endScreen?: ReactNode
+  endAsks?: boolean
+  together?: boolean
   aside?: ReactNode
   asideOpen?: boolean
   fullExtra?: ReactNode
@@ -310,7 +371,7 @@ export interface PlayerProps {
   onSay?: () => void
   onChat?: () => void
   castBurn?: boolean
-  mini?: { onExpand: () => void }
+  mini?: { onExpand: () => void; idle?: boolean }
 }
 
 export function Player({
@@ -330,6 +391,9 @@ export function Player({
   onFacts,
   nextLabel,
   onSkipVote,
+  onWrongSkip,
+  skipsFinding = false,
+  onAudioPicked,
   skipMarks,
   autoPlay,
   subLanguages,
@@ -356,9 +420,15 @@ export function Player({
   onSessionLost,
   onUndecodable,
   onSlowLink,
+  onSteadyLink,
+  switching,
+  held: asking,
   onPickRelease,
   overlay,
+  says = '',
   endScreen,
+  endAsks = false,
+  together = false,
   aside,
   asideOpen = false,
   fullExtra,
@@ -393,14 +463,17 @@ export function Player({
   const [rate, setRate] = useState(() => loadPersisted().rate ?? 1)
   const fast = useRef(false)
   const [controlsVisible, setControlsVisible] = useState(true)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [notices] = useState(noticeBoard)
   const noticeTimer = useRef<number | undefined>(undefined)
   useEffect(() => () => window.clearTimeout(noticeTimer.current), [])
-  const showNotice = useCallback((what: string, ms = 900) => {
-    setNotice(what)
-    window.clearTimeout(noticeTimer.current)
-    noticeTimer.current = window.setTimeout(() => setNotice(null), ms)
-  }, [])
+  const showNotice = useCallback(
+    (what: string, ms = 900, unspoken = false) => {
+      notices.put(what, unspoken)
+      window.clearTimeout(noticeTimer.current)
+      noticeTimer.current = window.setTimeout(() => notices.put(''), ms)
+    },
+    [notices],
+  )
   const showVolume = useCallback(() => showNotice(VOLUME_NOTICE), [showNotice])
   const [track, setTrack] = useState<number | null>(null)
 
@@ -420,13 +493,24 @@ export function Player({
     [subScale, changeSubScale, showNotice],
   )
   const [subDelay, setSubDelay] = useState(0)
+  const trackList = (stream?.subtitles ?? [])
+    .map((s) => `${s.index}:${s.language ?? ''}:${s.title ?? ''}`)
+    .join('|')
+  const trackEpisode = stream?.id ? episodeKey(stream.id) : ''
+  const openedFile = trackEpisode && `${trackEpisode}|${stream?.duration ?? ''}|${trackList}`
+  const delayFor = useRef('')
+  const readFile = useEffectEvent(() => openedFile)
   useEffect(() => {
+    if (!stream?.id) return
+    const file = `${readFile()}|${keptDelay ?? ''}`
+    if (delayFor.current === file) return
+    delayFor.current = file
     setSubDelay(keptDelay ?? 0)
     if (keptDelay) showNotice(`Subtitle delay ${delayLabel(keptDelay)} (kept for this show)`, 2500)
   }, [stream?.id, keptDelay, showNotice])
   const imageSubtitles = !!stream?.imageSubtitles
   useEffect(() => {
-    if (imageSubtitles) showNotice('Subtitles here are images; mpv or VLC shows them', 8000)
+    if (imageSubtitles) showNotice('These subtitles are pictures. Open or save plays them in another app, such as VLC.', 8000)
   }, [stream?.id, imageSubtitles, showNotice])
   const subDelayRef = useRef(subDelay)
   subDelayRef.current = subDelay
@@ -445,7 +529,7 @@ export function Player({
     if (typeof saved.volume === 'number') video.volume = Math.min(1, Math.max(0, saved.volume))
     if (typeof saved.muted === 'boolean') video.muted = saved.muted
     const apply = () => {
-      const want = fast.current ? 2 : rate
+      const want = together ? 1 : fast.current ? 2 : rate
       if (video.playbackRate !== want) video.playbackRate = want
     }
     apply()
@@ -453,12 +537,20 @@ export function Player({
     return () => {
       for (const ev of ['loadstart', 'loadedmetadata', 'canplay']) video.removeEventListener(ev, apply)
     }
-  }, [video, rate])
+  }, [video, rate, together])
 
-  const changeRate = useCallback((r: number) => {
-    setRate(r)
-    savePersisted({ rate: r })
-  }, [])
+  const roomSpeed = useCallback(() => {
+    if (together) showNotice('Everyone in the room watches at normal speed', 2500)
+    return together
+  }, [together, showNotice])
+  const changeRate = useCallback(
+    (r: number) => {
+      if (roomSpeed()) return
+      setRate(r)
+      savePersisted({ rate: r })
+    },
+    [roomSpeed],
+  )
 
   const [audioTrack, setAudioTrack] = useState(0)
   const [soundState, setSoundState] = useState<SoundOptions>(sound?.options ?? DEFAULT_SOUND)
@@ -476,7 +568,11 @@ export function Player({
   const [subtitlesFor, setSubtitlesFor] = useState<string>()
   const [framedFor, setFramedFor] = useState<string>()
   const playedByHand = useRef<string | undefined>(undefined)
-  const [attached, setAttached] = useState(stream?.id)
+  const [attached, setAttached] = useState<string>()
+  const [still, setStill] = useState<{ at: number; duration: number; note: string } | null>(null)
+  const stillRef = useRef(still)
+  stillRef.current = still
+  const stillCanvas = useRef<HTMLCanvasElement>(null)
   if (stream?.id !== attached) {
     setAttached(stream?.id)
     setSubtitleWaitOver(undefined)
@@ -485,12 +581,33 @@ export function Player({
     setAudioTrack(stream?.audioTrack ?? 0)
     setSoundState(stream?.sound ? soundFrom(stream.sound) : (sound?.options ?? DEFAULT_SOUND))
     setEpoch(0)
-    setResumeAt(startAt)
-    setTime(0)
-    setDuration(0)
+    setResumeAt(still?.at ?? startAt)
+    setTime(still?.at ?? 0)
+    setDuration(still?.duration ?? 0)
     setWaiting(true)
     setLostError(null)
   }
+  const holdPicture = useEffectEvent(() => {
+    if (!video || !switching || !drawStill(stillCanvas.current, video)) return
+    setStill({ at: video.currentTime, duration: video.duration, note: switching })
+    setTime(video.currentTime)
+    setDuration(video.duration)
+  })
+  const isSwitching = !!switching
+  useLayoutEffect(() => {
+    if (isSwitching) holdPicture()
+  }, [isSwitching])
+  const seekStill = useCallback(
+    (to: number) => {
+      const shown = stillRef.current
+      if (!video || !shown) return false
+      setTime(to)
+      setStill({ ...shown, at: to })
+      if (video.readyState >= HTMLMediaElement.HAVE_METADATA) jump(video, to)
+      return true
+    },
+    [video],
+  )
 
   const playlist = stream?.playlist
     ? `${stream.playlist}${epoch ? `?a=${epoch}` : ''}`
@@ -498,6 +615,7 @@ export function Player({
 
   const liveId = useRef(stream?.id)
   liveId.current = stream?.id
+  const recoverRef = useRef<() => void>(() => {})
   const audioChosen = useRef(false)
   const switchAudio = useCallback(
     (index: number) => {
@@ -510,22 +628,30 @@ export function Player({
       void api.post(`/api/stream/${id}/audio?track=${index}`).then(
         () => {
           if (liveId.current !== id) return
+          onAudioPicked?.(index)
           resumeAfterRebuild(video, playing)
           setResumeAt(position(video))
           setWaiting(true)
           setEpoch((e) => e + 1)
         },
-        () => {
+        (err: unknown) => {
           if (liveId.current !== id) return
+          if (onSessionLost && err instanceof ApiError && err.status === 404) {
+            onAudioPicked?.(index)
+            recoverRef.current()
+            return
+          }
           setAudioTrack(before)
           showNotice("Couldn't switch the audio track", 3000)
         },
       )
     },
-    [stream?.id, audioTrack, video, showNotice],
+    [stream?.id, audioTrack, video, showNotice, onAudioPicked, onSessionLost],
   )
+  const soundChosen = useRef(false)
   useEffect(() => {
     audioChosen.current = false
+    soundChosen.current = false
   }, [stream?.id])
 
   const switchSound = useCallback(
@@ -545,30 +671,42 @@ export function Player({
           setEpoch((e) => e + 1)
           sound?.onChange(next)
         },
-        () => {
+        (err: unknown) => {
           if (liveId.current !== id) return
+          if (onSessionLost && err instanceof ApiError && err.status === 404) {
+            soundChosen.current = true
+            sound?.onChange(next)
+            recoverRef.current()
+            return
+          }
           setSoundState(before)
           showNotice("Couldn't change the sound", 3000)
         },
       )
     },
-    [stream?.id, soundState, video, sound, showNotice],
+    [stream?.id, soundState, video, sound, showNotice, onSessionLost],
   )
   const cycleVoice = useCallback(() => {
     switchSound({ voice: VOICE_LEVELS[(VOICE_LEVELS.indexOf(soundState.voice) + 1) % VOICE_LEVELS.length] })
   }, [switchSound, soundState.voice])
 
-  const recoverRef = useRef<() => void>(() => {})
   const recovering = useRef(false)
   const recover = useCallback(() => recoverRef.current(), [])
 
+  const waitsForTap = (v: HTMLVideoElement) => v.paused && v.played.length === 0 && v.hasAttribute('src') && !hls.current
   const undecodable = useCallback(() => {
     if (!onUndecodable?.()) return false
     showNotice("This device couldn't play the original, so it's converted instead", 6000)
     return true
   }, [onUndecodable, showNotice])
-  const airplaySub = track == null ? 'off' : stream?.subtitles.some((t) => t.index === track) ? String(track) : ''
-  const airplayLink = stream?.airplay && (airplaySub ? `${stream.airplay}?sub=${airplaySub}` : stream.airplay)
+  const airplayTexts = (stream?.subtitles ?? []).filter((t) => !t.pictures)
+  const airplayOwn = airplayTexts.find((t) => t.index === track)
+  const airplayTrack =
+    track == null ? undefined : (airplayOwn ?? (airplayTexts.length ? chooseTrack(airplayTexts, subLanguages) : undefined))
+  const airplaySub = airplayTrack ? String(airplayTrack.index) : 'off'
+  const airplayMissing = !stream || track == null || airplayOwn ? '' : airplayTrack ? 'swapped' : 'none'
+  const airplayDelay = airplayOwn ? subDelay : 0
+  const airplayLink = stream?.airplay && `${stream.airplay}?sub=${airplaySub}${airplayDelay ? `&delay=${airplayDelay}` : ''}`
   const reopenStream = useCallback(() => {
     if (!video) return
     resumeAfterRebuild(video, !video.paused && !video.ended)
@@ -576,7 +714,7 @@ export function Player({
     setWaiting(true)
     setEpoch((e) => e + 1)
   }, [video])
-  const { error, final, hls, streamEnded } = useHlsSource(
+  const { error, final, hls, streamEnded, incoming } = useHlsSource(
     video,
     playlist,
     resumeAt,
@@ -585,23 +723,46 @@ export function Player({
     airplayLink,
     reopenStream,
   )
+  const failed = !!(error || lostError)
+  const failedRef = useRef(failed)
+  failedRef.current = failed
   const airplay = useAirPlay(video)
+  const airplaying = airplay.active
+  useEffect(() => {
+    if (!airplaying || !stream?.id) return
+    const path = `/api/stream/${stream.id}/tv`
+    beacon(path, { on: true })
+    return () => beacon(path, { on: false })
+  }, [airplaying, stream?.id])
+  const subtitled = track != null
+  useEffect(() => {
+    if (!airplaying || !subtitled) return
+    const bare = !hls.current && !!video?.hasAttribute('src')
+    if (!bare && !airplayMissing) return
+    showNotice(
+      bare
+        ? 'AirPlay from this device shows the episode without subtitles'
+        : airplayMissing === 'swapped'
+          ? "AirPlay shows the episode's own text subtitles; the ones you chose stay here"
+          : "These subtitles can't go along with AirPlay",
+      6000,
+    )
+  }, [airplaying, airplayMissing, subtitled, video, hls, showNotice])
   const canOpenUp = useAccess().data?.canSwitch === true
   useKeepAlive(video, playlist, recover)
+  const chosenNow = useRef({ track: audioTrack, sound: soundState })
+  chosenNow.current = { track: audioTrack, sound: soundState }
   recoverRef.current = () => {
     if (recovering.current || !onSessionLost) return
     recovering.current = true
     const wasPlaying = !!video && !video.paused && !video.ended
-    const track = audioTrack
-    const snd = soundState
     void onSessionLost()
-      .then(() => {
+      .then((id) => {
+        const { track, sound: snd } = chosenNow.current
         setLostError(null)
-        if (audioChosen.current && stream?.id) {
-          void api.post(`/api/stream/${stream.id}/audio?track=${track}`).catch(() => {})
-        }
-        if (!sameSound(snd, DEFAULT_SOUND) && stream?.id) {
-          void api.post(`/api/stream/${stream.id}/sound${soundQuery(snd)}`).catch(() => {})
+        if (audioChosen.current && id) void api.post(`/api/stream/${id}/audio?track=${track}`).catch(() => {})
+        if ((soundChosen.current || !sameSound(snd, DEFAULT_SOUND)) && id) {
+          void api.post(`/api/stream/${id}/sound${soundQuery(snd)}`).catch(() => {})
         }
         setResumeAt(position(video))
         setWaiting(true)
@@ -614,43 +775,61 @@ export function Player({
       })
   }
   useSeekRecovery(video, hls)
-  useStallWatchdog(video, hls, stream?.id, () => recoverRef.current())
-  useSlowLink(video, onSlowLink)
+  useStallWatchdog(video, hls, incoming, stream?.id, () => recoverRef.current())
+  useSlowLink(video, incoming, onSlowLink)
+  useSteadyLink(video, incoming, onSteadyLink)
   const fonts = useEmbeddedFonts(stream?.fontsUrl, epoch)
   const pip = useDocumentPiP(host)
   const mini = pip.active ? undefined : docked
-  const [extras, setExtras] = useState<{ stream?: string; tracks: SubtitleTrack[] }>({ tracks: [] })
-  const extraTracks = extras.stream === stream?.id ? extras.tracks : NO_TRACKS
+  useEffect(() => {
+    const win = pip.window
+    if (!win) return
+    const events = ['keydown', 'pointerdown', 'pointermove', 'wheel'] as const
+    for (const name of events) win.addEventListener(name, noteInput, { passive: true })
+    return () => {
+      for (const name of events) win.removeEventListener(name, noteInput)
+    }
+  }, [pip.window])
+  const [extras, setExtras] = useState<{ episode?: string; tracks: SubtitleTrack[] }>({ tracks: [] })
+  const extraTracks = useMemo(() => {
+    if (!stream?.id || extras.episode !== episodeKey(stream.id)) return NO_TRACKS
+    const here = `/api/stream/${stream.id}/`
+    return extras.tracks.map((t) => ({ ...t, url: t.url.replace(/^\/api\/stream\/[^/]+\//, here) }))
+  }, [extras, stream?.id])
   const subtitleStream = useMemo(
     () => (stream && extraTracks.length ? { ...stream, subtitles: [...stream.subtitles, ...extraTracks] } : stream),
     [stream, extraTracks],
   )
   const subtitleTracks = subtitleStream?.subtitles ?? NO_TRACKS
-  const pickedFor = useRef<string | null>(null)
+  const picked = useRef<{ episode: string; index: number | null } | null>(null)
   const pickTrack = useCallback(
     (index: number | null) => {
-      pickedFor.current = stream?.id ? episodeKey(stream.id) : null
+      picked.current = stream?.id ? { episode: episodeKey(stream.id), index } : null
       setTrack(index)
     },
     [stream?.id],
   )
   const addTrack = useCallback(
-    (t: SubtitleTrack) => {
+    (t: SubtitleTrack, byItself = false) => {
       if (!stream?.id) return
+      const episode = episodeKey(stream.id)
       setExtras((prev) => {
-        const kept = prev.stream === stream.id ? prev.tracks : []
-        return { stream: stream.id, tracks: [...kept.filter((old) => old.index !== t.index), t] }
+        const kept = prev.episode === episode ? prev.tracks : []
+        return { episode, tracks: [...kept.filter((old) => old.index !== t.index), t] }
       })
+      const own = picked.current
+      if (byItself && own?.episode === episode && own.index !== t.index) return
       pickTrack(t.index)
     },
     [stream?.id, pickTrack],
   )
   const blobs = useRef(new Set<string>())
   useEffect(() => {
+    if (!trackEpisode) return
     const live = new Set(extraTracks.map((t) => t.url).filter((url) => url.startsWith('blob:')))
     for (const url of blobs.current) if (!live.has(url)) URL.revokeObjectURL(url)
     blobs.current = live
-  }, [extraTracks])
+  }, [extraTracks, trackEpisode])
   useEffect(() => () => blobs.current.forEach((url) => URL.revokeObjectURL(url)), [])
   const [soundLag, setSoundLag] = useState(0)
   useEffect(() => {
@@ -734,7 +913,10 @@ export function Player({
         addTrack({ index: OWN_TRACK, title: file.name, url: URL.createObjectURL(new Blob([ass])), whole: true })
         showNotice(`Subtitles: ${file.name}`)
         if (ownKey) {
-          void api.put(`/api/own-subtitle/${ownKey}`, { name: file.name, ass }).then(() => setOwnKept(ownKey), () => {})
+          void api.put(`/api/own-subtitle/${ownKey}`, { name: file.name, ass }).then(
+            () => setOwnKept(ownKey),
+            () => showNotice("Playing with this file, but it couldn't be kept for next time", 6000),
+          )
         }
       } catch (e) {
         showNotice(e instanceof Error ? e.message : "Couldn't read that file", 6000)
@@ -750,13 +932,24 @@ export function Player({
       .then((kept) => {
         if (!live || !kept?.ass) return
         setOwnKept(ownKey)
-        addTrack({ index: OWN_TRACK, title: kept.name, url: URL.createObjectURL(new Blob([kept.ass])), whole: true })
+        addTrack({ index: OWN_TRACK, title: kept.name, url: URL.createObjectURL(new Blob([kept.ass])), whole: true }, true)
       })
       .catch(() => {})
     return () => {
       live = false
     }
   }, [ownKey, addTrack])
+  const savedOwn = stream?.own
+  useEffect(() => {
+    if (!savedOwn) return
+    let live = true
+    void Promise.resolve().then(() => {
+      if (live) addTrack({ index: OWN_TRACK, title: savedOwn.name, url: savedOwn.url, whole: true }, true)
+    })
+    return () => {
+      live = false
+    }
+  }, [savedOwn, addTrack])
   const forgetOwnFile =
     ownKey && ownKept === ownKey
       ? () => {
@@ -774,22 +967,31 @@ export function Player({
     queryFn: () => api.get<{ set: boolean }>('/api/jimaku'),
     enabled: !saved,
   }).data?.set
-  const autoSkipped = useAutoSkip(video, skips, autoSkip, (r) => {
-    if (r.source === 'aniskip' && r.id) onSkipVote?.(r.id, true)
-  })
+  const [marking, setMarking] = useState<(MarkFrom & { marks: unknown }) | null>(null)
+  const markFrom = marking?.marks === skipMarks ? marking : null
+  const autoSkipped = useAutoSkip(
+    video,
+    skips,
+    markFrom ? NO_AUTO_SKIP : autoSkip,
+    (r) => {
+      if (r.source === 'aniskip' && r.id) onSkipVote?.(r.id, true)
+    },
+    stream?.id && episodeKey(stream.id),
+  )
 
+  const elsewhere = videoPip.active || systemFullscreen || airplay.active
   const picture = useAnime4K({
     video,
     canvas,
     place: pip.window,
-    enabled: !!upscale?.enabled,
+    enabled: !!upscale?.enabled && !(elsewhere && webgpuAvailable()),
     mode: upscale?.mode ?? 'A',
     tier: upscale?.tier ?? 'full',
     onSlow: upscale?.onSlow,
     source: playlist,
     smooth: smooth && {
       ...smooth,
-      enabled: smooth.enabled && !videoPip.active && !systemFullscreen && !airplay.active,
+      enabled: smooth.enabled && !elsewhere,
     },
   })
   const knownScreenHz = useKnownScreenHz()
@@ -801,33 +1003,75 @@ export function Player({
   useEffect(() => tellSmoothState(smoothState), [smoothState])
   const noticeFailure = useEffectEvent((what: string) => showNotice(what, 6000))
   useEffect(() => {
-    if (upscaleState === 'failed') noticeFailure('Anime4K stopped; playing without it.')
-    if (upscaleState === 'unsupported') noticeFailure("Anime4K needs WebGPU, which this browser doesn't have.")
+    if (upscaleState === 'failed') noticeFailure("Anime4K couldn't run on this device; playing without it.")
+    if (upscaleState === 'unsupported') noticeFailure(`Anime4K ${missingGPU()}.`)
   }, [upscaleState])
   useEffect(() => {
     if (smoothState === 'failed') noticeFailure("Smooth motion couldn't start; playing without it.")
-    if (smoothState === 'unsupported') noticeFailure("Smooth motion needs WebGPU, which this browser doesn't have.")
+    if (smoothState === 'unsupported') noticeFailure(`Smooth motion ${missingGPU()}.`)
   }, [smoothState])
+  const picturesHidden = systemFullscreen && subtitleTracks.some((t) => t.index === track && t.pictures)
+  useEffect(() => {
+    if (!picturesHidden) return
+    return () => showNotice("Picture subtitles can't show in the phone's full screen", 6000)
+  }, [picturesHidden, showNotice])
+  const picturesFloating = videoPip.active && subtitleTracks.some((t) => t.index === track && t.pictures)
+  useEffect(() => {
+    if (picturesFloating) showNotice("Picture subtitles can't show in picture in picture", 6000)
+  }, [picturesFloating, showNotice])
+  const leaveSystemFullscreen = systemFullscreen && (failed || endAsks || !!asking)
+  useEffect(() => {
+    const phone: (HTMLVideoElement & { webkitExitFullscreen?: () => void }) | null = video
+    if (leaveSystemFullscreen) phone?.webkitExitFullscreen?.()
+  }, [leaveSystemFullscreen, video])
   const drawn = upscaleState === 'on' || smoothState === 'on'
   const painted = useFreshFrames(video, drawn)
   const showUpscaled = drawn && painted
 
-  const trackList = (stream?.subtitles ?? [])
-    .map((s) => `${s.index}:${s.language ?? ''}:${s.title ?? ''}`)
-    .join('|')
-  const audioLanguage = stream?.audio?.[audioTrack]?.language ?? ''
+  const playedAudio = stream?.audio?.[audioTrack]
+  const audioLanguage = playedAudio ? trackLanguage(playedAudio) : ''
+  const toldForeign = useRef('')
+  const noteForeign = useEffectEvent((chosen: SubtitleTrack | null | undefined) => {
+    const wanted = subLanguages?.length ? subLanguages : ['en']
+    const language = chosen && trackLanguage(chosen)
+    if (!language || wanted.some((code) => speaks(chosen, code)) || toldForeign.current === openedFile) return
+    toldForeign.current = openedFile
+    showNotice(`No ${languageName(wanted[0])} subtitles in this release, showing ${languageName(language)}`, 6000)
+  })
   const [chosenFor, setChosenFor] = useState<string>()
-  const trackEpisode = stream?.id ? episodeKey(stream.id) : ''
+  const tracksFrom = useRef({ file: '', away: false })
+  const tvSubtitles = useRef<{ episode: string; language: string | null | undefined } | null>(null)
+  const languagesWanted = subLanguages?.join(',')
   useEffect(() => {
-    const kept = pickedFor.current === trackEpisode && (track === null || subtitleTracks.some((t) => t.index === track))
+    if (!trackEpisode) {
+      tracksFrom.current.away = true
+      setChosenFor(undefined)
+      return
+    }
+    const sameFile = !tracksFrom.current.away || tracksFrom.current.file === openedFile
+    tracksFrom.current = { file: openedFile, away: false }
+    const kept =
+      picked.current?.episode === trackEpisode &&
+      (track === null || (sameFile && subtitleTracks.some((t) => t.index === track)))
     if (!kept) {
-      pickedFor.current = null
-      const tracks = [...(stream?.subtitles ?? [])].sort((a, b) => Number(!!a.pictures) - Number(!!b.pictures))
-      setTrack(tracks.length ? (chooseWithDub(tracks, subLanguages ?? ['en'], audioLanguage, withDub)?.index ?? null) : null)
+      const onTV = tvSubtitles.current?.episode === trackEpisode ? tvSubtitles.current.language : undefined
+      picked.current = onTV === null ? { episode: trackEpisode, index: null } : null
+      let tracks = (stream?.subtitles ?? []).toSorted((a, b) => Number(!!a.pictures) - Number(!!b.pictures))
+      if (onTV === null) tracks = []
+      else if (onTV) {
+        const same = tracks.filter((t) => languageName(t.language) === languageName(onTV))
+        tracks = same.length ? same : tracks.filter((t) => !languageName(t.language))
+      }
+      const languages = subLanguages ?? ['en']
+      const chosen = tracks.length
+        ? (chooseWithDub(tracks, languages, audioLanguage, withDub) ?? (onTV ? chooseTrack(tracks, languages) : null))
+        : null
+      setTrack(chosen?.index ?? null)
+      if (onTV === undefined) noteForeign(chosen)
     }
     setChosenFor(trackList)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trackEpisode, trackList, audioLanguage, withDub])
+  }, [trackEpisode, trackList, audioLanguage, withDub, languagesWanted])
 
   useEffect(() => {
     if (!stream?.id) return
@@ -842,6 +1086,7 @@ export function Player({
     if (stream?.id && (subtitlesDrawable || subtitleWaitOver === stream.id)) setSubtitlesFor(stream.id)
   }, [stream?.id, subtitlesDrawable, subtitleWaitOver])
   const subtitlesSettled = !!stream?.id && subtitlesFor === stream.id
+  if (still && (failed || (stream ? framedFor === stream.id && subtitlesSettled : !switching))) setStill(null)
   useEffect(() => {
     if (!stream?.id) playedByHand.current = undefined
     return () => dropResume(video)
@@ -861,29 +1106,54 @@ export function Player({
   const autoPlayRef = useRef(autoPlay)
   autoPlayRef.current = autoPlay
   const pausedByUser = useRef<string | null>(null)
+  const playingFor = useRef<string | null>(null)
+  const [heldFor, setHeldFor] = useState<string | null>(null)
+  const [sleptFor, setSleptFor] = useState<string>()
+  const [hadTV, setHadTV] = useState('')
+  const blockedRef = useRef(false)
   useEffect(() => {
     if (!video || !stream?.id) return
     const key = episodeKey(stream.id)
+    const onPlay = () => {
+      playingFor.current = key
+      setHeldFor(null)
+      setHadTV('')
+    }
     const onPause = () => {
-      if (!video.ended && video.currentTime > 1) pausedByUser.current = key
+      if (blockedRef.current) return
+      playingFor.current = null
+      if (video.ended || video.currentTime <= 1) return
+      pausedByUser.current = key
+      setHeldFor(key)
     }
     const onPlaying = () => {
       if (pausedByUser.current === key) pausedByUser.current = null
     }
+    video.addEventListener('play', onPlay)
     video.addEventListener('pause', onPause)
+    video.addEventListener('ended', onPause)
     video.addEventListener('playing', onPlaying)
     return () => {
+      video.removeEventListener('play', onPlay)
       video.removeEventListener('pause', onPause)
+      video.removeEventListener('ended', onPause)
       video.removeEventListener('playing', onPlaying)
     }
   }, [video, stream?.id])
   const holdingStart = autoPlay && !!stream?.id && !subtitlesSettled
+  const wasPlayingHere = useEffectEvent((key: string) => !together && playingFor.current === key)
   useEffect(() => {
-    if (!video || !stream?.id || !autoPlayRef.current || !subtitlesSettled || playedByHand.current === stream.id) return
-    if (pausedByUser.current === episodeKey(stream.id)) return
+    if (!video || !stream?.id || !subtitlesSettled || playedByHand.current === stream.id) return
+    const key = episodeKey(stream.id)
+    const carriesOn = wasPlayingHere(key)
+    if (!carriesOn && (!autoPlayRef.current || pausedByUser.current === key)) return
     const id = stream.id
     const start = () => {
-      if (castingRef.current) return
+      if (castingRef.current || (carriesOn && playingFor.current !== key)) return
+      if (getSleep().kind === 'fired' && (carriesOn || unattendedRun().length > 0)) {
+        setSleptFor(key)
+        return
+      }
       void video.play().catch((e: unknown) => {
         if (e instanceof DOMException && e.name === 'NotAllowedError') setFramedFor(id)
       })
@@ -923,9 +1193,11 @@ export function Player({
     }
 
     let finished = false
-    const report = (at: number, final = false) => {
-      reporter(at, duration, played, final, video.paused)
+    let saved = resumeRef.current
+    const report = (at: number, final = false, leaving = false, closing = false) => {
+      reporter(at, duration, played, final, video.paused, leaving && played < 1 && Math.abs(at - saved) < 1, closing)
       played = 0
+      saved = at
       finished = final
     }
     placeRef.current = (at, d) => {
@@ -933,11 +1205,14 @@ export function Player({
       if (d > 0) duration = d
     }
     const id = window.setInterval(() => {
-      if (!video.paused && duration > 0) report(position)
+      if (!video.paused && duration > 0 && !failedRef.current) report(position)
     }, 10_000)
 
     const flush = () => {
       if (duration > 0) report(position)
+    }
+    const leave = () => {
+      if (duration > 0) report(position, false, true, true)
     }
     const ended = () => {
       if (duration > 0) report(duration, true)
@@ -948,7 +1223,7 @@ export function Player({
     video.addEventListener('pause', flush)
     video.addEventListener('play', flush)
     video.addEventListener('ended', ended)
-    window.addEventListener('pagehide', flush)
+    window.addEventListener('pagehide', leave)
     return () => {
       window.clearInterval(id)
       video.removeEventListener('timeupdate', onTime)
@@ -956,53 +1231,124 @@ export function Player({
       video.removeEventListener('pause', flush)
       video.removeEventListener('play', flush)
       video.removeEventListener('ended', ended)
-      window.removeEventListener('pagehide', flush)
+      window.removeEventListener('pagehide', leave)
       placeRef.current = null
-      if (duration > 0 && !finished) report(position, true)
+      if (duration > 0 && !finished) report(position, true, true)
     }
   }, [video, stream?.id])
 
-  const { phase: castPhase, sdkState: castSdk, device: castDevice, remote, playing: castPlaying, start: startCast,
+  const { phase: castPhase, sdkState: castSdk, device: castDevice, remote, playing: castPlaying, taken: castTaken, start: startCast,
     connect: connectCast, stop: stopCast, playPause: castPlayPause, seek: castSeek } = useCast()
   const casting = castPhase === 'connected' && !!stream?.id && castPlaying === episodeKey(stream.id)
   const castingRef = useRef(casting)
   castingRef.current = casting
+  const tvEpisode = casting ? trackEpisode : castPhase === 'connected' && !castTaken ? hadTV : ''
+  if (tvEpisode !== hadTV) setHadTV(tvEpisode)
+  const forTV = !!tvEpisode && !!trackEpisode && tvEpisode !== trackEpisode && !together
+  if (forTV) {
+    pausedByUser.current = trackEpisode
+    if (heldFor !== trackEpisode) setHeldFor(trackEpisode)
+  }
+  const endCast = useCallback(() => {
+    stopCast()
+    if (stream?.id) beacon(`/api/stream/${stream.id}/tv`, { on: false })
+  }, [stopCast, stream?.id])
+  const blocked = !!asking && !casting
+  blockedRef.current = blocked
+  const askAgain = useEffectEvent(() => asking?.ask())
+  const stopped = useRef<typeof hls.current>(null)
+  useEffect(() => {
+    if (blocked) return
+    if (stopped.current && stopped.current === hls.current)
+      stopped.current.startLoad(video?.buffered.length ? -1 : video?.currentTime || resumeRef.current || -1)
+    stopped.current = null
+  }, [video, blocked, hls])
+  useEffect(() => {
+    if (!video || !blocked) return
+    const refuse = () => {
+      if (!blockedRef.current) return
+      video.pause()
+      askAgain()
+    }
+    const rejoinOnPlay = keepApart(video)
+    if (!video.paused) video.pause()
+    stopped.current = hls.current
+    stopped.current?.stopLoad()
+    video.addEventListener('play', refuse)
+    return () => {
+      video.removeEventListener('play', refuse)
+      rejoinOnPlay()
+    }
+  }, [video, blocked, hls])
+  const carryOn = useCallback(() => {
+    playingFor.current = trackEpisode
+    pausedByUser.current = null
+    setHeldFor(null)
+    void video?.play().catch(() => {})
+  }, [video, trackEpisode])
   const castTo = useCallback(async () => {
-    if (!stream?.id || !video) return
+    if (!stream?.id || !video) return true
     let wasPlaying = false
+    const sending = `Sending to ${castDevice || 'the TV'}…`
+    showNotice(sending, 60_000)
     try {
-      const chosen = stream.subtitles.find((t) => t.index === track)
+      const own = stream.subtitles.find((t) => t.index === track)
+      const texts = stream.subtitles.filter((t) => !t.pictures)
+      const chosen = own ?? (track != null && texts.length ? chooseTrack(texts, subLanguages) : undefined)
       const params = new URLSearchParams()
-      if (chosen && (castBurn || chosen.pictures)) {
-        params.set('burn', String(track))
-        params.set('delay', String(subDelay))
-      }
-      if (chosen?.language) params.set('sub', chosen.language)
+      if (chosen && (castBurn || chosen.pictures)) params.set('burn', String(chosen.index))
+      if (chosen) params.set('delay', String(own ? subDelay : 0))
+      const off = track == null && picked.current?.episode === episodeKey(stream.id) && picked.current.index === null
+      if (chosen) params.set('sub', chosen.language || 'und')
+      else if (!off) params.set('sub', 'auto')
       const link = await api.post<{
         url: string
         subtitles: Array<{ index: number; language?: string; title?: string; url: string }>
         note?: string
         queue?: QueuedMedia[]
       }>(`/api/stream/${stream.id}/cast${params.size ? `?${params}` : ''}`)
+      if (liveId.current !== stream.id) return true
       if (link.note) showNotice(link.note, 6000)
-      else if (track != null && !chosen) showNotice("The TV shows the episode's own subtitles; loaded ones stay here", 6000)
-      const shown = track == null ? -1 : link.subtitles.findIndex((s) => s.index === track)
+      else if (track != null && !own) {
+        showNotice(chosen ? "The TV shows the episode's own subtitles; loaded ones stay here" : "Loaded subtitles can't go to the TV", 6000)
+      }
+      const shown = chosen ? link.subtitles.findIndex((s) => s.index === chosen.index) : -1
       wasPlaying = !video.paused && !video.ended
       video.pause()
       await startCast({
         key: episodeKey(stream.id), url: link.url, title: title ?? '', subtitle, artwork, startAt: position(video),
         subtitles: link.subtitles, subtitleTrack: shown >= 0 ? shown : undefined,
         textStyle: castStyle(lookPreset, subScale),
-        queue: (link.queue ?? []).map((q) => ({ ...q, subtitleTrack: q.subtitles.length ? 0 : undefined })),
+        queue: (getSleep().kind === 'episode' ? [] : (link.queue ?? [])).map((q) => ({ ...q, subtitleTrack: q.subtitles.length ? 0 : undefined })),
       })
+      tvSubtitles.current = { episode: '', language: off ? null : chosen?.language === 'und' ? undefined : chosen?.language }
+      return true
     } catch (e) {
       if (wasPlaying && !castingRef.current) void video.play().catch(() => {})
       const message = e instanceof Error ? e.message : String(e)
       if (!/cancel/i.test(message)) showNotice(`Couldn't cast: ${message}`, 6000)
+      return false
+    } finally {
+      if (notices.now().text === sending) notices.put('')
     }
-  }, [stream, video, track, title, subtitle, artwork, startCast, showNotice, castBurn, subDelay, lookPreset, subScale])
+  }, [stream, video, track, title, subtitle, artwork, startCast, showNotice, notices, castBurn, subDelay, lookPreset, subScale, subLanguages, castDevice])
   const castToRef = useRef(castTo)
   castToRef.current = castTo
+  useEffect(() => {
+    if (!forTV || !video || !subtitlesSettled) return
+    let left = false
+    void castToRef.current().then((sent) => {
+      if (!sent && !left) setHadTV('')
+    })
+    return () => {
+      left = true
+    }
+  }, [forTV, video, subtitlesSettled, trackEpisode])
+  useEffect(() => {
+    if (!casting) return
+    setTV({ playing: !remote.paused, toggle: castPlayPause })
+    return () => setTV(null)
+  }, [casting, remote.paused, castPlayPause])
   const tvMovedOn = useRef(onTVMovedOn)
   tvMovedOn.current = onTVMovedOn
   const lastOnTV = useRef(castPlaying)
@@ -1010,11 +1356,17 @@ export function Player({
     const was = lastOnTV.current
     lastOnTV.current = castPlaying
     if (!stream?.id || !castPlaying || castPlaying === was || was !== episodeKey(stream.id)) return
+    if (getSleep().kind === 'episode') setSleep({ kind: 'fired' })
+    if (tvSubtitles.current) tvSubtitles.current = { ...tvSubtitles.current, episode: castPlaying }
     const on = /^(-?\d+)-(\d+)$/.exec(castPlaying)
     if (on) tvMovedOn.current?.(Number(on[1]), Number(on[2]))
   }, [castPlaying, stream?.id])
   const chooseTV = useCallback(async () => {
-    setNotice(null)
+    if (together) {
+      showNotice("Casting isn't possible in a room yet. Leave the room to cast.", 5000)
+      return
+    }
+    notices.put('')
     try {
       if (!(await connectCast())) return
     } catch (e) {
@@ -1022,22 +1374,32 @@ export function Player({
       return
     }
     await castToRef.current()
-  }, [connectCast, showNotice])
+  }, [connectCast, showNotice, notices, together])
   useEffect(() => {
-    if (casting) video?.pause()
-  }, [casting, video])
+    if (!casting) return
+    if (together) {
+      endCast()
+      showNotice("Casting stopped. It isn't possible in a room yet.", 5000)
+    } else video?.pause()
+  }, [casting, video, together, endCast, showNotice])
   const remoteRef = useRef(remote)
   if (casting && remote.key === castPlaying) remoteRef.current = remote
+  useEffect(() => {
+    if (casting && remote.key === castPlaying && remote.time > 0) placeRef.current?.(remote.time, remote.duration)
+  }, [casting, remote, castPlaying])
   useEffect(() => {
     if (!casting || !stream?.id) return
     const reporter = reportRef.current
     const sid = stream.id
     let played = 0
     let last = remoteRef.current.time
+    let asked = Date.now()
     const id = window.setInterval(() => {
       const r = remoteRef.current
       const step = r.time - last
-      if (step > 0 && step < 15) played += step
+      const now = Date.now()
+      if (step > 0 && step < Math.max(15, ((now - asked) / 1000) * 1.5)) played += step
+      asked = now
       last = r.time
       if (r.duration > 0 && !r.paused) {
         reporter(r.time, r.duration, played, false, false)
@@ -1099,17 +1461,35 @@ export function Player({
   }, [video, stream?.id, planned, copied, streamEnded])
 
   const togglePlay = useCallback(() => {
+    if (castingRef.current) return castPlayPause()
     if (!video) return
     if (video.paused) void video.play().catch(() => {})
     else video.pause()
-  }, [video])
+  }, [video, castPlayPause])
 
   const seekBy = useCallback(
     (delta: number) => {
-      if (!video) return
-      jump(video, Math.max(0, Math.min(video.duration || 0, video.currentTime + delta)))
+      if (castingRef.current) {
+        const r = remoteRef.current
+        castSeek(Math.max(0, Math.min(r.duration || Infinity, r.time + delta)))
+        return true
+      }
+      const shown = stillRef.current
+      if (shown) return seekStill(Math.max(0, Math.min(shown.duration, shown.at + delta)))
+      if (!video || !(video.duration > 0)) return false
+      jump(video, Math.max(0, Math.min(video.duration, video.currentTime + delta)))
+      return true
     },
-    [video],
+    [video, castSeek, seekStill],
+  )
+  const seekToShare = useCallback(
+    (share: number) => {
+      const length = stillRef.current?.duration ?? video?.duration ?? NaN
+      if (castingRef.current || !video || !Number.isFinite(length)) return false
+      if (!seekStill(length * share)) jump(video, length * share)
+      return true
+    },
+    [video, seekStill],
   )
 
   const onNextRef = useRef(onNext)
@@ -1129,11 +1509,11 @@ export function Player({
       artwork: artwork ? [{ src: artwork }] : [],
     })
     const handlers: Array<[MediaSessionAction, MediaSessionActionHandler | null]> = [
-      ['play', () => void video.play().catch(() => {})],
-      ['pause', () => video.pause()],
+      ['play', () => (castingRef.current ? remoteRef.current.paused && castPlayPause() : void video.play().catch(() => {}))],
+      ['pause', () => (castingRef.current ? !remoteRef.current.paused && castPlayPause() : video.pause())],
       ['seekbackward', (d) => seekBy(-(d.seekOffset ?? 10))],
       ['seekforward', (d) => seekBy(d.seekOffset ?? 10)],
-      ['seekto', (d) => d.seekTime !== undefined && jump(video, d.seekTime)],
+      ['seekto', (d) => d.seekTime !== undefined && (castingRef.current ? castSeek(d.seekTime) : jump(video, d.seekTime))],
       ['nexttrack', hasNext ? () => onNextRef.current?.('media') : null],
       ['previoustrack', hasPrevious ? () => onPreviousRef.current?.() : null],
     ]
@@ -1152,7 +1532,7 @@ export function Player({
       }
       session.metadata = null
     }
-  }, [video, title, subtitle, artwork, seekBy, hasNext, hasPrevious])
+  }, [video, title, subtitle, artwork, seekBy, hasNext, hasPrevious, castPlayPause, castSeek])
 
   useEffect(() => {
     if (!video || !('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return
@@ -1176,12 +1556,29 @@ export function Player({
   }, [playing])
 
   const sleep = useSleep()
+  const pauseTV = useEffectEvent(() => {
+    if (castPhase === 'connected' && castPlaying && !remote.paused) castPlayPause()
+  })
+  const sleepWas = useRef(sleep.kind)
+  const noteSleep = useEffectEvent(() => {
+    if (sleepWas.current === 'fired') return
+    if (castPhase === 'connected' && castPlaying) setSleptFor(remote.paused ? undefined : castPlaying)
+    else if (video && (!video.paused || pendingResume.has(video))) setSleptFor(trackEpisode)
+    else setSleptFor(undefined)
+  })
   useEffect(() => {
-    if (sleep.kind === 'fired' && video && !video.paused) video.pause()
+    if (sleep.kind === 'fired') {
+      noteSleep()
+      if (video && !video.paused) video.pause()
+      pauseTV()
+    }
+    sleepWas.current = sleep.kind
   }, [sleep, video])
+  const sleptHere =
+    sleep.kind === 'fired' && sleptFor === trackEpisode && !playing && !video?.ended && !(casting && !remote.paused)
 
   useEffect(() => {
-    if (!playing || !('wakeLock' in navigator)) return
+    if (!playing || failed || !('wakeLock' in navigator)) return
     let lock: WakeLockSentinel | null = null
     let gone = false
     let asking = false
@@ -1206,7 +1603,7 @@ export function Player({
       document.removeEventListener('visibilitychange', take)
       void lock?.release()
     }
-  }, [playing])
+  }, [playing, failed])
 
   const seekTimer = useRef<number>(0)
   const markSeeking = useCallback((active: boolean) => {
@@ -1224,13 +1621,25 @@ export function Player({
   const pressClosed = useRef(false)
   const controlsShown = useRef(controlsVisible)
   controlsShown.current = controlsVisible
+  useLayoutEffect(() => {
+    if (controlsVisible && video && video.readyState !== HTMLMediaElement.HAVE_NOTHING) setTime(halfSecond(video))
+  }, [controlsVisible, video])
   const hiddenAtTouch = useRef(false)
+  const touchBegan = useRef<EventTarget | null>(null)
   const [flash, setFlash] = useState<{ dir: 'back' | 'forward'; total: number } | null>(null)
   const run = useRef<{ dir: 'back' | 'forward'; total: number; at: number } | null>(null)
   const flashTimer = useRef<number | undefined>(undefined)
   useEffect(() => () => window.clearTimeout(flashTimer.current), [])
   const pendingTap = useRef<number | undefined>(undefined)
   useEffect(() => () => window.clearTimeout(pendingTap.current), [])
+  const hideTimer = useRef<number | undefined>(undefined)
+  const roundShown = useRef(false)
+  const tappedAway = useRef(-Infinity)
+  const hideByTap = useCallback(() => {
+    tappedAway.current = performance.now()
+    window.clearTimeout(hideTimer.current)
+    setControlsVisible(false)
+  }, [])
   const onSurfaceTouch = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
       if (e.pointerType !== 'touch') return
@@ -1246,7 +1655,10 @@ export function Player({
       const more = !!going && side && going.dir === dir && now - going.at < RUN_MS
       if (more || (now - prev.at < 300 && Math.abs(prev.x - x) < 0.2 && side)) {
         window.clearTimeout(pendingTap.current)
-        seekBy(dir === 'back' ? -10 : 10)
+        if (!seekBy(dir === 'back' ? -10 : 10)) {
+          lastTap.current = { at: 0, x }
+          return
+        }
         const total = more ? going.total + 10 : 10
         run.current = { dir, total, at: now }
         setFlash({ dir, total })
@@ -1259,22 +1671,29 @@ export function Player({
         return
       }
       if (hiddenAtTouch.current) return
+      const single = roundShown.current ? hideByTap : togglePlay
       if (!side) {
-        togglePlay()
+        single()
         return
       }
       window.clearTimeout(pendingTap.current)
-      pendingTap.current = window.setTimeout(togglePlay, 300)
+      pendingTap.current = window.setTimeout(single, 300)
     },
-    [togglePlay, seekBy],
+    [togglePlay, hideByTap, seekBy],
   )
-  const onSurfaceClick = useCallback(() => {
-    if (performance.now() - touchedAt.current < 700 || pressClosed.current) return
-    togglePlay()
-  }, [togglePlay])
+  const firstClosed = useRef(false)
+  const onSurfaceClick = useCallback(
+    (e: React.MouseEvent) => {
+      if (performance.now() - touchedAt.current < 700) return
+      if (e.detail === 2 && firstClosed.current) return
+      firstClosed.current = pressClosed.current
+      if (!pressClosed.current) togglePlay()
+    },
+    [togglePlay],
+  )
 
-  const hideTimer = useRef<number | undefined>(undefined)
   const held = useRef(new Set<string>())
+  const leftFocus = useRef<HTMLElement | null>(null)
   const nudge = useCallback(() => {
     setControlsVisible(true)
     window.clearTimeout(hideTimer.current)
@@ -1285,13 +1704,23 @@ export function Player({
         focused instanceof HTMLElement &&
         focused !== shell.current &&
         shell.current?.contains(focused) &&
-        !focused.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])')
+        !focused.matches('input:not([type="range"]), textarea, select, [contenteditable]:not([contenteditable="false"])')
       ) {
         shell.current.focus({ preventScroll: true })
+        leftFocus.current = focused
       }
       setControlsVisible(false)
     }, 2600)
   }, [video])
+  const backToControl = (e: React.KeyboardEvent) => {
+    const left = leftFocus.current
+    if (e.key !== 'Tab' || e.target !== shell.current || !left?.isConnected) return
+    left.focus()
+    if (left.ownerDocument.activeElement === left) e.preventDefault()
+  }
+  const nudgeUnlessTapped = useCallback(() => {
+    if (performance.now() - tappedAway.current > 700) nudge()
+  }, [nudge])
   const holdControls = useCallback(
     (why: string, on: boolean) => {
       if (on) held.current.add(why)
@@ -1302,40 +1731,60 @@ export function Player({
   )
   const holdForCast = useCallback((on: boolean) => holdControls('cast', on), [holdControls])
   const holdForMenu = useCallback((on: boolean) => holdControls('menu', on), [holdControls])
+  const holdForSound = useCallback((on: boolean) => holdControls('sound', on), [holdControls])
+  const holdForScrub = useCallback((on: boolean) => holdControls('scrub', on), [holdControls])
+  const toggleMute = useCallback(() => {
+    if (!video) return
+    const silent = video.muted || video.volume === 0
+    if (silent && video.volume < 0.1) video.volume = 0.5
+    video.muted = !silent
+  }, [video])
 
   const partNow = skips.find((r) => time >= r.start && time < r.end)
   const offOp = !!skipOff?.op
   const offEd = !!skipOff?.ed
   const activeSkip = skips.find((r) => {
-    if (time < r.start || time >= r.end) return false
+    if (endScreen || video?.ended || casting || time < r.start || time >= r.end - 0.5) return false
     const k = skipKind(r.kind)
     return !(k === 'opening' && offOp) && !(k === 'ending' && offEd)
   })
   const offered = autoSkipped.skipped
-  const canCallWrong = !!onSkipVote && offered?.range.source === 'aniskip' && !!offered.range.id
+  const wrongPart =
+    onWrongSkip && offered?.range.source === 'found' && (offered.range.kind === 'op' || offered.range.kind === 'ed')
+      ? offered.range.kind
+      : undefined
+  const canCallWrong = !!wrongPart || (!!onSkipVote && offered?.range.source === 'aniskip' && !!offered.range.id)
   const noteSkip = autoSkipped.note
+  const backToSkipped = (to: number) => {
+    if (!video) return
+    const ended = video.ended
+    jump(video, to)
+    if (ended) void video.play().catch(() => {})
+  }
   const skipActive = useCallback(() => {
     if (!video || !activeSkip) return
-    jump(video, activeSkip.end)
+    if (!seekStill(activeSkip.end)) jump(video, activeSkip.end)
     noteSkip(activeSkip)
-  }, [video, activeSkip, noteSkip])
+  }, [video, activeSkip, noteSkip, seekStill])
 
   const stepRate = useCallback(
     (by: number) => {
+      if (roomSpeed()) return
       const at = SPEEDS.indexOf(rate)
       const next = SPEEDS[Math.min(SPEEDS.length - 1, Math.max(0, (at < 0 ? SPEEDS.indexOf(1) : at) + by))]
       changeRate(next)
       showNotice(`Speed ${next === 1 ? 'normal' : `${next}×`}`)
     },
-    [rate, changeRate, showNotice],
+    [rate, roomSpeed, changeRate, showNotice],
   )
+  const fps = stream?.video?.fps || 23.976
   const stepFrame = useCallback(
     (by: number) => {
-      if (!video) return
+      if (!video || castingRef.current) return
       if (!video.paused) video.pause()
-      jump(video, Math.max(0, video.currentTime + by / 23.976))
+      jump(video, Math.max(0, video.currentTime + by / fps))
     },
-    [video],
+    [video, fps],
   )
   const cycleSubtitles = useCallback(() => {
     const tracks = subtitleTracks
@@ -1346,7 +1795,10 @@ export function Player({
     showNotice(next ? `Subtitles: ${subtitleLabel(tracks, next)}` : 'Subtitles off')
   }, [subtitleTracks, track, showNotice, pickTrack])
   const [infoOpen, setInfoOpen] = useState(false)
-  const toggleInfo = useCallback(() => setInfoOpen((v) => !v), [])
+  const toggleInfo = useCallback(() => {
+    if (shell.current?.querySelector('[data-playback-info]:focus-within')) shell.current.focus({ preventScroll: true })
+    setInfoOpen((v) => !v)
+  }, [])
   useKeymap()
   const shownTrack = subtitleTracks.find((t) => t.index === track)
   const subtitlesInfo = shownTrack
@@ -1364,8 +1816,8 @@ export function Player({
         off: 'Off',
         starting: 'Starting',
         on: `On · ${upscale.tier ?? 'full'} · mode ${upscale.mode ?? 'A'}`,
-        unsupported: 'Needs WebGPU, which this browser lacks',
-        failed: 'Stopped, the graphics device was lost',
+        unsupported: `Off, ${missingGPU()}`,
+        failed: "Stopped, it couldn't run here",
       }[upscaleState]
   const smoothInfo = !smooth?.enabled
     ? 'Off'
@@ -1373,19 +1825,20 @@ export function Player({
         off: 'Off',
         starting: 'Starting',
         on: `On · ${rateLabel(smooth.rate, knownScreenHz, knownSourceHz, runningFps)}${smooth.held ? ' · held drawings smoothed' : ''}`,
-        unsupported: 'Needs WebGPU, which this browser lacks',
+        unsupported: `Off, ${missingGPU()}`,
         failed: "Stopped, it couldn't start",
         missing: 'Not ready on the PC yet: being installed or updated, or not installed',
       }[smoothState]
   const holdFast = useCallback(
     (on: boolean) => {
       if (!video || fast.current === on) return
+      if (on && (castingRef.current || video.paused || roomSpeed())) return
       fast.current = on
-      video.playbackRate = on ? 2 : rate
+      video.playbackRate = on ? 2 : together ? 1 : rate
       if (on) showNotice('2× while held', 60_000)
-      else setNotice(null)
+      else notices.put('')
     },
-    [video, rate, showNotice],
+    [video, rate, together, roomSpeed, showNotice, notices],
   )
 
   const [fullscreen, setFullscreen] = useState(false)
@@ -1400,28 +1853,40 @@ export function Player({
   }, [host, staged])
   const wide = useMediaQuery('(min-width: 40rem)')
   const touch = useMediaQuery('(pointer: coarse)')
+  const onItsSide = useSidewaysPhone()
   const sideways = useCallback(() => {
-    if (!window.matchMedia('(pointer: coarse)').matches || readKey(SIDEWAYS_KEY)) return
+    if (!window.matchMedia('(pointer: coarse) and (orientation: portrait)').matches || readKey(SIDEWAYS_KEY)) return
     writeKey(SIDEWAYS_KEY, '1')
-    showNotice('Turn your phone sideways', 3000)
+    showNotice('Turn it sideways for a bigger picture', 3000)
   }, [showNotice])
   const goFullscreen = useCallback(() => toggleFullscreen(shell.current, video, sideways), [video, sideways])
   const swipes = fullscreen || (!wide && !!onMinimize && !mini)
   const [fill, setFill] = useState(false)
-  const scrubFrom = useRef<number | null>(null)
+  const idleHold = useRef(false)
+  const gesturedAt = useRef(-Infinity)
+  const scrubFrom = useRef<{ id?: string; at: number } | null>(null)
   const gestures = useTouchGestures(
     {
-      hold: holdFast,
+      hold: (on) => {
+        holdFast(on)
+        if (on) idleHold.current = !fast.current
+        if (!on || !fast.current || !video || video.paused) return
+        window.clearTimeout(hideTimer.current)
+        setControlsVisible(false)
+      },
       scrub: (seconds, done) => {
-        if (!video || !(video.duration > 1)) return
-        scrubFrom.current ??= video.currentTime
-        const to = Math.min(Math.max(0, scrubFrom.current + seconds), (video.duration || 0) - 1)
-        if (done) {
-          if (seconds !== 0) jump(video, to)
-          scrubFrom.current = null
+        const began = scrubFrom.current
+        if (done) scrubFrom.current = null
+        if (!video || !(video.duration > 1) || (began && began.id !== liveId.current)) return
+        const from = began ?? { id: liveId.current, at: video.currentTime }
+        const to = Math.min(Math.max(0, from.at + seconds), video.duration - 1)
+        if (done && seconds === 0) {
+          if (began) notices.put('')
           return
         }
-        showNotice(`${seconds < 0 ? '−' : '+'}${Math.abs(Math.round(seconds))} s · ${clockTime(to)}`, 1500)
+        if (done) jump(video, to)
+        else scrubFrom.current = from
+        showNotice(`${seconds < 0 ? '−' : '+'}${Math.abs(Math.round(seconds))} s · ${clockTime(to)}`, 1500, !done)
       },
       pinch: (spread) => {
         setFill(spread)
@@ -1453,12 +1918,30 @@ export function Player({
     onPointerCancel: gestures.handlers.onPointerCancel,
     onPointerUp: onSurfacePointerUp,
     onClick: onSurfaceClick,
+    onDoubleClick: () => {
+      if (!pip.active && performance.now() - touchedAt.current >= 700) goFullscreen()
+    },
     onContextMenu: (e: React.MouseEvent) => gestures.touching() && e.preventDefault(),
     style: { touchAction: swipes ? 'none' : 'pan-y' },
   } as const
+  const roundSurface = {
+    onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+      idleHold.current = false
+      gestures.handlers.onPointerDown(e)
+    },
+    onPointerMove: gestures.handlers.onPointerMove,
+    onPointerCancel: gestures.handlers.onPointerCancel,
+    onPointerUp: (e: React.PointerEvent<HTMLElement>) => {
+      gestures.handlers.onPointerUp(e)
+      if (e.pointerType === 'touch' && gestures.used() && !idleHold.current) gesturedAt.current = performance.now()
+    },
+    onClickCapture: (e: React.MouseEvent) => {
+      if (e.detail !== 0 && gestures.used() && performance.now() - gesturedAt.current < 700) e.stopPropagation()
+    },
+    onContextMenu: surface.onContextMenu,
+    style: surface.style,
+  } as const
 
-  const [marking, setMarking] = useState<(MarkFrom & { marks: unknown }) | null>(null)
-  const markFrom = marking?.marks === skipMarks ? marking : null
   const setMarkFrom = useCallback(
     (next: MarkFrom | null) => setMarking(next && { ...next, marks: skipMarks }),
     [skipMarks],
@@ -1497,9 +1980,12 @@ export function Player({
   useEffect(() => {
     holdControls('av', avOpen)
   }, [avOpen, holdControls])
+  const isMini = !!mini
   useEffect(() => {
-    if (mini) setAvOpen(false)
-  }, [mini])
+    if (!isMini) return
+    setAvOpen(false)
+    if (document.fullscreenElement === host) void document.exitFullscreen().catch(() => {})
+  }, [isMini, host])
   const openSettings = useCallback(
     (open: boolean) => {
       setAvOpen(open)
@@ -1509,12 +1995,17 @@ export function Player({
     },
     [nudge],
   )
-  useImperativeHandle(controls, () => ({ fullscreen: goFullscreen, settings: openSettings }), [goFullscreen, openSettings])
+  useImperativeHandle(controls, () => ({ fullscreen: goFullscreen, settings: openSettings, carryOn }), [goFullscreen, openSettings, carryOn])
 
   const firstLoad = !!stream && framedFor !== stream.id
 
-  const audioName = languageName(stream?.audio?.[audioTrack]?.language)
-  const subtitleName = shownTrack ? (languageName(shownTrack.language) ?? shownTrack.title ?? 'Chosen') : undefined
+  const audioName = languageName(audioLanguage)
+  const shownLanguage = shownTrack && languageName(shownTrack.language)
+  const subtitleName = shownLanguage
+    ? signsOnly(shownTrack, subtitleTracks)
+      ? `${shownLanguage} signs-only`
+      : shownLanguage
+    : shownTrack && (shownTrack.title ?? 'Chosen')
   const subtitleFact = !stream ? undefined : subtitleName ?? (subtitleTracks.length ? 'off' : imageSubtitles ? undefined : 'none')
   const factsRef = useRef(onFacts)
   factsRef.current = onFacts
@@ -1537,9 +2028,11 @@ export function Player({
     video,
     togglePlay,
     seekBy,
+    seekToShare,
     nudge,
     shell: shell.current,
     extra: pip.window,
+    toggleMute,
     showVolume,
     shiftSubDelay: track === null ? undefined : shiftSubDelay,
     skip: activeSkip ? skipActive : undefined,
@@ -1551,7 +2044,7 @@ export function Player({
     cycleSubtitles: subtitleTracks.length > 0 ? cycleSubtitles : undefined,
     toggleInfo,
     holdFast,
-    mark: skipMarks ? markKey : undefined,
+    mark: skipMarks && !casting ? markKey : undefined,
     sizeSubs: track === null ? undefined : stepSubSize,
     theatre: onTheatre,
     screenshot: casting ? undefined : takeScreenshot,
@@ -1559,13 +2052,18 @@ export function Player({
     chat: onChat,
   })
 
+  const unreachable = useSyncExternalStore(reach.subscribe, reach.gone) && !saved
   const [stalledFor, setStalledFor] = useState(0)
   useEffect(() => setStalledFor(0), [stream?.id])
 
   const [health, setHealth] = useState<StreamHealth | null>(null)
   const unit = useSpeedUnit()
   const [queued, setQueued] = useState(false)
-  useEffect(() => setQueued(false), [stream?.id])
+  const [queueError, setQueueError] = useState<string | null>(null)
+  useEffect(() => {
+    setQueued(false)
+    setQueueError(null)
+  }, [stream?.id])
   const stalledLong = stalledFor > 12
   useEffect(() => {
     const id = stream?.id
@@ -1575,13 +2073,15 @@ export function Player({
     }
     let stop = false
     const poll = async () => {
-      if (video?.paused || document.visibilityState !== 'visible') return
+      if (pausedOnPicture(video) || (video?.ownerDocument ?? document).visibilityState !== 'visible') return
       return api
         .get<StreamHealth>(`/api/stream/${id}/health`)
         .then((h) => {
           if (!stop) setHealth(h)
         })
-        .catch(() => {})
+        .catch(() => {
+          if (!stop) setHealth(null)
+        })
     }
     void poll()
     const timer = window.setInterval(() => void poll(), 5000)
@@ -1591,13 +2091,10 @@ export function Player({
     }
   }, [stream?.id, stalledLong, video])
 
-  const noticeText = notice === VOLUME_NOTICE ? (muted ? 'Muted' : `Volume ${Math.round(volume * 100)}%`) : (notice ?? '')
   const tryAgain = useRef<HTMLButtonElement>(null)
-  const failed = !!(error || lostError)
   useEffect(() => {
-    const doc = shell.current?.ownerDocument
-    const at = doc?.activeElement
-    if (failed && (!at || at === doc.body || shell.current?.contains(at))) tryAgain.current?.focus()
+    const at = shell.current?.ownerDocument.activeElement
+    if (failed && (!at || at.contains(shell.current) || shell.current?.contains(at))) tryAgain.current?.focus()
   }, [failed])
 
   const downloadInstead = async () => {
@@ -1614,24 +2111,28 @@ export function Player({
       setQueueError(err instanceof Error ? err.message : 'Could not queue it')
     }
   }
-  const [queueError, setQueueError] = useState<string | null>(null)
   useEffect(() => {
     if (!waiting && stream) {
       setStalledFor(0)
       return
     }
-    const id = window.setInterval(() => setStalledFor((s) => (stream && video?.paused ? s : s + 1)), 1000)
+    const id = window.setInterval(() => setStalledFor((s) => (stream && pausedOnPicture(video) ? s : s + 1)), 1000)
     return () => window.clearInterval(id)
   }, [waiting, stream, video])
 
   const corners = pip.active || theatre || staged ? '' : 'sm:rounded-xl'
+  const tellSound = () => {
+    if (casting) showNotice('The TV may keep the old sound until you cast again', 6000)
+  }
   const audioMenu =
     !pip.active && !saved && stream?.audio && stream.audio.length > 1
-      ? { tracks: stream.audio, value: audioTrack, onChange: switchAudio }
+      ? { tracks: stream.audio, value: audioTrack, onChange: (index: number) => (tellSound(), switchAudio(index)) }
       : undefined
   const soundMenu =
-    !pip.active && stream && !saved && (stream.audio?.length ?? 0) > 0 ? { value: soundState, onChange: switchSound } : undefined
-  const startingNow = (!stream || firstLoad) && !error && !lostError && !casting
+    !pip.active && stream && !saved && (stream.audio?.length ?? 0) > 0
+      ? { value: soundState, onChange: (patch: Partial<SoundOptions>) => (tellSound(), switchSound(patch)) }
+      : undefined
+  const startingNow = (!stream || firstLoad) && !still && !error && !lostError && !casting
   const stepsShown: Starting | null = !startingNow
     ? null
     : !stream
@@ -1666,7 +2167,7 @@ export function Player({
         {queueError && <p className="mt-2 text-xs text-red-300">{queueError}</p>}
       </>
     ) : null
-  const minimizable = !!onMinimize && !wide && !fullscreen && !pip.active && !mini
+  const minimizable = !!onMinimize && (!wide || onItsSide) && !fullscreen && !pip.active && !mini
   const avButton = (
     <AudioSubtitlesPanel
       open={avOpen}
@@ -1678,12 +2179,22 @@ export function Player({
       preferred={subLanguages}
       audio={audioMenu}
       tracks={stream ? subtitleTracks : undefined}
+      imageSubtitles={imageSubtitles}
+      unshown={stream?.unshownSubtitles}
       value={track}
-      onChange={pickTrack}
+      onChange={(index) => {
+        pickTrack(index)
+        if (airplaying && hls.current) showNotice("The TV keeps its subtitles: change them in the TV's own menu", 6000)
+        if (casting) showNotice('The TV keeps its subtitles until you cast again', 6000)
+      }}
       scale={subScale}
       onScale={changeSubScale}
       delay={subDelay}
-      onDelay={setSubDelay}
+      onDelay={(d) => {
+        setSubDelay(d)
+        if (airplaying && hls.current) showNotice('The TV keeps the old subtitle timing until you start AirPlay again', 6000)
+        if (casting) showNotice('The TV keeps the old subtitle timing until you cast again', 6000)
+      }}
       keptDelay={keptDelay}
       onKeepDelay={onKeepDelay}
       look={onSubLook && { value: lookPreset, onChange: onSubLook, raised: subRaised, onRaised: onSubRaised }}
@@ -1701,19 +2212,32 @@ export function Player({
   )
   const settingsMenu = (
     <PlayerMenu
-      rate={rate}
-      onRate={changeRate}
+      rate={together ? 1 : rate}
+      onRate={(r) => {
+        changeRate(r)
+        if (casting) showNotice('The TV plays at normal speed', 6000)
+      }}
+      saved={saved}
+      cappedAt={stream?.plan?.maxRate ? stream.plan.height : undefined}
       sleep={sleep}
       skips={skips}
+      finding={skipsFinding}
       video={video}
       marking={markingMenu}
       sound={soundMenu}
       playback={pip.active ? undefined : settings?.playback}
+      casting={casting}
       onOpen={holdForMenu}
       onInfo={toggleInfo}
       more={!wide}
     />
   )
+
+  const infoShown = infoOpen && !pip.active && !mini
+  const barOverCast = casting && wide && !pip.active
+  const topShown = controlsVisible || casting
+  const roundButtons = touch && !mini && !pip.active && !casting && !startingNow && !(still && waiting) && !endScreen && !failed
+  roundShown.current = roundButtons
 
   const body = (
     <div
@@ -1721,12 +2245,26 @@ export function Player({
       tabIndex={-1}
       role="region"
       aria-label="Video player"
-      onMouseMove={nudge}
+      onMouseMove={nudgeUnlessTapped}
       onPointerDownCapture={(e) => {
         if (e.pointerType === 'touch') hiddenAtTouch.current = !controlsShown.current
+        touchBegan.current = e.pointerType === 'touch' && !controlsShown.current ? e.target : null
       }}
+      onClickCapture={(e) => {
+        const began = touchBegan.current
+        touchBegan.current = null
+        if (!began || e.detail === 0 || (began as Node).contains(e.target as Node)) return
+        e.preventDefault()
+        e.stopPropagation()
+      }}
+      onPointerUp={gestures.handlers.onPointerUp}
+      onPointerCancel={gestures.handlers.onPointerCancel}
       onTouchStart={nudge}
-      onFocusCapture={nudge}
+      onKeyDown={backToControl}
+      onFocusCapture={(e) => {
+        if (e.target !== shell.current) leftFocus.current = null
+        nudgeUnlessTapped()
+      }}
       className={cx(
         'group/player @container/player relative w-full bg-black outline-none select-none',
         pip.active ? 'h-full' : staged ? 'h-full min-w-0 flex-1' : 'aspect-video',
@@ -1750,7 +2288,7 @@ export function Player({
       <video
         ref={setVideo}
         playsInline
-        autoPlay={autoPlay && subtitlesSettled && !casting}
+        autoPlay={autoPlay && subtitlesSettled && !casting && !blocked && heldFor !== trackEpisode && sleep.kind !== 'fired'}
         className={cx('size-full', fill && 'object-cover', corners)}
         {...surface}
         onPlay={() => {
@@ -1767,22 +2305,30 @@ export function Player({
         onWaiting={() => setWaiting(true)}
         onLoadedData={() => setFramedFor(stream?.id)}
         onLoadedMetadata={(e) => {
-          if (!autoPlayRef.current && e.currentTarget.paused) setFramedFor(stream?.id)
+          if (still && Math.abs(still.at - resumeAt) > 1) jump(e.currentTarget, still.at)
+          if (!still && !autoPlayRef.current && e.currentTarget.paused) setFramedFor(stream?.id)
+          if (waitsForTap(e.currentTarget)) setWaiting(false)
         }}
         onPlaying={() => {
           setWaiting(false)
           setFramedFor(stream?.id)
         }}
         onCanPlay={() => setWaiting(false)}
-        onSeeking={() => {
-          markSeeking(true)
+        onSeeking={(e) => {
+          if (!waitsForTap(e.currentTarget)) markSeeking(true)
           onResume?.('seek')
         }}
         onSeeked={() => markSeeking(false)}
         onTimeUpdate={(e) => {
-          if (e.currentTarget.readyState !== HTMLMediaElement.HAVE_NOTHING) setTime(Math.floor(e.currentTarget.currentTime * 2) / 2)
+          if (still || e.currentTarget.readyState === HTMLMediaElement.HAVE_NOTHING) return
+          const at = halfSecond(e.currentTarget)
+          const nothingToShow =
+            !controlsShown.current && at > time && at < time + 10 && !skips.some((r) => at >= r.start - 1 && time < r.end)
+          if (!nothingToShow) setTime(at)
         }}
-        onDurationChange={(e) => setDuration(e.currentTarget.duration)}
+        onDurationChange={(e) => {
+          if (!still || e.currentTarget.duration > 0) setDuration(e.currentTarget.duration)
+        }}
         onVolumeChange={(e) => {
           setVolume(e.currentTarget.volume)
           setMuted(e.currentTarget.muted)
@@ -1790,22 +2336,31 @@ export function Player({
         }}
       />
 
-      {notice && (
-        <div
+      {(switching || still) && (
+        <canvas
+          ref={stillCanvas}
           aria-hidden
-          className="pointer-events-none absolute top-6 left-1/2 -translate-x-1/2 rounded-full bg-base-950/75 px-3 py-1 text-sm font-medium text-white tabular-nums backdrop-blur-sm"
-        >
-          {noticeText}
-        </div>
+          data-held-picture={still ? '' : undefined}
+          className={cx('pointer-events-none absolute inset-0 size-full', fill ? 'object-cover' : 'object-contain', corners, !still && 'invisible')}
+        />
       )}
+
+      <Notice board={notices} volume={muted ? 'Muted' : `Volume ${Math.round(volume * 100)}%`} />
       <p role="status" className="sr-only">
-        {noticeText}
+        {activeSkip && !casting
+          ? `${skipLabel(activeSkip.kind)} · ${keyHint('skip')} skips it`
+          : offered
+            ? `Skipped ${skipKind(offered.range.kind) ?? 'ahead'}`
+            : ''}
       </p>
       <p role="status" className="sr-only">
-        {activeSkip && !casting ? `${skipLabel(activeSkip.kind)} · ${keyHint('skip')} skips it` : ''}
+        {sleptHere ? 'Paused by the sleep timer' : ''}
       </p>
       <p role="status" className="sr-only">
-        {stalledLong ? 'Buffering' : ''}
+        {stalledLong ? 'Buffering' : (still?.note ?? '')}
+      </p>
+      <p role="status" className="sr-only">
+        {says}
       </p>
 
       {stepsShown && !mini ? (
@@ -1821,19 +2376,29 @@ export function Player({
         </StartingSteps>
       ) : (
         (waiting || !stream || holdingStart) &&
+        !mini?.idle &&
         !error &&
         !lostError && (
           <div className="pointer-events-none absolute inset-0 grid place-items-center">
             <div className="text-center">
-              <Spinner className="mx-auto size-8" />
-              {stream && holdingStart && !waiting && <p className="mt-3 text-sm text-base-300">Loading subtitles…</p>}
-              {stream && stalledFor > 12 && (
+              {still && !mini ? (
+                <div className="mx-auto flex w-fit items-center gap-2 rounded-full bg-base-950/80 px-4 py-2 text-sm text-white ring-1 ring-white/15">
+                  <Spinner className="size-4" />
+                  {still.note}
+                </div>
+              ) : (
+                <Spinner className="mx-auto size-8" />
+              )}
+              {stream && holdingStart && !waiting && !still && <p className="mt-3 text-sm text-base-300">Loading subtitles…</p>}
+              {stream && (unreachable || stalledFor > 12) && (
                 <p className="mt-3 max-w-xs text-xs text-base-300">
-                  {!health || health.complete
-                    ? 'Buffering…'
-                    : health.peers > 0
-                      ? `Buffering: ${speed(health.mbps, unit)} from ${health.peers} ${health.peers === 1 ? 'person' : 'people'}`
-                      : 'Buffering: no one sharing this release is sending right now'}
+                  {unreachable
+                    ? "Can't reach Yoru. The episode carries on by itself once it answers."
+                    : !health || health.complete
+                      ? 'Buffering…'
+                      : health.peers > 0
+                        ? `Buffering: ${speed(health.mbps, unit)} from ${health.peers} ${health.peers === 1 ? 'person' : 'people'}`
+                        : 'Buffering: no one sharing this release is sending right now'}
                 </p>
               )}
               {slowOut}
@@ -1842,7 +2407,12 @@ export function Player({
         )
       )}
 
-      {(error || lostError) && (
+      {failed && isMini && (
+        <div role="alert" className="absolute inset-0 grid place-items-center bg-base-950/80 p-2 text-center text-xs text-base-200">
+          Playback stopped
+        </div>
+      )}
+      {failed && !isMini && (
         <div role="alert" className={cx('absolute inset-0 grid place-items-center bg-base-950/80 p-6 text-center', corners)}>
           <div>
             <p className="text-sm text-base-200">{error ?? lostError}</p>
@@ -1851,7 +2421,8 @@ export function Player({
                 <button
                   ref={tryAgain}
                   onClick={() => {
-                    if (error) {
+                    if (error || !onSessionLost) {
+                      setLostError(null)
                       setResumeAt(position(video) || startAt)
                       setWaiting(true)
                       resumeAfterRebuild(video, true)
@@ -1863,7 +2434,7 @@ export function Player({
                   }}
                   className={cx(buttonClass('primary', 'sm'), 'pointer-events-auto pointer-coarse:min-h-11')}
                 >
-                  Retry
+                  Try again
                 </button>
               )}
               {error && onPickRelease && (
@@ -1891,19 +2462,19 @@ export function Player({
         </div>
       )}
 
-      {sleep.kind === 'fired' && !playing && !video?.ended && (
-        <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 rounded-full bg-base-950/80 px-3 py-1.5 text-xs text-white ring-1 ring-white/15">
+      {sleptHere && (
+        <div aria-hidden className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 rounded-full bg-base-950/80 px-3 py-1.5 text-xs text-white ring-1 ring-white/15">
           Paused by the sleep timer
         </div>
       )}
 
       {!mini && offered && !activeSkip && (
-        <div className="absolute right-3 bottom-[3.75rem] z-10 flex items-center gap-1 rounded-xl bg-base-950/85 p-1 text-sm text-white ring-1 ring-white/20 backdrop-blur-sm sm:right-4 sm:bottom-24">
+        <div className="absolute right-3 bottom-[3.75rem] z-10 flex items-center gap-1 rounded-xl bg-base-950/85 p-1 text-sm text-white ring-1 ring-white/20 sm:right-4 sm:bottom-24">
           <span className="px-2 text-white/80">Skipped {skipKind(offered.range.kind) ?? 'ahead'}</span>
           <button
             onClick={() => {
               if (Date.now() - offered.at < SKIPPED_GUARD) return
-              if (video) jump(video, offered.range.start)
+              backToSkipped(offered.range.start)
               autoSkipped.dismiss()
             }}
             className="min-h-9 rounded-lg px-3 font-semibold hover:bg-white/15 pointer-coarse:min-h-11"
@@ -1914,8 +2485,9 @@ export function Player({
             <button
               onClick={() => {
                 if (Date.now() - offered.at < SKIPPED_GUARD) return
-                if (video) jump(video, offered.range.start)
-                onSkipVote!(offered.range.id!, false)
+                backToSkipped(offered.range.start)
+                if (wrongPart) onWrongSkip?.(wrongPart)
+                else onSkipVote?.(offered.range.id!, false)
                 autoSkipped.dismiss()
               }}
               className="min-h-9 rounded-lg px-3 text-white/80 hover:bg-white/15 pointer-coarse:min-h-11"
@@ -1929,10 +2501,10 @@ export function Player({
       {!mini && activeSkip && !startingNow && (
         <button
           onClick={skipActive}
-          className="absolute right-3 bottom-[3.75rem] z-10 flex min-h-11 items-center overflow-hidden rounded-xl bg-base-950/85 px-4 text-sm font-semibold text-white ring-1 ring-white/20 backdrop-blur-sm transition-transform hover:scale-105 sm:right-4 sm:bottom-24 sm:pointer-coarse:min-h-12"
+          className="absolute right-3 bottom-[3.75rem] z-10 flex min-h-11 items-center overflow-hidden rounded-xl bg-base-950/85 px-4 text-sm font-semibold text-white ring-1 ring-white/20 transition-transform hover:scale-105 sm:right-4 sm:bottom-24 sm:pointer-coarse:min-h-12"
         >
           Skip {skipKind(activeSkip.kind) ?? 'ahead'}
-          <kbd className="ml-2 font-sans text-xs text-white/50 max-sm:hidden">{keyHint('skip')}</kbd>
+          <kbd className="ml-2 font-sans text-xs text-white/50 max-sm:hidden pointer-coarse:hidden">{keyHint('skip')}</kbd>
           <span
             aria-hidden
             className="absolute inset-x-0 bottom-0 h-0.5 origin-left bg-white/70 transition-transform duration-300 ease-linear"
@@ -1949,22 +2521,26 @@ export function Player({
         className={cx(
           'pointer-events-none absolute inset-x-0 bottom-0 bg-linear-to-t from-black/90 via-black/50 to-transparent px-3 pt-10 pb-2 transition-opacity duration-200 sm:px-4 sm:pb-3',
           pip.active || theatre || staged ? '' : 'sm:rounded-b-xl',
-          barShown ? 'opacity-100' : 'opacity-0',
-          (mini || (startingNow && !wide)) && 'hidden',
+          barShown || barOverCast ? 'opacity-100' : 'opacity-0',
+          barOverCast && 'z-30',
+          (mini || (startingNow && !wide) || (casting && !barOverCast)) && 'hidden',
         )}
       >
-        <div ref={bar} data-control-bar className={cx(barShown && 'pointer-events-auto')}>
-        <Scrubber
-          time={time}
-          duration={duration}
-          skips={skips}
-          streamId={stream?.id}
-          video={video}
-          onSeek={(t) => video && jump(video, t)}
-        />
+        <div ref={bar} data-control-bar inert={barTaken} className={cx((barShown || barOverCast) && 'pointer-events-auto')}>
+        {!barOverCast && (
+          <Scrubber
+            time={time}
+            duration={duration}
+            skips={skips}
+            streamId={stream?.id}
+            video={video}
+            onSeek={(t) => video && !seekStill(t) && jump(video, t)}
+            onDrag={holdForScrub}
+          />
+        )}
 
         <div className="relative mt-1.5 flex items-center gap-1 text-white sm:mt-2 sm:gap-2">
-          {(!touch || pip.active) && (
+          {(!touch || pip.active) && !barOverCast && (
             <>
               <IconButton label={playing ? 'Pause' : 'Play'} hint={keyHint('play')} onClick={togglePlay}>
                 {playing ? <PauseIcon /> : <PlayIcon />}
@@ -1979,7 +2555,7 @@ export function Player({
           )}
 
           {onPrevious && (
-            <span className={cx('contents', !pip.active && 'max-sm:hidden')}>
+            <span className={cx('contents', !pip.active && 'max-sm:hidden @max-[46rem]/player:hidden')}>
               <IconButton label="Previous episode" hint={keyHint('previous')} onClick={onPrevious}>
                 <span className="contents [&>svg]:rotate-180">
                   <NextIcon />
@@ -1993,7 +2569,7 @@ export function Player({
             </IconButton>
           )}
 
-          <span className="contents max-sm:hidden">
+          <span className={barOverCast ? 'hidden' : cx('contents', touch || pip.active ? 'max-sm:hidden' : 'max-[24rem]:hidden')}>
             <Volume
               volume={volume}
               muted={muted}
@@ -2002,24 +2578,28 @@ export function Player({
                 video.volume = v
                 video.muted = v === 0
               }}
-              onToggle={() => video && (video.muted = !video.muted)}
+              onToggle={toggleMute}
             />
           </span>
 
-          <span className="ml-1 text-xs whitespace-nowrap tabular-nums text-white/80">
+          <span className={barOverCast ? 'hidden' : 'ml-1 text-xs whitespace-nowrap tabular-nums text-white/80'}>
             {clockTime(time)} / {clockTime(duration)}
-            {partNow && <span className="text-filler max-sm:hidden"> · {skipLabel(partNow.kind)}</span>}
+            {partNow && <span className="text-filler max-sm:hidden @max-[46rem]/player:hidden"> · {skipLabel(partNow.kind)}</span>}
           </span>
 
           <div className="ml-auto flex items-center gap-1">
             {staged && !pip.active && fullExtra}
             {(wide || pip.active) && avButton}
-            {wide && soundMenu && <SoundPicker value={soundMenu.value} onChange={soundMenu.onChange} win={pip.window ?? undefined} />}
+            {wide && soundMenu && (
+              <span className="contents @max-[34rem]/player:hidden">
+                <SoundPicker value={soundMenu.value} onChange={soundMenu.onChange} win={pip.window ?? undefined} onOpen={holdForSound} />
+              </span>
+            )}
 
             {pip.active ? (
               <button
                 onClick={() => void pip.toggle()}
-                className="flex items-center gap-1.5 min-h-11 rounded-lg bg-white/15 px-3 py-1.5 text-xs font-medium text-white ring-1 ring-white/20 backdrop-blur-sm hover:bg-white/25"
+                className="flex items-center gap-1.5 min-h-11 rounded-lg bg-white/15 px-3 py-1.5 text-xs font-medium text-white ring-1 ring-white/20 hover:bg-white/25"
               >
                 <PiPIcon />
                 Back to tab
@@ -2030,11 +2610,12 @@ export function Player({
                 {!castImpossible() && !saved && (
                   <CastButton
                     casting={casting}
+                    together={together}
                     device={castDevice}
                     phase={castPhase}
                     sdkState={castSdk}
                     onCast={() => void chooseTV()}
-                    onStop={stopCast}
+                    onStop={endCast}
                     onOpen={holdForCast}
                   />
                 )}
@@ -2056,27 +2637,25 @@ export function Player({
                                   })
                                   .catch((e: Error) => toast(e.message, 'error')),
                             })
-                          : showNotice('AirPlay needs access from other devices: turn it on in Settings, Devices.', 6000)
+                          : showNotice('AirPlay needs access from other devices: turn it on in Settings › Devices.', 6000)
                     }
                   >
                     <AirPlayIcon on={airplay.active} />
                   </IconButton>
                 )}
                 {!casting && (
-                  <IconButton label="Screenshot" hint={keyHint('screenshot')} onClick={takeScreenshot}>
-                    <ScreenshotIcon />
-                  </IconButton>
+                  <span className={cx('contents', wide && '@max-[34rem]/player:hidden')}>
+                    <IconButton label="Screenshot" hint={keyHint('screenshot')} onClick={takeScreenshot}>
+                      <ScreenshotIcon />
+                    </IconButton>
+                  </span>
                 )}
-                {pip.supported ? (
-                  <IconButton label="Picture in picture" onClick={() => void pip.toggle()}>
-                    <PiPIcon />
-                  </IconButton>
-                ) : (
-                  videoPip.supported && (
-                    <IconButton label="Picture in picture" onClick={() => void videoPip.toggle()}>
+                {!barOverCast && (pip.supported || videoPip.supported) && (
+                  <span className={cx('contents', wide && '@max-[28rem]/player:hidden')}>
+                    <IconButton label="Picture in picture" onClick={() => void (pip.supported ? pip : videoPip).toggle()}>
                       <PiPIcon />
                     </IconButton>
-                  )
+                  </span>
                 )}
                 <IconButton label={fullscreen ? 'Exit full screen' : 'Full screen'} hint={keyHint('fullscreen')} onClick={goFullscreen}>
                   <FullscreenIcon />
@@ -2090,9 +2669,10 @@ export function Player({
 
       <div
         className={cx(
-          'pointer-events-none absolute inset-x-0 top-0 bg-linear-to-b from-black/70 to-transparent transition-opacity duration-200',
+          'pointer-events-none absolute inset-x-0 top-0 transition-opacity duration-200',
+          casting && !pip.active ? 'z-30' : 'bg-linear-to-b from-black/70 to-transparent',
           pip.active ? 'p-2' : 'px-2 pt-2 pb-6 sm:p-4',
-          controlsVisible ? 'opacity-100' : 'opacity-0',
+          topShown ? 'opacity-100' : 'opacity-0',
           mini && 'hidden',
         )}
       >
@@ -2105,13 +2685,13 @@ export function Player({
               title="Minimize"
               className={cx(
                 'grid size-11 shrink-0 place-items-center rounded-full text-white transition-colors hover:bg-white/15',
-                controlsVisible && 'pointer-events-auto',
+                topShown && 'pointer-events-auto',
               )}
             >
               <ChevronDownIcon />
             </button>
           )}
-          <div className={cx('min-w-0 flex-1', minimizable && 'pt-2.5')}>
+          <div className={cx('min-w-0 flex-1', minimizable && 'pt-2.5', casting && !pip.active && 'invisible')}>
             {pip.active ? (
               <p className="truncate text-xs font-medium text-white/90">{subtitle ?? title}</p>
             ) : (
@@ -2125,15 +2705,15 @@ export function Player({
             {(upscaleState === 'unsupported' || upscaleState === 'failed') && (
               <p className="mt-1.5 inline-block rounded bg-black/60 px-2 py-0.5 text-xs text-amber-300">
                 {upscaleState === 'unsupported'
-                  ? "Anime4K needs WebGPU, which this browser doesn't have; playing without it."
-                  : 'Anime4K stopped (the graphics device was lost); playing without it.'}
+                  ? `Anime4K ${missingGPU()}; playing without it.`
+                  : "Anime4K couldn't run on this device; playing without it."}
               </p>
             )}
             {(smoothState === 'unsupported' || smoothState === 'failed' || smoothState === 'missing') && (
               <p className="mt-1.5 inline-block rounded bg-black/60 px-2 py-0.5 text-xs text-amber-300">
                 {
                   {
-                    unsupported: "Smooth motion needs WebGPU, which this browser doesn't have; playing without it.",
+                    unsupported: `Smooth motion ${missingGPU()}; playing without it.`,
                     failed: "Smooth motion couldn't start; playing without it.",
                     missing: "Smooth motion isn't ready on the PC yet; playing without it. Smooth motion in the menu says why.",
                   }[smoothState]
@@ -2142,7 +2722,7 @@ export function Player({
             )}
           </div>
           {!wide && !pip.active && (
-            <div className={cx('flex shrink-0 items-center gap-1', controlsVisible && 'pointer-events-auto')}>
+            <div className={cx('flex shrink-0 items-center gap-1', topShown && 'pointer-events-auto')}>
               {avButton}
               {settingsMenu}
             </div>
@@ -2150,8 +2730,9 @@ export function Player({
         </div>
       </div>
 
-      {touch && !mini && !pip.active && !casting && !startingNow && !endScreen && (
+      {roundButtons && (
         <div
+          {...roundSurface}
           className={cx(
             'pointer-events-none absolute inset-0 flex items-center justify-center gap-6 pb-12 transition-opacity duration-200 sm:gap-12 sm:pb-0',
             controlsVisible ? 'opacity-100' : 'opacity-0',
@@ -2169,7 +2750,10 @@ export function Player({
         </div>
       )}
 
-      {infoOpen && !pip.active && (
+      <p role="status" className="sr-only">
+        {infoShown ? 'Playback info open' : ''}
+      </p>
+      {infoShown && (
         <PlaybackInfo
           stream={stream}
           video={video}
@@ -2178,11 +2762,11 @@ export function Player({
           subtitles={subtitlesInfo}
           anime4k={anime4kInfo}
           smooth={smoothInfo}
-          onClose={() => setInfoOpen(false)}
+          onClose={toggleInfo}
         />
       )}
 
-      {casting && (
+      {casting && !mini && (
         <CastingPanel
           device={castDevice}
           time={remote.time}
@@ -2190,11 +2774,23 @@ export function Player({
           paused={remote.paused}
           onPlayPause={castPlayPause}
           onSeek={castSeek}
-          onStop={stopCast}
+          onStop={endCast}
+          bar={barOverCast}
+          nextLabel={nextLabel ?? 'Next episode'}
+          onNext={onNext && !barOverCast ? () => onNext('button') : undefined}
         />
       )}
+      {casting && mini && (
+        <div className="absolute inset-0 grid place-items-center bg-black/70 text-white">
+          <CastIcon on />
+          <p className="sr-only">Playing on {castDevice || 'your TV'}</p>
+        </div>
+      )}
 
-      <div className={mini ? 'hidden' : 'contents'}>{overlay}</div>
+      <div className={mini ? 'hidden' : 'contents'}>
+        {overlay}
+        {blocked && asking?.card}
+      </div>
 
       {mini && (
         <button
@@ -2216,17 +2812,63 @@ export function Player({
             <div
               inert={!asideOpen}
               className={cx(
-                'h-full shrink-0 overflow-hidden transition-[width] duration-300 ease-out motion-reduce:transition-none',
+                'h-full shrink-0 overflow-hidden',
                 asideOpen ? 'w-[min(22rem,42vw)] [@media(max-height:32rem)]:w-[17rem]' : 'w-0',
               )}
             >
-              <div className="h-full w-[min(22rem,42vw)] [@media(max-height:32rem)]:w-[17rem]">{aside}</div>
+              <div
+                className={cx(
+                  'h-full w-[min(22rem,42vw)] transition-[translate] duration-300 ease-out motion-reduce:transition-none [@media(max-height:32rem)]:w-[17rem]',
+                  !asideOpen && 'translate-x-full',
+                )}
+              >
+                {aside}
+              </div>
             </div>
           )}
         </>,
         host,
       )}
     </div>
+  )
+}
+
+const halfSecond = (video: HTMLVideoElement) => Math.floor(video.currentTime * 2) / 2
+
+function noticeBoard() {
+  let now = { text: '', unspoken: false }
+  const listeners = new Set<() => void>()
+  return {
+    now: () => now,
+    put: (text: string, unspoken = false) => {
+      if (text === now.text && unspoken === now.unspoken) return
+      now = { text, unspoken }
+      listeners.forEach((l) => l())
+    },
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    },
+  }
+}
+
+function Notice({ board, volume }: { board: ReturnType<typeof noticeBoard>; volume: string }) {
+  const now = useSyncExternalStore(board.subscribe, board.now)
+  const text = now.text === VOLUME_NOTICE ? volume : now.text
+  return (
+    <>
+      {text && (
+        <div
+          aria-hidden
+          className="pointer-events-none absolute top-6 left-1/2 z-30 w-max max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-2xl bg-base-950/80 px-3 py-1 text-center text-sm font-medium text-white tabular-nums"
+        >
+          {text}
+        </div>
+      )}
+      <p role="status" className="sr-only">
+        {now.unspoken ? '' : text}
+      </p>
+    </>
   )
 }
 
@@ -2242,6 +2884,7 @@ function Scrubber({
   streamId,
   video,
   onSeek,
+  onDrag,
 }: {
   time: number
   duration: number
@@ -2249,6 +2892,7 @@ function Scrubber({
   streamId?: string
   video: HTMLVideoElement | null
   onSeek: (t: number) => void
+  onDrag: (on: boolean) => void
 }) {
   const sheet = useThumbnails(streamId, video)
 
@@ -2291,16 +2935,19 @@ function Scrubber({
         if (e.button !== 0) return
         e.currentTarget.setPointerCapture(e.pointerId)
         setDragging(true)
+        onDrag(true)
         setAt(fraction(e))
       }}
       onPointerMove={(e) => setAt(fraction(e))}
       onPointerUp={(e) => {
         if (dragging && duration > 0) onSeek(fraction(e) * duration)
         setDragging(false)
+        onDrag(false)
         if (e.pointerType !== 'mouse') setAt(null)
       }}
       onPointerCancel={() => {
         setDragging(false)
+        onDrag(false)
         setAt(null)
       }}
       onPointerLeave={() => {
@@ -2354,14 +3001,18 @@ function useLoadedRanges(streamId: string | undefined, video: HTMLVideoElement |
     if (!streamId) return
     let stopped = false
     let timer: ReturnType<typeof setTimeout> | undefined
+    const whenSeen = () => {
+      if ((video?.ownerDocument ?? document).visibilityState === 'visible') void read()
+      else timer = setTimeout(whenSeen, 1000)
+    }
     const read = async () => {
       try {
         const res = await api.get<{ complete: boolean; ranges: Array<[number, number]> }>(`/api/stream/${streamId}/loaded`)
         if (stopped) return
         setLoaded({ stream: streamId, ranges: res.ranges })
-        if (!res.complete) timer = setTimeout(() => void untilWatching(null, () => stopped).then(read), video?.paused ? 12_000 : 4000)
+        if (!res.complete) timer = setTimeout(whenSeen, video?.paused ? 12_000 : 4000)
       } catch {
-        if (!stopped) timer = setTimeout(read, 10_000)
+        if (!stopped) timer = setTimeout(whenSeen, 10_000)
       }
     }
     void read()
@@ -2376,7 +3027,7 @@ function useLoadedRanges(streamId: string | undefined, video: HTMLVideoElement |
 function ScrubPreview({
   at,
   time,
-  sheet,
+  sheet: newest,
   skips,
 }: {
   at: number
@@ -2384,6 +3035,7 @@ function ScrubPreview({
   sheet: Sheet | undefined
   skips: SkipRange[]
 }) {
+  const sheet = useDrawnSheet(newest)
   const ready = sheet?.ready && sheet.interval > 0
   const inSkip = skips.find((r) => time >= r.start && time <= r.end)
 
@@ -2417,6 +3069,23 @@ function ScrubPreview({
   )
 }
 
+let volumeLocked: boolean | undefined
+
+function useVolumeLocked() {
+  const [locked, setLocked] = useState(volumeLocked ?? false)
+  useEffect(() => {
+    if (volumeLocked !== undefined) return
+    const spare = document.createElement('video')
+    spare.volume = 0.5
+    const id = setTimeout(() => {
+      volumeLocked = spare.volume !== 0.5
+      setLocked(volumeLocked)
+    }, 100)
+    return () => clearTimeout(id)
+  }, [])
+  return locked
+}
+
 function Volume({
   volume,
   muted,
@@ -2428,6 +3097,7 @@ function Volume({
   onChange: (v: number) => void
   onToggle: () => void
 }) {
+  const locked = useVolumeLocked()
   return (
     <div className="group/vol flex items-center">
       <IconButton label={muted ? 'Unmute' : 'Mute'} hint={keyHint('mute')} onClick={onToggle}>
@@ -2441,7 +3111,8 @@ function Volume({
         value={muted ? 0 : volume}
         onChange={(e) => onChange(Number(e.target.value))}
         aria-label="Volume"
-        className="w-20 accent-[var(--color-accent-500)]"
+        aria-valuetext={muted ? 'Muted' : `${Math.round(volume * 100)}%`}
+        className={cx('w-20 accent-[var(--color-accent-500)] @max-[46rem]/player:hidden', locked && 'hidden')}
       />
     </div>
   )
@@ -2449,9 +3120,12 @@ function Volume({
 
 function subtitleLabel(tracks: StreamInfo['subtitles'], t: StreamInfo['subtitles'][number]): string {
   const language = languageName(t.language)
-  if (!language) return t.title || `Track ${t.index + 1}`
-  if (t.title && tracks.filter((o) => languageName(o.language) === language).length > 1) return `${language} · ${t.title}`
-  return language
+  const signs = signsOnly(t, tracks) && !SIGNS.test(t.title ?? '') ? ' · signs only' : ''
+  if (!language) return `${t.title || `Track ${t.index + 1}`}${signs}`
+  if (t.title && (TELLING.test(t.title) || tracks.filter((o) => languageName(o.language) === language).length > 1)) {
+    return `${language} · ${t.title}${signs}`
+  }
+  return `${language}${signs}`
 }
 
 function AudioSubtitlesPanel({
@@ -2464,6 +3138,8 @@ function AudioSubtitlesPanel({
   preferred,
   audio,
   tracks,
+  imageSubtitles,
+  unshown,
   value,
   onChange,
   scale,
@@ -2486,6 +3162,8 @@ function AudioSubtitlesPanel({
   preferred?: string[]
   audio?: { tracks: AudioTrack[]; value: number; onChange: (index: number) => void }
   tracks?: StreamInfo['subtitles']
+  imageSubtitles: boolean
+  unshown?: string[]
   value: number | null
   onChange: (index: number | null) => void
   scale: number
@@ -2504,6 +3182,7 @@ function AudioSubtitlesPanel({
   const panel = useRef<HTMLDivElement>(null)
   useModalFocus(panel, open)
   const narrow = !useMediaQuery('(min-width: 40rem)') && !floating
+  const swipe = useSwipeDown(close)
   const room = useRoomAbove(ref, open && !narrow, win)
   const picker = useRef<HTMLInputElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
@@ -2511,10 +3190,10 @@ function AudioSubtitlesPanel({
     queryKey: ['jimaku-files', jimaku?.streamId],
     queryFn: () => api.get<{ files: JimakuFile[] }>(`/api/stream/${jimaku!.streamId}/jimaku`),
     enabled: open && !!jimaku,
-    staleTime: 10 * 60_000,
+    staleTime: (q) => (q.state.data?.files.length ? 10 * 60_000 : 60_000),
     retry: false,
   })
-  const here = narrow ? 'This phone' : 'This device'
+  const here = `This ${useDeviceWord()}`
   const active = tracks?.find((t) => t.index === value)
   const name = (t: StreamInfo['subtitles'][number]) => subtitleLabel(tracks ?? [], t)
   const kept = !!onKeepDelay && delay !== 0 && delay === keptDelay
@@ -2540,6 +3219,17 @@ function AudioSubtitlesPanel({
     setView(next)
     scroller.current?.scrollTo({ top: 0 })
   }
+  const backRow = useRef<HTMLButtonElement>(null)
+  const styleRow = useRef<HTMLDivElement>(null)
+  const viewWas = useRef(view)
+  useEffect(() => {
+    if (viewWas.current === view) return
+    viewWas.current = view
+    const doc = panel.current?.ownerDocument
+    if (!doc || (doc.activeElement && doc.activeElement !== doc.body)) return
+    const to = view === 'style' ? backRow.current : styleRow.current?.querySelector('button')
+    to?.focus({ preventScroll: true })
+  }, [view])
   const [moreFor, setMoreFor] = useState<string | null>(null)
   const [wasOpen, setWasOpen] = useState(open)
   if (open !== wasOpen) {
@@ -2592,9 +3282,10 @@ function AudioSubtitlesPanel({
           ref={panel}
           role="dialog"
           aria-label="Audio & subtitles"
-          style={narrow ? undefined : { maxHeight: room }}
+          style={!narrow ? { maxHeight: room } : swipe.dragging && swipe.drop ? { transform: `translateY(${swipe.drop}px)` } : undefined}
           className={cx(
             'z-50 flex animate-rise flex-col overflow-hidden bg-base-750 text-left shadow-xl shadow-black/60 ring-1 ring-line',
+            narrow && !swipe.dragging && 'transition-transform duration-200',
             narrow
               ? 'fixed inset-x-0 bottom-0 max-h-[60dvh] rounded-t-sheet pb-[max(0.5rem,env(safe-area-inset-bottom))]'
               : cx(
@@ -2603,10 +3294,18 @@ function AudioSubtitlesPanel({
                 ),
           )}
         >
-          {narrow && <div aria-hidden className="mx-auto mt-2 h-1 w-10 shrink-0 rounded-full bg-base-600" />}
-          <div className="flex shrink-0 items-center justify-between gap-3 py-1 pr-1.5 pl-4">
+          {narrow && (
+            <div aria-hidden onPointerDown={swipe.start} className="shrink-0 touch-none pt-2">
+              <div className="mx-auto h-1 w-10 rounded-full bg-base-600" />
+            </div>
+          )}
+          <div
+            onPointerDown={narrow ? swipe.start : undefined}
+            className={cx('flex shrink-0 items-center justify-between gap-3 py-1 pr-1.5 pl-4', narrow && 'touch-none')}
+          >
             {view === 'style' ? (
               <button
+                ref={backRow}
                 type="button"
                 onClick={() => go('main')}
                 aria-label="Back to audio and subtitles"
@@ -2663,6 +3362,18 @@ function AudioSubtitlesPanel({
                   ) : (
                     <p className="px-4 py-2 text-xs text-base-400">The episode's tracks show here once it opens.</p>
                   )}
+                  {tracks?.length === 0 && (
+                    <p className="px-4 py-2 text-xs text-base-400">
+                      {imageSubtitles
+                        ? "Its subtitles are pictures this player can't show. Open or save plays them in another app, such as VLC."
+                        : 'This release has no subtitle tracks.'}
+                    </p>
+                  )}
+                  {!!tracks?.length && !!unshown?.length && (
+                    <p className="px-4 py-2 text-xs text-base-400">
+                      {`${[...new Set(unshown.map((l) => languageName(l) ?? 'Some'))].join(', ')} subtitles are pictures this player can't show. Open or save plays them in another app, such as VLC.`}
+                    </p>
+                  )}
                   {others.length > 1 && (
                     <button
                       type="button"
@@ -2689,7 +3400,16 @@ function AudioSubtitlesPanel({
                       {jimakuFiles.isPending ? (
                         <p className="px-4 py-2 text-xs text-base-400">Looking…</p>
                       ) : jimakuFiles.isError ? (
-                        <p className="px-4 py-2 text-xs text-red-300">{(jimakuFiles.error as Error).message}</p>
+                        <p className="px-4 py-2 text-xs text-red-300">
+                          {jimakuFiles.error.message}
+                          <button
+                            type="button"
+                            onClick={() => void jimakuFiles.refetch()}
+                            className="ml-1 min-h-9 rounded-lg px-2 font-semibold text-accent-300 transition-colors hover:bg-white/10 pointer-coarse:min-h-11"
+                          >
+                            Try again
+                          </button>
+                        </p>
                       ) : jimakuFiles.data.files.length === 0 ? (
                         <p className="px-4 py-2 text-xs text-base-400">None for this episode</p>
                       ) : (
@@ -2739,7 +3459,7 @@ function AudioSubtitlesPanel({
               </div>
             )}
             {view === 'main' && (
-              <div className="border-t border-line">
+              <div ref={styleRow} className="border-t border-line">
                 <ActionRow label="Size, look and timing" value={styleValue} onClick={() => go('style')} />
               </div>
             )}
@@ -2840,9 +3560,12 @@ function Stepper({
       <button type="button" aria-label={`${label} down`} onClick={onLess} className={step}>
         −
       </button>
+      <span role="status" className="sr-only">
+        {value}
+      </span>
       <button
         type="button"
-        aria-label={`Reset ${label.toLowerCase()}`}
+        aria-label={`${label} ${value}, reset`}
         title="Reset"
         onClick={onReset}
         className="h-9 w-14 rounded-md text-center text-xs tabular-nums text-base-200 hover:bg-white/10 pointer-coarse:h-11"
@@ -2861,7 +3584,9 @@ function audioLabel(tracks: AudioTrack[], i: number): string {
   if (!t) return 'Audio'
   const language = languageName(t.language)
   if (!language) return t.title || `Track ${i + 1}`
-  if (t.title && tracks.filter((o) => languageName(o.language) === language).length > 1) return `${language} · ${t.title}`
+  if (t.title && (TELLING.test(t.title) || tracks.filter((o) => languageName(o.language) === language).length > 1)) {
+    return `${language} · ${t.title}`
+  }
   return language
 }
 
@@ -2888,12 +3613,19 @@ function SoundPicker({
   value,
   onChange,
   win,
+  onOpen,
 }: {
   value: SoundOptions
   onChange: (patch: Partial<SoundOptions>) => void
   win?: Window
+  onOpen: (open: boolean) => void
 }) {
   const { open, close, toggle, trigger, menu } = useMenuButton()
+  useEffect(() => {
+    if (!open) return
+    onOpen(true)
+    return () => onOpen(false)
+  }, [open, onOpen])
   const ref = useDismiss<HTMLDivElement>(close, open)
   const room = useRoomAbove(ref, open, win)
   const summary = soundSummary(value)
@@ -2909,7 +3641,7 @@ function SoundPicker({
         title="Sound: voice boost (V), night mode, headphones, mono, volume boost"
         aria-label={`Sound: ${summary}`}
         className={cx(
-          'flex h-9 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors hover:bg-white/15',
+          'tap relative flex h-9 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors hover:bg-white/15',
           summary === 'Default' ? 'text-white/90' : 'text-accent-300',
         )}
       >
@@ -2981,7 +3713,7 @@ function LevelRow<T extends string>({
             aria-checked={o.value === value}
             onClick={() => onChange(o.value)}
             className={cx(
-              'h-7 rounded-md px-2 text-xs font-medium transition-colors pointer-coarse:h-10',
+              'h-7 rounded-md px-2 text-xs font-medium transition-colors pointer-coarse:h-11 pointer-coarse:min-w-11',
               o.value === value ? 'bg-base-700 text-white' : 'text-base-300 hover:text-white',
             )}
           >
@@ -3029,10 +3761,14 @@ function PlayerMenu({
   onRate,
   sleep,
   skips,
+  finding,
   video,
   marking,
   sound,
   playback,
+  casting,
+  saved,
+  cappedAt,
   onOpen,
   onInfo,
   more = false,
@@ -3041,17 +3777,23 @@ function PlayerMenu({
   onRate: (rate: number) => void
   sleep: Sleep
   skips: SkipRange[]
+  finding: boolean
   video: HTMLVideoElement | null
   marking?: Marking
   sound?: { value: SoundOptions; onChange: (patch: Partial<SoundOptions>) => void }
   playback?: PlaybackSettings
+  casting: boolean
+  saved: boolean
+  cappedAt?: number
   onOpen: (open: boolean) => void
   onInfo: () => void
   more?: boolean
 }) {
   const { open, close: shut, toggle, trigger, menu } = useMenuButton()
   const [view, setView] = useState<MenuView>('main')
+  if (!open && view !== 'main') setView('main')
   const net = useNetwork()
+  const away = !!useAccess().data?.away
   const close = useCallback(() => {
     shut()
     setView('main')
@@ -3061,12 +3803,13 @@ function PlayerMenu({
     if (open && doc && (doc.activeElement === doc.body || !doc.activeElement)) menuItems(menu.current)[0]?.focus()
   }, [open, view, menu])
   const ref = useDismiss<HTMLDivElement>(close, open)
-  const { wide, backdrop, style: sheetStyle, className: sheetClass } = usePopSheet(ref, open, close)
+  const { wide, backdrop, grip, style: sheetStyle, className: sheetClass } = usePopSheet(ref, open, close)
   useEffect(() => {
     onOpen(open)
     return () => onOpen(false)
   }, [open, onOpen])
   const from = marking?.from ?? null
+  const skipsValue = from ? 'Marking' : skips.length ? `${skips.length} known` : finding ? 'Looking…' : 'None known'
   const coarse = useMediaQuery('(pointer: coarse)')
   const now = useNow(15_000)
   const left = sleep.kind === 'at' ? Math.max(1, Math.round((sleep.at - now) / 60_000)) : 0
@@ -3114,16 +3857,23 @@ function PlayerMenu({
           style={sheetStyle}
           className={sheetClass('w-72', 'py-1')}
         >
+          {grip('-mt-1')}
           {view === 'main' && (
             <>
-              {!wide && sound && <MenuItem label="Sound" value={soundSummary(sound.value)} onClick={() => setView('sound')} next />}
+              {sound && (
+                <span className={wide ? 'hidden @max-[34rem]/player:contents' : 'contents'}>
+                  <MenuItem label="Sound" value={soundSummary(sound.value)} onClick={() => setView('sound')} next />
+                </span>
+              )}
               <MenuItem label="Speed" value={rate === 1 ? 'Normal' : `${rate}×`} onClick={() => setView('speed')} next />
-              <MenuItem
-                label="Quality"
-                value={QUALITIES.find((q) => q.value === net.quality)?.label ?? 'Auto'}
-                onClick={() => setView('quality')}
-                next
-              />
+              {!saved && (
+                <MenuItem
+                  label="Quality"
+                  value={`${QUALITIES.find((q) => q.value === net.quality)?.label ?? 'Auto'}${net.quality === 'auto' && cappedAt ? ` · ${cappedAt}p` : ''}`}
+                  onClick={() => setView('quality')}
+                  next
+                />
+              )}
               {playback?.upscale && (
                 <MenuItem
                   label="Sharper picture (Anime4K)"
@@ -3151,7 +3901,7 @@ function PlayerMenu({
               {playback && (
                 <MenuToggle
                   label="Play next by itself"
-                  caption={playback.autoNext.caption}
+                  caption={casting ? 'Reaches the TV the next time you cast' : playback.autoNext.caption}
                   on={playback.autoNext.on}
                   onChange={playback.autoNext.onChange}
                 />
@@ -3168,7 +3918,7 @@ function PlayerMenu({
               {marking && !playback && (
                 <MenuItem
                   label="Skip times"
-                  value={from ? 'Marking' : skips.length ? `${skips.length} known` : 'None known'}
+                  value={skipsValue}
                   onClick={() => setView('skips')}
                   next
                 />
@@ -3196,7 +3946,7 @@ function PlayerMenu({
             <>
               <MenuBack label="Quality" onClick={() => setView('main')} />
               {QUALITIES.map((q) => (
-                <MenuRow key={q.value} selected={q.value === net.quality} onClick={() => (setDeviceQuality(q.value), close())}>
+                <MenuRow key={q.value} selected={q.value === net.quality} onClick={() => (pickQuality(q.value, away), close())}>
                   {q.label}
                 </MenuRow>
               ))}
@@ -3213,7 +3963,11 @@ function PlayerMenu({
                 Off
               </MenuRow>
               {SLEEP_MINUTES.map((m) => (
-                <MenuRow key={m} selected={false} onClick={() => pickSleep({ kind: 'at', at: Date.now() + m * 60_000 })}>
+                <MenuRow
+                  key={m}
+                  selected={sleep.kind === 'at' && sleep.minutes === m}
+                  onClick={() => pickSleep({ kind: 'at', at: Date.now() + m * 60_000, minutes: m })}
+                >
                   {m} minutes
                 </MenuRow>
               ))}
@@ -3254,7 +4008,7 @@ function PlayerMenu({
                 {marking && (
                   <MenuItem
                     label="Skip times"
-                    value={from ? 'Marking' : skips.length ? `${skips.length} known` : 'None known'}
+                    value={skipsValue}
                     onClick={() => setView('skips')}
                     next
                   />
@@ -3266,7 +4020,7 @@ function PlayerMenu({
           {view === 'skips' && marking && (
             <>
               <MenuBack label="Skip times" onClick={() => setView(playback ? 'skipping' : 'main')} />
-              <SkipTimesPanel skips={skips} video={video} marking={marking} />
+              <SkipTimesPanel skips={skips} finding={finding} video={video} marking={marking} />
             </>
           )}
         </div>
@@ -3299,6 +4053,14 @@ function PlaybackInfo({
   useNow(1000)
   const unit = useSpeedUnit()
   const panel = useRef<HTMLDivElement>(null)
+  useEscapeLayer(
+    true,
+    onClose,
+    () =>
+      !!document.querySelector(
+        '[role="menu"], [role="listbox"], [role="dialog"]:not([data-end-screen] *), [data-portal-menu], input:not([type="range"]):focus, textarea:focus',
+      ),
+  )
   const [health, setHealth] = useState<StreamHealth | null>(null)
   const [copied, setCopied] = useState<string | null>(null)
   const id = stream?.id
@@ -3316,10 +4078,11 @@ function PlaybackInfo({
     return () => {
       stop = true
       window.clearInterval(timer)
+      setHealth(null)
     }
   }, [id])
 
-  const plan = stream?.plan
+  const plan = health?.plan ?? stream?.plan
   const v = stream?.video
   const audio = stream?.audio?.[audioTrack]
   const quality = video?.getVideoPlaybackQuality?.()
@@ -3397,7 +4160,8 @@ function PlaybackInfo({
       ref={panel}
       role="region"
       aria-label="Playback info"
-      className="pointer-events-auto absolute top-20 left-4 z-30 max-h-[calc(100%-6rem)] w-80 max-w-[calc(100%-2rem)] overflow-y-auto rounded-lg bg-base-950/90 p-3 text-xs text-base-200 ring-1 ring-white/15 backdrop-blur-sm scrollbar-thin"
+      data-playback-info
+      className="pointer-events-auto z-30 overflow-y-auto bg-base-950/90 p-3 text-xs text-base-200 ring-1 ring-white/15 scrollbar-thin max-sm:fixed max-sm:inset-x-0 max-sm:bottom-0 max-sm:z-50 max-sm:max-h-[60dvh] max-sm:overscroll-contain max-sm:rounded-t-sheet max-sm:bg-base-950 max-sm:px-4 max-sm:pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:absolute sm:top-20 sm:left-4 sm:max-h-[calc(100%-6rem)] sm:w-80 sm:max-w-[calc(100%-2rem)] sm:rounded-lg"
     >
       <div className="mb-2 flex items-center justify-between gap-2">
         <p className="text-sm font-medium text-white">Playback info</p>
@@ -3488,7 +4252,7 @@ interface Marking {
   from: MarkFrom | null
   setFrom: (from: MarkFrom | null) => void
   save: () => Promise<string>
-  forget: () => void
+  forget: () => Promise<void>
 }
 
 const partName = (kind: string) => (kind === 'op' ? 'Opening' : 'Ending')
@@ -3498,7 +4262,17 @@ function markSaved(kind: string, saved: SkipMarkResult): string {
   return `${partName(kind)} saved · ${clockTime(saved.start)}–${clockTime(saved.end)}${lined[saved.snapped] ?? ''}`
 }
 
-function SkipTimesPanel({ skips, video, marking }: { skips: SkipRange[]; video: HTMLVideoElement | null; marking: Marking }) {
+function SkipTimesPanel({
+  skips,
+  finding,
+  video,
+  marking,
+}: {
+  skips: SkipRange[]
+  finding: boolean
+  video: HTMLVideoElement | null
+  marking: Marking
+}) {
   const [said, setSaid] = useState<{ text: string; error?: boolean } | null>(null)
   const [forgetting, setForgetting] = useState(false)
   const ownMarks = skips.some((r) => r.source === 'marked')
@@ -3516,10 +4290,24 @@ function SkipTimesPanel({ skips, video, marking }: { skips: SkipRange[]; video: 
     )
   }
   const name = (kind: string) => partName(kind).toLowerCase()
+  const marks = useRef<HTMLDivElement>(null)
+  const rowsFor = `${from?.kind ?? ''}${ownMarks}`
+  const rowsWere = useRef(rowsFor)
+  useEffect(() => {
+    if (rowsWere.current === rowsFor) return
+    rowsWere.current = rowsFor
+    const doc = marks.current?.ownerDocument
+    if (doc && (doc.activeElement === doc.body || !doc.activeElement)) menuItems(marks.current)[0]?.focus()
+  }, [rowsFor])
+  const instruction = from ? `The ${name(from.kind)} starts at ${clockTime(from.at)}. Play to where it ends, then:` : ''
 
   return (
     <>
-      {skips.length === 0 && <p className="px-3 py-1.5 text-xs text-base-400">None known for this episode.</p>}
+      {skips.length === 0 && (
+        <p className="px-3 py-1.5 text-xs text-base-400">
+          {finding ? 'Looking for the opening and ending…' : 'None known for this episode.'}
+        </p>
+      )}
       {skips.map((r) => (
         <div key={`${r.kind}-${r.start}`} className="flex items-baseline justify-between gap-3 px-3 py-1.5 text-sm text-base-200">
           <span className="tabular-nums">
@@ -3528,44 +4316,41 @@ function SkipTimesPanel({ skips, video, marking }: { skips: SkipRange[]; video: 
           {r.source && <span className="text-xs text-base-500">{SKIP_SOURCES[r.source] ?? r.source}</span>}
         </div>
       ))}
-      <div className="mt-1 border-t border-line pt-1">
+      <div ref={marks} className="mt-1 border-t border-line pt-1">
+        <p role="status" className="sr-only">
+          {forgetting ? 'Press again to forget every mark' : said ? '' : instruction}
+        </p>
         {from ? (
           <>
-            <p className="px-3 py-1.5 text-xs text-base-400">
-              The {name(from.kind)} starts at {clockTime(from.at)}. Play to where it ends, then:
-            </p>
-            <MenuRow selected={false} onClick={markEnd}>
-              Mark where it ends
-            </MenuRow>
-            <MenuRow selected={false} onClick={() => setFrom(null)}>
-              Cancel
-            </MenuRow>
+            <p className="px-3 py-1.5 text-xs text-base-400">{instruction}</p>
+            <MenuAction onClick={() => void markEnd()}>Mark where it ends</MenuAction>
+            <MenuAction onClick={() => setFrom(null)}>Cancel</MenuAction>
           </>
         ) : (
           <>
-            <MenuRow selected={false} onClick={() => markStart('op')}>
-              Mark where the opening starts
-            </MenuRow>
-            <MenuRow selected={false} onClick={() => markStart('ed')}>
-              Mark where the ending starts
-            </MenuRow>
+            <MenuAction onClick={() => markStart('op')}>Mark where the opening starts</MenuAction>
+            <MenuAction onClick={() => markStart('ed')}>Mark where the ending starts</MenuAction>
             {ownMarks && (
-              <MenuRow
-                selected={false}
+              <MenuAction
                 onClick={() => {
                   if (!forgetting) return setForgetting(true)
                   setForgetting(false)
-                  marking.forget()
+                  void marking.forget().then(
+                    () => setSaid({ text: 'Marks forgotten' }),
+                    (e: Error) => setSaid({ text: `Couldn't forget the marks: ${e.message}`, error: true }),
+                  )
                 }}
               >
                 <span className={forgetting ? 'text-red-300' : undefined}>
                   {forgetting ? 'Tap again to forget every mark' : 'Forget my marks'}
                 </span>
-              </MenuRow>
+              </MenuAction>
             )}
           </>
         )}
-        {said && <p className={cx('px-3 py-1 text-xs', said.error ? 'text-red-300' : 'text-base-300')}>{said.text}</p>}
+        <p role="status" className={cx('text-xs', said ? 'px-3 py-1' : 'sr-only', said?.error ? 'text-red-300' : 'text-base-300')}>
+          {said?.text}
+        </p>
         <p className="px-3 py-1 text-xs text-base-500 pointer-coarse:hidden">
           Or press {keyHint('markStart')} and {keyHint('markEnd')} as it plays. Marks move onto the music's edges.
         </p>
@@ -3610,6 +4395,14 @@ function MenuRow({
   )
 }
 
+function MenuAction({ onClick, children }: { onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button role="menuitem" onClick={onClick} className={cx(menuRow, 'py-1.5 text-base-200')}>
+      <span className="min-w-0 flex-1 truncate">{children}</span>
+    </button>
+  )
+}
+
 function CaptionIcon() {
   return (
     <svg viewBox="0 0 24 24" className="size-4 shrink-0" aria-hidden>
@@ -3625,9 +4418,11 @@ function useKeyboard({
   video,
   togglePlay,
   seekBy,
+  seekToShare,
   nudge,
   shell,
   extra,
+  toggleMute,
   showVolume,
   shiftSubDelay,
   skip,
@@ -3660,9 +4455,11 @@ function useKeyboard({
   video: HTMLVideoElement | null
   togglePlay: () => void
   seekBy: (n: number) => void
+  seekToShare: (share: number) => boolean
   nudge: () => void
   shell: HTMLElement | null
   extra: Window | null
+  toggleMute: () => void
   showVolume: () => void
   shiftSubDelay?: (by: number) => void
   skip?: () => void
@@ -3676,27 +4473,43 @@ function useKeyboard({
   holdFast: (on: boolean) => void
   mark?: (edge: 'start' | 'end') => void
 }) {
+  const tabbed = useRef(false)
+  const heldKey = useRef('')
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
+      if (e.key === 'Tab') tabbed.current = true
       if (off) return
       const target = e.target as HTMLElement | null
-      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
+      const slider = !!target?.matches?.('input[type=range]')
+      if (target && !slider && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
+      if (slider && /^(Arrow|Home$|End$|Page)/.test(e.key)) return
       if (target?.closest('[role=dialog], [role=menu], [role=listbox], [data-portal-menu], [data-own-keys]')) return
-      if (e.key === ' ' && target?.closest('button, a, [role=switch], [role=tab]') && !shell?.contains(target)) return
+      if ((target?.ownerDocument ?? document).querySelector('[aria-modal="true"]')) return
+      if (
+        e.key === ' ' &&
+        target?.closest('button, a, [role=switch], [role=tab]') &&
+        (tabbed.current || !shell?.contains(target) || target.closest('[data-end-screen], [role=alert]'))
+      ) return
       if ((e.ctrlKey || e.metaKey || e.altKey) && !e.getModifierState('AltGraph')) return
-      if (keyScope() === 'player' && !(target && shell?.contains(target))) return
+      const floating = !!extra && target?.ownerDocument === extra.document
+      if (keyScope() === 'player' && !floating && !(target && shell?.contains(target))) return
 
       const action = actionFor(e)
       if (!action) {
-        if (/^[0-9]$/.test(e.key) && video && Number.isFinite(video.duration)) {
-          jump(video, (video.duration * Number(e.key)) / 10)
-          nudge()
-        }
+        const digit = /^[0-9]$/.test(e.key)
+          ? e.key
+          : !e.shiftKey && !e.getModifierState('AltGraph')
+            ? /^Digit([0-9])$/.exec(e.code)?.[1]
+            : undefined
+        if (digit && seekToShare(Number(digit) / 10)) nudge()
         return
       }
       if (e.key.startsWith('Arrow') || e.key === ' ') e.preventDefault()
       if (e.repeat) {
-        if (action === 'forward10') holdFast(true)
+        if (action === 'forward10') {
+          heldKey.current = e.code
+          holdFast(true)
+        }
         if (!REPEATING.has(action)) return
       }
 
@@ -3727,10 +4540,11 @@ function useKeyboard({
         case 'volumeUp':
         case 'volumeDown':
           if (video) video.volume = Math.min(1, Math.max(0, video.volume + (action === 'volumeUp' ? 0.1 : -0.1)))
+          if (video && action === 'volumeUp') video.muted = false
           showVolume()
           break
         case 'mute':
-          if (video) video.muted = !video.muted
+          toggleMute()
           showVolume()
           break
         case 'fullscreen':
@@ -3794,26 +4608,36 @@ function useKeyboard({
       }
       nudge()
     }
-    function onKeyUp(e: KeyboardEvent) {
-      if (actionFor(e) === 'forward10') holdFast(false)
+    const release = () => {
+      heldKey.current = ''
+      holdFast(false)
     }
-    const release = () => holdFast(false)
+    function onKeyUp(e: KeyboardEvent) {
+      if (heldKey.current ? e.code === heldKey.current : actionFor(e) === 'forward10') release()
+    }
+    const pressed = () => {
+      tabbed.current = false
+    }
     const main = away && extra ? null : window
     main?.addEventListener('keydown', onKey)
     main?.addEventListener('keyup', onKeyUp)
     main?.addEventListener('blur', release)
+    main?.addEventListener('pointerdown', pressed, true)
     extra?.addEventListener('keydown', onKey)
     extra?.addEventListener('keyup', onKeyUp)
     extra?.addEventListener('blur', release)
+    extra?.addEventListener('pointerdown', pressed, true)
     return () => {
       main?.removeEventListener('keydown', onKey)
       main?.removeEventListener('keyup', onKeyUp)
       main?.removeEventListener('blur', release)
+      main?.removeEventListener('pointerdown', pressed, true)
       extra?.removeEventListener('keydown', onKey)
       extra?.removeEventListener('keyup', onKeyUp)
       extra?.removeEventListener('blur', release)
+      extra?.removeEventListener('pointerdown', pressed, true)
     }
-  }, [video, togglePlay, seekBy, nudge, shell, extra, showVolume, shiftSubDelay, skip, cycleVoice, next, previous,
+  }, [video, togglePlay, seekBy, seekToShare, nudge, shell, extra, toggleMute, showVolume, shiftSubDelay, skip, cycleVoice, next, previous,
     stepRate, stepFrame, cycleSubtitles, toggleInfo, holdFast, mark, sizeSubs, theatre, screenshot, say, chat, off, away, onNoLock])
 }
 
@@ -3861,7 +4685,7 @@ function RoundButton({
       aria-label={label}
       tabIndex={live ? undefined : -1}
       className={cx(
-        'grid place-items-center rounded-full bg-base-950/60 text-white ring-1 ring-white/15 backdrop-blur-sm transition-transform active:scale-95',
+        'grid place-items-center rounded-full bg-base-950/70 text-white ring-1 ring-white/15 transition-transform active:scale-95',
         big ? 'size-16 [&>svg]:size-8' : 'size-14 [&>svg]:size-7',
         live && 'pointer-events-auto',
       )}
@@ -3987,17 +4811,27 @@ function AirPlayIcon({ on }: { on: boolean }) {
 function usePopSheet(anchor: RefObject<HTMLElement | null>, open: boolean, close: () => void) {
   const wide = useMediaQuery('(min-width: 40rem)')
   const room = useRoomAbove(anchor, open && wide)
+  const swipe = useSwipeDown(close)
   return {
     wide,
-    backdrop: open && !wide ? <div aria-hidden className="fixed inset-0 z-50 bg-black/50" onClick={close} /> : null,
-    style: { maxHeight: wide ? room : '70vh' },
+    backdrop: open && !wide ? <div aria-hidden className="fixed inset-0 z-50 touch-none bg-black/50" onClick={close} /> : null,
+    grip: (edges: string) =>
+      wide ? null : (
+        <div aria-hidden onPointerDown={swipe.start} className={cx('sticky top-0 z-10 cursor-grab touch-none bg-base-750 pt-2 pb-3', edges)}>
+          <div className="mx-auto h-1 w-10 rounded-full bg-base-600" />
+        </div>
+      ),
+    style: wide
+      ? { maxHeight: room }
+      : { maxHeight: '70vh', ...(swipe.dragging && swipe.drop ? { transform: `translateY(${swipe.drop}px)` } : {}) },
     className: (width: string, pad: string) =>
       cx(
-        'z-50 animate-rise overflow-y-auto bg-base-750 shadow-xl shadow-black/60 ring-1 ring-line scrollbar-thin',
+        'z-50 animate-rise overflow-y-auto overscroll-contain bg-base-750 shadow-xl shadow-black/60 ring-1 ring-line scrollbar-thin',
         pad,
         wide
           ? cx('absolute right-0 bottom-full mb-2 origin-bottom-right rounded-lg', width)
           : 'fixed inset-x-0 bottom-0 rounded-t-xl pb-[max(0.5rem,env(safe-area-inset-bottom))]',
+        !wide && !swipe.dragging && 'transition-transform duration-200',
       ),
   }
 }
@@ -4006,6 +4840,7 @@ type Need = { label: string; met: boolean | null; detail?: ReactNode }
 
 function CastButton({
   casting,
+  together,
   device,
   phase,
   sdkState,
@@ -4014,6 +4849,7 @@ function CastButton({
   onOpen,
 }: {
   casting: boolean
+  together: boolean
   device: string
   phase: CastPhase
   sdkState: CastSdk
@@ -4025,7 +4861,7 @@ function CastButton({
   const [open, setOpen] = useState(false)
   const close = useCallback(() => setOpen(false), [])
   const ref = useDismiss<HTMLDivElement>(close, open)
-  const { backdrop, style: sheetStyle, className: sheetClass } = usePopSheet(ref, open, close)
+  const { backdrop, grip, style: sheetStyle, className: sheetClass } = usePopSheet(ref, open, close)
   const sheet = useRef<HTMLDivElement>(null)
   useModalFocus(sheet, open)
   useEffect(() => {
@@ -4034,6 +4870,7 @@ function CastButton({
   }, [open, onOpen])
   const access = useAccess()
   const openUp = useMutation({
+    meta: { inline: true },
     mutationFn: () => api.post('/api/access/network', { lan: true }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['access'] }),
   })
@@ -4042,6 +4879,7 @@ function CastButton({
   const reachable = access.data?.reachable ?? null
   const ready = secure && sdkState === 'ok' && reachable === true && phase !== 'none'
   const https = access.data?.urls?.find((u) => u.startsWith('https://'))
+  const inRoom = new URLSearchParams(location.search).has('together')
   const httpsHere = () => {
     const u = new URL(https!)
     u.pathname = location.pathname
@@ -4064,10 +4902,12 @@ function CastButton({
     {
       label: 'A secure address',
       met: secure,
-      detail: secure ? undefined : https ? (
+      detail: secure ? undefined : https && inRoom ? (
+        'Leave the room first. This menu then has a link to the HTTPS address.'
+      ) : https ? (
         <a href={httpsHere()} className="text-accent-300 underline underline-offset-2">Open this page at the HTTPS address</a>
       ) : (
-        'Casting needs HTTPS. Set it up on the PC running Yoru, in Settings, Devices.'
+        'Casting needs HTTPS. Set it up on the PC running Yoru, in Settings › Devices.'
       ),
     },
     {
@@ -4084,10 +4924,10 @@ function CastButton({
           >
             {openUp.isPending ? 'Turning on…' : 'Turn on'}
           </button>
-          {openUp.isError && <span className="text-red-300">{(openUp.error as Error).message}</span>}
+          {openUp.isError && <span className="text-red-300">{openUp.error.message}</span>}
         </span>
       ) : (
-        'The TV plays from Yoru over your network: turn this on in Settings, Devices.'
+        'The TV plays from Yoru over your network: turn this on in Settings › Devices.'
       ),
     },
     {
@@ -4118,7 +4958,7 @@ function CastButton({
     <div className="sm:relative" ref={ref}>
       <IconButton
         label={casting ? `Stop casting to ${device || 'the TV'}` : 'Cast to a TV'}
-        onClick={() => (casting ? onStop() : ready ? onCast() : setOpen((v) => !v))}
+        onClick={() => (casting ? onStop() : ready || together ? onCast() : setOpen((v) => !v))}
       >
         <CastIcon on={casting} />
       </IconButton>
@@ -4131,6 +4971,7 @@ function CastButton({
           style={sheetStyle}
           className={sheetClass('w-80 max-w-[calc(100vw-2rem)]', 'p-3 text-sm')}
         >
+          {grip('-mx-3 -mt-3')}
           <div className="flex items-start justify-between gap-2">
             <p className="font-medium text-white">Cast to a TV</p>
             <CloseButton onClick={close} />
@@ -4196,6 +5037,9 @@ function CastingPanel({
   onPlayPause,
   onSeek,
   onStop,
+  bar,
+  nextLabel,
+  onNext,
 }: {
   device: string
   time: number
@@ -4204,6 +5048,9 @@ function CastingPanel({
   onPlayPause: () => void
   onSeek: (to: number) => void
   onStop: () => void
+  bar: boolean
+  nextLabel: string
+  onNext?: () => void
 }) {
   const [drag, setDrag] = useState<number | null>(null)
   const dragRef = useRef<number | null>(null)
@@ -4222,27 +5069,40 @@ function CastingPanel({
   const nudge = (by: number) => onSeek(Math.max(0, Math.min(duration || Infinity, time + by)))
   const side = 'grid size-11 place-items-center rounded-full bg-white/10 text-xs font-semibold text-white ring-1 ring-white/20 hover:bg-white/20'
   return (
-    <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-4 bg-black/85 p-6 text-center">
-      <CastIcon on />
-      <p className="text-sm text-white/80">
+    <div
+      className={cx(
+        'absolute inset-0 z-20 flex flex-col items-center justify-center gap-4 bg-black/85 text-center @max-[40rem]/player:grid @max-[40rem]/player:grid-cols-[minmax(0,1fr)_auto] @max-[40rem]/player:content-center @max-[40rem]/player:gap-x-3 @max-[40rem]/player:gap-y-1 @max-[40rem]/player:px-3 @max-[40rem]/player:pt-13 @max-[40rem]/player:pb-2',
+        bar ? 'px-6 pt-6 pb-16' : 'p-6',
+      )}
+    >
+      <span className="contents @max-[40rem]/player:hidden">
+        <CastIcon on />
+      </span>
+      <p className="max-w-full shrink-0 truncate text-sm text-white/80 @max-[40rem]/player:order-1 @max-[40rem]/player:text-left">
         Playing on <span className="font-semibold text-white">{device || 'your TV'}</span>
       </p>
-      <div className="flex items-center gap-4">
+      <div className="flex items-center gap-4 @max-[40rem]/player:col-span-2 @max-[40rem]/player:justify-self-center @max-[40rem]/player:gap-3">
+        {onNext && <span aria-hidden className="size-11" />}
         <button onClick={() => nudge(-10)} aria-label="Back 10 seconds on the TV" className={side}>
           −10
         </button>
         <button
           onClick={onPlayPause}
           aria-label={paused ? 'Play on the TV' : 'Pause on the TV'}
-          className="grid size-14 place-items-center rounded-full bg-white/15 text-white ring-1 ring-white/25 hover:bg-white/25"
+          className="grid size-14 place-items-center rounded-full bg-white/15 text-white ring-1 ring-white/25 hover:bg-white/25 @max-[40rem]/player:size-11"
         >
           {paused ? <PlayIcon /> : <span className="text-xl font-bold">❚❚</span>}
         </button>
         <button onClick={() => nudge(10)} aria-label="Forward 10 seconds on the TV" className={side}>
           +10
         </button>
+        {onNext && (
+          <button onClick={onNext} aria-label={nextLabel} title={nextLabel} className={side}>
+            <NextIcon />
+          </button>
+        )}
       </div>
-      <div className="flex w-full max-w-md items-center gap-3 text-xs tabular-nums text-white/80">
+      <div className="flex w-full max-w-md items-center gap-3 text-xs tabular-nums text-white/80 @max-[40rem]/player:col-span-2 @max-[40rem]/player:justify-self-center">
         <span>{clockTime(shown)}</span>
         <input
           type="range"
@@ -4252,6 +5112,10 @@ function CastingPanel({
           value={Math.min(shown, duration)}
           onChange={(e) => move(Number(e.target.value))}
           onPointerUp={commit}
+          onPointerCancel={() => {
+            dragRef.current = null
+            setDrag(null)
+          }}
           onKeyUp={commit}
           onBlur={commit}
           aria-label="Seek on the TV"
@@ -4259,7 +5123,7 @@ function CastingPanel({
         />
         <span>{clockTime(duration)}</span>
       </div>
-      <button onClick={onStop} className={buttonClass('secondary', 'md')}>
+      <button onClick={onStop} className={cx(buttonClass('secondary', 'md'), '@max-[40rem]/player:order-2')}>
         Stop casting
       </button>
     </div>

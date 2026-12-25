@@ -34,7 +34,16 @@ function Row({ item, showStatus }: { item: LibraryItem; showStatus: boolean }) {
         <Thumb item={item} className="w-12" />
         <span className="min-w-0 flex-1">
           <span className="line-clamp-2 text-[15px] leading-5 font-semibold text-base-100">{name}</span>
-          {season && <span className="block truncate text-xs text-base-400">{season}</span>}
+          {(season || item.score > 0) && (
+            <span className="flex items-baseline gap-2 text-xs text-base-400">
+              <span className="min-w-0 truncate">{season}</span>
+              {item.score > 0 && (
+                <span className="ml-auto shrink-0 text-accent-300 tabular-nums" title="Your score">
+                  ★ {scoreText(item.score)}/10
+                </span>
+              )}
+            </span>
+          )}
           <ProgressMeta p={p} prefix={showStatus ? statusWord(item.status) : undefined} className="mt-0.5" />
           {(p.percent > 0 || p.done) && <ProgressBar3 p={p} className="mt-1.5" />}
         </span>
@@ -62,7 +71,7 @@ export function LibraryTable({
   sort: string
   onSort: (sort: string) => void
 }) {
-  const now = useNow(600_000) / 1000
+  const now = useNow(60_000) / 1000
   return (
     <table className="w-full table-fixed border-collapse text-sm">
       <thead>
@@ -135,7 +144,9 @@ function TableRow({ item, now }: { item: LibraryItem; now: number }) {
       <td className={cx('truncate py-1.5 pr-3 max-lg:hidden', item.status ? 'text-base-200' : 'text-base-500')}>
         {statusLabel(item.status) || 'Not in a list'}
       </td>
-      <td className={cx('py-1.5 pr-3 max-lg:hidden', when ? 'text-base-300' : 'text-base-500')}>{when ?? 'Never'}</td>
+      <td className={cx('py-1.5 pr-3 max-lg:hidden', when ? 'text-base-300' : 'text-base-500')}>
+        {when ?? (p.done || p.watched > 0 ? '·' : 'Never')}
+      </td>
       <td className="py-1.5">
         <QuickEdit item={item} />
       </td>

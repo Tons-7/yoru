@@ -1,7 +1,7 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { statusLabel, type LibraryItem } from '../lib/api'
-import { useLibraryCounts, useTrackers } from '../lib/queries'
+import { useLibraryCounts, usePrefs, useTrackers } from '../lib/queries'
 import { PosterGrid } from '../components/PosterCard'
 import { LibraryCard } from '../components/LibraryCard'
 import { LibraryRows, LibraryTable } from '../components/LibraryList'
@@ -38,7 +38,7 @@ const SIDES: Sides<Side> = {
   alt: 'history',
   names: { list: 'list', history: 'history' },
   implied: (params) =>
-    params.has('status') || params.has('q') || params.has('sort') || params.has('fav') ? 'list' : null,
+    ['status', 'q', 'sort', 'fav', ...Object.keys(NO_MORE_FILTERS)].some((key) => params.has(key)) ? 'list' : null,
 }
 
 const OPTIONS = [
@@ -91,15 +91,20 @@ function MyList({ switcher }: { switcher: ReactNode }) {
     disk: params.get('disk') === '1',
   }
   const filtered = moreFiltersOn(more)
-  const counts = useLibraryCounts().data as Counts | undefined
+  const counted = useLibraryCounts()
+  const counts = counted.data
   const hidden = useHiddenKeys()
   const sectioned = layout === 'grid' && !status && !q && !fav && !filtered
   const columns = useGridColumns()
   const perPage = layout === 'grid' ? columns * Math.round(ABOUT_PER_PAGE / columns) : ABOUT_PER_PAGE
   const list = useLibraryItems({ status, q, sort, fav, more }, page, perPage, !sectioned)
   const { data, isPending, isError, error, refetch } = list
-  const items = (data?.items ?? []).filter((it) => !hidden.has(hiddenKey(it.id)))
-  const mixed = !status && (!!q || fav || layout === 'list')
+  const items = useMemo(() => (data?.items ?? []).filter((it) => !hidden.has(hiddenKey(it.id))), [data?.items, hidden])
+  const mixed = !status && !sectioned
+  const cards = useMemo(
+    () => layout === 'grid' && items.map((item) => <LibraryCard key={item.id} item={item} showStatus={mixed} />),
+    [layout, items, mixed],
+  )
 
   const change = (edit: (next: URLSearchParams) => void) => {
     const next = new URLSearchParams(params)
@@ -123,14 +128,17 @@ function MyList({ switcher }: { switcher: ReactNode }) {
     })
   const setMore = (key: keyof MoreFilters, value: string | boolean) =>
     change((next) => {
-      const param = key
-      if (value === true) next.set(param, '1')
-      else if (value) next.set(param, String(value))
-      else next.delete(param)
+      if (value === true) next.set(key, '1')
+      else if (value) next.set(key, value)
+      else next.delete(key)
     })
   const clearMore = () =>
     change((next) => {
-      for (const key of Object.keys(NO_MORE_FILTERS)) next.delete(key)
+      for (const key of ['fav', ...Object.keys(NO_MORE_FILTERS)]) next.delete(key)
+    })
+  const searchAll = () =>
+    change((next) => {
+      for (const key of ['status', 'fav', ...Object.keys(NO_MORE_FILTERS)]) next.delete(key)
     })
   const setSort = (value: string) =>
     change((next) => {
@@ -200,6 +208,7 @@ function MyList({ switcher }: { switcher: ReactNode }) {
                 value={text}
                 onChange={(e) => setText(e.target.value)}
                 onClear={() => setText('')}
+                onFocus={() => setSearching(true)}
                 placeholder="Search your library"
                 aria-label="Filter library"
                 className="min-w-0 flex-1"
@@ -219,7 +228,9 @@ function MyList({ switcher }: { switcher: ReactNode }) {
         </div>
       )}
 
-      {sectioned ? (
+      {sectioned && counted.isError && !counts ? (
+        <ErrorState error={counted.error} retry={() => counted.refetch()} />
+      ) : sectioned ? (
         <Sections counts={counts} sort={sort} onShowAll={setStatus} />
       ) : (
         <>
@@ -228,24 +239,41 @@ function MyList({ switcher }: { switcher: ReactNode }) {
             <ErrorState error={error} retry={() => refetch()} />
           ) : isPending ? (
             <Placeholder layout={layout} wide={wide} />
-          ) : items.length === 0 ? (
-            <Nothing status={status} fav={fav} q={q} counts={counts} onStatus={setStatus} onFav={setFav} />
+          ) : data.items.length === 0 ? (
+            <Nothing
+              status={status}
+              fav={fav}
+              q={q}
+              counts={counts}
+              onStatus={setStatus}
+              onFav={setFav}
+              onClearFilters={filtered ? clearMore : undefined}
+              onSearchAll={status || fav || filtered ? searchAll : undefined}
+            />
           ) : (
             <>
-              {layout === 'list' ? (
+              {(q || filtered) && items.length > 0 && (
+                <p role="status" className="text-[13px] text-base-400 tabular-nums">
+                  {data.total.toLocaleString()} {data.total === 1 ? 'show matches' : 'shows match'}
+                </p>
+              )}
+              {items.length === 0 ? (
+                <p className="text-sm text-base-400">Everything on this page was removed.</p>
+              ) : layout === 'list' ? (
                 wide ? (
                   <LibraryTable items={items} sort={sort} onSort={setSort} />
                 ) : (
                   <LibraryRows items={items} showStatus={mixed} />
                 )
               ) : (
-                <PosterGrid>
-                  {items.map((item) => (
-                    <LibraryCard key={item.id} item={item} showStatus={mixed} />
-                  ))}
-                </PosterGrid>
+                <PosterGrid>{cards}</PosterGrid>
               )}
-              <Pager page={page} hasMore={!!data?.hasMore} onPage={setPage} />
+              <Pager
+                page={page}
+                hasMore={data.hasMore}
+                last={Math.max(page, Math.ceil(data.total / (data.perPage || perPage)))}
+                onPage={setPage}
+              />
             </>
           )}
         </>
@@ -285,9 +313,10 @@ function Section({
   const { data, isPending, isError, refetch } = useLibraryItems({ status, q: '', sort, fav: false }, 1, cols * 2)
   const items = (data?.items ?? []).filter((it) => !hidden.has(hiddenKey(it.id))).slice(0, cols * 2)
   const heading = `section-${status}`
+  if (data && data.items.length > 0 && items.length === 0) return null
   return (
     <section aria-labelledby={heading}>
-      <h2 id={heading} className="mb-3 flex items-baseline gap-2 text-lg font-semibold text-white">
+      <h2 id={heading} className="mb-3 flex items-baseline gap-2 section-title">
         {statusLabel(status)}
         <span className="text-sm font-normal text-base-500 tabular-nums">{count.toLocaleString()}</span>
       </h2>
@@ -307,7 +336,7 @@ function Section({
           ))}
         </PosterGrid>
       )}
-      {count > items.length && !isPending && (
+      {count > (data?.items.length ?? 0) && !isPending && (
         <Button className="mt-4 w-full sm:w-auto" onClick={onShowAll}>
           Show all {count.toLocaleString()}
         </Button>
@@ -348,7 +377,7 @@ function Placeholder({ layout, wide }: { layout: Layout; wide: boolean }) {
 
 const EMPTY: Record<string, { title: string; hint: string }> = {
   CURRENT: { title: "Nothing you're watching", hint: 'Shows you start go here.' },
-  PLANNING: { title: 'Nothing planned', hint: 'Bookmark a show to plan it.' },
+  PLANNING: { title: 'Nothing planned', hint: 'Tap the bookmark on a show and pick Planning.' },
   REPEATING: { title: "Nothing you're rewatching", hint: 'Pick Rewatching on a finished show to watch it again.' },
   PAUSED: { title: 'Nothing on hold', hint: 'Shows you pause go here.' },
   COMPLETED: { title: 'Nothing completed yet', hint: 'Shows you finish go here.' },
@@ -362,6 +391,8 @@ function Nothing({
   counts,
   onStatus,
   onFav,
+  onClearFilters,
+  onSearchAll,
 }: {
   status: string
   fav: boolean
@@ -369,8 +400,25 @@ function Nothing({
   counts?: Counts
   onStatus: (status: string) => void
   onFav: (on: boolean) => void
+  onClearFilters?: () => void
+  onSearchAll?: () => void
 }) {
-  const connected = !!useTrackers().data?.trackers.some((t) => t.connected)
+  const known = useTrackers().data
+  const trackers = known?.trackers.filter((t) => t.connected) ?? []
+  const syncs = usePrefs().data?.effective['sync.auto'] !== 'false'
+  if (q && onSearchAll) {
+    return (
+      <Empty
+        title={onClearFilters || (fav && status) ? 'No match with these filters' : `No match in ${status ? statusLabel(status) : 'your favourites'}`}
+        action={
+          <>
+            <Button onClick={onSearchAll}>Search your whole list</Button>
+            <LinkButton to={`/browse?q=${encodeURIComponent(q)}`}>Search AniList</LinkButton>
+          </>
+        }
+      />
+    )
+  }
   if (q) {
     return (
       <Empty
@@ -379,6 +427,9 @@ function Nothing({
         action={<LinkButton to={`/browse?q=${encodeURIComponent(q)}`}>Search AniList</LinkButton>}
       />
     )
+  }
+  if (onClearFilters) {
+    return <Empty title="No shows match these filters" action={<Button onClick={onClearFilters}>Show all</Button>} />
   }
   if (fav && status) {
     return (
@@ -418,10 +469,15 @@ function Nothing({
       />
     )
   }
-  return connected ? (
+  const fromSettings = trackers.some((t) => t.provider === 'anilist')
+  return !known || trackers.length > 0 ? (
     <Empty
       title="Nothing here yet"
-      hint="Browse and add shows, or bring your tracker's list in from Settings."
+      hint={
+        fromSettings
+          ? "Browse and add shows, or bring your tracker's list in from Settings."
+          : `Browse and add shows.${syncs && trackers.length > 0 ? ` Your ${trackers[0].name} list comes in by itself.` : ''}`
+      }
       action={
         <LinkButton to="/browse" variant="primary">
           Browse anime

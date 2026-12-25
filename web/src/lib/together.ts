@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { copyText } from './downloads'
-import { jumpMeant } from './seekIntent'
+import { follow, jumpMeant } from './seekIntent'
 import { readKey, writeKey } from './storage'
 import { toast } from './toast'
+import { getSleep, justAsked } from './watching'
 
 export interface TogetherLink {
   base: string
@@ -53,6 +54,7 @@ export interface RoomView {
   wait: boolean
   anyone?: boolean
   picks?: RoomPick[]
+  said?: number
   state: RoomState
   members: RoomMember[]
 }
@@ -109,6 +111,7 @@ export function focusComposer() {
   })
 }
 
+export const NOT_REACHED = "That didn't reach the room."
 export const UNREACHABLE = "Couldn't reach this room. Ask the host to send the link again."
 const FIND_TRIES = 3
 const FIND_GAP_MS = 2000
@@ -119,7 +122,7 @@ export async function findRoom(link: TogetherLink): Promise<RoomView> {
       return await roomInfo(link)
     } catch (err) {
       if (!(err instanceof TypeError)) throw err
-      if (attempt >= FIND_TRIES) throw new Error(UNREACHABLE)
+      if (attempt >= FIND_TRIES) throw new Error(UNREACHABLE, { cause: err })
       await new Promise((r) => setTimeout(r, FIND_GAP_MS))
     }
   }
@@ -138,7 +141,21 @@ export async function joinRoom(link: TogetherLink, name: string, avatar?: string
 
 const seatKey = (link: TogetherLink) => `yoru.together.${link.code}`
 
-export function savedSeat(link: TogetherLink): Seat | null {
+const SEATS_KEY = 'yoru.together.seats'
+const SEAT_KEPT_MS = 24 * 3_600_000
+
+type KeptSeats = Record<string, { seat: Seat; at: number } | undefined>
+
+function keptSeats(): KeptSeats {
+  try {
+    const all = (JSON.parse(readKey(SEATS_KEY) ?? '{}') ?? {}) as KeptSeats
+    return Object.fromEntries(Object.entries(all).filter(([, kept]) => kept && Date.now() - kept.at < SEAT_KEPT_MS))
+  } catch {
+    return {}
+  }
+}
+
+function tabSeat(link: TogetherLink): Seat | null {
   try {
     return JSON.parse(sessionStorage.getItem(seatKey(link)) ?? 'null') as Seat | null
   } catch {
@@ -146,18 +163,35 @@ export function savedSeat(link: TogetherLink): Seat | null {
   }
 }
 
-export function saveSeat(link: TogetherLink, seat: Seat | null) {
+function setTabSeat(link: TogetherLink, seat: Seat | null) {
   try {
     if (seat) sessionStorage.setItem(seatKey(link), JSON.stringify(seat))
     else sessionStorage.removeItem(seatKey(link))
-  } catch {
-    return
-  }
+  } catch {}
 }
+
+export function savedSeat(link: TogetherLink): Seat | null {
+  const here = tabSeat(link)
+  if (here) return here
+  const kept = keptSeats()[link.code]?.seat ?? null
+  if (kept) setTabSeat(link, kept)
+  return kept
+}
+
+export function saveSeat(link: TogetherLink, seat: Seat | null) {
+  const mine = seat ?? tabSeat(link)
+  setTabSeat(link, seat)
+  const kept = keptSeats()
+  if (seat) kept[link.code] = { seat, at: Date.now() }
+  else if (kept[link.code]?.seat.member === mine?.member) delete kept[link.code]
+  writeKey(SEATS_KEY, Object.keys(kept).length ? JSON.stringify(kept) : null)
+}
+
+export const leaveSeatToOtherTab = (link: TogetherLink) => setTabSeat(link, null)
 
 const OVERLAY_KEY = 'yoru.together.overlay'
 
-export function overlayOn(): boolean {
+function overlayOn(): boolean {
   return readKey(OVERLAY_KEY) !== 'off'
 }
 
@@ -179,7 +213,26 @@ export function useOverlay(): boolean {
   return useSyncExternalStore(hearOverlay, overlayOn)
 }
 
-export type RoomStatus ='connecting' | 'pending' | 'in' | 'refused' | 'ended'
+let draft = ''
+const draftHeard = new Set<() => void>()
+
+const hearDraft = (tell: () => void) => {
+  draftHeard.add(tell)
+  return () => {
+    draftHeard.delete(tell)
+  }
+}
+
+export function setDraft(next: string | ((was: string) => string)) {
+  draft = typeof next === 'string' ? next : next(draft)
+  draftHeard.forEach((tell) => tell())
+}
+
+export function useDraft(): string {
+  return useSyncExternalStore(hearDraft, () => draft)
+}
+
+export type RoomStatus = 'connecting' | 'pending' | 'in' | 'refused' | 'unseated' | 'ended'
 
 interface Change {
   by: string
@@ -189,11 +242,30 @@ interface Change {
 
 const QUIET_MS = 35_000
 const ACT_MS = 10_000
+const SAY_AGAIN_MS = 2 * 60_000
+const LOST_MS = 2 * 60_000
+const GONE_MS = 30 * 60_000
+const MISS_CAP_MS = 60_000
 const CLOCK_SAMPLES = 12
+const CLOCK_JUMP_MS = 1000
+const CLOCK_SETTLE_MS = 4000
 const DRIFT_JUMP = 3
 const DRIFT_START = 0.6
 const DRIFT_DONE = 0.15
 const DRIFT_RATE = 0.03
+
+interface ClockSample {
+  offset: number
+  skew: number
+  ran: number
+}
+
+function clockOffset(samples: ClockSample[]): number {
+  const last = samples[samples.length - 1]
+  const since = samples.filter((s) => Math.abs(s.skew - last.skew) < CLOCK_JUMP_MS)
+  const settled = last.ran - since[0].ran >= CLOCK_SETTLE_MS
+  return Math.max(...(settled ? since : samples).map((s) => s.offset))
+}
 
 function changeLine(reason: unknown, c: Change): string | undefined {
   switch (reason) {
@@ -219,8 +291,10 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
   const [lines, setLines] = useState<RoomLine[]>([])
   const [knocks, setKnocks] = useState<Array<{ member: string; name: string }>>([])
   const [waitingFor, setWaitingFor] = useState<string[]>([])
+  const [invite, setInvite] = useState<string>()
+  const [unreachable, setUnreachable] = useState(false)
   const offset = useRef(0)
-  const clock = useRef<number[]>([])
+  const clock = useRef<ClockSample[]>([])
   const lineId = useRef(0)
   const push = useCallback((line: Omit<RoomLine, 'id'>) => {
     setLines((was) => [...was.slice(-199), { ...line, id: ++lineId.current }])
@@ -235,7 +309,10 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
     setLines([])
     setKnocks([])
     setWaitingFor([])
+    setInvite(undefined)
+    setUnreachable(false)
   }
+  useEffect(() => () => setDraft(''), [scope])
 
   useEffect(() => {
     if (!link || !seat) return
@@ -248,15 +325,27 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
     let heard = false
     let heardAt = Date.now()
     let silent = 0
+    let missedAt = Date.now()
+    let missing = 0
+    let said: number | undefined
+    const asked = new Set<string>()
+    const found = () => {
+      missedAt = Date.now()
+      missing = 0
+      setUnreachable(false)
+    }
     const onMessage = (e: MessageEvent) => {
       heard = true
       heardAt = Date.now()
       silent = 0
       wait = 1000
+      found()
       const event = JSON.parse(e.data as string) as Record<string, unknown>
       if (typeof event.now === 'number') {
-        clock.current = [...clock.current.slice(-(CLOCK_SAMPLES - 1)), event.now - Date.now()]
-        offset.current = Math.max(...clock.current)
+        const wall = Date.now()
+        const ran = performance.now()
+        clock.current = [...clock.current.slice(-(CLOCK_SAMPLES - 1)), { offset: event.now - wall, skew: wall - ran, ran }]
+        offset.current = clockOffset(clock.current)
       }
       switch (event.type) {
         case 'tick':
@@ -267,14 +356,17 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
           break
         case 'refused':
           setStatus('refused')
+          saveSeat(link, null)
           stopped = true
           socket?.close()
           break
         case 'room': {
           const next = event as unknown as RoomView
+          said ??= next.said
           setView(next)
           setWaitingFor(next.members.filter((m) => m.connected && !m.browsing && !m.ready).map((m) => m.name))
           setStatus('in')
+          if (!next.ask || !next.members.some((m) => m.id === seat.member && m.host)) setKnocks((was) => (was.length ? [] : was))
           break
         }
         case 'state': {
@@ -294,12 +386,14 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
         }
         case 'chat':
         case 'react':
+          if (said !== undefined && typeof event.id === 'number') said = event.id
           push({
             kind: event.type,
             from: event.from as string,
             member: event.member as string | undefined,
             text: event.text as string,
             ref: typeof event.id === 'number' ? event.id : undefined,
+            reacts: event.reacts as LineReact[] | undefined,
           })
           break
         case 'reacts': {
@@ -311,17 +405,24 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
         case 'link': {
           const fresh = typeof event.link === 'string' ? event.link : ''
           if (!fresh) break
+          setInvite(fresh)
+          saveSeat(link, { ...seat, invite: fresh })
           push({ kind: 'event', text: 'The room has a new link. Send it to your friends again.' })
           toast('The room has a new link', 'info', {
             label: 'Copy',
-            run: () => void copyText(fresh),
+            run: () => void copyText(fresh).then((ok) => toast(ok ? 'Link copied' : "Couldn't copy the link", ok ? 'info' : 'error')),
           })
           break
         }
-        case 'knock':
-          setKnocks((was) =>
-            was.some((k) => k.member === event.member) ? was : [...was, { member: event.member as string, name: event.name as string }],
-          )
+        case 'knock': {
+          const knock = { member: event.member as string, name: event.name as string }
+          if (!asked.has(knock.member)) push({ kind: 'event', text: `${knock.name} wants to join` })
+          asked.add(knock.member)
+          setKnocks((was) => (was.some((k) => k.member === knock.member) ? was : [...was, knock]))
+          break
+        }
+        case 'unknock':
+          setKnocks((was) => was.filter((k) => k.member !== event.member))
           break
       }
     }
@@ -331,8 +432,9 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
       roomInfo(link)
         .then(() => {
           if (stopped) return
+          found()
           if (silent >= 3) {
-            setStatus('ended')
+            setStatus('unseated')
             return
           }
           setStatus((s) => (s === 'in' ? 'connecting' : s))
@@ -341,7 +443,12 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
         })
         .catch((err: unknown) => {
           if (stopped) return
-          if (err instanceof TypeError) {
+          const now = Date.now()
+          missing += Math.min(now - missedAt, MISS_CAP_MS)
+          missedAt = now
+          if (err instanceof TypeError && missing < GONE_MS) {
+            silent = 0
+            if (missing > LOST_MS) setUnreachable(true)
             setStatus((s) => (s === 'in' ? 'connecting' : s))
             retry = setTimeout(connect, wait)
             wait = Math.min(wait * 2, 10000)
@@ -351,7 +458,7 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
         })
     }
     const connect = () => {
-      const ws = new WebSocket(url)
+      const ws = new WebSocket(said === undefined ? url : `${url}&said=${said}`)
       socket = ws
       heard = false
       heardAt = Date.now()
@@ -376,19 +483,32 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
   }, [link, seat, push])
 
   const sending = useRef<Promise<unknown>>(Promise.resolve())
+  const unsure = useRef(new Map<string, { key: string; at: number }>())
   const act = useCallback(
     (type: string, extra: Record<string, unknown> = {}): Promise<void> => {
       if (!link || !seat) return Promise.resolve()
+      const text = type === 'chat' ? String(extra.text) : ''
+      const before = unsure.current.get(text)
+      const key = before && Date.now() - before.at < SAY_AGAIN_MS ? before.key : `${Date.now()}-${Math.random()}`
       const run = async () => {
-        await answer(await api(link, '/act', {
+        const sent = await api(link, '/act', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ member: seat.member, token: seat.token, type, ...extra }),
+          body: JSON.stringify({ member: seat.member, token: seat.token, type, ...extra, ...(text && { key }) }),
           signal: AbortSignal.timeout(ACT_MS),
-        }))
+        }).catch((err: unknown) => {
+          throw new Error(NOT_REACHED, { cause: err })
+        })
+        await answer(sent)
       }
       const next = sending.current.then(run)
       sending.current = next.catch(() => {})
+      if (text) {
+        next.then(
+          () => unsure.current.delete(text),
+          () => unsure.current.set(text, { key, at: Date.now() }),
+        )
+      }
       return next
     },
     [link, seat],
@@ -398,7 +518,8 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
     (member: string, allow: boolean) => {
       const knock = knocks.find((k) => k.member === member)
       setKnocks((was) => was.filter((k) => k.member !== member))
-      void act('admit', { admit: member, allow }).catch(() => {
+      void act('admit', { admit: member, allow }).catch((err: unknown) => {
+        toast(err instanceof Error && err.message ? err.message : NOT_REACHED)
         if (knock) setKnocks((was) => (was.some((k) => k.member === member) ? was : [...was, knock]))
       })
     },
@@ -418,7 +539,7 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
       setLines((was) => was.map(flip))
       void act('reaction', { message: ref, text: emoji }).catch((err: unknown) => {
         setLines((was) => was.map((l) => (l.ref === ref && l.kind === 'chat' && mine(l) !== had ? flip(l) : l)))
-        toast(err instanceof Error && err.message ? err.message : "That didn't reach the room.")
+        toast(err instanceof Error && err.message ? err.message : NOT_REACHED)
       })
     },
     [act, seat, myName],
@@ -430,7 +551,7 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
       : undefined
   }
   return {
-    view, status, lines, knocks, waitingFor, act, answerKnock, me, avatarOf, reactTo,
+    view, status, unreachable, invite, lines, knocks, waitingFor, act, answerKnock, me, avatarOf, reactTo,
     position: () => {
       const st = view?.state
       if (!st) return 0
@@ -475,7 +596,7 @@ export function useRoomToasts(room: Room, on: boolean): { lines: ToastLine[]; mo
     const fresh = room.lines.filter((l) => l.id > seen.current)
     if (fresh.length === 0) return
     seen.current = fresh[fresh.length - 1].id
-    const worth = fresh.filter((l) => l.kind !== 'event' || /paused|jumped|switched|suggests/.test(l.text))
+    const worth = fresh.filter((l) => l.kind !== 'event' || /paused|jumped|switched|suggests|wants to join/.test(l.text))
     if (!on || worth.length === 0) return
     const put = (next: ToastLine[]) => {
       current.current = next
@@ -534,7 +655,7 @@ export function useUnread(room: Room, seeing: boolean): number {
   const [seen, setSeen] = useState(last)
   if (seeing && seen !== last) setSeen(last)
   if (seeing) return 0
-  return room.lines.filter((l) => l.id > seen && l.kind === 'chat' && !isMine(room, l)).length
+  return room.knocks.length + room.lines.filter((l) => l.id > seen && l.kind === 'chat' && !isMine(room, l)).length
 }
 
 export type RoomPlace = 'page' | 'focus' | 'full'
@@ -575,25 +696,56 @@ function pastTheEnd(video: HTMLVideoElement, at: number) {
   return at >= end - END_SLACK || (video.ended && at >= end - DRIFT_JUMP)
 }
 
+const RESUME_MS = 1000
+
+const hidden = (video: HTMLVideoElement) => video.ownerDocument.visibilityState === 'hidden'
+
+const floating = (video: HTMLVideoElement & { webkitPresentationMode?: string }) =>
+  document.pictureInPictureElement === video || video.webkitPresentationMode === 'picture-in-picture'
+
+const pausedByPhone = (video: HTMLVideoElement) =>
+  hidden(video) && window.matchMedia('(pointer: coarse)').matches && !floating(video) && !justAsked()
+
+const roomPlays = new WeakMap<HTMLVideoElement, () => boolean>()
+
+export const heldByRoom = (video: HTMLVideoElement) => roomPlays.get(video)?.() === false
+
+const apart = new WeakSet<HTMLVideoElement>()
+
+const rejoin = (e: Event) => apart.delete(e.currentTarget as HTMLVideoElement)
+
+export function keepApart(video: HTMLVideoElement) {
+  video.removeEventListener('play', rejoin, true)
+  apart.add(video)
+  return () => video.addEventListener('play', rejoin, { capture: true, once: true })
+}
+
 export function useTogetherSync(video: HTMLVideoElement | null, room: Room | null) {
   const roomRef = useRef(room)
   roomRef.current = room
   const ready = useRef<boolean | null>(null)
+  const away = useRef(0)
+  const missed = useRef(false)
   const playingRoom = () => !!roomRef.current?.view?.state.playing
+  const sleptAlone = useRef(false)
+  const asleep = () => {
+    sleptAlone.current = getSleep().kind === 'fired' && (sleptAlone.current || !roomRef.current?.me?.host)
+    return sleptAlone.current
+  }
   const atRoom = (t: number) => Math.abs(t - (roomRef.current?.position() ?? t)) < 1
 
   const state = room?.view?.state
   useEffect(() => {
     const r = roomRef.current
-    if (!video || !state || !r) return
+    if (!video || !state || !r || apart.has(video)) return
     const at = r.position()
     if (pastTheEnd(video, at)) {
       video.playbackRate = 1
-      if (!video.ended && video.currentTime < video.duration - END_SLACK) video.currentTime = video.duration
+      if (!video.ended && video.currentTime < video.duration - END_SLACK) follow(video, video.duration)
       return
     }
-    if (Math.abs(video.currentTime - at) > (state.playing ? 1 : 0.25)) video.currentTime = at
-    if (state.playing && video.paused) void video.play().catch(() => {})
+    if (Math.abs(video.currentTime - at) > (state.playing ? 1 : 0.25)) follow(video, at)
+    if (state.playing && video.paused && !asleep() && !(away.current === Infinity && hidden(video))) void video.play().catch(() => {})
     if (!state.playing && !video.paused) video.pause()
     if (!state.playing) video.playbackRate = 1
   }, [video, state])
@@ -603,18 +755,51 @@ export function useTogetherSync(video: HTMLVideoElement | null, room: Room | nul
       ready.current = null
       return
     }
-    const send = (type: string, extra?: Record<string, unknown>) => void roomRef.current?.act(type, extra).catch(() => {})
+    const send = (type: string, extra?: Record<string, unknown>) =>
+      void roomRef.current?.act(type, extra).then(
+        () => {
+          missed.current = false
+        },
+        () => {
+          if (!missed.current) toast(NOT_REACHED)
+          missed.current = true
+        },
+      )
     const report = (on: boolean) => {
       if (ready.current === on) return
       ready.current = on
-      send('ready', { ready: on })
+      void roomRef.current?.act('ready', { ready: on }).catch(() => {})
     }
     if (!video) {
       if (ready.current) report(false)
       return
     }
-    const onPlay = () => !playingRoom() && send('play')
-    const onPause = () => playingRoom() && !video.ended && send('pause', { position: video.currentTime })
+    const page = video.ownerDocument
+    if (!hidden(video) && away.current === Infinity) away.current = 0
+    const onPlay = () => {
+      if (apart.has(video)) return
+      if (performance.now() < away.current && !justAsked()) {
+        if (!playingRoom()) video.pause()
+        return
+      }
+      away.current = 0
+      if (!playingRoom()) return send('play')
+      const at = roomRef.current?.position() ?? video.currentTime
+      if (!atRoom(video.currentTime) && !video.seeking && !pastTheEnd(video, at)) follow(video, at)
+    }
+    const onPause = () => {
+      if (!playingRoom() || video.ended || asleep()) return
+      if (pausedByPhone(video)) away.current = Infinity
+      else if (!apart.has(video)) send('pause', { position: video.currentTime })
+    }
+    const onShown = () => {
+      if (hidden(video) || away.current !== Infinity || apart.has(video)) return
+      away.current = performance.now() + RESUME_MS
+      const at = roomRef.current?.position() ?? 0
+      if (!playingRoom() || pastTheEnd(video, at) || asleep()) return
+      if (Math.abs(video.currentTime - at) > 1) follow(video, at)
+      void video.play().catch(() => {})
+    }
     let meant = false
     let snapping = false
     const onSeeking = () => {
@@ -622,13 +807,14 @@ export function useTogetherSync(video: HTMLVideoElement | null, room: Room | nul
     }
     const onSeeked = () => {
       const moved = !atRoom(video.currentTime)
-      const mine = meant
+      const alone = apart.has(video) || asleep()
+      const mine = meant && !alone
       const snapped = snapping
       meant = false
       snapping = false
-      if (moved && !mine && !snapped && !playingRoom()) {
+      if (moved && !mine && !alone && !snapped && !playingRoom()) {
         snapping = true
-        video.currentTime = roomRef.current?.position() ?? video.currentTime
+        follow(video, roomRef.current?.position() ?? video.currentTime)
         return
       }
       if (moved && mine) send('seek', { position: video.currentTime })
@@ -647,6 +833,8 @@ export function useTogetherSync(video: HTMLVideoElement | null, room: Room | nul
     video.addEventListener('playing', onCanPlay)
     video.addEventListener('waiting', onWaiting)
     video.addEventListener('emptied', onEmptied)
+    page.addEventListener('visibilitychange', onShown)
+    roomPlays.set(video, playingRoom)
     if (video.readyState >= 3) report(true)
     else if (ready.current) report(false)
     return () => {
@@ -658,6 +846,8 @@ export function useTogetherSync(video: HTMLVideoElement | null, room: Room | nul
       video.removeEventListener('playing', onCanPlay)
       video.removeEventListener('waiting', onWaiting)
       video.removeEventListener('emptied', onEmptied)
+      page.removeEventListener('visibilitychange', onShown)
+      roomPlays.delete(video)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [video, !!room])
@@ -679,7 +869,7 @@ export function useTogetherSync(video: HTMLVideoElement | null, room: Room | nul
       const st = r?.view?.state
       if (!r || !st?.playing || video.paused || video.seeking || pastTheEnd(video, r.position())) return
       const diff = video.currentTime - r.position()
-      if (Math.abs(diff) > DRIFT_JUMP) video.currentTime = r.position()
+      if (Math.abs(diff) > DRIFT_JUMP) follow(video, r.position())
       else if (Math.abs(diff) > DRIFT_START) video.playbackRate = diff > 0 ? 1 - DRIFT_RATE : 1 + DRIFT_RATE
       else if (Math.abs(diff) < DRIFT_DONE) video.playbackRate = 1
     }, 1000)

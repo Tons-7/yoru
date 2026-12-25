@@ -27,12 +27,6 @@ type TransactionId = int32
 
 type ConnectionId = uint64
 
-type ConnectionRequest struct {
-	ConnectionId  ConnectionId
-	Action        Action
-	TransactionId TransactionId
-}
-
 type ConnectionResponse struct {
 	ConnectionId ConnectionId
 }

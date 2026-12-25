@@ -42,9 +42,11 @@ export function useTouchGestures(g: Gestures, opts: { swipes: boolean; secondsAc
       if (e.pointerType !== 'touch') return
       if (e.isPrimary) points.current.clear()
       points.current.set(e.pointerId, { x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY })
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId)
-      } catch {
+      if (e.target === e.currentTarget) {
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId)
+        } catch {
+        }
       }
       if (points.current.size === 1) {
         kind.current = 'none'
@@ -93,6 +95,7 @@ export function useTouchGestures(g: Gestures, opts: { swipes: boolean; secondsAc
         spent.current = true
       } else if (Math.hypot(dx, dy) > SLOP) {
         window.clearTimeout(timer.current)
+        spent.current = true
       }
     }
     if (kind.current === 'scrub') {

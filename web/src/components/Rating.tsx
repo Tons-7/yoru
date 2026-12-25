@@ -1,11 +1,12 @@
-import { useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../lib/api'
 import { cx } from '../lib/format'
 import { useDismiss, useMediaQuery, useModalFocus, useSwipeDown } from '../lib/hooks'
 import { useFloating } from '../lib/miniplayer'
-import { useSetPref, useTrackers } from '../lib/queries'
+import { refreshListState, useSetPref, useTrackerNames, useTrackers } from '../lib/queries'
+import { toast } from '../lib/toast'
 import { StarRating } from './ui'
 
 export function ScoreSync({
@@ -26,17 +27,23 @@ export function ScoreSync({
   if (failed) return <span className="text-red-300">{lead}{failed}</span>
   if (saving) return <>{lead}Saving…</>
   const rounding =
-    score % 10 === 0 ? [] : (trackers.data?.trackers ?? []).filter((t) => t.connected && t.scoreFormat === 'POINT_10').map((t) => t.name)
+    score % 10 === 0 ? [] : (trackers.data?.trackers ?? []).filter((t) => t.connected && !t.reconnect && t.scoreFormat === 'POINT_10').map((t) => t.name)
   if (rounding.length > 0) {
     return (
       <>
         {lead}
-        {rounding.join(' and ')} {rounding.length > 1 ? 'show' : 'shows'} {Math.round(score / 10)}
+        {saved && <span className="text-emerald-300">Saved · </span>}
+        {Math.round(score / 10)} on {rounding.join(' and ')}
       </>
     )
   }
   if (saved) return <span className="text-emerald-300">{lead}Saved</span>
   return null
+}
+
+export function RemoveNote() {
+  const names = useTrackerNames()
+  return names?.length ? `Also removes it from ${names.join(' and ')}` : null
 }
 
 function fullscreenHost(): Element {
@@ -70,6 +77,13 @@ export function RateDialog({
   const [kept, setKept] = useState(0)
   const [quiet, setQuiet] = useState(false)
   const setPref = useSetPref()
+  const open = useRef(true)
+  useEffect(() => {
+    open.current = true
+    return () => {
+      open.current = false
+    }
+  }, [])
   const panel = useDismiss<HTMLDivElement>(onClose)
   useModalFocus(panel)
   const full = useSyncExternalStore(onFullscreen, fullscreenHost)
@@ -83,8 +97,10 @@ export function RateDialog({
     onSuccess: (_, value) => {
       setSaved(true)
       setKept(value)
-      void qc.invalidateQueries({ queryKey: ['anime', animeId] })
-      void qc.invalidateQueries({ queryKey: ['library'] })
+      refreshListState(qc)
+    },
+    onError: (e) => {
+      if (!open.current) toast(`Couldn't save your score for ${title}: ${e.message}`)
     },
   })
   const shown = rate.isError || rate.variables === undefined ? kept : rate.variables
@@ -96,8 +112,8 @@ export function RateDialog({
 
   return createPortal(
     <div data-rate-layer className={cx(host === full && host !== document.body ? 'absolute' : 'fixed', 'inset-0 z-60')}>
-      <div className="absolute inset-0 animate-fade-in bg-black/75 backdrop-blur-sm" aria-hidden />
-      <div className="absolute inset-0 overflow-y-auto overscroll-contain scrollbar-thin">
+      <div data-portal-menu onClick={onClose} className="absolute inset-0 animate-fade-in bg-black/75 backdrop-blur-sm" aria-hidden />
+      <div className="pointer-events-none absolute inset-0 overflow-y-auto overscroll-contain scrollbar-thin">
         <div className={cx('min-h-full', phone ? 'flex items-end' : cx('grid place-items-center', pip ? 'p-2' : 'p-4'))}>
           <div
             ref={panel}
@@ -106,7 +122,7 @@ export function RateDialog({
             aria-labelledby="rate-title"
             style={phone && swipe.drop ? { transform: `translateY(${swipe.drop}px)` } : undefined}
             className={cx(
-              'w-full bg-base-900 text-center shadow-2xl shadow-black/60 ring-1 ring-white/10',
+              'pointer-events-auto w-full bg-base-900 text-center shadow-2xl shadow-black/60 ring-1 ring-white/10',
               phone
                 ? cx('mx-auto max-w-xl animate-sheet rounded-t-sheet px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))]', !swipe.dragging && 'transition-transform duration-200')
                 : cx('animate-rise rounded-sheet', pip ? 'max-w-md p-4' : 'max-w-md p-6 sm:max-w-xl sm:p-8'),

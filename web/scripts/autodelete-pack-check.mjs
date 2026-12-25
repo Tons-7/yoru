@@ -2,6 +2,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { chromium } from 'playwright'
 
 const BASE = process.env.YORU_URL ?? 'http://127.0.0.1:4399'
@@ -55,6 +56,13 @@ const keptEps = async () => (await parts()).filter((p) => p.kept).map((p) => Num
 
 await until(async () => (await fetch(`${BASE}/api/setup`)).ok, 60_000)
 const title = (await get(`/api/anime/${ANIME}`)).title
+
+const settleNewInstall = () => {
+  const db = new DatabaseSync(process.env.YORU_DB)
+  db.exec("PRAGMA busy_timeout = 5000; UPDATE setting SET value = '' WHERE key = 'cache.previous_database'")
+  db.close()
+}
+settleNewInstall()
 
 const swarm = spawn('go', ['run', './scripts/e2e-swarm', '-pack',
   '-src', join(LIB, 'Yoru Test Show - 01.mkv'), '-dir', join(scratch, 'swarm'), '-title', title,
@@ -110,7 +118,7 @@ await page.goto(`${BASE}/downloads`, { waitUntil: 'domcontentloaded' })
 const panelMenu = page.getByRole('combobox', { name: 'Auto-delete watched' }).first()
 await panelMenu.waitFor({ timeout: 20_000 })
 await panelMenu.click()
-await page.getByRole('option', { name: /Right away/ }).click()
+await page.getByRole('option', { name: 'Right after watching' }).click()
 const ask = page.getByRole('group', { name: 'Already watched episodes' })
 check(await ask.isVisible().catch(() => false) || await until(() => ask.isVisible(), 5000), 'Downloads asks before deleting what is already watched')
 check(/2 watched episodes are here already/.test(await ask.innerText().catch(() => '')), 'and counts the two watched ones', await ask.innerText().catch(() => ''))

@@ -10,49 +10,21 @@ import (
 	requestStrategy "yoru/internal/bt/internal/request-strategy"
 )
 
-func (t *Torrent) updatePieceRequestOrderPiece(pieceIndex int) (changed bool) {
-	if t.storage == nil {
-		return false
-	}
-	pro, ok := t.cl.pieceRequestOrder[t.clientPieceRequestOrderKey()]
-	if !ok {
-		return false
+func (t *Torrent) updatePieceRequestOrderPiece(pieceIndex int) {
+	pro := t.getPieceRequestOrder()
+	if pro == nil {
+		return
 	}
 	key := t.pieceRequestOrderKey(pieceIndex)
-	if t.hasStorageCap() {
-		return pro.pieces.Update(key, t.requestStrategyPieceOrderState(pieceIndex))
-	}
-	pending := !t.ignorePieceForRequests(pieceIndex)
-	if pending {
-		newState := t.requestStrategyPieceOrderState(pieceIndex)
-		old := pro.pieces.Add(key, newState)
-		return old.Ok && old.Value != newState
+	if t.ignorePieceForRequests(pieceIndex) {
+		pro.Delete(key)
 	} else {
-		return pro.pieces.Delete(key)
+		pro.Add(key, t.requestStrategyPieceOrderState(pieceIndex))
 	}
-}
-
-func (t *Torrent) clientPieceRequestOrderKey() clientPieceRequestOrderKeySumType {
-	if t.storage.Capacity == nil {
-		return clientPieceRequestOrderRegularTorrentKey{t}
-	}
-	return clientPieceRequestOrderSharedStorageTorrentKey{t.storage.Capacity}
 }
 
 func (t *Torrent) deletePieceRequestOrder() {
-	if t.storage == nil {
-		return
-	}
-	cpro := t.cl.pieceRequestOrder
-	key := t.clientPieceRequestOrderKey()
-	pro := cpro[key]
-	for i := range t.numPieces() {
-		pro.pieces.Delete(t.pieceRequestOrderKey(i))
-	}
-	delete(pro.torrents, t)
-	if pro.pieces.Len() == 0 {
-		delete(cpro, key)
-	}
+	delete(t.cl.pieceRequestOrder, t)
 }
 
 func (t *Torrent) initPieceRequestOrder() {
@@ -60,34 +32,22 @@ func (t *Torrent) initPieceRequestOrder() {
 		return
 	}
 	g.MakeMapIfNil(&t.cl.pieceRequestOrder)
-	key := t.clientPieceRequestOrderKey()
-	cpro := t.cl.pieceRequestOrder
-	if _, ok := cpro[key]; !ok {
-		value := clientPieceRequestOrderValue{
-			pieces: requestStrategy.NewPieceOrder(requestStrategy.NewAjwernerBtree(), t.numPieces()),
-		}
-		g.MakeMap(&value.torrents)
-		cpro[key] = value
-	}
-	g.MapMustAssignNew(cpro[key].torrents, t, struct{}{})
+	g.MapMustAssignNew(
+		t.cl.pieceRequestOrder, t,
+		requestStrategy.NewPieceOrder(requestStrategy.NewAjwernerBtree(), t.numPieces()))
 }
 
 func (t *Torrent) addRequestOrderPiece(i int) {
 	if t.storage == nil {
 		return
 	}
-	pro := t.getPieceRequestOrder()
-	key := t.pieceRequestOrderKey(i)
-	if t.hasStorageCap() || !t.ignorePieceForRequests(i) {
-		pro.Add(key, t.requestStrategyPieceOrderState(i))
+	if !t.ignorePieceForRequests(i) {
+		t.getPieceRequestOrder().Add(t.pieceRequestOrderKey(i), t.requestStrategyPieceOrderState(i))
 	}
 }
 
 func (t *Torrent) getPieceRequestOrder() *requestStrategy.PieceRequestOrder {
-	if t.storage == nil {
-		return nil
-	}
-	return t.cl.pieceRequestOrder[t.clientPieceRequestOrderKey()].pieces
+	return t.cl.pieceRequestOrder[t]
 }
 
 func (t *Torrent) checkPendingPiecesMatchesRequestOrder() {
@@ -108,10 +68,16 @@ func (t *Torrent) checkPendingPiecesMatchesRequestOrder() {
 		}
 		proBitmap.Add(uint32(item.Key.Index))
 	}
-	if !proBitmap.Equals(&t._pendingPieces) {
-		intersection := roaring.And(&proBitmap, &t._pendingPieces)
+	pending := t._pendingPieces.Clone()
+	for i := range t._pendingPieces.Iterate {
+		if !t.piece(int(i)).haveHash() {
+			pending.Remove(i)
+		}
+	}
+	if !proBitmap.Equals(pending) {
+		intersection := roaring.And(&proBitmap, pending)
 		exclPro := roaring.AndNot(&proBitmap, intersection)
-		exclPending := roaring.AndNot(&t._pendingPieces, intersection)
+		exclPending := roaring.AndNot(pending, intersection)
 		panic(fmt.Sprintf("piece request order has %v and pending pieces has %v", exclPro.String(), exclPending.String()))
 	}
 }

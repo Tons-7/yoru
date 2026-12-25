@@ -60,6 +60,7 @@ type Network struct {
 	Adapter string `json:"adapter"`
 	Address string `json:"address,omitempty"`
 	Waiting bool   `json:"waiting"`
+	Port    int    `json:"port,omitempty"`
 }
 
 type NetworkReporter interface{ Network() Network }
@@ -221,8 +222,8 @@ const inspectTimeout = 25 * time.Second
 var ErrNoFileList = errors.New("no peer sent the release's file list in time")
 
 func (c *Client) Inspect(parent context.Context, magnet string) (*Torrent, error) {
-	if until, why, bad := c.magnetFailure(magnet); bad {
-		return nil, fmt.Errorf("%w; asking again in %s", why, time.Until(until).Round(time.Second))
+	if _, why, bad := c.magnetFailure(magnet); bad {
+		return nil, why
 	}
 
 	ctx, cancel := context.WithTimeout(parent, inspectTimeout)
@@ -270,6 +271,29 @@ func (c *Client) magnetFailure(magnet string) (time.Time, error, bool) {
 		delete(c.badReasons, magnet)
 	}
 	return time.Time{}, nil, false
+}
+
+func (c *Client) JustFailed(magnet string) bool {
+	if c == nil {
+		return false
+	}
+	_, _, bad := c.magnetFailure(magnet)
+	return bad
+}
+
+func (c *Client) AskAgain(magnets []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	for _, m := range magnets {
+		if !now.Before(c.badMagnets[m]) {
+			return
+		}
+	}
+	for _, m := range magnets {
+		delete(c.badMagnets, m)
+		delete(c.badReasons, m)
+	}
 }
 
 func (c *Client) markMagnetFailed(magnet string, why error) {
@@ -500,6 +524,8 @@ type sample struct {
 	bytes int64
 }
 
+var sampleGap = 30 * time.Second
+
 type Pace struct {
 	MinRate  float64
 	Window   time.Duration
@@ -586,6 +612,9 @@ func (c *Client) AwaitPaced(ctx context.Context, id int, stall time.Duration, pa
 		}
 		if pace.MinRate > 0 && pace.Window > 0 {
 			now := time.Now()
+			if n := len(samples); n > 0 && now.Sub(samples[n-1].at) > sampleGap {
+				samples = nil
+			}
 			samples = append(samples, sample{now, arrived})
 			for len(samples) > 1 && now.Sub(samples[1].at) >= pace.Window {
 				samples = samples[1:]
@@ -726,11 +755,6 @@ func (c *Client) Live(ctx context.Context) (map[string]int, error) {
 		}
 	}
 	return out, nil
-}
-
-func (c *Client) Ready(ctx context.Context) bool {
-	_, err := c.List(ctx)
-	return err == nil
 }
 
 func (c *Client) get(ctx context.Context, path string, out any) error {
@@ -1039,7 +1063,7 @@ func inScope(files []File, matches []int, scope Scope) []int {
 	wanted := scope.seasons()
 	root := sharedFolder(files)
 	kept := slices.DeleteFunc(slices.Clone(matches), func(i int) bool {
-		stated := pathSeason(files[i].Name)
+		stated := PathSeason(files[i].Name)
 		return namesOther(strings.TrimPrefix(strings.ReplaceAll(files[i].Name, `\`, "/"), root), scope.Others) ||
 			(len(wanted) > 0 && stated > 0 && !slices.Contains(wanted, stated))
 	})
@@ -1047,7 +1071,7 @@ func inScope(files []File, matches []int, scope Scope) []int {
 		return kept
 	}
 	for _, season := range wanted {
-		stating := slices.DeleteFunc(slices.Clone(kept), func(i int) bool { return pathSeason(files[i].Name) != season })
+		stating := slices.DeleteFunc(slices.Clone(kept), func(i int) bool { return PathSeason(files[i].Name) != season })
 		if len(stating) > 0 && sameFolder(files, stating) {
 			return stating
 		}
@@ -1056,12 +1080,12 @@ func inScope(files []File, matches []int, scope Scope) []int {
 		return kept
 	}
 	if scope.Season <= 1 {
-		plain := slices.DeleteFunc(slices.Clone(kept), func(i int) bool { return pathSeason(files[i].Name) != 0 })
+		plain := slices.DeleteFunc(slices.Clone(kept), func(i int) bool { return PathSeason(files[i].Name) != 0 })
 		if len(plain) > 0 && len(plain) < len(kept) && sameFolder(files, plain) {
 			return plain
 		}
 	}
-	if sameName(files, kept) && (scope.Season <= 1 || !slices.ContainsFunc(kept, func(i int) bool { return pathSeason(files[i].Name) == 0 })) {
+	if sameName(files, kept) && (scope.Season <= 1 || !slices.ContainsFunc(kept, func(i int) bool { return PathSeason(files[i].Name) == 0 })) {
 		return kept
 	}
 	return nil
@@ -1098,7 +1122,7 @@ func sameName(files []File, idx []int) bool {
 	return true
 }
 
-func pathSeason(path string) int {
+func PathSeason(path string) int {
 	parts := strings.Split(strings.ReplaceAll(path, `\`, "/"), "/")
 	for k := len(parts) - 1; k >= 0; k-- {
 		part := strings.NewReplacer("_", " ", ".", " ").Replace(parts[k])
@@ -1215,6 +1239,21 @@ func EpisodeFiles(files []File) int {
 	return len(numbered) + unnumbered
 }
 
+func Videos(files []File) (plain []int, numbered map[int]int) {
+	numbered = map[int]int{}
+	for i, f := range files {
+		if !parse.IsVideo(f.Name) || extra(f.Name) {
+			continue
+		}
+		if n := episodeInName(parse.BaseName(f.Name)); n > 0 {
+			numbered[i] = n
+		} else {
+			plain = append(plain, i)
+		}
+	}
+	return plain, numbered
+}
+
 func extra(path string) bool {
 	path = strings.ReplaceAll(path, `\`, "/")
 	dirs := strings.Split(path, "/")
@@ -1248,6 +1287,7 @@ var (
 	versionSuffix = regexp.MustCompile(`(?i)(\d{1,4})v\d\b`)
 	episodeNum    = regexp.MustCompile(`(?i)(?:\bS\d{1,2}E(\d{1,4})\b|(?:^|[\s_.-])(\d{1,4})(?:[\s_.-]|$))`)
 	seasonEpisode = regexp.MustCompile(`(?i)\bS\d{1,2}[\s._]?E(\d{1,4})\b`)
+	halfEpisode   = regexp.MustCompile(`(?i)\bS\d{1,2}[\s._]?E\d{1,4}\.5(?:[\s_-]|\.[a-z]\w{1,3}$|$)`)
 	markedEpisode = regexp.MustCompile(`(?i)(?:^|[\s._\-\[(])E(?:P|PISODE)?\.?\s*(\d{1,4})(?:v\d)?\b`)
 	dashed        = regexp.MustCompile(`[\s_]-[\s_]+(\d{1,4})(?:v\d)?(?:[\s_]|$)`)
 	audioLayout   = regexp.MustCompile(`(?i)(?:^|[\s_.-]|[a-z])[2567]\.[01](?:[\s_.-]|$)`)
@@ -1261,6 +1301,9 @@ func episodeInName(name string) int {
 		}
 	}
 	cleaned := episodeTags.ReplaceAllString(name, " ")
+	if halfEpisode.MatchString(cleaned) {
+		return 0
+	}
 	if m := seasonEpisode.FindStringSubmatch(cleaned); m != nil {
 		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
 			return n

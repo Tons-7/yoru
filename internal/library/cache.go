@@ -3,12 +3,14 @@ package library
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -18,6 +20,7 @@ import (
 
 	"golang.org/x/text/unicode/norm"
 
+	"yoru/internal/db"
 	"yoru/internal/store"
 	"yoru/internal/torrent"
 )
@@ -43,6 +46,9 @@ type Cache struct {
 
 	sweeping sync.Mutex
 	deleting sync.Mutex
+
+	before     map[string]bool
+	beforePath string
 }
 
 func (c *Cache) WithProtected(dirs ...string) *Cache {
@@ -126,6 +132,13 @@ func (c *Cache) owns(d torrent.Detail) bool {
 	return torrent.Within(c.dir, d.OutputFolder)
 }
 
+var errAway = errors.New("the episodes folder can't be reached")
+
+func (c *Cache) Away() bool {
+	_, err := os.Stat(c.dir)
+	return err != nil
+}
+
 type SweepReport struct {
 	Before  int64 `json:"before"`
 	After   int64 `json:"after"`
@@ -144,12 +157,18 @@ func (c *Cache) Tidy(ctx context.Context) (SweepReport, error) {
 func (c *Cache) Sweep(ctx context.Context) (SweepReport, error) {
 	c.sweeping.Lock()
 	defer c.sweeping.Unlock()
-	if err := c.refresh(ctx); err != nil {
+	if err := c.refresh(ctx); errors.Is(err, errAway) {
+		c.log.Debug("no tidying while the episodes folder is away", "dir", c.dir)
+		return SweepReport{}, nil
+	} else if err != nil {
 		c.log.Warn("refresh cache sizes", "err", err)
+	}
+	if c.newDatabase(ctx) {
+		return SweepReport{}, nil
 	}
 	if eps, err := c.store.SupersededEpisodes(ctx); err == nil {
 		for _, ep := range eps {
-			dropSuperseded(ctx, c.store, c.torrent, c.log, ep.AnimeID, ep.EpKey)
+			dropSuperseded(ctx, c.store, c.torrent, c.log, ep.AnimeID, ep.EpKey, c.claimed)
 		}
 	}
 
@@ -164,7 +183,10 @@ func (c *Cache) Sweep(ctx context.Context) (SweepReport, error) {
 	if usage.Budget <= 0 || usage.Bytes <= usage.Budget {
 		return rep, nil
 	}
-	order := slices.DeleteFunc(evictionOrder(usage.Entries, c.stalled(), c.lastPlayed(ctx)), c.fetching)
+	order, err := c.cleanable(ctx, usage.Entries)
+	if err != nil {
+		return SweepReport{}, err
+	}
 	freed := torrentBytes(usage.Entries)
 	if keptBytes(usage.Entries) > usage.Budget {
 		return rep, nil
@@ -186,6 +208,8 @@ const (
 	thumbsKeep   = 30 * 24 * time.Hour
 )
 
+var thumbsFolder = regexp.MustCompile(`^(?:[0-9a-fA-F]{40}-\d+|[0-9a-f]{16})$`)
+
 func (c *Cache) pruneThumbs(ctx context.Context) {
 	dir := filepath.Join(c.dir, "thumbs")
 	entries, err := os.ReadDir(dir)
@@ -194,7 +218,7 @@ func (c *Cache) pruneThumbs(ctx context.Context) {
 	}
 	for _, e := range entries {
 		info, err := e.Info()
-		if err != nil || !e.IsDir() {
+		if err != nil || !e.IsDir() || !thumbsFolder.MatchString(e.Name()) {
 			continue
 		}
 		age := time.Since(info.ModTime())
@@ -219,16 +243,23 @@ func torrentBytes(entries []store.CacheEntry) map[string]int64 {
 	return freed
 }
 
-func (c *Cache) evictDownTo(ctx context.Context, rep *SweepReport, target int64, order []store.CacheEntry, freed map[string]int64) {
+func (c *Cache) evictDownTo(ctx context.Context, rep *SweepReport, target int64, order []store.CacheEntry, freed map[string]int64) (stuck int64) {
 	gone := map[string]bool{}
 	for _, e := range order {
-		if rep.After <= target {
+		if rep.After-stuck <= target {
 			break
 		}
 		if gone[e.InfoHash] || c.inUse(ctx, e.InfoHash) {
 			continue
 		}
-		if err := c.evict(ctx, e); err != nil {
+		if err := c.evict(ctx, e); errors.Is(err, errUnrecorded) {
+			c.log.Warn("stop making room; the database can't be written", "hash", e.InfoHash, "err", err)
+			return stuck
+		} else if errors.Is(err, ErrNotDeleted) {
+			gone[e.InfoHash] = true
+			stuck += freed[e.InfoHash]
+			continue
+		} else if err != nil {
 			c.log.Warn("evict", "hash", e.InfoHash, "err", err)
 			continue
 		}
@@ -237,6 +268,7 @@ func (c *Cache) evictDownTo(ctx context.Context, rep *SweepReport, target int64,
 		rep.Freed += freed[e.InfoHash]
 		rep.After -= freed[e.InfoHash]
 	}
+	return stuck
 }
 
 func (c *Cache) MakeRoom(ctx context.Context, need int64, animeID int) bool {
@@ -248,8 +280,11 @@ func (c *Cache) MakeRoom(ctx context.Context, need int64, animeID int) bool {
 		return false
 	}
 	target := usage.Budget - need
-	if usage.Budget <= 0 || usage.Bytes <= target {
+	if usage.Budget <= 0 || usage.Bytes <= target || c.Away() {
 		return true
+	}
+	if c.newDatabase(ctx) {
+		return false
 	}
 	watched, err := c.store.WatchedEpisodes(ctx, animeID)
 	if err != nil {
@@ -266,9 +301,11 @@ func (c *Cache) MakeRoom(ctx context.Context, need int64, animeID int) bool {
 		}
 	}
 	freed := torrentBytes(usage.Entries)
-	order := slices.DeleteFunc(evictionOrder(usage.Entries, c.stalled(), c.lastPlayed(ctx)), func(e store.CacheEntry) bool {
-		return spared[e.InfoHash] || c.fetching(e)
-	})
+	order, err := c.cleanable(ctx, usage.Entries)
+	if err != nil {
+		return false
+	}
+	order = slices.DeleteFunc(order, func(e store.CacheEntry) bool { return spared[e.InfoHash] })
 	if usage.Bytes-evictable(order, freed) > target {
 		return false
 	}
@@ -280,6 +317,41 @@ func (c *Cache) MakeRoom(ctx context.Context, need int64, animeID int) bool {
 			"anime", animeID, "evicted", rep.Evicted, "freedMB", rep.Freed>>20, "usedMB", rep.After>>20)
 	}
 	return rep.After <= target
+}
+
+func (c *Cache) cleanable(ctx context.Context, entries []store.CacheEntry) ([]store.CacheEntry, error) {
+	waiting, err := c.store.StillToWatch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	order := evictionOrder(entries, c.stalled(), c.lastPlayed(ctx))
+	return slices.DeleteFunc(order, func(e store.CacheEntry) bool {
+		return waiting[e.InfoHash] || c.fetching(e)
+	}), nil
+}
+
+func (c *Cache) OverBudget(ctx context.Context, budget int64) (episodes int, bytes int64, err error) {
+	usage, err := c.store.CacheUsage(ctx)
+	if err != nil || budget <= 0 || usage.Bytes <= budget || keptBytes(usage.Entries) > budget {
+		return 0, 0, err
+	}
+	order, err := c.cleanable(ctx, usage.Entries)
+	if err != nil {
+		return 0, 0, err
+	}
+	freed := torrentBytes(usage.Entries)
+	gone := map[string]bool{}
+	for _, e := range order {
+		if !gone[e.InfoHash] {
+			if usage.Bytes-bytes <= budget {
+				continue
+			}
+			gone[e.InfoHash] = true
+			bytes += freed[e.InfoHash]
+		}
+		episodes++
+	}
+	return episodes, bytes, nil
 }
 
 func keptBytes(entries []store.CacheEntry) int64 {
@@ -377,9 +449,12 @@ func evictionOrder(entries []store.CacheEntry, stalled map[string]bool, watching
 func (c *Cache) AutoDelete(ctx context.Context, animeID int) (int, error) {
 	c.deleting.Lock()
 	defer c.deleting.Unlock()
+	if c.newDatabase(ctx) {
+		return 0, nil
+	}
 	removed := 0
 	if animeID != 0 {
-		n, err := c.autoDeleteShow(ctx, animeID)
+		n, err := c.autoDeleteShow(ctx, animeID, nil)
 		if err != nil {
 			return n, err
 		}
@@ -396,7 +471,7 @@ func (c *Cache) AutoDelete(ctx context.Context, animeID int) (int, error) {
 		}
 	}
 	for other := range others {
-		n, err := c.autoDeleteShow(ctx, other)
+		n, err := c.autoDeleteShow(ctx, other, entries)
 		if err != nil {
 			c.log.Warn("auto-delete watched", "anime", other, "err", err)
 		}
@@ -425,7 +500,7 @@ func (c *Cache) autoDeleteHeld(animeID int) bool {
 	return ok
 }
 
-func (c *Cache) autoDeleteShow(ctx context.Context, animeID int) (int, error) {
+func (c *Cache) autoDeleteShow(ctx context.Context, animeID int, seen []store.CacheEntry) (int, error) {
 	if c.autoDeleteHeld(animeID) {
 		return 0, nil
 	}
@@ -438,35 +513,42 @@ func (c *Cache) autoDeleteShow(ctx context.Context, animeID int) (int, error) {
 		return 0, nil
 	}
 	downloads := prefs.Bool("cache.autodelete_downloads")
+	if seen != nil {
+		if going, _, err := c.goingWatched(ctx, animeID, mode, downloads, seen); err != nil || len(going) == 0 {
+			return 0, err
+		}
+	}
+	return c.removeWatched(ctx, animeID, mode, downloads)
+}
 
+func (c *Cache) removeWatched(ctx context.Context, animeID int, mode string, downloads bool) (int, error) {
 	entries, err := c.store.CacheEntries(ctx)
 	if err != nil {
 		return 0, err
 	}
 	held := map[string]bool{}
-	free := entries[:0:0]
 	for _, e := range entries {
 		if c.fetching(e) {
 			held[e.InfoHash] = true
-		} else {
-			free = append(free, e)
 		}
 	}
-	going, staying, err := c.goingWatched(ctx, animeID, mode, downloads, free)
+	going, staying, err := c.goingWatched(ctx, animeID, mode, downloads, entries)
 	if err != nil || c.autoDeleteHeld(animeID) {
 		return 0, err
 	}
 
 	removed := 0
 	for hash, list := range going {
-		if held[hash] {
-			continue
-		}
 		files := map[int]bool{}
 		for _, e := range list {
-			files[e.FileIndex] = true
+			if e.Complete || !held[hash] {
+				files[e.FileIndex] = true
+			}
 		}
-		if !staying[hash] && !c.inUse(ctx, hash) && !c.holdsUnrecorded(ctx, hash, files) {
+		if len(files) == 0 {
+			continue
+		}
+		if !held[hash] && !staying[hash] && !c.inUse(ctx, hash) && !c.holdsUnrecorded(ctx, hash, files) {
 			if err := c.evict(ctx, store.CacheEntry{InfoHash: hash}); err != nil {
 				c.log.Warn("auto-delete watched", "hash", hash, "err", err)
 				continue
@@ -481,9 +563,15 @@ func (c *Cache) autoDeleteShow(ctx context.Context, animeID int) (int, error) {
 		if err != nil {
 			continue
 		}
-		selected := map[int]bool{}
+		selected, arriving := map[int]bool{}, 0
 		for _, f := range listed {
 			selected[f.FileIndex] = true
+			if f.FileIndex >= 0 && f.EpKey != "" && !files[f.FileIndex] {
+				arriving++
+			}
+		}
+		if held[hash] && arriving == 0 {
+			continue
 		}
 		for index := range files {
 			if index < 0 || !selected[index] {
@@ -511,6 +599,14 @@ func (c *Cache) goingWatched(ctx context.Context, animeID int, mode string, down
 	if err != nil {
 		return nil, nil, err
 	}
+	finishedAt, partway, err := c.store.Viewings(ctx, animeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	again := func(ep int, added int64) bool {
+		at, ok := finishedAt[ep]
+		return partway[ep] || (ok && at > 0 && added > at)
+	}
 	done := func(ep int) bool {
 		return watched[ep] && (mode == "now" || (watched[ep+1] && watched[ep+2]) || later[ep] >= 2)
 	}
@@ -518,7 +614,7 @@ func (c *Cache) goingWatched(ctx context.Context, animeID int, mode string, down
 	staying := map[string]bool{}
 	for _, e := range entries {
 		ep, err := strconv.Atoi(e.EpKey)
-		if e.AnimeID == nil || *e.AnimeID != animeID || err != nil || e.Pinned || (e.Kept && !downloads) || !done(ep) {
+		if e.AnimeID == nil || *e.AnimeID != animeID || err != nil || e.Pinned || (e.Kept && !downloads) || !done(ep) || again(ep, e.Added) {
 			staying[e.InfoHash] = true
 			continue
 		}
@@ -673,13 +769,52 @@ func (c *Cache) holdsUnrecorded(ctx context.Context, hash string, watched map[in
 	return false
 }
 
-func dropSuperseded(ctx context.Context, st *store.Store, tc *torrent.Client, log *slog.Logger, animeID int, epKey string) {
+func freshen(ctx context.Context, st *store.Store, tc *torrent.Client, id int, hash string) error {
+	entries, err := st.CacheEntries(ctx)
+	if err != nil {
+		return err
+	}
+	detail, err := tc.Details(ctx, id)
+	if err != nil {
+		return err
+	}
+	stats, err := tc.Stats(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !strings.EqualFold(e.InfoHash, hash) {
+			continue
+		}
+		bytes, done := measured(detail, stats, e.FileIndex)
+		if bytes <= e.Bytes && (e.Complete || !done) {
+			continue
+		}
+		if err := st.SetCacheBytes(ctx, e.InfoHash, e.FileIndex, max(bytes, e.Bytes), done || e.Complete); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func dropSuperseded(ctx context.Context, st *store.Store, tc *torrent.Client, log *slog.Logger, animeID int, epKey string, claimed func(hash string) bool) {
 	hashes, err := st.Superseded(ctx, animeID, epKey)
 	if err != nil {
 		return
 	}
 	files, err := st.SupersededFiles(ctx, animeID, epKey)
-	if err != nil || len(hashes)+len(files) == 0 {
+	if err != nil {
+		return
+	}
+	hashes = slices.DeleteFunc(hashes, func(hash string) bool {
+		ready, err := st.SupersededReady(ctx, animeID, epKey, hash)
+		return err != nil || !ready
+	})
+	files = slices.DeleteFunc(files, func(f store.FileRef) bool {
+		ready, err := st.SupersededFileReady(ctx, animeID, epKey, f)
+		return err != nil || !ready
+	})
+	if len(hashes)+len(files) == 0 {
 		return
 	}
 	live := map[string]int{}
@@ -690,7 +825,21 @@ func dropSuperseded(ctx context.Context, st *store.Store, tc *torrent.Client, lo
 		}
 		live = l
 	}
+	fresh := func(hash string) bool {
+		id, ok := live[strings.ToLower(hash)]
+		if !ok {
+			return true
+		}
+		if err := freshen(ctx, st, tc, id, hash); err != nil {
+			log.Warn("measure a superseded release", "hash", hash, "err", err)
+			return false
+		}
+		return true
+	}
 	for _, hash := range hashes {
+		if claimed != nil && claimed(strings.ToLower(hash)) || !fresh(hash) {
+			continue
+		}
 		if ready, err := st.SupersededReady(ctx, animeID, epKey, hash); err != nil || !ready {
 			continue
 		}
@@ -712,7 +861,7 @@ func dropSuperseded(ctx context.Context, st *store.Store, tc *torrent.Client, lo
 	}
 	for _, f := range files {
 		id, inEngine := live[strings.ToLower(f.InfoHash)]
-		if !inEngine {
+		if !inEngine || !fresh(f.InfoHash) {
 			continue
 		}
 		if ready, err := st.SupersededFileReady(ctx, animeID, epKey, f); err != nil || !ready {
@@ -744,10 +893,18 @@ func (c *Cache) Keep(ctx context.Context, infoHash string, kept bool) error {
 		return err
 	}
 	if !found {
-		return fmt.Errorf("no download for %s", infoHash)
+		return ErrGone
 	}
 	return nil
 }
+
+var (
+	ErrGone    = errors.New("That download is already gone.")
+	ErrPlaying = errors.New("That episode is playing right now.")
+
+	ErrNotDeleted = errors.New("Yoru couldn't delete the files, so they still take up space. Check that Yoru may delete files on that drive, then try again.")
+	ErrNotHeld    = errors.New("Yoru isn't downloading this any more.")
+)
 
 func (c *Cache) Remove(ctx context.Context, infoHash string) (int64, error) {
 	entries, err := c.store.CacheEntries(ctx)
@@ -762,7 +919,7 @@ func (c *Cache) Remove(ctx context.Context, infoHash string) (int64, error) {
 			continue
 		}
 		if e.Pinned {
-			return 0, fmt.Errorf("that episode is playing right now")
+			return 0, ErrPlaying
 		}
 		freed += e.Bytes
 		found = true
@@ -776,18 +933,28 @@ func (c *Cache) Remove(ctx context.Context, infoHash string) (int64, error) {
 			if !c.owns(d) {
 				return 0, fmt.Errorf("that download is not in Yoru's cache folder")
 			}
-			return 0, c.torrent.Delete(ctx, id)
+			return 0, c.undeleted(infoHash, c.torrent.Delete(ctx, id))
 		}
-		return 0, fmt.Errorf("no download for %s", infoHash)
+		return 0, ErrGone
 	}
 
-	return freed, c.evict(ctx, store.CacheEntry{InfoHash: infoHash})
+	if err := c.evict(ctx, store.CacheEntry{InfoHash: infoHash}); err != nil {
+		return 0, err
+	}
+	return freed, nil
 }
 
-func (c *Cache) Clear(ctx context.Context, completedOnly bool) (int, int64, error) {
+func (c *Cache) Clear(ctx context.Context, completedOnly bool) (removed int, freed int64, failed int, err error) {
+	c.sweeping.Lock()
+	defer c.sweeping.Unlock()
+	if err := c.refresh(ctx); errors.Is(err, errAway) {
+		return 0, 0, 0, errAway
+	} else if err != nil {
+		c.log.Debug("refresh cache sizes before clearing", "err", err)
+	}
 	entries, err := c.store.CacheEntries(ctx)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 
 	held := map[string]bool{}
@@ -797,25 +964,34 @@ func (c *Cache) Clear(ctx context.Context, completedOnly bool) (int, int64, erro
 		}
 	}
 
-	var removed int
-	var freed int64
-	done := map[string]bool{}
+	tried := map[string]bool{}
 	bytes := torrentBytes(entries)
+	undeleted := 0
 
 	for _, e := range entries {
 		hash := strings.ToLower(e.InfoHash)
-		if held[hash] || done[hash] {
+		if held[hash] || tried[hash] {
+			continue
+		}
+		tried[hash] = true
+		if c.inUse(ctx, hash) {
 			continue
 		}
 		if err := c.evict(ctx, e); err != nil {
 			c.log.Warn("clear download", "hash", hash, "err", err)
+			failed++
+			if errors.Is(err, ErrNotDeleted) {
+				undeleted++
+			}
 			continue
 		}
-		done[hash] = true
 		removed++
 		freed += bytes[e.InfoHash]
 	}
-	return removed, freed, nil
+	if removed == 0 && undeleted > 0 && undeleted == failed {
+		return 0, 0, failed, ErrNotDeleted
+	}
+	return removed, freed, failed, nil
 }
 
 func (c *Cache) liveID(ctx context.Context, infoHash string) (int, bool) {
@@ -854,6 +1030,7 @@ type Progress struct {
 
 	Files    []int64 `json:"-"`
 	Included []bool  `json:"-"`
+	Lead     *int    `json:"-"`
 }
 
 func (c *Cache) Pause(ctx context.Context, infoHash string) error {
@@ -875,7 +1052,7 @@ func (c *Cache) setRunning(ctx context.Context, infoHash string, run bool) error
 	}
 	id, ok := live[strings.ToLower(infoHash)]
 	if !ok {
-		return fmt.Errorf("not held by the engine")
+		return ErrNotHeld
 	}
 
 	if run {
@@ -909,6 +1086,17 @@ func (c *Cache) Loaded(ctx context.Context, infoHash string, fileIndex int) (tor
 	}
 	ranges, err := c.torrent.Ranges(ctx, id, fileIndex)
 	return ranges, err == nil
+}
+
+func (c *Cache) WholeFile(ctx context.Context, infoHash string, fileIndex int) bool {
+	if c.store.FileComplete(ctx, infoHash, fileIndex) {
+		return true
+	}
+	if fileIndex < 0 {
+		return c.Finished(ctx, infoHash)
+	}
+	have, ok := c.Loaded(ctx, infoHash, fileIndex)
+	return ok && have.Length > 0 && len(have.Ranges) == 1 && have.Ranges[0] == torrent.ByteRange{To: have.Length}
 }
 
 func megabits(mibps float64) float64 { return mibps * 8 * 1.048576 }
@@ -973,7 +1161,7 @@ func (c *Cache) Progress(ctx context.Context) (map[string]Progress, error) {
 			p.Mbps = megabits(stats.Live.DownloadSpeed.Mbps)
 			p.Peers = stats.Live.Snapshot.PeerStats.Live
 		}
-		p.Included = stats.FileIncluded
+		p.Included, p.Lead = stats.FileIncluded, stats.Lead
 		out[strings.ToLower(t.InfoHash)] = p
 	}
 	return out, nil
@@ -1031,9 +1219,14 @@ func (c *Cache) forgetVanished(ctx context.Context) error {
 		}
 	}
 
-	var dropped int
+	home := c.homeFolder(ctx)
+	var dropped, spared int
 	for hash, rows := range gone {
 		if !c.missing(hash) || c.keptOnDisk(rows) {
+			continue
+		}
+		if !home && slices.ContainsFunc(rows, func(e store.CacheEntry) bool { return e.Kept }) {
+			spared++
 			continue
 		}
 		if err := c.store.DropTorrentCache(ctx, rows[0].InfoHash); err != nil {
@@ -1047,12 +1240,41 @@ func (c *Cache) forgetVanished(ctx context.Context) error {
 	if dropped > 0 {
 		c.log.Info("forgot downloads the engine no longer holds", "count", dropped)
 	}
+	if spared > 0 {
+		c.log.Debug("kept downloads belong to another episodes folder; they stay on record", "count", spared)
+	}
 	return nil
+}
+
+func (c *Cache) homeFolder(ctx context.Context) bool {
+	path := filepath.Join(c.dir, EngineSessionDirName, "folder-id")
+	raw, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	here := strings.TrimSpace(string(raw))
+	recorded, err := c.store.Setting(ctx, db.FolderSetting)
+	if err != nil {
+		return false
+	}
+	if recorded != "" {
+		return here == recorded
+	}
+	if here == "" {
+		here = rand.Text()
+		if os.MkdirAll(filepath.Dir(path), 0o755) != nil || os.WriteFile(path, []byte(here), 0o600) != nil {
+			return true
+		}
+	}
+	if err := c.store.SetSetting(ctx, db.FolderSetting, here); err != nil {
+		c.log.Warn("remember the episodes folder", "err", err)
+	}
+	return true
 }
 
 func (c *Cache) keptOnDisk(rows []store.CacheEntry) bool {
 	for _, e := range rows {
-		if !e.Kept || e.Name == "" {
+		if !e.Kept && !e.Complete || e.Name == "" {
 			continue
 		}
 		top := e.Name
@@ -1099,6 +1321,9 @@ func (c *Cache) Locate(ctx context.Context, infoHash string) (string, bool, erro
 }
 
 func (c *Cache) evict(ctx context.Context, e store.CacheEntry) error {
+	if c.Away() {
+		return errAway
+	}
 	if c.torrent != nil {
 		live, err := c.torrent.Live(ctx)
 		if err != nil {
@@ -1111,18 +1336,30 @@ func (c *Cache) evict(ctx context.Context, e store.CacheEntry) error {
 			}
 			if !c.owns(d) {
 				c.log.Warn("not deleting a download outside the cache folder", "hash", e.InfoHash, "folder", d.OutputFolder)
-			} else if err := c.torrent.Delete(ctx, id); err != nil {
-				if errors.Is(err, torrent.ErrUnavailable) {
-					return err
-				}
-				c.log.Warn("delete torrent", "id", id, "err", err)
+			} else if err := c.undeleted(e.InfoHash, c.torrent.Delete(ctx, id)); err != nil {
+				return err
 			}
-		} else if err := c.removeByName(ctx, e, live); err != nil {
+		} else if err := c.removeByName(ctx, e, live); errors.Is(err, errNotOwnName) {
 			c.log.Warn("delete download files", "hash", e.InfoHash, "err", err)
+		} else if err := c.undeleted(e.InfoHash, err); err != nil {
+			return err
 		}
 	}
 	c.unwatch(e.InfoHash)
-	return c.store.DropTorrentCache(ctx, e.InfoHash)
+	if err := c.store.DropTorrentCache(ctx, e.InfoHash); err != nil {
+		return fmt.Errorf("%w: %w", errUnrecorded, err)
+	}
+	return nil
+}
+
+var errUnrecorded = errors.New("the removal could not be written down")
+
+func (c *Cache) undeleted(hash string, err error) error {
+	if err == nil || errors.Is(err, torrent.ErrUnavailable) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	c.log.Warn("delete download files", "hash", hash, "err", err)
+	return ErrNotDeleted
 }
 
 func (c *Cache) removeByName(ctx context.Context, e store.CacheEntry, live map[string]int) error {
@@ -1148,7 +1385,7 @@ func (c *Cache) removeByName(ctx context.Context, e store.CacheEntry, live map[s
 			refused = fmt.Errorf("%q: %w", n, errNotOwnName)
 			continue
 		}
-		found, err := c.removeNamed(ctx, n, live)
+		found, err := c.removeNamed(ctx, n, e.InfoHash, live)
 		if errors.Is(err, errNotOwnName) {
 			refused = err
 			continue
@@ -1179,7 +1416,7 @@ func (c *Cache) namesOfOthers(ctx context.Context, hash string) map[string]bool 
 
 var errNotOwnName = errors.New("not a download's own name; nothing deleted")
 
-func (c *Cache) removeNamed(ctx context.Context, name string, live map[string]int) (found bool, err error) {
+func (c *Cache) removeNamed(ctx context.Context, name, hash string, live map[string]int) (found bool, err error) {
 	first := strings.ToLower(strings.Split(filepath.ToSlash(filepath.Clean(name)), "/")[0])
 	if !filepath.IsLocal(name) || strings.ContainsAny(name, `/\`) || torrent.OwnFolder(first) {
 		return false, fmt.Errorf("%q: %w", name, errNotOwnName)
@@ -1188,7 +1425,8 @@ func (c *Cache) removeNamed(ctx context.Context, name string, live map[string]in
 	if !torrent.Within(c.dir, path) || filepath.Clean(path) == filepath.Clean(c.dir) {
 		return false, fmt.Errorf("%q is outside the cache: %w", name, errNotOwnName)
 	}
-	if _, err := os.Stat(path); err != nil {
+	info, err := os.Stat(path)
+	if err != nil {
 		return false, nil
 	}
 	for _, id := range live {
@@ -1210,7 +1448,36 @@ func (c *Cache) removeNamed(ctx context.Context, name string, live map[string]in
 		return true, err
 	}
 	defer root.Close()
+	if info.IsDir() {
+		files, err := c.store.RecordedFiles(ctx, hash)
+		if err != nil {
+			return true, err
+		}
+		if len(files) > 0 {
+			return true, c.removeRecorded(ctx, root, name, hash, files)
+		}
+	}
 	return true, root.RemoveAll(name)
+}
+
+func (c *Cache) removeRecorded(ctx context.Context, root *os.Root, folder, hash string, files []int) error {
+	var failed error
+	for _, index := range files {
+		if _, err := c.removeRecordedFile(ctx, hash, index); err != nil {
+			failed = err
+		}
+	}
+	var folders []string
+	fs.WalkDir(root.FS(), folder, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			folders = append(folders, path)
+		}
+		return nil
+	})
+	for _, f := range slices.Backward(folders) {
+		root.Remove(filepath.FromSlash(f))
+	}
+	return failed
 }
 
 func samePath(a, b string) bool {
@@ -1224,6 +1491,9 @@ func samePath(a, b string) bool {
 func (c *Cache) refresh(ctx context.Context) error {
 	if c.torrent == nil {
 		return nil
+	}
+	if c.Away() {
+		return errAway
 	}
 	if err := c.adopt(ctx); err != nil {
 		c.log.Warn("adopt untracked torrents", "err", err)
@@ -1268,21 +1538,21 @@ func (c *Cache) refresh(ctx context.Context) error {
 			detail, seenDetail[id] = d, d
 		}
 
-		bytes, done := heldBytes(detail, e.FileIndex), stats.FileDone(detail, e.FileIndex)
-		if e.FileIndex == store.WholeTorrent {
-			bytes, done = max(bytes, stats.ProgressBytes), stats.Finished
-		}
+		bytes, done := measured(detail, stats, e.FileIndex)
 		if stats.State == "live" {
 			c.watch(e.InfoHash, stats.ProgressBytes, stats.Finished)
 		} else {
 			c.unwatch(e.InfoHash)
 		}
 
+		if bytes == e.Bytes && done == e.Complete {
+			continue
+		}
 		if err := c.store.SetCacheBytes(ctx, e.InfoHash, e.FileIndex, bytes, done); err != nil {
 			return err
 		}
 	}
-	return nil
+	return c.store.DropArrivedFailures(ctx)
 }
 
 func onDisk(f torrent.File) string {
@@ -1290,6 +1560,14 @@ func onDisk(f torrent.File) string {
 		return filepath.Join(f.Components...)
 	}
 	return filepath.FromSlash(f.Name)
+}
+
+func measured(detail torrent.Detail, stats torrent.Stats, fileIndex int) (bytes int64, done bool) {
+	bytes = heldBytes(detail, fileIndex)
+	if fileIndex == store.WholeTorrent {
+		return max(bytes, stats.ProgressBytes), stats.Finished
+	}
+	return bytes, stats.FileDone(detail, fileIndex)
 }
 
 func heldBytes(detail torrent.Detail, fileIndex int) int64 {
@@ -1312,10 +1590,59 @@ func heldBytes(detail torrent.Detail, fileIndex int) int64 {
 	return total
 }
 
+func (c *Cache) newDatabase(ctx context.Context) bool {
+	v, err := c.store.Setting(ctx, db.PreviousSetting)
+	return err != nil || v != ""
+}
+
+func (c *Cache) heldBefore(ctx context.Context) map[string]bool {
+	path, err := c.store.Setting(ctx, db.PreviousSetting)
+	if err != nil || path == "" || path == "none" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.beforePath != path {
+		held, err := db.DownloadsIn(path)
+		if err != nil {
+			c.log.Warn("read which downloads the earlier database kept", "path", path, "err", err)
+		}
+		c.before, c.beforePath = held, path
+	}
+	return c.before
+}
+
+func (c *Cache) CarryKept(ctx context.Context) {
+	held := c.heldBefore(ctx)
+	if len(held) == 0 {
+		return
+	}
+	entries, err := c.store.CacheEntries(ctx)
+	if err != nil {
+		c.log.Warn("carry over the kept downloads", "err", err)
+		return
+	}
+	for _, e := range entries {
+		if e.Kept || !held[strings.ToLower(e.InfoHash)] {
+			continue
+		}
+		if _, err := c.store.KeepDownload(ctx, e.InfoHash, true); err != nil {
+			c.log.Warn("carry over a kept download", "hash", e.InfoHash, "err", err)
+		}
+	}
+}
+
 func (c *Cache) adopt(ctx context.Context) error {
 	live, err := c.torrent.List(ctx)
 	if err != nil {
 		return err
+	}
+	arriving := c.newDatabase(ctx)
+	settled := arriving && len(live.Torrents) > 0
+	var before map[string]bool
+	if arriving {
+		c.CarryKept(ctx)
+		before = c.heldBefore(ctx)
 	}
 
 	now := time.Now()
@@ -1351,19 +1678,40 @@ func (c *Cache) adopt(ctx context.Context) error {
 			continue
 		}
 		if now.Sub(seen[hash]) < adoptAfter {
+			settled = false
 			continue
 		}
 		if c.claimed != nil && c.claimed(hash) {
 			continue
 		}
-		if d, err := c.torrent.Details(ctx, t.ID); err != nil || !c.owns(d) {
+		d, err := c.torrent.Details(ctx, t.ID)
+		if err != nil {
+			settled = false
+			continue
+		}
+		if !c.owns(d) {
 			continue
 		}
 		if err := c.store.TrackTorrent(ctx, hash, t.ID, t.Name); err != nil {
 			c.log.Warn("track torrent", "hash", hash, "err", err)
+			settled = false
 			continue
 		}
 		added++
+		if !arriving {
+			continue
+		}
+		if kept, known := before[hash]; kept || !known {
+			if _, err := c.store.KeepDownload(ctx, hash, true); err != nil {
+				c.log.Warn("keep a download from before", "hash", hash, "err", err)
+				settled = false
+			}
+		}
+	}
+	if settled {
+		if err := c.store.SetSetting(ctx, db.PreviousSetting, ""); err != nil {
+			return err
+		}
 	}
 	if added > 0 {
 		c.log.Info("adopted untracked downloads", "count", added)
@@ -1459,10 +1807,14 @@ func (c *Cache) orphans(ctx context.Context, dryRun bool, only map[string]bool) 
 	}
 	defer root.Close()
 
+	theirs, err := c.theirs(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := []Orphan{}
 	for _, e := range entries {
 		name := e.Name()
-		if torrent.OwnFolder(name) || keep[foldName(name)] {
+		if torrent.OwnFolder(name) || keep[foldName(name)] || theirs(name) {
 			continue
 		}
 		if only != nil && !only[name] {

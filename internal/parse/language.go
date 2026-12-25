@@ -12,6 +12,7 @@ var subtitleMarkers = []struct {
 	{"en", regexp.MustCompile(`(?i)\b(?:eng(?:lish)?)[\s._-]*(?:sub(?:s|bed|title)?s?)\b` +
 		`|\bsub(?:s|title)?s?[\s._-]*\(?\s*eng?\b` +
 		`|\[eng?(?:lish)?\]` +
+		`|[\[(]subs?(?:titles?)?[\s:._-]+(?:[a-z]{2,3}(?:-[a-z]{2,3})?[\s,+/&]+)+eng?(?:lish)?\b` +
 		`|\bmulti[\s._-]*(?:sub|subtitle)s?\b|\bmultiple[\s._-]*subtitles?\b`)},
 
 	{"zh", regexp.MustCompile(`简体|简繁|繁体|繁體|简日|繁日|中文|字幕组|双语|简中|繁中` +
@@ -34,9 +35,11 @@ var hardSubbed = regexp.MustCompile(`内嵌|硬字幕|(?i)\bhard[\s._-]?sub(?:be
 
 var russianDub = regexp.MustCompile(`(?i)\brus(?:sian)?[\s._-]*dub(?:bed|s)?\b`)
 
+var inRussianTitle = regexp.MustCompile(`(?i)\bfeelings[\s._-]+in[\s._-]+russian\b`)
+
 func detectSubtitles(name string) ([]string, bool) {
 	var out []string
-	marked := russianDub.ReplaceAllString(name, " ")
+	marked := inRussianTitle.ReplaceAllString(russianDub.ReplaceAllString(name, " "), " ")
 	for _, m := range subtitleMarkers {
 		if m.re.MatchString(marked) {
 			out = append(out, m.lang)

@@ -156,7 +156,7 @@ func TestClearKeepsKeptDownloads(t *testing.T) {
 	}
 
 	for _, completedOnly := range []bool{true, false} {
-		if _, _, err := c.Clear(ctx, completedOnly); err != nil {
+		if _, _, _, err := c.Clear(ctx, completedOnly); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -172,7 +172,7 @@ func TestClearFinishedOnlyJudgesTheWholeTorrent(t *testing.T) {
 	cacheState(t, st, "pack", 1, 1<<30, false, true)
 	cacheState(t, st, "pack", 2, 1<<30, false, false)
 
-	if _, _, err := c.Clear(ctx, true); err != nil {
+	if _, _, _, err := c.Clear(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	if n := remaining(t, st); n != 2 {

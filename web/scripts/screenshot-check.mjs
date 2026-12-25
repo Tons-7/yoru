@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { chromium } from 'playwright'
-import { prepareLocalEpisode } from './harness-lib.mjs'
+import { prepareLocalEpisode, subtitleInk } from './harness-lib.mjs'
 
 const BASE = process.env.YORU_URL ?? 'http://127.0.0.1:4399'
 const ANIME = process.env.YORU_ANIME ?? '127230'
@@ -31,10 +31,35 @@ page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
 await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
 const video = page.locator('video')
 check(await until(() => video.evaluate((v) => v.readyState >= 2 && v.currentTime > 1), 60_000), 'the episode plays')
-await video.evaluate((v) => v.pause())
+await video.evaluate((v) => {
+  v.pause()
+  v.currentTime = 3.5
+})
+await until(() => video.evaluate((v) => !v.seeking && v.readyState >= 2))
+const line = await subtitleInk(page)
+check(line.at(-1) > 0, 'a subtitle line is on screen', line.join(','))
 
-const inspect = (bytes) =>
+const lowerWhite = (bytes) =>
   page.evaluate(async (b64) => {
+    const v = document.querySelector('video')
+    const shot = await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob())
+    const count = (source) => {
+      const canvas = document.createElement('canvas')
+      canvas.width = v.videoWidth
+      canvas.height = v.videoHeight
+      const context = canvas.getContext('2d')
+      context.drawImage(source, 0, 0, canvas.width, canvas.height)
+      const top = Math.floor((canvas.height * 2) / 3)
+      const { data } = context.getImageData(0, top, canvas.width, canvas.height - top)
+      let white = 0
+      for (let i = 0; i < data.length; i += 4) if (data[i] > 240 && data[i + 1] > 240 && data[i + 2] > 240) white++
+      return white
+    }
+    return { shot: count(shot), video: count(v) }
+  }, bytes.toString('base64'))
+
+const inspect = (bytes, on = page) =>
+  on.evaluate(async (b64) => {
     const blob = await (await fetch(`data:image/png;base64,${b64}`)).blob()
     const image = await createImageBitmap(blob)
     const canvas = document.createElement('canvas')
@@ -59,6 +84,8 @@ if (saved) {
   const size = await video.evaluate((v) => [v.videoWidth, v.videoHeight])
   check(shot.width === size[0] && shot.height === size[1], 'it is the full size of the video', `${shot.width}x${shot.height}`)
   check(shot.colours > 8, 'it holds the real picture', `${shot.colours} colours`)
+  const white = await lowerWhite(readFileSync(await saved.path()))
+  check(white.shot > white.video + 100, 'with the subtitle line in it', `${white.shot} white pixels, ${white.video} in the video alone`)
   await saved.saveAs(`${SHOTS}/screenshot.png`)
 }
 check(await until(() => page.getByText('Screenshot saved and copied').first().isVisible(), 5000), 'the player says it was saved and copied')
@@ -90,6 +117,8 @@ await gpuContext.addInitScript(() => {
   }
 })
 const gpuPage = await gpuContext.newPage()
+const gpuErrors = []
+gpuPage.on('pageerror', (e) => gpuErrors.push(e.message.slice(0, 200)))
 await gpuPage.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
 const shownCanvas = () =>
   gpuPage.evaluate(() => {
@@ -105,7 +134,14 @@ if (upscaled) {
     await gpuPage.keyboard.press('g')
     const saved = await file.catch(() => null)
     const drawn = await gpuPage.evaluate(() => window.__drawn)
-    return !!saved && drawn.includes('CANVAS') && !drawn.includes('VIDEO') ? 'upscaled' : `not upscaled: ${drawn.join(',')}`
+    if (!saved || !drawn.includes('CANVAS') || drawn.includes('VIDEO')) return `not upscaled: ${drawn.join(',')}`
+    const shot = await inspect(readFileSync(await saved.path()), gpuPage)
+    const size = await gpuPage.evaluate(() => {
+      const canvas = document.querySelector('video').previousElementSibling
+      return [canvas.width, canvas.height]
+    })
+    const right = shot.width === size[0] && shot.height === size[1] && shot.colours > 8
+    return right ? 'upscaled' : `${shot.width}x${shot.height} with ${shot.colours} colours, the picture is ${size.join('x')}`
   }
   const playingShot = await capture()
   check(playingShot === 'upscaled', 'while playing, the screenshot keeps Anime4K', playingShot)
@@ -114,6 +150,7 @@ if (upscaled) {
   const pausedShot = await capture()
   check(pausedShot === 'upscaled', 'while paused, the screenshot keeps Anime4K', pausedShot)
 }
+check(gpuErrors.length === 0, 'no page errors with Anime4K', gpuErrors.join(' | '))
 await gpuBrowser.close()
 console.log(failures ? `\n${failures} FAILED` : '\nall passed')
 process.exit(failures ? 1 : 0)

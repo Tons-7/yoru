@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"slices"
@@ -19,6 +20,7 @@ type UpNextItem struct {
 	Duration     float64 `json:"duration,omitempty"`
 	Spoiler      bool    `json:"spoiler,omitempty"`
 	Downloaded   bool    `json:"downloaded,omitempty"`
+	Film         bool    `json:"film,omitempty"`
 }
 
 type Pick struct {
@@ -30,13 +32,16 @@ func (s *Store) UpNext(ctx context.Context) ([]UpNextItem, error) {
 	mode := s.TitleMode(ctx, 0)
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT u.anime_id, u.episode, a.title_romaji, a.title_english, a.cover_url,
-		       coalesce(ep.title_en, ''), coalesce(ep.runtime, a.duration, 0),
+		       coalesce(nullif(ep.title_en, ''), ep.title_ja, ''), coalesce(ep.runtime, a.duration, 0),
 		       coalesce(pb.position_s, 0), coalesce(pb.duration_s, 0),
 		       EXISTS (SELECT 1 FROM torrent_file tf
 		               JOIN cache_entry c ON c.info_hash = tf.info_hash AND c.file_index = tf.file_index
 		               WHERE tf.anime_id = u.anime_id AND tf.ep_key = cast(u.episode AS TEXT) AND c.complete = 1)
 		       OR EXISTS (SELECT 1 FROM local_file lf
-		                  WHERE lf.anime_id = u.anime_id AND lf.episode = u.episode AND lf.missing = 0)
+		                  WHERE lf.anime_id = u.anime_id AND lf.episode = u.episode AND lf.missing = 0),
+		       EXISTS (SELECT 1 FROM playback w
+		               WHERE w.anime_id = u.anime_id AND w.ep_key = cast(u.episode AS TEXT) AND w.watched = 1),
+		       coalesce(a.format, '') = 'MOVIE' AND coalesce(a.episode_count, 1) <= 1
 		FROM up_next u
 		JOIN anime a ON a.id = u.anime_id
 		LEFT JOIN episode ep ON ep.anime_id = u.anime_id AND ep.ep_key = cast(u.episode AS TEXT)
@@ -48,14 +53,17 @@ func (s *Store) UpNext(ctx context.Context) ([]UpNextItem, error) {
 	defer rows.Close()
 
 	out := []UpNextItem{}
+	var watched []bool
 	for rows.Next() {
 		var it UpNextItem
+		var seen bool
 		var romaji string
 		var english *string
 		if err := rows.Scan(&it.AnimeID, &it.Episode, &romaji, &english, &it.Cover,
-			&it.EpisodeTitle, &it.Minutes, &it.Position, &it.Duration, &it.Downloaded); err != nil {
+			&it.EpisodeTitle, &it.Minutes, &it.Position, &it.Duration, &it.Downloaded, &seen, &it.Film); err != nil {
 			return nil, err
 		}
+		watched = append(watched, seen)
 		it.Title = PickTitle(mode, romaji, english)
 		out = append(out, it)
 	}
@@ -63,8 +71,9 @@ func (s *Store) UpNext(ctx context.Context) ([]UpNextItem, error) {
 		return nil, err
 	}
 	type rule struct {
-		mode string
-		next int
+		mode     string
+		next     int
+		progress int
 	}
 	rules := map[int]rule{}
 	for i := range out {
@@ -72,10 +81,12 @@ func (s *Store) UpNext(ctx context.Context) ([]UpNextItem, error) {
 		r, ok := rules[it.AnimeID]
 		if !ok {
 			entry, _ := s.ListEntry(ctx, it.AnimeID)
-			r = rule{s.SpoilerMode(ctx, it.AnimeID), entry.Progress + 1}
+			next, _ := s.NextEpisode(ctx, it.AnimeID, entry.Progress)
+			r = rule{s.SpoilerMode(ctx, it.AnimeID), cmp.Or(next, entry.Progress+1), entry.Progress}
 			rules[it.AnimeID] = r
 		}
-		it.Spoiler = it.EpisodeTitle != "" && HidesSpoilers(r.mode, it.Episode, r.next, false)
+		seen := watched[i] || it.Episode <= r.progress || it.Position >= 15
+		it.Spoiler = it.EpisodeTitle != "" && HidesSpoilers(r.mode, it.Episode, r.next, seen)
 	}
 	return out, nil
 }
@@ -159,7 +170,7 @@ func (s *Store) FillUpNext(ctx context.Context) (int, error) {
 		SELECT e.anime_id, e.progress FROM list_entry e
 		WHERE e.status IN ('CURRENT','REPEATING')
 		  AND e.anime_id NOT IN (SELECT anime_id FROM up_next)
-		ORDER BY coalesce((SELECT max(last_played_at) FROM playback p WHERE p.anime_id = e.anime_id),
+		ORDER BY coalesce((SELECT nullif(max(last_played_at), 0) FROM playback p WHERE p.anime_id = e.anime_id),
 		                  e.local_updated_at) DESC, e.anime_id`)
 	if err != nil {
 		return 0, err
@@ -205,7 +216,7 @@ func (s *Store) UpNextAfter(ctx context.Context, animeID, episode int) ([]UpNext
 	}
 	out := items[:0]
 	for _, it := range items {
-		if it.AnimeID == animeID && it.Episode == episode {
+		if it.AnimeID == animeID && it.Episode == episode || s.watched != nil && s.watched(it.AnimeID, it.Episode) {
 			continue
 		}
 		if aired, err := s.onceAired(ctx, it.AnimeID, it.Episode); err != nil {
@@ -237,11 +248,11 @@ func (s *Store) PlayOrder(ctx context.Context, animeID, episode, n int) (picks [
 			return nil, 0, err
 		}
 		if next == 0 {
-			sequel := s.NextSeason(ctx, last.AnimeID)
-			if sequel == 0 || !s.isFinale(ctx, last) {
+			sequel, ok := s.SequelPick(ctx, last.AnimeID)
+			if !ok || !s.isFinale(ctx, last) {
 				break
 			}
-			picks = append(picks, Pick{AnimeID: sequel, Episode: 1})
+			picks = append(picks, sequel)
 			continue
 		}
 		picks = append(picks, Pick{AnimeID: last.AnimeID, Episode: next})
@@ -250,8 +261,25 @@ func (s *Store) PlayOrder(ctx context.Context, animeID, episode, n int) (picks [
 }
 
 func (s *Store) isFinale(ctx context.Context, p Pick) bool {
-	total, _ := s.EpisodeCount(ctx, p.AnimeID)
-	return total > 0 && p.Episode >= total
+	total := s.LastEpisode(ctx, p.AnimeID)
+	return total > 0 && (p.Episode >= total || s.onlyFillerAfter(ctx, p, total))
+}
+
+func (s *Store) onlyFillerAfter(ctx context.Context, p Pick, total int) bool {
+	prefs, err := s.Prefs(ctx, p.AnimeID)
+	if err != nil || !prefs.Bool("playback.skip_filler") {
+		return false
+	}
+	var skipped int
+	err = s.r.QueryRowContext(ctx, `
+		SELECT count(DISTINCT e.number) FROM episode e
+		JOIN anime a  ON a.id = e.anime_id AND a.next_episode IS NULL AND coalesce(a.status, '') <> 'NOT_YET_RELEASED'
+		JOIN filler f ON f.mal_id = a.mal_id AND f.number = e.number
+		WHERE e.anime_id = ?1 AND e.is_special = 0 AND e.number > ?2 AND e.number <= ?3
+		  AND (e.air_date IS NULL OR e.air_date <= unixepoch())
+		  AND (f.kind = 'filler' OR f.recap = 1)`,
+		p.AnimeID, p.Episode, total).Scan(&skipped)
+	return err == nil && skipped == total-p.Episode
 }
 
 func leaveUpNext(ctx context.Context, tx *sql.Tx, animeID int, epKey string) error {

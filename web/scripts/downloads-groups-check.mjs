@@ -63,7 +63,7 @@ await page.route('**/api/download', (route) => {
 })
 await page.route(/\/api\/download\/all\/\d+/, (route) => {
   const u = new URL(route.request().url())
-  queueCalls.push(`cancel ${u.pathname.split('/').pop()} ${u.searchParams.get('episode')}`)
+  queueCalls.push(`cancel ${u.pathname.split('/').pop()} ${u.searchParams.getAll('episode').join(',')}`)
   return route.fulfill({ json: { cancelled: 1 } })
 })
 await page.route('**/api/download/queue', (route) => route.fulfill({ json: { items: queued, waiting: {}, paused } }))
@@ -91,8 +91,9 @@ const heading = (name) => list.getByRole('heading', { name, exact: true })
 await toggle('Show One').waitFor({ timeout: 10_000 })
 
 check((await heading('Kept').count()) === 1 && (await heading('Not kept').count()) === 1, 'finished downloads are in two labelled sections')
-const sectionOf = (title) =>
-  rowOf(title).evaluate((li) => {
+const sectionOf = (title) => sectionAbove(rowOf(title))
+const sectionAbove = (row) =>
+  row.evaluate((li) => {
     for (let el = li.previousElementSibling; el; el = el.previousElementSibling) {
       const h = el.querySelector('h2')
       if (h) return h.textContent
@@ -136,6 +137,8 @@ const confirm = rowOf('Show One').getByRole('button', { name: /^Remove 2 episode
 check((await confirm.count()) === 1, 'the confirmation states what it frees, without the one playing')
 await confirm.click()
 await settled('the plain row', page.waitForFunction(() => !document.querySelector('[aria-label^="Show downloads of Show One"]:not([aria-label$="Season 2"])'), null, { timeout: 8000 }))
+check(calls.length === 0 && (await page.getByRole('button', { name: 'Undo' }).last().isVisible()), 'removing a show can be undone first', calls.join(' | '))
+for (let i = 0; i < 80 && calls.length < 2; i++) await page.waitForTimeout(200)
 check(calls.toSorted().join(' | ') === 'DELETE a1 | DELETE a3', 'only the ones not playing are deleted', calls.join(' | '))
 check((await toggle('Show One').count()) === 0, 'one download left: the show is a plain row again')
 check((await toggle('Show One Season 2').count()) === 1, 'the other season is untouched')
@@ -146,7 +149,7 @@ await page.getByRole('menuitem', { name: 'Remove', exact: true }).click()
 check((await page.getByRole('button', { name: 'More for Lone Film episode 1' }).count()) === 0 && calls.length === 0, 'a removed episode hides at once, nothing deleted yet')
 await page.getByRole('button', { name: 'Undo' }).last().click()
 check(await page.getByRole('button', { name: 'More for Lone Film episode 1' }).isVisible(), 'Undo puts it back')
-await page.waitForTimeout(7000)
+await page.waitForTimeout(11_000)
 check(calls.length === 0, 'and nothing is deleted', calls.join(' | '))
 
 await page.getByRole('button', { name: 'Select', exact: true }).click()
@@ -165,9 +168,9 @@ check((await notice.count()) === 0, 'no paused notice while the queue runs')
 await page.getByRole('button', { name: 'Pause all' }).click()
 check(await notice.waitFor({ timeout: 8000 }).then(() => true, () => false), 'pause all says downloads are paused')
 check(queueCalls.join(' | ') === 'pause', 'pause all pauses the queue, not one download', queueCalls.join(' | '))
-check((await page.getByRole('button', { name: 'Resume downloads' }).count()) === 1, 'the button turns into resume')
+check((await page.getByRole('button', { name: 'Resume downloads' }).count()) === 2, 'the button turns into resume, and the notice offers the same')
 await page.screenshot({ path: `${SHOTS}/downloads-paused.png` })
-await notice.getByRole('button', { name: 'Resume' }).click()
+await notice.getByRole('button', { name: 'Resume downloads' }).click()
 await settled('the end of the paused notice', notice.waitFor({ state: 'detached', timeout: 8000 }))
 check(queueCalls.join(' | ') === 'pause | resume' && (await notice.count()) === 0, 'resume starts it again', queueCalls.join(' | '))
 
@@ -263,6 +266,69 @@ check(
   'a removal still waiting on Undo is sent, as a request that outlives the page, when it reloads',
   JSON.stringify(sent),
 )
+
+const waits = (animeId, title, episode, more = {}) => ({ animeId, epKey: String(episode), episode, state: 'pending', title, ...more })
+items = [
+  download('w1', 20, 'Wrong Season', ['1'], { percent: 25, bytesOnDisk: GB / 4, paused: true }),
+  download('half', undefined, undefined, [], { name: '[Group] Left Over - 04.mkv', percent: 30, bytesOnDisk: GB * 0.3, paused: true }),
+  ...Array.from({ length: 6 }, (_, i) => download(`m${i}`, 30 + i, `Shelf Show ${i + 1}`, ['1'])),
+]
+queued.splice(
+  0,
+  queued.length,
+  ...[1, 2, 3].map((n) => waits(20, 'Wrong Season', n)),
+  waits(21, 'Right Show', 1),
+  waits(20, 'Wrong Season', 4, { state: 'failed', error: 'no release found' }),
+)
+await page.setViewportSize({ width: 390, height: 800 })
+await page.reload({ waitUntil: 'domcontentloaded' })
+const half = list.locator('> li', { hasText: 'Left Over' })
+await settled('the half download', half.waitFor({ timeout: 10_000 }))
+check((await sectionAbove(half)) === 'Half downloads', 'a half download of no episode is listed apart, not in the waiting line')
+
+const search = page.getByRole('searchbox', { name: 'Search downloads' })
+check(await search.isVisible(), 'a list of many shows can be searched')
+await search.fill('wrong sea')
+await settled('the narrowed list', list.getByText('Right Show').first().waitFor({ state: 'detached', timeout: 8000 }))
+const narrowed = await list.innerText()
+check(/Wrong Season/.test(narrowed) && !/Shelf Show|Left Over|Not kept/.test(narrowed), 'which leaves only what matches', narrowed.replace(/\n/g, ' | '))
+
+queueCalls.length = 0
+calls.length = 0
+await list.getByRole('button', { name: 'More for the waiting episodes of Wrong Season' }).click()
+await page.getByRole('menuitem', { name: 'Remove 3 episodes from queue' }).click()
+check(queueCalls.length === 0 && calls.length === 0, 'removing a waiting season asks first')
+await page.screenshot({ path: `${SHOTS}/downloads-remove-season-phone.png` })
+await list.getByRole('button', { name: /^Remove 3 episodes · / }).click()
+for (let i = 0; i < 25 && calls.length < 1; i++) await page.waitForTimeout(200)
+check(queueCalls.join(' | ') === 'cancel 20 1,2,3' && calls.join(' | ') === 'DELETE w1',
+  'then takes its waiting episodes at once with what they got, not the failed one', `${queueCalls.join(' | ')} / ${calls.join(' | ')}`)
+
+await search.fill('zzz')
+check(await settled('the empty search', page.getByText('No match in your downloads').waitFor({ timeout: 8000 })), 'a search without a match says so')
+await page.getByRole('button', { name: 'Show all' }).click()
+check(await settled('the whole list', list.getByText('Right Show').first().waitFor({ timeout: 8000 })), 'Show all brings the list back')
+
+calls.length = 0
+await half.getByRole('button', { name: /^Remove / }).click()
+check((await half.count()) === 0 && calls.length === 0, 'a half download has a Remove button, with Undo')
+for (let i = 0; i < 80 && calls.length < 1; i++) await page.waitForTimeout(200)
+check(calls.join(' | ') === 'DELETE half', 'and is then deleted', calls.join(' | '))
+
+await page.setViewportSize({ width: 1280, height: 900 })
+items = [
+  download('g1', 10, 'Better Copy Show', ['6'], { kept: true }),
+  download('g2', 10, 'Better Copy Show', ['6'], { percent: 20, bytesOnDisk: GB * 0.2, paused: true }),
+]
+queued.splice(0, queued.length, {
+  animeId: 10, epKey: '6', episode: 6, state: 'failed', title: 'Better Copy Show', infoHash: 'g2', error: 'gave up after 3 tries',
+})
+await page.goto(`${BASE}/downloads`, { waitUntil: 'domcontentloaded' })
+const both = page.locator('li', { hasText: /Better Copy Show\s*Episode 6/ })
+await both.first().waitFor({ timeout: 15_000 })
+const bothText = (await both.allInnerTexts()).map((t) => t.replace(/\n/g, ' | '))
+check(bothText.length === 2 && bothText.filter((t) => /gave up after 3 tries/.test(t)).length === 1,
+  'a better copy that failed leaves the finished one in the list', bothText.join(' // '))
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

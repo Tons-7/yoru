@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { arrowFocus } from '../lib/arrowFocus'
 import { cx } from '../lib/format'
 import { Switch } from '../components/ui'
 
@@ -25,7 +26,7 @@ function Label({ label, caption, selected }: { label: ReactNode; caption?: React
 
 export function Choices({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div role="radiogroup" aria-label={label}>
+    <div role="radiogroup" aria-label={label} onKeyDown={arrowFocus}>
       {children}
     </div>
   )
@@ -77,7 +78,7 @@ export function SegmentRow<T extends string>({
   return (
     <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-2">
       <Label label={label} caption={caption} />
-      <div role="radiogroup" aria-label={label} className="flex shrink-0 gap-0.5 rounded-lg bg-base-900 p-0.5">
+      <div role="radiogroup" aria-label={label} onKeyDown={arrowFocus} className="flex shrink-0 gap-0.5 rounded-lg bg-base-900 p-0.5">
         {options.map((o) => {
           const on = o.value === value
           return (

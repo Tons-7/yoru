@@ -131,6 +131,57 @@ func TestRecheckAsksDespiteTheDownWindow(t *testing.T) {
 	}
 }
 
+func TestAKeptAnswerDoesNotSayAniListIsBack(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"data":{"n":1,"Page":{"pageInfo":{"total":1}}}}`)
+	})
+	c.cache = newResponseCache()
+	archive := newMemArchive()
+	archive.at = time.Now().Add(-time.Minute)
+	c.SetArchive(archive)
+	live := func(query string) bool {
+		t.Helper()
+		page, served := WithServed(t.Context())
+		var out struct{ N int }
+		if err := c.Query(page, query, nil, &out); err != nil || out.N != 1 {
+			t.Fatalf("%s: %+v %v", query, out, err)
+		}
+		live, _ := served.Result()
+		return live
+	}
+	if !live("query { n }") || !live("query { n }") {
+		t.Fatal("answers from an AniList that never failed must count as live")
+	}
+	<-archive.wrote
+
+	c.markDown()
+	c.mu.Lock()
+	c.downUntil = time.Now().Add(-time.Second)
+	c.mu.Unlock()
+	if live("query { n }") {
+		t.Error("an answer from memory says AniList is back, though nobody has heard from it")
+	}
+	c.cache = newResponseCache()
+	if live("query { n }") {
+		t.Error("a minute-old saved answer says AniList is back, though nobody has heard from it")
+	}
+	if !live("query { n n }") {
+		t.Error("AniList answered, and the page isn't told")
+	}
+	<-archive.wrote
+	if !live("query { n }") {
+		t.Error("AniList answered since, so what is in memory counts as live again")
+	}
+
+	c.markDown()
+	if err := c.Recheck(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !live("query { n }") {
+		t.Error("the recheck reached AniList, so what is in memory counts as live again")
+	}
+}
+
 func TestASavedAnswerIsShownAtOnceAndRefreshedBehind(t *testing.T) {
 	var calls, n atomic.Int32
 	n.Store(1)
@@ -143,11 +194,15 @@ func TestASavedAnswerIsShownAtOnceAndRefreshedBehind(t *testing.T) {
 		}
 		fmt.Fprintf(w, `{"data":{"n":%d}}`, n.Load())
 	})
+	release := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(release)
+	limited, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
 	c.cache = newResponseCache()
 	archive := newMemArchive()
 	c.SetArchive(archive)
 	ask := func() (int, *Served, error) {
-		page, served := WithServed(context.Background())
+		page, served := WithServed(limited)
 		var out struct{ N int }
 		err := c.Query(page, "query { n }", nil, &out)
 		return out.N, served, err
@@ -175,7 +230,7 @@ func TestASavedAnswerIsShownAtOnceAndRefreshedBehind(t *testing.T) {
 	n.Store(2)
 	held.Store(true)
 	started := time.Now()
-	page, served := WithServed(context.Background())
+	page, served := WithServed(limited)
 	var out struct{ N int }
 	if err := c.Query(page, "query { n }", nil, &out); err != nil || out.N != 1 {
 		t.Fatalf("an hour-old saved answer: %d %v; want the old one at once", out.N, err)
@@ -197,7 +252,7 @@ func TestASavedAnswerIsShownAtOnceAndRefreshedBehind(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	held.Store(false)
-	close(hold)
+	release()
 	if err := <-done; err != nil || job.N != 2 {
 		t.Fatalf("background work: %d %v; want AniList's own answer", job.N, err)
 	}
@@ -312,23 +367,6 @@ func TestFreshSkipsTheTenMinuteAnswer(t *testing.T) {
 	}
 	if err := c.Query(Fresh(context.Background()), "query { n }", nil, &out); err != nil || out.N != 2 {
 		t.Fatalf("a fresh ask reused the old answer: %v %+v", err, out)
-	}
-}
-
-func TestCopiesSavedBeforeThePerAccountKeyStillLoad(t *testing.T) {
-	archive := newMemArchive()
-	body := []byte(`{"query":"q"}`)
-	archive.saved[signedInKey(body)] = []byte(`{"n":1}`)
-	got, _, ok := loadSaved(context.Background(), archive, savedKeyFor(body, "one"))
-	if !ok || string(got) != `{"n":1}` {
-		t.Fatalf("older copy = %q %v", got, ok)
-	}
-	archive.saved[archiveKey(body, "one")] = []byte(`{"n":2}`)
-	if got, _, _ := loadSaved(context.Background(), archive, savedKeyFor(body, "one")); string(got) != `{"n":2}` {
-		t.Errorf("the account's own copy lost to the older one: %q", got)
-	}
-	if _, _, ok := loadSaved(context.Background(), archive, savedKeyFor(body, "")); ok {
-		t.Error("signed out read a signed-in copy")
 	}
 }
 

@@ -169,23 +169,34 @@ func (c *Client) ensureToken(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) renewRejected(ctx context.Context, rejected string) bool {
+func (c *Client) renewRejected(ctx context.Context, rejected string) (bool, error) {
 	c.refreshing.Lock()
 	defer c.refreshing.Unlock()
 	t := c.Token()
 	if t.Access == "" {
-		return false
+		return false, nil
 	}
 	if t.Access != rejected {
-		return true
+		return true, nil
 	}
 	if t.Refresh == "" {
-		return false
+		return false, nil
 	}
 	if _, err := c.Refresh(ctx); err != nil {
 		c.log.Warn("mal token refresh after a rejected token failed", "err", err)
-		return errors.Is(err, errSuperseded)
+		if passing(err) {
+			return false, err
+		}
+		return errors.Is(err, errSuperseded), nil
 	}
 	c.log.Info("mal token refreshed after a rejection")
-	return true
+	return true, nil
+}
+
+func passing(err error) bool {
+	if _, network := errors.AsType[*url.Error](err); network {
+		return true
+	}
+	e, answered := errors.AsType[*Error](err)
+	return answered && (e.Status >= 500 || e.Status == http.StatusTooManyRequests)
 }

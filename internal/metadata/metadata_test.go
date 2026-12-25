@@ -200,6 +200,30 @@ func TestSkips(t *testing.T) {
 	}
 }
 
+func TestSkipsGivesUpOnASilentSite(t *testing.T) {
+	quiet := make(chan struct{})
+	c := testClient(t, "aniskip", func(w http.ResponseWriter, r *http.Request) { <-quiet })
+	t.Cleanup(func() { close(quiet) })
+	ctx, cancel := context.WithTimeout(context.Background(), 3*requestWait)
+	defer cancel()
+	if _, err := c.Skips(ctx, 1, 1, 1440); err == nil {
+		t.Fatal("a site that never answered gave skip times")
+	}
+	if ctx.Err() != nil {
+		t.Error("the known skip buttons waited for a site that never answers")
+	}
+}
+
+func TestEpisodeTitlesUseApostrophes(t *testing.T) {
+	c := testClient(t, "anizip", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "{\"episodes\":{\"1\":{\"episode\":\"1\",\"title\":{\"en\":\"The Journey`s End\"}}}}")
+	})
+	got, err := c.Episodes(context.Background(), 1)
+	if err != nil || len(got.Episodes) != 1 || got.Episodes[0].TitleEN != "The Journey's End" {
+		t.Errorf("episodes = %+v, %v", got.Episodes, err)
+	}
+}
+
 func TestSkipsNotFound(t *testing.T) {
 	c := testClient(t, "aniskip", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"found":false,"results":[]}`)
@@ -224,16 +248,16 @@ func TestFlagsReadsRecap(t *testing.T) {
 		],"pagination":{"last_visible_page":1,"has_next_page":false}}`)
 	})
 
-	got, err := c.Flags(context.Background(), 20)
+	got, err := c.Listing(context.Background(), 20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 {
-		t.Fatalf("got %d flagged episodes, want 2", len(got))
+	if len(got.Flags) != 2 {
+		t.Fatalf("got %d flagged episodes, want 2", len(got.Flags))
 	}
 
 	var recap EpisodeFlags
-	for _, f := range got {
+	for _, f := range got.Flags {
 		if f.Episode == 26 {
 			recap = f
 		}
@@ -274,7 +298,7 @@ func TestListingReadsTitlesAndDates(t *testing.T) {
 
 func TestFlagsWithoutMalID(t *testing.T) {
 	c := New()
-	if got, err := c.Flags(context.Background(), 0); got != nil || err != nil {
+	if got, err := c.Listing(context.Background(), 0); got.Flags != nil || err != nil {
 		t.Fatalf("got %v, err %v", got, err)
 	}
 }
@@ -298,7 +322,7 @@ func TestFlagsDownIsAnError(t *testing.T) {
 	c := testClient(t, "tenrai", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
 	})
-	if _, err := c.Flags(context.Background(), 20); err == nil || errors.Is(err, ErrNotListed) {
+	if _, err := c.Listing(context.Background(), 20); err == nil || errors.Is(err, ErrNotListed) {
 		t.Fatalf("err = %v, want a failure that is not ErrNotListed", err)
 	}
 }
@@ -314,12 +338,12 @@ func TestFlagsNotListedUntilListed(t *testing.T) {
 		  "pagination":{"has_next_page":false}}`)
 	})
 
-	if _, err := c.Flags(context.Background(), 20); !errors.Is(err, ErrNotListed) {
+	if _, err := c.Listing(context.Background(), 20); !errors.Is(err, ErrNotListed) {
 		t.Fatalf("err = %v, want ErrNotListed", err)
 	}
 	listed = true
-	got, err := c.Flags(context.Background(), 20)
-	if err != nil || len(got) != 1 || !got[0].Recap {
+	got, err := c.Listing(context.Background(), 20)
+	if err != nil || len(got.Flags) != 1 || !got.Flags[0].Recap {
 		t.Fatalf("got %+v, %v; want the recap", got, err)
 	}
 }
@@ -330,7 +354,7 @@ func TestFillerSiteEpisodesParsesRows(t *testing.T) {
 		<table><tbody>
 		<tr class="manga_canon odd" id="eps-1"><td class="Number">1</td></tr>
 		<tr class="filler even" id="eps-2"><td class="Number">2</td></tr>
-		<tr class="mixed_canon_filler odd" id="eps-3"><td class="Number">3</td></tr>
+		<tr class="mixed_canon/filler odd" id="eps-3"><td class="Number">3</td></tr>
 		<tr class="anime_canon even" id="eps-1187"><td class="Number">1187</td></tr>
 		</tbody></table>`)
 	})

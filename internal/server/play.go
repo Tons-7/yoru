@@ -6,9 +6,11 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"yoru/internal/disk"
 	"yoru/internal/library"
+	"yoru/internal/torrent"
 )
 
 type playBody struct {
@@ -18,7 +20,9 @@ type playBody struct {
 	InfoHash string `json:"infoHash"`
 	External bool   `json:"external"`
 	AllowRaw bool   `json:"allowRaw"`
+	Keep     bool   `json:"keep"`
 	Audio    string `json:"audio,omitempty"`
+	Arrival  string `json:"arrival,omitempty"`
 }
 
 func (s *Server) play(w http.ResponseWriter, r *http.Request) {
@@ -44,6 +48,12 @@ func (s *Server) play(w http.ResponseWriter, r *http.Request) {
 		prefs.Audio, chosen = body.Audio, true
 	}
 
+	if !chosen && body.InfoHash == "" {
+		chosen = s.playback.SavedAudio(r.Context(), body.AnimeID, body.Episode)
+	}
+	if body.Arrival != "" && !body.External && fromHost(r) {
+		s.playback.GiveWayToBrowser(r.Context())
+	}
 	session, err := s.playback.Start(r.Context(), library.PlayRequest{
 		AnimeID:     body.AnimeID,
 		Episode:     body.Episode,
@@ -51,6 +61,8 @@ func (s *Server) play(w http.ResponseWriter, r *http.Request) {
 		InfoHash:    body.InfoHash,
 		External:    body.External && fromHost(r),
 		AllowRaw:    body.AllowRaw,
+		Keep:        body.Keep,
+		Arrival:     body.Arrival,
 		AudioChosen: chosen,
 		Prefs:       prefs,
 	})
@@ -61,19 +73,57 @@ func (s *Server) play(w http.ResponseWriter, r *http.Request) {
 			s.log.Error("play", "anime", body.AnimeID, "episode", body.Episode, "err", err)
 		}
 
-		out := map[string]any{"error": err.Error()}
+		out := map[string]any{"error": engineWords(err)}
 		var missing *library.NoRelease
-		if errors.As(err, &missing) && missing.RawOnly {
-			out["rawAvailable"] = true
-			out["rawTitle"] = missing.RawTitle
+		if errors.As(err, &missing) {
+			s.describeMissing(r.Context(), body.AnimeID, body.Episode, missing, out)
 		}
-		if missing != nil && (missing.Unaired || missing.RawOnly) {
-			out["notOut"] = true
+		if code := playCode(err); code != "" {
+			out["code"] = code
 		}
 		send(w, http.StatusBadGateway, out)
 		return
 	}
 	send(w, http.StatusOK, session)
+}
+
+func (s *Server) playAutomatic(w http.ResponseWriter, r *http.Request) {
+	var body playBody
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.AnimeID == 0 || body.Episode <= 0 {
+		send(w, http.StatusBadRequest, map[string]any{"error": "animeId and episode are required"})
+		return
+	}
+	if s.playback != nil {
+		if err := s.playback.Automatic(r.Context(), body.AnimeID, body.Episode); err != nil {
+			s.fail(w, "back to automatic", err)
+			return
+		}
+	}
+	send(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func playCode(err error) string {
+	var player *library.PlayerFailed
+	switch {
+	case errors.Is(err, library.ErrNoIndexers):
+		return "no-sites"
+	case errors.As(err, &player):
+		return "player-failed"
+	}
+	return ""
+}
+
+func engineWords(err error) string {
+	text := err.Error()
+	if mark := torrent.ErrUnavailable.Error() + ": "; errors.Is(err, torrent.ErrUnavailable) {
+		if i := strings.LastIndex(text, mark); i >= 0 {
+			return text[i+len(mark):]
+		}
+	}
+	return text
 }
 
 func (s *Server) playStage(w http.ResponseWriter, r *http.Request) {
@@ -95,6 +145,7 @@ func (s *Server) cacheStatus(w http.ResponseWriter, r *http.Request) {
 			usage.TotalBytes = &total
 		}
 	}
+	usage.Away = s.cache != nil && s.cache.Away()
 	send(w, http.StatusOK, usage)
 }
 
@@ -147,11 +198,11 @@ func (s *Server) stopPlayback(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
 	if s.playback != nil {
-		if animeID, episode, _ := s.playback.External(); animeID > 0 {
+		if animeID, episode, _ := s.playback.External(); animeID != 0 {
 			body.AnimeID, body.Episode = animeID, episode
 		}
 	}
-	if body.AnimeID > 0 && s.playback != nil {
+	if body.AnimeID != 0 && s.playback != nil {
 		s.playback.Suspend(r.Context(), body.AnimeID, body.Episode)
 	}
 	send(w, http.StatusOK, map[string]any{"stopped": true})
@@ -164,11 +215,17 @@ func (s *Server) externalPlayer(w http.ResponseWriter, r *http.Request) {
 	}
 	animeID, episode, failed := s.playback.External()
 	out := map[string]any{"animeId": animeID, "episode": episode}
-	if animeID > 0 {
+	if animeID != 0 {
 		out["title"] = s.store.ShownTitle(r.Context(), animeID)
 	}
 	if failed != "" {
 		out["failed"] = failed
+	}
+	next := s.playback.ExternalNext()
+	running, asking := s.playback.ExternalOpen()
+	out["running"], out["next"], out["shown"] = running, next, s.playback.ExternalShown()
+	if asking != nil {
+		out["stillWatching"] = asking
 	}
 	send(w, http.StatusOK, out)
 }

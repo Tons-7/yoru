@@ -120,6 +120,22 @@ func TestLeavingAskerDoesNotFailTheOthers(t *testing.T) {
 	}
 }
 
+func TestASearchNobodyWaitsForIsNotSent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		inner := &countingSource{}
+		c := NewCached(inner)
+		gone, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := c.Search(gone, Query{Text: "Frieren 01"}); !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want the cancellation", err)
+		}
+		synctest.Wait()
+		if inner.calls != 0 {
+			t.Errorf("%d searches went out for someone who had left", inner.calls)
+		}
+	})
+}
+
 type slowSource struct {
 	honour  bool
 	release chan struct{}

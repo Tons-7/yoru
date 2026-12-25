@@ -10,7 +10,7 @@ const until = async (fn, ms = 10_000) => {
   }
   return false
 }
-const prefs = async (anime) => (await (await fetch(`${BASE}/api/prefs${anime ? `?anime=${anime}` : ''}`)).json())
+const prefs = async (anime) => ((await fetch(`${BASE}/api/prefs${anime ? `?anime=${anime}` : ''}`)).json())
 
 let failures = 0
 const check = (ok, label, detail = '') => {
@@ -43,7 +43,11 @@ const sources = [
   { Torrent: { title: '[BadGroup] Show - 05 (1080p)', infoHash: 'c'.repeat(40), size: GB, seeders: 900, seedersKnown: true, leechers: 0 },
     Release: { Group: 'BadGroup', Resolution: '1080p' }, score: 600, playable: true, autoPick: false, blocked: 'avoided group BadGroup' },
 ]
-await page.route('**/api/episode/sources*', (route) => route.fulfill({ json: { results: sources, queries: ['Show'] } }))
+let asked = {}
+await page.route('**/api/episode/sources*', (route) => {
+  asked = Object.fromEntries(new URL(route.request().url()).searchParams)
+  return route.fulfill({ json: { results: asked.q || asked.magnet ? [sources[1]] : sources, queries: ['Show'] } })
+})
 const posted = []
 await page.route('**/api/download/release', (route) => {
   posted.push(JSON.parse(route.request().postData() ?? '{}'))
@@ -103,8 +107,56 @@ check(await until(() => best.getByRole('button', { name: 'Fewer notes' }).isVisi
 check(await dialog.locator('li', { hasText: '[Drag] Show - 05' }).getByText('SeaDex alt').isVisible(), "SeaDex's other picks say so")
 check(await dialog.locator('li', { hasText: '[BadGroup]' }).getByText('avoided group BadGroup').isVisible(), 'an avoided group says why it is not picked')
 await page.screenshot({ path: `${SHOTS}/releases-picker.png` })
+const search = dialog.getByRole('textbox', { name: 'Search the sites, or paste a magnet link' })
+const rows = dialog.locator('li', { hasText: 'Show - 05' })
+await search.fill('Show 05 Drag')
+await dialog.getByRole('button', { name: 'Search', exact: true }).click()
+check(await until(async () => asked.q === 'Show 05 Drag' && (await rows.count()) === 1), 'a typed search asks the sites for it and lists the answer', JSON.stringify(asked))
+await search.fill('')
+await dialog.getByRole('button', { name: 'Show all', exact: true }).click()
+check(await until(async () => !asked.q && (await rows.count()) === 3), 'Show all brings the found releases back', JSON.stringify(asked))
+const magnet = `magnet:?xt=urn:btih:${'f'.repeat(40)}&dn=Show`
+await search.fill(magnet)
+await dialog.getByRole('button', { name: 'Add', exact: true }).click()
+check(await until(async () => asked.magnet === magnet && !asked.q && (await rows.count()) === 1), 'a pasted magnet link is added as it is', JSON.stringify(asked))
 await dialog.getByText('[Drag] Show - 05 (BD 1080p)').click()
 check(await until(() => posted.length === 1 && posted[0].infoHash === 'b'.repeat(40) && posted[0].episode === 6), 'picking one queues it', JSON.stringify(posted[0]))
+
+const plays = []
+await page.route('**/api/play', (route) => {
+  const body = route.request().postDataJSON()
+  plays.push(body)
+  if (body.infoHash) kept = body.infoHash
+  return route.fulfill({ json: { player: 'browser', streamUrl: '/api/local/0/stream', source: 'torrent', title: 'Show', infoHash: kept ?? 'a'.repeat(40), picked: !!kept } })
+})
+let kept
+let letGo = 0
+await page.route('**/api/play/automatic', (route) => {
+  kept = undefined
+  letGo++
+  return route.fulfill({ json: { ok: true } })
+})
+await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+const release = page.getByRole('button', { name: /^(Choose release|Release chosen)$/ }).last()
+check(await until(() => plays.length > 0 && !plays.at(-1).infoHash, 30_000), 'an episode opens with no release asked for')
+await release.click()
+await dialog.getByText('[Drag] Show - 05 (BD 1080p)').click()
+check(await until(() => plays.at(-1).infoHash === 'b'.repeat(40)), 'a release picked while watching is the one asked for', JSON.stringify(plays.at(-1)))
+check(await until(async () => (await release.innerText()).includes('Release chosen')), 'and the button says one is chosen')
+await release.click()
+await dialog.getByRole('button', { name: 'Back to automatic' }).click()
+check(await until(async () => (await release.innerText()).includes('Choose release')), 'Back to automatic lets it go again')
+check(await until(() => letGo === 1 && !plays.at(-1).infoHash), 'and Yoru forgets the pick, then asks for the automatic one', JSON.stringify(plays.at(-1)))
+kept = 'b'.repeat(40)
+await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+check(await until(async () => (await release.innerText()).includes('Release chosen'), 30_000), 'an episode opened again still says its release was picked by hand')
+const opened = plays.length
+await release.click()
+await dialog.getByRole('button', { name: 'Back to automatic' }).click()
+check(await until(() => letGo === 2 && plays.length > opened && !plays.at(-1).infoHash), 'and Back to automatic searches again there too')
+check(await until(async () => (await release.innerText()).includes('Choose release')), 'and the pick is gone')
+await page.unroute('**/api/play')
+await page.unroute('**/api/play/automatic')
 
 const calls = []
 await page.route('**/api/releases/waiting', (route) => route.fulfill({ json: { items: [
@@ -114,7 +166,7 @@ await page.route(/\/api\/releases\/waiting\/\d+\/\d+$/, (route) => {
   calls.push(`now ${new URL(route.request().url()).pathname}`)
   return route.fulfill({ json: { queued: true } })
 })
-const offer = { animeId: ANIME, title: 'Kept Show', kept: '[SubsPlease] Kept Show - 01 (1080p).mkv', episodes: ['1', '2'], size: 4 * GB,
+const offer = { animeId: ANIME, title: 'Kept Show', kept: '[SubsPlease] Kept Show - 01 (1080p).mkv', episodes: ['1', '2'], size: 4 * GB, keptSize: GB,
   infoHash: 'd'.repeat(40), group: 'Mehul', resolution: '1080p', source: 'BD', release: '[Mehul] 1080p BD' }
 await page.route('**/api/better-copies*', (route) => route.fulfill({ json: { items: [offer] } }))
 await page.route(/\/api\/better-copies\/\d+\/(replace|dismiss)$/, (route) => {
@@ -125,18 +177,25 @@ await page.route('**/api/downloads', (route) => route.fulfill({ json: { count: 1
   { infoHash: 'e'.repeat(40), animeId: ANIME, title: 'Kept Show', name: offer.kept, episode: '1', episodes: ['1'], totalBytes: GB, bytesOnDisk: GB,
     percent: 100, pinned: false, kept: true, state: 'paused' },
 ] } }))
+await page.route('**/api/cache', async (route) => {
+  const res = await route.fetch()
+  return route.fulfill({ response: res, json: { ...(await res.json()), freeBytes: 3 * GB, drive: 'D:' } })
+})
 await page.goto(`${BASE}/downloads`, { waitUntil: 'domcontentloaded' })
 check(await until(() => page.getByText('Held for a better release').isVisible()), 'Downloads lists episodes held for a better release')
 check(await page.getByText(/Waiting for SubsPlease at 1080p · takes the best there is in (1h 59m|2h)/).isVisible(), 'saying what for and until when')
-await page.getByRole('button', { name: 'Download episode 3 now' }).click()
+await page.getByRole('button', { name: /^Download now: .* episode 3$/ }).click()
 check(await until(() => calls.includes('now /api/releases/waiting/2/3')), 'Download now takes it')
-check(await page.getByText("Better copy · [Mehul] 1080p BD · SeaDex's best · 2 episodes · 4.0 GB").isVisible(), 'a better copy is offered over kept episodes')
+check(await page.getByText("Better copy · [Mehul] 1080p BD · SeaDex's best · 2 episodes · 4.0 GB, now 1.0 GB").isVisible(), 'a better copy is offered over kept episodes, with the size of both')
 await page.screenshot({ path: `${SHOTS}/releases-downloads.png` })
 await page.getByRole('button', { name: 'Replace', exact: true }).first().click()
+check(await until(() => page.getByText('This needs about 5.0 GB more room, and D: has 3.0 GB free.').isVisible()), 'Replace says when the copy does not fit')
+await page.unroute('**/api/cache')
 await page.getByRole('button', { name: 'Replace 2 episodes' }).click()
 check(await until(() => calls.includes('replace')), 'Replace asks first, then queues the copy')
 await page.getByRole('button', { name: "Don't offer again" }).first().click()
-check(await until(() => calls.includes('dismiss')), "Don't offer again turns the offer down")
+check(await until(() => page.getByRole('button', { name: 'Undo' }).isVisible()), "Don't offer again can be undone")
+check(await until(() => calls.includes('dismiss'), 20_000), 'and then turns the offer down')
 
 await page.goto(`${BASE}/anime/${ANIME}`, { waitUntil: 'domcontentloaded' })
 const auto = page.getByRole('switch', { name: 'Auto-download new episodes' })
@@ -155,6 +214,29 @@ if (await until(() => auto.isVisible(), 30_000)) {
 } else {
   check(false, 'the show page loads', 'AniList unreachable?')
 }
+
+let listed = {}
+await page.route(new RegExp(`/api/anime/${ANIME}$`), async (route) => {
+  const res = await route.fetch()
+  return route.fulfill({ json: { ...(await res.json()), listStatus: undefined, ...listed } })
+})
+await page.route(/\/api\/prefs\?anime=/, async (route) => {
+  const res = await route.fetch()
+  const json = await res.json()
+  return route.fulfill({ json: { ...json, overrides: {}, effective: { ...json.effective, 'autodownload.enabled': 'true' } } })
+})
+for (const [label, state, on, able] of [
+  ['a show on Watching', { listStatus: 'CURRENT', notify: { on: true, because: 'watching', tracked: true } }, true, true],
+  ['a show you are not watching', { notify: { on: false } }, false, true],
+  ['a Completed show', { listStatus: 'COMPLETED', notify: { on: false } }, false, false],
+]) {
+  listed = state
+  await page.goto(`${BASE}/anime/${ANIME}`, { waitUntil: 'domcontentloaded' })
+  const shown = await until(() => auto.isVisible(), 30_000)
+  check(shown && (await auto.getAttribute('aria-checked')) === String(on) && (await auto.isEnabled()) === able,
+    `auto-download on in Settings: ${label} says ${on ? 'on' : 'off'}`)
+}
+check(await page.getByText('This show is marked Completed, so nothing is downloaded.').isVisible(), 'and why')
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

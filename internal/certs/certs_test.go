@@ -83,6 +83,36 @@ func TestPointDuckReportsARefusal(t *testing.T) {
 	}
 }
 
+func TestOnlyARefusalBlamesTheNameOrToken(t *testing.T) {
+	for answer, want := range map[string]string{
+		"KO": duckRefused, "<html><h1>503 Service Unavailable</h1>": duckOdd, "": duckOdd,
+	} {
+		var calls []url.Values
+		duckServer(t, answer, &calls)
+		s := New(t.TempDir(), func() string { return "192.168.1.20" }, slog.New(slog.DiscardHandler))
+		d := &duck{domain: "myyoru.duckdns.org", token: "tok"}
+		if err := s.pointDuck(context.Background(), d); err == nil || err.Error() != want || d.addrProblem != want {
+			t.Errorf("%q: %v, want %q", answer, err, want)
+		}
+	}
+}
+
+func TestACertificateProblemIsInPlainWords(t *testing.T) {
+	refused := errors.New("DuckDNS request failed, expected (OK) but got (KO), url: [https://www.duckdns.org/update?domains=x&token=s3cret], body: KO")
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{refused, duckRefused},
+		{errors.New("DuckDNS request failed, expected (OK) but got (<html>)"), duckOdd},
+		{errors.New("HTTP 429 urn:ietf:params:acme:error:rateLimited"), "the certificate service didn't give one"},
+	} {
+		if got := certProblem(c.err); got != c.want {
+			t.Errorf("%v shown as %q, want %q", c.err, got, c.want)
+		}
+	}
+}
+
 func TestProblemsNeverCarryTheToken(t *testing.T) {
 	err := &url.Error{Op: "Get", URL: "https://www.duckdns.org/update?token=s3cret", Err: errors.New("dial failed for s3cret\nsecond line")}
 	got := plainProblem(err, "s3cret")

@@ -35,6 +35,27 @@ func singleFileTorrent(t *testing.T, cl *bt.Client, name string, body []byte) *b
 	return tt
 }
 
+func TestAFolderHoldingAnotherTorrentsFilesIsShared(t *testing.T) {
+	cl, err := bt.NewClient(bt.TestingConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	mi, _ := makePack(t, t.TempDir())
+	cs := storage.NewFile(t.TempDir())
+	t.Cleanup(func() { cs.Close() })
+	pack, _ := cl.AddTorrentOpt(bt.AddTorrentOpts{InfoHash: mi.HashInfoBytes(), InfoBytes: mi.InfoBytes, Storage: cs})
+	<-pack.GotInfo()
+	cache := t.TempDir()
+	l := newLayout(cache)
+	if !l.shared(filepath.Join(cache, "Show Pack"), metainfo.Hash{1}, []*bt.Torrent{pack}) {
+		t.Error("the folder another pack lives in counts as free to remove")
+	}
+	if l.shared(filepath.Join(cache, "Show"), metainfo.Hash{1}, []*bt.Torrent{pack}) {
+		t.Error("a folder with a shorter name counts as shared")
+	}
+}
+
 func TestLegacyMoveLeavesAnotherTorrentsFile(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("trailing-dot names only collide on Windows")

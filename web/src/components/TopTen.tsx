@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toCard } from '../lib/cards'
 import { cx } from '../lib/format'
@@ -29,10 +29,16 @@ export function TopTen({ folded, onUnfold }: { folded: boolean; onUnfold: () => 
   useEffect(() => {
     if (!loaded) return
     const timer = window.setTimeout(() => {
-      for (const p of PERIODS) void qc.prefetchQuery(discoverQuery(p.value, count(p.value)))
+      for (const p of PERIODS) void qc.query(discoverQuery(p.value, count(p.value))).catch(() => {})
     }, 3000)
     return () => window.clearTimeout(timer)
   }, [loaded, qc])
+
+  const box = useRef<HTMLDivElement>(null)
+  const choose = (next: Period) => {
+    setPeriod(next)
+    box.current?.querySelector('[data-rail-track]')?.scrollTo({ left: 0, behavior: 'instant' })
+  }
 
   if (folded) return <Rail title={TITLE} to={TO} folded onUnfold={onUnfold}>{null}</Rail>
   if (ranked.isError && !ranked.data && period === 'trending') {
@@ -40,7 +46,8 @@ export function TopTen({ folded, onUnfold }: { folded: boolean; onUnfold: () => 
   }
 
   return (
-    <Rail title={TITLE} to={period === 'popular' ? '/browse?sort=popular' : TO} wideAction action={<Segmented label="Top 10 period" size="sm" options={PERIODS} value={period} onChange={setPeriod} />}>
+    <div ref={box}>
+    <Rail title={TITLE} to={period === 'popular' ? '/browse?sort=popular' : TO} wideAction action={<Segmented label="Top 10 period" size="sm" options={PERIODS} value={period} onChange={choose} />}>
       {ranked.isError && !ranked.data ? (
         <div className="flex min-h-40 items-center gap-3 px-1 text-sm text-base-400">
           This list didn't load.
@@ -74,5 +81,6 @@ export function TopTen({ folded, onUnfold }: { folded: boolean; onUnfold: () => 
             </div>
           ))}
     </Rail>
+    </div>
   )
 }

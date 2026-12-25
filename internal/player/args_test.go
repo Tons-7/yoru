@@ -12,7 +12,7 @@ import (
 
 func argsOf(t *testing.T, opts Options) []string {
 	t.Helper()
-	m := New(filepath.Join(t.TempDir(), "mpv.exe"), "sock", nil)
+	m := New(at(filepath.Join(t.TempDir(), "mpv.exe")), "sock", nil)
 	m.options, m.profiles = " --sub-border-style x\n --sub-outline-color x\n", "default high-quality fast"
 	opts.URL = "episode.mkv"
 	got := m.args(opts)
@@ -72,7 +72,7 @@ func TestMPVIsToldWhereAndHowToPlay(t *testing.T) {
 
 func TestAnime4KNeedsAllItsShaders(t *testing.T) {
 	dir := t.TempDir()
-	m := New(filepath.Join(dir, "mpv.exe"), "sock", discardLog()).WithShaders(dir)
+	m := New(at(filepath.Join(dir, "mpv.exe")), "sock", discardLog()).WithShaders(dir)
 	m.options, m.profiles = " ", "gpu-hq"
 	opts := Options{URL: "x", Anime4K: true, Anime4KMode: "A", Anime4KSize: "M"}
 	if got := m.args(opts); slices.ContainsFunc(got, func(a string) bool { return strings.HasPrefix(a, "--glsl") || strings.HasPrefix(a, "--vo=") }) {

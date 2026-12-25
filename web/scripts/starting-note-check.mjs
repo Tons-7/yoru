@@ -40,7 +40,14 @@ check(await atStep('Connect'), 'with the release found, on the step Connect')
 stage = { step: 'data', release: '[Group] Show - 01 [1080p].mkv', peers: 2, bytes: 3 * 1024 * 1024 }
 check(await says(/Connected to 2 people sharing this release, 3\.0 MB so far/), 'then the people sharing it and what has arrived')
 stage = { step: 'data', release: '[Group] Show - 01 [1080p].mkv', peers: 0, bytes: 0 }
+check(await says('Connecting to the people sharing this release.'), 'it claims nothing about them before they were counted')
+stage = { step: 'checking', release: '[Group] Show - 01 [1080p].mkv' }
+check(await says('Checking the part already on this computer.'), 'a file being checked is not called a search for people')
+stage = { step: 'data', release: '[Group] Show - 01 [1080p].mkv', peers: 0, bytes: 0, asked: true }
 check(await says('Looking for people sharing this release. No one has answered yet.'), 'and says when nobody is connected')
+stage = { step: 'slow', release: '[Group] Show - 01 [1080p].mkv' }
+check(await says('This release downloads slower than the episode plays. Checking whether another one is faster.'), 'and when it is too slow to watch')
+check(await atStep('Connect'), 'still on the step Connect')
 stage = { step: 'start' }
 check(await says(/^Reading the start of the episode/), 'then that it is reading the start of the episode')
 const spill = await page.getByRole('list', { name: 'Starting the episode' }).evaluate((list) => {
@@ -73,6 +80,26 @@ check(bar.parts.length > 0, 'the seek bar draws the loaded part', JSON.stringify
 check(!!ahead && ahead.to > 0.99 && bar.buffered <= ahead.to, 'it spans the whole file, with the browser buffer inside', JSON.stringify(bar))
 await page.locator('video').first().hover()
 await page.screenshot({ path: `${SHOTS}/loaded-bar.png` })
+
+const hung = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+hung.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
+await hung.clock.install()
+await hung.route('**/api/play', () => {})
+await hung.route('**/api/play/stage**', (route) => route.fulfill({ json: { step: 'search' } }))
+await hung.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+await hung.getByText('Checking release sites for Episode 1.').first().waitFor({ timeout: 30_000 }).catch(() => {})
+await hung.clock.runFor(61_000)
+const stuck = hung.getByText('Still searching for Episode 1').first()
+check(await stuck.waitFor({ timeout: 6000 }).then(() => true, () => false), 'after a minute without a release it says it is still searching')
+check((await hung.getByRole('button', { name: 'Try again', exact: true }).isVisible()) && (await hung.getByRole('button', { name: 'Choose release', exact: true }).first().isVisible()),
+  'and offers Try again and Choose release')
+const again = hung.waitForRequest('**/api/play', { timeout: 6000 }).then(() => true, () => false)
+await hung.getByRole('button', { name: 'Try again', exact: true }).click()
+check(await again, 'Try again asks again')
+check(await hung.getByText('Checking release sites for Episode 1.').waitFor({ timeout: 6000 }).then(() => true, () => false), 'and starts over')
+await hung.getByRole('button', { name: 'Cancel', exact: true }).click()
+check(await hung.waitForURL(`**/anime/${ANIME}`, { timeout: 10_000 }).then(() => true, () => false), 'Cancel goes back to the show', hung.url())
+await hung.close()
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

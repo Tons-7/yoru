@@ -10,6 +10,7 @@ type Stage struct {
 	Release string `json:"release,omitempty"`
 	Peers   int    `json:"peers,omitempty"`
 	Bytes   int64  `json:"bytes,omitempty"`
+	Asked   bool   `json:"asked,omitempty"`
 
 	rank int
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -255,7 +256,7 @@ func TestSubtitleAndFontExtraction(t *testing.T) {
 	}
 
 	if len(info.Attachments) > 0 {
-		fonts, err := subs.ExtractFonts(ctx, clip, dir, info.Attachments)
+		fonts, err := subs.ExtractFonts(ctx, clip, dir, info.Attachments, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -294,7 +295,7 @@ func TestExtractFontsKeepsHostileNamesInside(t *testing.T) {
 		t.Fatalf("attachments = %+v", info.Attachments)
 	}
 
-	fonts, err := NewSubtitles(ffmpeg).ExtractFonts(context.Background(), clip, work, info.Attachments)
+	fonts, err := NewSubtitles(ffmpeg).ExtractFonts(context.Background(), clip, work, info.Attachments, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,6 +311,51 @@ func TestExtractFontsKeepsHostileNamesInside(t *testing.T) {
 	}
 }
 
+func TestOneOddFontDoesNotCostTheOthers(t *testing.T) {
+	ffmpeg, ffprobe := binaries(t)
+	root := t.TempDir()
+	clip := filepath.Join(root, "fonts.mkv")
+	args := []string{"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=1"}
+	for i, f := range []struct {
+		name string
+		body []byte
+	}{
+		{"good.ttf", sfnt("\x00\x01\x00\x00", []byte("glyph data that is not all zeros, long enough to count as one table"))},
+		{"gap.ttf", sfnt("\x00\x01\x00\x00", make([]byte, 128))},
+		{"blank.ttf", make([]byte, 64)},
+	} {
+		path := filepath.Join(root, f.name)
+		if err := os.WriteFile(path, f.body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "-attach", path, fmt.Sprintf("-metadata:s:t:%d", i), "mimetype=application/x-truetype-font")
+	}
+	if out, err := exec.Command(ffmpeg, append(args, "-c:v", "libx264", "-preset", "ultrafast", clip)...).CombinedOutput(); err != nil {
+		t.Fatalf("build clip: %v %s", err, out)
+	}
+	info, err := NewProber(ffprobe).Probe(t.Context(), clip)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if fonts, err := NewSubtitles(ffmpeg).ExtractFonts(t.Context(), clip, t.TempDir(), info.Attachments, false); err == nil {
+		t.Errorf("a file still downloading answered %+v, want a wait for the blank parts", fonts)
+	}
+	fonts, err := NewSubtitles(ffmpeg).ExtractFonts(t.Context(), clip, t.TempDir(), info.Attachments, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, f := range fonts {
+		names = append(names, f.Name)
+	}
+	slices.Sort(names)
+	if want := []string{"gap.ttf", "good.ttf"}; !slices.Equal(names, want) {
+		t.Errorf("fonts = %v, want %v", names, want)
+	}
+}
+
 func TestExtractFontsWithNoAttachments(t *testing.T) {
 	ffmpeg, _ := binaries(t)
 	dir := t.TempDir()
@@ -319,7 +365,7 @@ func TestExtractFontsWithNoAttachments(t *testing.T) {
 		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=3",
 		"-c:v", "libx264", "-preset", "ultrafast", plain).Run()
 
-	fonts, err := NewSubtitles(ffmpeg).ExtractFonts(context.Background(), plain, dir, nil)
+	fonts, err := NewSubtitles(ffmpeg).ExtractFonts(context.Background(), plain, dir, nil, true)
 	if err != nil {
 		t.Fatalf("a file with no fonts is not an error: %v", err)
 	}
@@ -346,7 +392,7 @@ func TestH264OutputIsAlwaysEightBit(t *testing.T) {
 
 	for _, codec := range []string{"h264_nvenc", "h264_qsv", "h264_amf", "libx264"} {
 		base.Plan = Plan{VideoCodec: codec}
-		args := strings.Join(base.videoArgs(), " ")
+		args := strings.Join(base.videoArgs(0), " ")
 		if !strings.Contains(args, "-pix_fmt yuv420p") {
 			t.Errorf("%s: output depth not forced to 8-bit: %s", codec, args)
 		}
@@ -357,7 +403,7 @@ func TestKeyframeFlagsMatchEncoderKind(t *testing.T) {
 	base := &Session{Info: &MediaInfo{Video: &Stream{Codec: "hevc", BitDepth: 10}}}
 
 	base.Plan = Plan{VideoCodec: "h264_nvenc"}
-	hw := strings.Join(base.videoArgs(), " ")
+	hw := strings.Join(base.videoArgs(0), " ")
 	if !strings.Contains(hw, "-g ") || !strings.Contains(hw, "-keyint_min") {
 		t.Errorf("hardware encoder needs a fixed gop: %s", hw)
 	}
@@ -366,7 +412,7 @@ func TestKeyframeFlagsMatchEncoderKind(t *testing.T) {
 	}
 
 	base.Plan = Plan{VideoCodec: "libx264"}
-	sw := strings.Join(base.videoArgs(), " ")
+	sw := strings.Join(base.videoArgs(0), " ")
 	if !strings.Contains(sw, "force_key_frames") {
 		t.Errorf("software encoder needs forced keyframes: %s", sw)
 	}
@@ -375,16 +421,16 @@ func TestKeyframeFlagsMatchEncoderKind(t *testing.T) {
 	}
 }
 
-func TestRemuxSeekIsBiased(t *testing.T) {
+func TestAConvertedPassStartsAtItsSegment(t *testing.T) {
 	s := &Session{
 		Source: "http://x/1",
-		Info:   &MediaInfo{Video: &Stream{Codec: "h264", BitDepth: 8}},
-		Plan:   Plan{VideoCopy: true, AudioCopy: true},
+		Info:   &MediaInfo{Video: &Stream{Codec: "hevc", BitDepth: 10}},
+		Plan:   Plan{VideoCodec: softwareEncoder, AudioCopy: true},
 	}
 
 	args := strings.Join(s.args(&run{from: 10}), " ")
-	if !strings.Contains(args, "-ss 60.500") {
-		t.Errorf("expected a biased seek: %s", args)
+	if !strings.Contains(args, "-ss 60.000") {
+		t.Errorf("the pass must start where its segment does: %s", args)
 	}
 	if !strings.Contains(args, "-start_number 10") {
 		t.Errorf("segment numbering must continue from the seek point: %s", args)

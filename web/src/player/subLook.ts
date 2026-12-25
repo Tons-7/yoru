@@ -49,8 +49,9 @@ export function restyle<T extends Styled>(s: T, look: SubLook, raised = false): 
     case 'box':
     case 'yellow-box':
       return { ...placed, PrimaryColour: yellow(look) ? YELLOW : WHITE, OutlineColour: SHADE, BackColour: SHADE, BorderStyle: 3, Outline: em * 0.12, Shadow: 0 }
+    default:
+      return placed
   }
-  return placed
 }
 
 export function castStyle(look: SubLook, scale: number) {
@@ -63,8 +64,9 @@ export function castStyle(look: SubLook, scale: number) {
     case 'box':
     case 'yellow-box':
       return { ...base, foregroundColor, edgeType: 'NONE', backgroundColor: '#0000009F' }
+    default:
+      return base
   }
-  return base
 }
 
 export function previewStyle(look: SubLook): React.CSSProperties {
@@ -76,6 +78,7 @@ export function previewStyle(look: SubLook): React.CSSProperties {
     case 'box':
     case 'yellow-box':
       return { color, background: 'rgb(0 0 0 / 0.62)', padding: '0.1em 0.4em', borderRadius: '2px' }
+    default:
+      return { color: '#ffffff', textShadow: '0 0 3px #000, 1px 1px 2px #000' }
   }
-  return { color: '#ffffff', textShadow: '0 0 3px #000, 1px 1px 2px #000' }
 }

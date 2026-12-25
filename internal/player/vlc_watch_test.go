@@ -26,6 +26,7 @@ type fakeVLC struct {
 	mu     sync.Mutex
 	script []vlcStatus
 	seeks  []string
+	delays []string
 	noAuth bool
 }
 
@@ -39,6 +40,11 @@ func (f *fakeVLC) handler(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Query().Get("command") == "seek" {
 		f.seeks = append(f.seeks, r.URL.Query().Get("val"))
+		io.WriteString(w, "{}")
+		return
+	}
+	if r.URL.Query().Get("command") == "subdelay" {
+		f.delays = append(f.delays, r.URL.Query().Get("val"))
 		io.WriteString(w, "{}")
 		return
 	}
@@ -62,7 +68,7 @@ func watched(t *testing.T, opts Options, script ...vlcStatus) ([]Event, *fakeVLC
 	}
 	t.Cleanup(func() { cmd.Process.Kill() })
 
-	v := NewVLC("", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	v := NewVLC(at(""), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	events := make(chan Event, 64)
 	v.cmd = cmd
 	go v.watch(cmd, control{port: srv.Listener.Addr().(*net.TCPAddr).Port, password: "pw"}, opts, events)
@@ -120,6 +126,69 @@ func TestVLCReachingTheEndIsReportedAsTheEnd(t *testing.T) {
 	}
 }
 
+func TestTheKeptSubtitleDelayReachesThePlayers(t *testing.T) {
+	_, fake, _ := watched(t, Options{SubDelay: -1.5},
+		vlcStatus{State: "playing"},
+		vlcStatus{State: "playing", Time: 10, Length: 100},
+		vlcStatus{State: "playing", Time: 11, Length: 100},
+		vlcStatus{State: "stopped"},
+	)
+	if !slices.Equal(fake.delays, []string{"-1.500"}) {
+		t.Errorf("VLC was told %v, want the delay once", fake.delays)
+	}
+	if _, args := playStandIn(t, standIn(t), Options{URL: "x.mkv", SubDelay: -1.5}); !slices.Contains(args, "--sub-delay=-1.500") {
+		t.Errorf("mpv got %q without the delay", args)
+	}
+}
+
+func TestAVideoDroppedIntoVLCIsNotTheEpisode(t *testing.T) {
+	playing := func(at float64, file string) vlcStatus {
+		return vlcStatus{State: "playing", Time: at, Length: 100, Information: json.RawMessage(file)}
+	}
+	episode, other := `{"category":{"meta":{"filename":"stream?token=abc"}}}`, `{"category":{"meta":{"filename":"holiday.mkv"}}}`
+	fake := &fakeVLC{script: []vlcStatus{playing(97, episode), playing(98, `{"category":[]}`), playing(99, episode), playing(12, other)}}
+	srv := httptest.NewServer(http.HandlerFunc(fake.handler))
+	t.Cleanup(srv.Close)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestVLCStandIn$")
+	cmd.Env = append(os.Environ(), "YORU_VLC_STAND_IN=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill() })
+	v := NewVLC(at(""), discardLog())
+	events := make(chan Event, 64)
+	v.cmd = cmd
+	opts := Options{AutoSkip: true, SkipRanges: []SkipRange{{Kind: "op", Start: 10, End: 40}}}
+	go v.watch(cmd, control{port: srv.Listener.Addr().(*net.TCPAddr).Port, password: "pw"}, opts, events)
+
+	var got []Event
+	limit := time.After(20 * time.Second)
+	for len(got) == 0 || got[len(got)-1].Kind != EventEnd {
+		select {
+		case e := <-events:
+			got = append(got, e)
+		case <-limit:
+			t.Fatalf("the episode never ended; events %+v", got)
+		}
+	}
+	if end := got[len(got)-1]; end.Reason != "stop" || end.Position != 99 {
+		t.Errorf("end = %+v, want a stop at 99", end)
+	}
+	if at := positions(got); !slices.Equal(at, []float64{97, 98, 99}) {
+		t.Errorf("positions %v, want only the episode's own", at)
+	}
+	select {
+	case e, open := <-events:
+		t.Errorf("VLC was closed under the other video, or it was followed: %+v (open %v)", e, open)
+	case <-time.After(2500 * time.Millisecond):
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.seeks) != 0 {
+		t.Errorf("the other video was moved to %v", fake.seeks)
+	}
+}
+
 func TestVLCStoppedPartWayIsNotTheEnd(t *testing.T) {
 	events, _, _ := watched(t, Options{},
 		vlcStatus{State: "stopped"},
@@ -142,7 +211,7 @@ func TestVLCClosedByTheViewerReportsWhereItWas(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	v := NewVLC("", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	v := NewVLC(at(""), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	events := make(chan Event, 64)
 	v.cmd = cmd
 	go v.watch(cmd, control{port: srv.Listener.Addr().(*net.TCPAddr).Port, password: "pw"}, Options{}, events)
@@ -219,5 +288,98 @@ func TestVLCSkippedEndingIsTheEnd(t *testing.T) {
 	}
 	if len(fake.seeks) != 1 || fake.seeks[0] != "1419" {
 		t.Fatalf("seeks = %v, want one to 1419", fake.seeks)
+	}
+}
+
+func positions(events []Event) (out []float64) {
+	for _, e := range events {
+		if e.Kind == EventPosition {
+			out = append(out, e.Position)
+		}
+	}
+	return out
+}
+
+func TestVLCStillOpeningReportsNoPosition(t *testing.T) {
+	events, _, _ := watched(t, Options{StartAt: 2400},
+		vlcStatus{State: "playing"},
+		vlcStatus{State: "playing", Length: 7000},
+		vlcStatus{State: "stopped"})
+	if got := positions(events); len(got) != 0 {
+		t.Errorf("positions %v while VLC was still opening", got)
+	}
+	if end, _ := last(events, EventEnd); end.Position != 0 || end.Reason != "stop" {
+		t.Errorf("end = %+v, want a stop with no position", end)
+	}
+}
+
+func TestVLCPausedReportsItsPlaceOnce(t *testing.T) {
+	events, _, _ := watched(t, Options{},
+		vlcStatus{State: "playing", Time: 10, Length: 100},
+		vlcStatus{State: "paused", Time: 11, Length: 100},
+		vlcStatus{State: "paused", Time: 11, Length: 100},
+		vlcStatus{State: "paused", Time: 11, Length: 100},
+		vlcStatus{State: "stopped"})
+	if got := positions(events); !slices.Equal(got, []float64{10, 11}) {
+		t.Errorf("positions %v, want each place once", got)
+	}
+}
+
+func TestVLCSaysWhenItCannotOpenTheEpisode(t *testing.T) {
+	was := vlcOpens
+	vlcOpens = 2
+	t.Cleanup(func() { vlcOpens = was })
+	for name, script := range map[string][]vlcStatus{
+		"never started":     {{State: "stopped"}},
+		"tried and gave up": {{State: "playing"}, {State: "stopped"}},
+	} {
+		events, _, _ := watched(t, Options{}, script...)
+		if end, ok := last(events, EventEnd); !ok || end.Reason != "error" {
+			t.Errorf("%s: end = %+v (found %v), want an error", name, end, ok)
+		}
+	}
+}
+
+func TestVLCThatQuitsAtOnceSaysSo(t *testing.T) {
+	v := NewVLC(at(os.Args[0]), discardLog())
+	if err := v.Play(t.Context(), Options{URL: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	var got []Event
+	for e := range v.Events() {
+		got = append(got, e)
+	}
+	if len(got) != 1 || got[0].Kind != EventExit || got[0].Reason != "error" {
+		t.Errorf("events %+v, want an exit that says it failed", got)
+	}
+}
+
+func TestVLCTakesSkipsFoundWhilePlaying(t *testing.T) {
+	v := NewVLC(at(""), discardLog())
+	cmd, other := &exec.Cmd{}, &exec.Cmd{}
+	v.cmd = cmd
+	opts := Options{AutoSkip: true, SkipRanges: []SkipRange{{Kind: "op"}}}
+	if got := v.skipsFor(cmd, opts); len(got) != 1 || got[0].Kind != "op" {
+		t.Fatalf("at first %v", got)
+	}
+	v.SetSkipRanges([]SkipRange{{Kind: "op"}, {Kind: "ed"}})
+	if got := v.skipsFor(cmd, opts); len(got) != 2 {
+		t.Errorf("after the finder %v", got)
+	}
+	if got := v.skipsFor(other, Options{}); len(got) != 0 {
+		t.Errorf("an older VLC took them too: %v", got)
+	}
+}
+
+func TestVLCsWindowIsKeptForTheNextEpisode(t *testing.T) {
+	v := NewVLC(at(""), discardLog())
+	v.cmd = &exec.Cmd{}
+	v.keepWindow(v.cmd, vlcStatus{Rate: 1.25, Fullscreen: json.RawMessage("true")})
+	if !slices.Equal(v.window, []string{"--fullscreen", "--rate=1.250"}) {
+		t.Errorf("kept %q", v.window)
+	}
+	v.keepWindow(v.cmd, vlcStatus{Rate: 1, Fullscreen: json.RawMessage("0")})
+	if len(v.window) != 0 {
+		t.Errorf("an ordinary window kept %q", v.window)
 	}
 }

@@ -74,7 +74,7 @@ func TestWorkerDownloadsTheReleaseChosenOverTheHeldOne(t *testing.T) {
 	if err := st.SetCacheBytes(ctx, otherHash, 0, 100, true); err != nil {
 		t.Fatal(err)
 	}
-	dropSuperseded(ctx, st, d.prefetch.torrent, discard(), 1, "1")
+	dropSuperseded(ctx, st, d.prefetch.torrent, discard(), 1, "1", nil)
 	if !engine.wasDeleted(goodHash) {
 		t.Error("the copy held before is still in the engine once the new one finished")
 	}
@@ -96,7 +96,7 @@ func TestWorkerFailsWhenTheChosenReleaseIsGone(t *testing.T) {
 		items := queued(t, st)
 		return len(items) == 1 && items[0].State == "failed"
 	})
-	if failed := queued(t, st)[0]; failed.Error == nil || !strings.Contains(*failed.Error, "not found") {
+	if failed := queued(t, st)[0]; failed.Error == nil || !strings.Contains(*failed.Error, "no site lists that release now") {
 		t.Errorf("failed row = %+v, want it to say the release was not found", failed)
 	}
 }
@@ -353,32 +353,55 @@ func TestCancelStopsTheEpisodeInFlight(t *testing.T) {
 }
 
 func TestAnEnginePausedDownloadGoesBackInLine(t *testing.T) {
-	d, st, engine := workerQueueWith(t, release(otherHash, "[Other] Show - 02 [1080p].mkv", 50))
-	engine.trickle[otherHash] = time.Hour
-	engine.onAdd = func(hash string) {
-		engine.mu.Lock()
-		for id, h := range engine.ids {
-			if h == hash {
-				engine.paused[id] = true
+	poll := torrent.AwaitPoll
+	torrent.AwaitPoll = 5 * time.Millisecond
+	t.Cleanup(func() { torrent.AwaitPoll = poll })
+
+	for _, c := range []struct {
+		by     string
+		byHand bool
+		want   string
+	}{{"the engine", false, "pending"}, {"hand", true, "paused"}} {
+		t.Run(c.by, func(t *testing.T) {
+			d, st, engine := workerQueueWith(t, release(otherHash, "[Other] Show - 02 [1080p].mkv", 50))
+			ctx := context.Background()
+			if _, err := st.Enqueue(ctx, 1, 1, []int{2}); err != nil {
+				t.Fatal(err)
 			}
-		}
-		engine.mu.Unlock()
-	}
-	ctx := context.Background()
-	if _, err := st.Enqueue(ctx, 1, 1, []int{2}); err != nil {
-		t.Fatal(err)
-	}
-	runUntil(t, d, func() bool {
-		engine.mu.Lock()
-		defer engine.mu.Unlock()
-		return len(engine.added) >= 1
-	})
-	time.Sleep(1500 * time.Millisecond)
-	items := queued(t, st)
-	if len(items) != 1 {
-		t.Fatalf("queue = %+v, want episode 2 still in line", items)
-	}
-	if items[0].State == "failed" {
-		t.Fatalf("an engine-paused download failed: %+v", items[0])
+			next, ok, err := st.NextQueued(ctx)
+			if err != nil || !ok {
+				t.Fatalf("nothing to download: %v", err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				d.work(ctx, ctx, next, func() bool { return false })
+			}()
+			eventually(t, "the download to be on record", func() bool {
+				_, ok, _ := st.TorrentForEpisode(ctx, 1, "2")
+				return ok
+			})
+			if items := queued(t, st); len(items) != 1 || items[0].State != "active" {
+				t.Fatalf("queue = %+v, want episode 2 downloading", items)
+			}
+			if c.byHand {
+				d.SetUserPaused(otherHash, true)
+			}
+			engine.mu.Lock()
+			for id, hash := range engine.ids {
+				if hash == otherHash {
+					engine.paused[id] = true
+				}
+			}
+			engine.mu.Unlock()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the worker never noticed the pause")
+			}
+			if items := queued(t, st); len(items) != 1 || items[0].State != c.want {
+				t.Fatalf("queue = %+v, want episode 2 in line as %s", items, c.want)
+			}
+		})
 	}
 }

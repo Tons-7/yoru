@@ -68,6 +68,7 @@ func (s *Store) AiringDue(ctx context.Context, id int) bool {
 	err := s.r.QueryRowContext(ctx, `
 		SELECT count(*) FROM anime
 		WHERE id = ? AND status IN ('RELEASING', 'NOT_YET_RELEASED')
+		  AND id NOT IN (SELECT anime_id FROM dead_anime)
 		  AND next_airing_at IS NOT NULL AND next_airing_at <= ?`, id, time.Now().Unix()).Scan(&n)
 	return err == nil && n > 0
 }
@@ -75,13 +76,19 @@ func (s *Store) AiringDue(ctx context.Context, id int) bool {
 func (s *Store) StaleAiring(ctx context.Context, now time.Time, limit int) ([]int, error) {
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT id FROM anime
-		WHERE id > 0 AND synced_at > 0
-		  AND status IN ('RELEASING', 'NOT_YET_RELEASED')
+		WHERE id > 0
 		  AND id NOT IN (SELECT anime_id FROM dead_anime)
-		  AND ((next_airing_at IS NOT NULL AND next_airing_at <= ?1
-		        AND (synced_at < next_airing_at OR synced_at < ?1 - ?5))
-		       OR synced_at < ?1 - CASE status WHEN 'RELEASING' THEN ?2 ELSE ?3 END)
-		ORDER BY (next_airing_at IS NOT NULL AND next_airing_at <= ?1) DESC, synced_at
+		  AND CASE WHEN synced_at > 0 THEN
+		      status IN ('RELEASING', 'NOT_YET_RELEASED')
+		      AND ((next_airing_at IS NOT NULL AND next_airing_at <= ?1
+		            AND (synced_at < next_airing_at OR synced_at < ?1 - ?5))
+		           OR synced_at < ?1 - CASE status WHEN 'RELEASING' THEN ?2 ELSE ?3 END)
+		      OR status = 'HIATUS' AND synced_at < ?1 - ?3
+		      AND (id IN (SELECT anime_id FROM list_entry WHERE status IN ('CURRENT', 'REPEATING', 'PAUSED', 'PLANNING'))
+		           OR id IN (SELECT anime_id FROM follow))
+		      ELSE id IN (SELECT anime_id FROM list_entry)
+		           OR id IN (SELECT anime_id FROM user_anime WHERE favourite = 1) END
+		ORDER BY (next_airing_at IS NOT NULL AND next_airing_at <= ?1) DESC, synced_at = 0, synced_at
 		LIMIT ?4`,
 		now.Unix(), int64(airingMaxAge.Seconds()), int64(upcomingMaxAge.Seconds()), limit, int64(airedRecheck.Seconds()))
 	if err != nil {

@@ -46,7 +46,9 @@ func normalPairCode(typed string) string {
 }
 
 func (s *Server) expirePairs(now time.Time) {
-	maps.DeleteFunc(s.pairs, func(_ string, p *pairing) bool { return now.Sub(p.created) > pairFor })
+	old := func(_ string, p *pairing) bool { return now.Sub(p.created) > pairFor }
+	maps.DeleteFunc(s.pairs, old)
+	maps.DeleteFunc(s.paired, old)
 }
 
 func (s *Server) pairOf(r *http.Request, now time.Time) (string, *pairing) {
@@ -87,7 +89,7 @@ func (s *Server) pairPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusUnauthorized)
-	w.Write([]byte(pairingPage(code, name)))
+	w.Write([]byte(pairingPage(code, name, s.gated(r.Context()))))
 }
 
 func (s *Server) pairWait(w http.ResponseWriter, r *http.Request) {
@@ -99,6 +101,7 @@ func (s *Server) pairWait(w http.ResponseWriter, r *http.Request) {
 	if approved {
 		name = p.name
 		delete(s.pairs, secret)
+		s.paired[p.code] = p
 	}
 	s.pairMu.Unlock()
 	switch {
@@ -122,6 +125,11 @@ func (s *Server) acceptPaired(w http.ResponseWriter, r *http.Request, name strin
 		return
 	}
 	secret := NewAccessToken()
+	if c, err := r.Cookie(deviceCookie); err == nil {
+		if _, known := a.status[deviceID(c.Value)]; known {
+			secret = c.Value
+		}
+	}
 	id := deviceID(secret)
 	if err := s.store.RequestAccess(r.Context(), id, name, clientAddr(r)); err != nil {
 		s.log.Warn("record a paired device", "err", err)
@@ -132,7 +140,8 @@ func (s *Server) acceptPaired(w http.ResponseWriter, r *http.Request, name strin
 		return
 	}
 	keepCookie(w, r, deviceCookie, secret)
-	a.status[id], a.seen[id] = store.DeviceApproved, time.Now()
+	now := time.Now()
+	a.status[id], a.seen[id], a.used[id] = store.DeviceApproved, now, now
 }
 
 func (s *Server) pairApprove(w http.ResponseWriter, r *http.Request) {
@@ -142,12 +151,7 @@ func (s *Server) pairApprove(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	a := &s.approvals
-	a.mu.Lock()
-	s.loadApprovals(r.Context())
-	gated := a.mode != approvalOff
-	a.mu.Unlock()
-	if gated && !fromHost(r) {
+	if !fromHost(r) && s.gated(r.Context()) {
 		send(w, http.StatusForbidden, map[string]any{"error": "With device approval on, pair from the computer running Yoru."})
 		return
 	}
@@ -157,21 +161,34 @@ func (s *Server) pairApprove(w http.ResponseWriter, r *http.Request) {
 	defer s.pairMu.Unlock()
 	s.expirePairs(now)
 	for _, p := range s.pairs {
-		if p.code == code && !p.approved {
-			p.approved = true
-			s.log.Info("device paired with a code", "device", p.name)
+		if p.code == code {
+			if !p.approved {
+				p.approved = true
+				s.log.Info("device paired with a code", "device", p.name)
+			}
 			send(w, http.StatusOK, map[string]any{"paired": p.name})
 			return
 		}
 	}
+	if p := s.paired[code]; p != nil {
+		send(w, http.StatusOK, map[string]any{"paired": p.name})
+		return
+	}
 	send(w, http.StatusNotFound, map[string]any{"error": "No device is showing that code. Codes last 10 minutes; reload the TV's page for a new one."})
 }
 
-func pairingPage(code, name string) string {
+func pairingPage(code, name string, gated bool) string {
+	where := "On a phone or computer already using Yoru"
+	if gated {
+		where = "On the computer running Yoru"
+	}
 	shown := `<p>Too many devices are waiting to pair. Try again in a few minutes.</p>
 <button onclick="location.reload()" style="margin-top:1.5rem;min-height:44px;padding:0 1.25rem;border:0;border-radius:.5rem;background:#1e212a;color:#fff;font:inherit">Try again</button>`
+	script := `setTimeout(()=>location.reload(),30000)`
 	if code != "" {
-		shown = `<p>On a phone or computer already using Yoru, open Settings, then Devices, and enter this code under
+		script = `setInterval(async()=>{try{const r=await fetch('/api/pair/wait',{cache:'no-store'});const s=(await r.json()).status;
+if(s==='approved'||s==='expired')location.reload()}catch{}},3000)`
+		shown = `<p>` + where + `, open Settings, then Devices, and enter this code under
 Pair a device:</p><div class="code">` + code[:3] + "-" + code[3:] + `</div><p class="small">` + html.EscapeString(name) +
 			` · the code lasts 10 minutes. This page opens Yoru as soon as it's entered.</p>`
 	}
@@ -183,6 +200,5 @@ body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0c1
 main{max-width:30rem;padding:2rem;text-align:center}h1{font-size:1.5rem;margin:0 0 .75rem}p{margin:0;color:#8b93a7}
 .code{margin:1.5rem 0;font:600 3.5rem/1 ui-monospace,monospace;letter-spacing:.15em;color:#fff}.small{font-size:.9rem}
 </style></head><body><main><h1>Pair this device</h1>` + shown + `</main>
-<script>setInterval(async()=>{try{const r=await fetch('/api/pair/wait',{cache:'no-store'});const s=(await r.json()).status;
-if(s==='approved'||s==='expired')location.reload()}catch{}},3000)</script></body></html>`
+<script>` + script + `</script></body></html>`
 }

@@ -23,6 +23,7 @@ func (s *Server) alertShows(w http.ResponseWriter, r *http.Request) {
 	enabled := global.String("notify.enabled") != "false"
 	now := time.Now().Unix()
 	upcoming := func(a store.AlertShow) bool { return a.NextAiringAt > now }
+	over := func(a store.AlertShow) bool { return a.Status == "FINISHED" || a.Status == "CANCELLED" }
 	airingDue := false
 	for _, a := range shows {
 		if s.importer == nil || a.NextAiringAt == 0 || upcoming(a) || !s.store.AiringDue(r.Context(), a.AnimeID) {
@@ -40,6 +41,11 @@ func (s *Server) alertShows(w http.ResponseWriter, r *http.Request) {
 			return -1
 		case upcoming(b):
 			return 1
+		case over(a) != over(b):
+			if over(a) {
+				return 1
+			}
+			return -1
 		}
 		return cmp.Compare(a.Title, b.Title)
 	})
@@ -50,6 +56,7 @@ type notificationView struct {
 	store.Notification
 	Show  string  `json:"show,omitempty"`
 	Cover *string `json:"cover,omitempty"`
+	Film  bool    `json:"film,omitempty"`
 }
 
 func (s *Server) withShows(r *http.Request, items []store.Notification) []notificationView {
@@ -68,7 +75,7 @@ func (s *Server) withShows(r *http.Request, items []store.Notification) []notifi
 		out[i].Notification = n
 		if n.AnimeID != nil {
 			card := cards[*n.AnimeID]
-			out[i].Show, out[i].Cover = card.Title, card.Cover
+			out[i].Show, out[i].Cover, out[i].Film = card.Title, card.Cover, card.Film
 		}
 	}
 	return out

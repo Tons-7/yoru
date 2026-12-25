@@ -111,18 +111,25 @@ func TestDownloadAheadStopsAtTheFinale(t *testing.T) {
 
 func TestPreparedReleaseOutlastsAnEpisode(t *testing.T) {
 	p := NewPrefetcher(prefetchStore(t), nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	p.storePrepared(5, 2, score.Result{})
-	p.mu.Lock()
-	entry := p.prepared[prepareKey(5, 2)]
-	entry.at = time.Now().Add(-30 * time.Minute)
-	p.prepared[prepareKey(5, 2)] = entry
-	p.mu.Unlock()
+	resolved := func(ago time.Duration) {
+		p.storePrepared(5, 2, score.Result{})
+		p.mu.Lock()
+		entry := p.prepared[prepareKey(5, 2)]
+		entry.at = time.Now().Add(-ago)
+		p.prepared[prepareKey(5, 2)] = entry
+		p.mu.Unlock()
+	}
 
+	resolved(29 * time.Minute)
 	if _, ok := p.TakePrepared(5, 2); !ok {
-		t.Fatal("a release resolved half an hour ago was discarded before the episode ended")
+		t.Fatal("a release resolved 29 minutes ago was discarded before the episode ended")
 	}
 	if _, ok := p.TakePrepared(5, 2); ok {
 		t.Fatal("taking it must forget it")
+	}
+	resolved(preparedFresh + time.Minute)
+	if _, ok := p.TakePrepared(5, 2); ok {
+		t.Fatal("a release resolved too long ago was still used")
 	}
 }
 
@@ -211,27 +218,31 @@ func TestAwaitPrepareGivesUpWithTheRequest(t *testing.T) {
 }
 
 func TestPrepareBacksOffAfterAFailure(t *testing.T) {
-	st := prefetchStore(t)
-	p := NewPrefetcher(st, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	prefs := score.DefaultPreferences()
+	p, idx, _ := aheadPrefetcher(t, newFakeEngine())
+	resolve := func() int {
+		before := idx.searches()
+		p.PrepareTarget(1, 2, 1, score.DefaultPreferences())
+		prefetchIdle(t, p)
+		return idx.searches() - before
+	}
 
+	if n := resolve(); n == 0 {
+		t.Fatal("the first look-up searched nothing")
+	}
 	p.mu.Lock()
-	p.attempted[prepareKey(5, 2)] = time.Now()
+	_, failed := p.attempted[prepareKey(1, 2)]
 	p.mu.Unlock()
-
-	p.PrepareTarget(5, 2, 1, prefs)
-	p.mu.Lock()
-	_, running := p.running[prepareKey(5, 2)]
-	p.mu.Unlock()
-	if running {
-		t.Error("retried a failed resolve immediately")
+	if !failed {
+		t.Fatal("the failed look-up was not remembered")
+	}
+	if n := resolve(); n != 0 {
+		t.Errorf("searched %d more times right after a failure", n)
 	}
 
 	p.mu.Lock()
-	p.attempted[prepareKey(5, 2)] = time.Now().Add(-prepareRetry - time.Minute)
-	stale := time.Since(p.attempted[prepareKey(5, 2)]) >= prepareRetry
+	p.attempted[prepareKey(1, 2)] = time.Now().Add(-prepareRetry - time.Minute)
 	p.mu.Unlock()
-	if !stale {
-		t.Error("the pause never expires")
+	if n := resolve(); n == 0 {
+		t.Error("the pause after a failure never ends")
 	}
 }

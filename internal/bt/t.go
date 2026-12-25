@@ -8,7 +8,6 @@ import (
 
 	"github.com/anacrolix/chansync/events"
 	g "github.com/anacrolix/generics"
-	"github.com/anacrolix/missinggo/v2/pubsub"
 
 	"yoru/internal/bt/metainfo"
 )
@@ -29,7 +28,7 @@ func (t *Torrent) Info() (info *metainfo.Info) {
 }
 
 func (t *Torrent) NewReader() Reader {
-	return t.newReader(0, t.length())
+	return t.newReader(0, t._end)
 }
 
 func (t *Torrent) newReader(offset, length int64) Reader {
@@ -106,10 +105,6 @@ func (t *Torrent) BytesCompleted() int64 {
 	return t.bytesCompleted()
 }
 
-func (t *Torrent) SubscribePieceStateChanges() *pubsub.Subscription[PieceStateChange] {
-	return t.pieceStateChanges.Subscribe()
-}
-
 func (t *Torrent) Seeding() (ret bool) {
 	t.cl.rLock()
 	ret = t.seeding()
@@ -147,6 +142,7 @@ func (t *Torrent) addReader(r *reader) {
 	}
 	t.readers[r] = struct{}{}
 	r.posChanged()
+	t.startPieceHashers()
 }
 
 func (t *Torrent) deleteReader(r *reader) {
@@ -170,12 +166,6 @@ func (t *Torrent) downloadPiecesLocked(begin, end pieceIndex) {
 			t.updatePiecePriority(i, "Torrent.DownloadPieces")
 		}
 	}
-}
-
-func (t *Torrent) CancelPieces(begin, end pieceIndex) {
-	t.cl.lock()
-	t.cancelPiecesLocked(begin, end, "Torrent.CancelPieces")
-	t.cl.unlock()
 }
 
 func (t *Torrent) cancelPiecesLocked(begin, end pieceIndex, reason updateRequestReason) {
@@ -251,16 +241,6 @@ func (t *Torrent) PeerConns() []*PeerConn {
 	ret := make([]*PeerConn, 0, len(t.conns))
 	for c := range t.conns {
 		ret = append(ret, c)
-	}
-	return ret
-}
-
-func (t *Torrent) WebseedPeerConns() []*Peer {
-	t.cl.rLock()
-	defer t.cl.rUnlock()
-	ret := make([]*Peer, 0, len(t.conns))
-	for _, c := range t.webSeeds {
-		ret = append(ret, &c.peer)
 	}
 	return ret
 }

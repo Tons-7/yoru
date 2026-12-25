@@ -33,6 +33,7 @@ type approvals struct {
 	mode   string
 	status map[string]string
 	seen   map[string]time.Time
+	used   map[string]time.Time
 }
 
 func (s *Server) loadApprovals(ctx context.Context) {
@@ -40,7 +41,7 @@ func (s *Server) loadApprovals(ctx context.Context) {
 	if a.loaded {
 		return
 	}
-	a.mode, a.status, a.seen = approvalOff, map[string]string{}, map[string]time.Time{}
+	a.mode, a.status, a.seen, a.used = approvalOff, map[string]string{}, map[string]time.Time{}, map[string]time.Time{}
 	if s.store == nil {
 		a.loaded = true
 		return
@@ -85,7 +86,7 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request) bool {
 	status, now := a.status[id], time.Now()
 	if status == store.DeviceApproved {
 		if a.mode == approvalOnce || now.Sub(a.seen[id]) <= approvalIdle {
-			a.seen[id] = now
+			a.seen[id], a.used[id] = now, now
 			a.mu.Unlock()
 			return true
 		}
@@ -97,6 +98,8 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request) bool {
 	a.mu.Unlock()
 	if status == "" && (id != "" || navigation) {
 		status = s.requestAccess(w, r, id, name)
+	} else if status == "" && r.URL.Path == "/api/access/me" && s.asksAlongside(r, name) {
+		status = store.DevicePending
 	}
 
 	switch {
@@ -121,17 +124,12 @@ func (s *Server) requestAccess(w http.ResponseWriter, r *http.Request, id, name 
 	defer a.asking.Unlock()
 	a.mu.Lock()
 	before, known := a.status[id]
-	seen, pending := a.seen[id], 0
-	for _, st := range a.status {
-		if st == store.DevicePending {
-			pending++
-		}
-	}
+	seen, full := a.seen[id], a.full()
 	a.mu.Unlock()
 	if before == store.DevicePending || before == store.DeviceDenied {
 		return before
 	}
-	if pending >= maxPending {
+	if full {
 		return "full"
 	}
 	if !known && s.deniedAddr(r) {
@@ -159,6 +157,27 @@ func (s *Server) requestAccess(w http.ResponseWriter, r *http.Request, id, name 
 	return store.DevicePending
 }
 
+func (a *approvals) full() bool {
+	pending := 0
+	for _, st := range a.status {
+		if st == store.DevicePending {
+			pending++
+		}
+	}
+	return pending >= maxPending
+}
+
+func (s *Server) asksAlongside(r *http.Request, name string) bool {
+	a := &s.approvals
+	a.mu.Lock()
+	full := a.full()
+	a.mu.Unlock()
+	addr := clientAddr(r)
+	return !full && addr != "" && !s.deniedAddr(r) && s.store.PendingFrom(r.Context(), addr, name)
+}
+
+const deniedFor = 24 * time.Hour
+
 func (s *Server) deniedAddr(r *http.Request) bool {
 	addr := clientAddr(r)
 	if addr == "" {
@@ -169,7 +188,7 @@ func (s *Server) deniedAddr(r *http.Request) bool {
 		return false
 	}
 	for _, d := range devices {
-		if d.Status == store.DeviceDenied && d.Addr == addr {
+		if d.Status == store.DeviceDenied && d.Addr == addr && time.Since(time.Unix(d.DecidedAt, 0)) < deniedFor {
 			return true
 		}
 	}
@@ -202,6 +221,11 @@ func (s *Server) accessMe(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, map[string]any{"status": store.DeviceApproved})
 }
 
+type listedDevice struct {
+	store.Device
+	SeenAt int64 `json:"seenAt,omitempty"`
+}
+
 func (s *Server) accessDevices(w http.ResponseWriter, r *http.Request) {
 	devices, err := s.store.Devices(r.Context())
 	if err != nil {
@@ -212,16 +236,22 @@ func (s *Server) accessDevices(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	s.loadApprovals(r.Context())
 	mode := a.mode
-	if mode == approvalAlways {
-		for i, d := range devices {
-			if d.Status == store.DeviceApproved && time.Since(a.seen[d.ID]) > approvalIdle {
-				devices[i].Status = "lapsed"
-			}
+	listed := make([]listedDevice, len(devices))
+	for i, d := range devices {
+		listed[i].Device = d
+		if mode == approvalOff || d.Status != store.DeviceApproved {
+			continue
+		}
+		if used := a.used[d.ID]; !used.IsZero() {
+			listed[i].SeenAt = used.Unix()
+		}
+		if mode == approvalAlways && time.Since(a.seen[d.ID]) > approvalIdle {
+			listed[i].Status = "lapsed"
 		}
 	}
 	a.mu.Unlock()
 	send(w, http.StatusOK, map[string]any{
-		"mode": mode, "devices": devices, "idleMinutes": int(approvalIdle.Minutes()),
+		"mode": mode, "devices": listed, "idleMinutes": int(approvalIdle.Minutes()),
 	})
 }
 
@@ -254,6 +284,18 @@ func (s *Server) setApproval(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, map[string]any{"mode": body.Mode})
 }
 
+func (a *approvals) hadAccess(id string) bool {
+	return a.status[id] == store.DeviceApproved || a.status[id] == store.DevicePending && !a.seen[id].IsZero()
+}
+
+func (s *Server) gated(ctx context.Context) bool {
+	a := &s.approvals
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s.loadApprovals(ctx)
+	return a.mode != approvalOff
+}
+
 func (s *Server) decideDevice(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var body struct {
@@ -279,9 +321,8 @@ func (s *Server) decideDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Status == store.DeviceDenied {
-		if a.status[id] == store.DeviceApproved {
-			s.grantEpoch.Add(1)
-			s.remote.cutDevice(id)
+		if a.hadAccess(id) {
+			s.cutDevice(id)
 		}
 		if err := s.store.DeleteDevicePush(r.Context(), id); err != nil {
 			s.log.Warn("stop a declined device's alerts", "err", err)
@@ -302,21 +343,24 @@ func (s *Server) removeDevice(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, "remove device", err)
 		return
 	}
-	if a.status[id] == store.DeviceApproved {
-		s.grantEpoch.Add(1)
-		s.remote.cutDevice(id)
+	if a.hadAccess(id) {
+		s.cutDevice(id)
 	}
 	if err := s.store.DeleteDevicePush(r.Context(), id); err != nil {
 		s.log.Warn("stop a removed device's alerts", "err", err)
 	}
 	delete(a.status, id)
 	delete(a.seen, id)
+	delete(a.used, id)
 	send(w, http.StatusOK, map[string]any{"removed": true})
 }
 
 func waitingPage(status, name string) string {
 	title, detail := "Waiting for the host", "Ask the person running Yoru to accept this device. This page opens Yoru as soon as they do."
+	changed := `s&&s!=='` + status + `'`
 	switch status {
+	case store.DevicePending:
+		changed = `s!=='` + status + `'`
 	case store.DeviceDenied:
 		title, detail = "Access declined", "The host declined this device. They can remove it from Settings to let it ask again."
 	case "full":
@@ -330,6 +374,6 @@ body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0c1
 main{max-width:22rem;padding:2rem;text-align:center}h1{font-size:1.25rem;margin:0 0 .5rem}p{margin:0;color:#8b93a7}
 code{display:inline-block;margin-top:1rem;padding:.25rem .6rem;border-radius:.4rem;background:#151822;color:#d6dbe6}
 </style></head><body><main><h1>` + title + `</h1><p>` + detail + `</p><code>` + html.EscapeString(name) + `</code></main>
-<script>setInterval(async()=>{try{const r=await fetch('/api/access/me',{cache:'no-store'});const s=(await r.json()).status;
-if(s&&s!=='` + status + `')location.reload()}catch{}},3000)</script></body></html>`
+<script>setInterval(async()=>{try{const r=await fetch('/api/access/me',{cache:'no-store'});if(r.status===401)return location.reload();
+const s=(await r.json()).status;if(` + changed + `)location.reload()}catch{}},3000)</script></body></html>`
 }

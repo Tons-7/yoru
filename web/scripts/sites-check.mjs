@@ -51,17 +51,16 @@ try {
   await section.getByRole('button', { name: 'Add' }).click()
   check(await until(async () => (await sites()).saved === true && (await sites()).sites.length === 2), 'Add saves the list in the app')
   check(await until(() => section.getByText(feedURL, { exact: true }).isVisible()), 'and lists the new site')
-  const found = await (await fetch(`${BASE}/api/torrents?q=sites+check`)).json()
-  check((found.results ?? []).some((r) => r.title.includes('Sites Check Show')), 'a search uses it at once, no restart', JSON.stringify(found).slice(0, 160))
 
   await section.getByRole('button', { name: `Move ${feedURL} up` }).click()
   check(await until(async () => (await sites()).sites[0].url === feedURL), 'Move up puts it first')
   await page.screenshot({ path: `${SHOTS}/sites-settings.png` })
-  const dead = (await sites()).sites[1].url
-  await section.getByRole('button', { name: `Remove ${dead}` }).click()
+  const order = async () => (await sites()).sites.map((s) => s.url).join(' | ')
+  const listed = await order()
+  await section.getByRole('button', { name: `Remove ${feedURL}` }).click()
   check(await until(async () => (await sites()).sites.length === 1), 'Remove takes it out of the list')
   await page.getByRole('button', { name: 'Undo' }).click()
-  check(await until(async () => (await sites()).sites.length === 2), 'Undo puts it back')
+  check(await until(async () => (await order()) === listed), 'Undo puts it back where it was', await order())
 
   await page.goto(`${BASE}/setup?step=sources`, { waitUntil: 'domcontentloaded' })
   check(await until(() => page.getByText(feedURL, { exact: true }).isVisible()), "the setup guide's Sources step lists the sites too")

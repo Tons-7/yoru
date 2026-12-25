@@ -38,7 +38,7 @@ await context.addInitScript(() => {
     const raw = {
       endpoint: 'https://fcm.googleapis.com/fcm/send/alerts-check',
       key: Array.from(new Uint8Array(opts.applicationServerKey)),
-      keys: { p256dh: b64(new Uint8Array([4, ...new Array(64).fill(7)])), auth: b64(new Uint8Array(16).fill(9)) },
+      keys: { p256dh: b64(new Uint8Array([4, ...Array.from({ length: 64 }, () => 7)])), auth: b64(new Uint8Array(16).fill(9)) },
     }
     sessionStorage.setItem(key, JSON.stringify(raw))
     return make(raw)
@@ -66,7 +66,16 @@ try {
   await toggle.click()
   check(await until(async () => calls.includes('/api/push/subscribe')), 'turning it on subscribes this device with Yoru')
   check(await until(() => toggle.isChecked()), 'and the switch reads on')
-  check(await until(() => page.getByRole('button', { name: 'Send a test' }).isVisible()), 'a test can be sent to this device')
+  const tests = []
+  await page.route('**/api/push/test', (route) => {
+    tests.push(route.request().postDataJSON()?.endpoint)
+    return route.fulfill({ json: { ok: true } })
+  })
+  const sendTest = page.getByRole('button', { name: 'Send a test' })
+  check(await until(() => sendTest.isVisible()), 'a test can be sent to this device')
+  await sendTest.click()
+  check(await until(() => row.getByRole('button', { name: 'Sent', exact: true }).isVisible(), 2500), 'pressed, it says Sent')
+  check(tests.join() === 'https://fcm.googleapis.com/fcm/send/alerts-check', 'and asks for this device only', tests.join())
   const worker = await page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.active?.scriptURL ?? '')
   check(worker.endsWith('/sw.js'), 'the alerts worker is running', worker)
   await page.screenshot({ path: `${SHOTS}/alerts-settings.png` })

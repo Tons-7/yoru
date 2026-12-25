@@ -217,15 +217,10 @@ func TestApplyRefusesAReleaseSignedByAStranger(t *testing.T) {
 	if _, err := u.Check(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := u.Apply(); err != nil {
+	if err := u.Prepare(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for u.Status().Stage != StageFailed && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	st2 := u.Status()
-	if st2.Stage != StageFailed || !strings.Contains(st2.Error, "signed") {
+	if st2 := waitForStage(t, u, StageFailed); !strings.Contains(st2.Error, "signature") {
 		t.Fatalf("status = %+v, want the update refused for its signature", st2)
 	}
 	if got, _ := os.ReadFile(exe); string(got) != "old binary" {
@@ -239,8 +234,8 @@ func TestApplyRefusesAnArchiveItsSignedSumsDontVouchFor(t *testing.T) {
 		tm   tamper
 		want string
 	}{
-		{"mismatch", tamper{served: []byte("PK not the zip that was hashed")}, "checksum mismatch"},
-		{"unlisted", tamper{listedAs: "yoru-2026.08.27-plan9-update.zip"}, "no entry"},
+		{"mismatch", tamper{served: []byte("PK not the zip that was hashed")}, "The download was damaged"},
+		{"unlisted", tamper{listedAs: "yoru-2026.08.27-plan9-update.zip"}, "signature"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			setVersion(t, "2026.08.24")
@@ -253,14 +248,10 @@ func TestApplyRefusesAnArchiveItsSignedSumsDontVouchFor(t *testing.T) {
 			if _, err := u.Check(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if err := u.Apply(); err != nil {
+			if err := u.Prepare(); err != nil {
 				t.Fatal(err)
 			}
-			deadline := time.Now().Add(10 * time.Second)
-			for u.Status().Stage != StageFailed && time.Now().Before(deadline) {
-				time.Sleep(20 * time.Millisecond)
-			}
-			if s := u.Status(); s.Stage != StageFailed || !strings.Contains(s.Error, c.want) {
+			if s := waitForStage(t, u, StageFailed); !strings.Contains(s.Error, c.want) {
 				t.Fatalf("status = %+v, want it refused (%q)", s, c.want)
 			}
 			if got, _ := os.ReadFile(exe); string(got) != "old binary" {
@@ -282,6 +273,14 @@ func newUpdater(t *testing.T, st *store.Store, gh *httptest.Server, exe string) 
 	u := New(st, exe, filepath.Join(t.TempDir(), "staging"), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	u.api, u.web = gh.URL, gh.URL
 	return u
+}
+
+func downloaded(t *testing.T, u *Updater) {
+	t.Helper()
+	if err := u.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	waitForStage(t, u, StageReady)
 }
 
 var resetAt = time.Date(2026, 10, 18, 19, 42, 0, 0, time.Local)
@@ -307,7 +306,8 @@ func TestRateLimitedCheckReadsTheSite(t *testing.T) {
 		t.Errorf("pending = %+v, want the new version listed", got.Pending)
 	}
 
-	if err := u.Apply(); err != nil {
+	downloaded(t, u)
+	if err := u.Install(); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -416,8 +416,8 @@ func TestDevBuildNeverSeesAnUpdate(t *testing.T) {
 	if err != nil || got.Available {
 		t.Fatalf("status = %+v err = %v, want nothing offered to a dev build", got, err)
 	}
-	if err := u.Apply(); err == nil {
-		t.Fatal("apply must refuse when nothing is available")
+	if err := u.Prepare(); err == nil {
+		t.Fatal("prepare must refuse when nothing is available")
 	}
 }
 
@@ -437,7 +437,8 @@ func TestApplySwapsTheExecutableAndHandsOver(t *testing.T) {
 	if _, err := u.Check(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := u.Apply(); err != nil {
+	downloaded(t, u)
+	if err := u.Install(); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -476,14 +477,10 @@ func TestApplyRefusesAnUnverifiableArchive(t *testing.T) {
 	u.launch = func(string) error { t.Error("launched an unverified update"); return nil }
 
 	u.Check(context.Background())
-	if err := u.Apply(); err != nil {
+	if err := u.Prepare(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for u.Status().Stage != StageFailed && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if st := u.Status(); st.Stage != StageFailed || st.Error == "" {
+	if st := waitForStage(t, u, StageFailed); st.Error == "" {
 		t.Fatalf("status = %+v, want a failure naming the missing checksums", st)
 	}
 	if got, _ := os.ReadFile(exe); string(got) != "old" {
@@ -499,15 +496,25 @@ func TestApplyRestoresTheOldBinaryWhenTheNewOneWontStart(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), config.ExeName("yoru"))
 	os.WriteFile(exe, []byte("old binary"), 0o755)
 	u := newUpdater(t, st, gh, exe).WithRestart(func() { t.Error("restarted after a failed launch") })
-	u.launch = func(string) error { return errors.New("blocked by antivirus") }
+	var started []string
+	u.launch = func(path string) error {
+		body, _ := os.ReadFile(path)
+		started = append(started, string(body))
+		return errors.New("blocked by antivirus")
+	}
 
-	u.Check(context.Background())
-	if err := u.Apply(); err != nil {
+	if _, err := u.Check(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for u.Status().Stage != StageFailed && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
+	downloaded(t, u)
+	if err := u.Install(); err == nil {
+		t.Error("a new version that didn't start was called installed")
+	}
+	if st := waitForStage(t, u, StageFailed); !strings.Contains(st.Error, "didn't start") {
+		t.Errorf("error %q, want it to say the new version didn't start", st.Error)
+	}
+	if len(started) != 1 || started[0] != "new binary" {
+		t.Errorf("started %q, want the new version once", started)
 	}
 	if got, _ := os.ReadFile(exe); string(got) != "old binary" {
 		t.Errorf("executable = %q, want the old one restored", got)
@@ -562,11 +569,16 @@ func TestApplyTwiceStartsOneDownload(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Go(func() { u.Apply() })
+		wg.Go(func() { u.Prepare() })
+	}
+	wg.Wait()
+	waitForStage(t, u, StageReady)
+	for range 4 {
+		wg.Go(func() { u.Install() })
 	}
 	wg.Wait()
 	deadline := time.Now().Add(10 * time.Second)
-	for u.Status().Stage != StageRestarting && time.Now().Before(deadline) {
+	for restarts.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -777,11 +789,11 @@ func TestPrepareGivesUpOnASilentDownload(t *testing.T) {
 
 func TestPrepareKeepsASlowButMovingDownload(t *testing.T) {
 	was := stallAfter
-	stallAfter = 100 * time.Millisecond
+	stallAfter = 600 * time.Millisecond
 	t.Cleanup(func() { stallAfter = was })
 	setVersion(t, "2026.08.24")
 	st := testStore(t)
-	gh := fakeTamperedRelease(t, "2026.08.27", []byte("new binary"), true, true, false, tamper{drip: 50 * time.Millisecond})
+	gh := fakeTamperedRelease(t, "2026.08.27", []byte("new binary"), true, true, false, tamper{drip: 150 * time.Millisecond})
 	exe := filepath.Join(t.TempDir(), config.ExeName("yoru"))
 	os.WriteFile(exe, []byte("old binary"), 0o755)
 	u := newUpdater(t, st, gh, exe)

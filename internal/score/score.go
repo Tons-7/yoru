@@ -113,8 +113,14 @@ var (
 	otherDub = regexp.MustCompile(`(?i)\b(hindi|tamil|telugu|spanish|latino|castellano|portuguese|brazilian|` +
 		`german|french|italian|mandarin|chinese|cantonese|korean|tagalog|arabic|russian|indonesian|polish|` +
 		`turkish|thai|vietnamese)[\s._-]*dub(bed|s)?\b|中配|國語|国语|粵語|粤语`)
-	englishDub = regexp.MustCompile(`(?i)\b(english|eng)[\s._-]?dub(bed|s)?\b`)
+	englishDub  = regexp.MustCompile(`(?i)\b(english|eng)[\s._-]?dub(bed|s)?\b`)
+	englishSubs = regexp.MustCompile(`(?i)\b(english|eng)[\s._-]*(hard|soft)?sub(s|bed|title|titles|titled)?\b`)
+	englishWord = regexp.MustCompile(`(?i)\b(english|eng)\b`)
 )
+
+func onlyForeignDub(raw string) bool {
+	return otherDub.MatchString(raw) && !englishWord.MatchString(englishSubs.ReplaceAllString(raw, " "))
+}
 
 func audioMismatch(rel parse.Release, want string) bool {
 	if want == "" || want == "either" {
@@ -122,7 +128,7 @@ func audioMismatch(rel parse.Release, want string) bool {
 	}
 	raw := rel.Raw
 	if rel.DualAudio || dualAudi.MatchString(raw) {
-		return false
+		return want == "dub" && onlyForeignDub(raw)
 	}
 
 	switch want {
@@ -169,6 +175,13 @@ type Candidate struct {
 	Others  []string         `json:"-"`
 	Named   map[int][]string `json:"-"`
 	Held    bool             `json:"held,omitempty"`
+
+	OnePart      bool       `json:"-"`
+	Movie        bool       `json:"-"`
+	OwnCount     bool       `json:"-"`
+	SeasonStated bool       `json:"-"`
+	Own          [][]string `json:"-"`
+	OnlySpecial  bool       `json:"-"`
 }
 
 const nominalRuntime = 24
@@ -197,7 +210,7 @@ func (c Candidate) EpisodeBytes() int64 {
 
 	count := c.Release.EpisodeEnd - c.Release.Episode + 1
 	if count < 2 {
-		count = c.TotalEpisodes
+		count = c.TotalEpisodes * max(1, c.Release.SeasonEnd-c.Release.Season+1)
 	}
 	if count == 0 {
 		count = c.Episode
@@ -218,6 +231,8 @@ type Result struct {
 	Blocked    string      `json:"blocked,omitempty"`
 	Rejections []Rejection `json:"rejections,omitempty"`
 	Fallback   bool        `json:"fallback,omitempty"`
+
+	FileLimit int64 `json:"-"`
 
 	resRank    float64
 	unreadable bool
@@ -263,7 +278,8 @@ func Rank(cands []Candidate, prefs Preferences) []Result {
 	}
 	for i := range out {
 		for j := range out {
-			if i != j && sameRelease(out[i].Release, out[j].Release) && out[j].Release.Version > out[i].Release.Version {
+			if i != j && !out[j].WrongShow && !out[j].WrongFilm && sameRelease(out[i].Release, out[j].Release) &&
+				out[j].Release.Version > out[i].Release.Version {
 				out[i].outdated++
 			}
 		}
@@ -299,12 +315,16 @@ func Rank(cands []Candidate, prefs Preferences) []Result {
 		out[i].vouched = out[i].vouched && !healthy[out[i].resRank]
 	}
 
+	bestFirst(out)
+	return out
+}
+
+func bestFirst(out []Result) {
 	for i := 1; i < len(out); i++ {
 		for j := i; j > 0 && better(out[j], out[j-1]); j-- {
 			out[j], out[j-1] = out[j-1], out[j]
 		}
 	}
-	return out
 }
 
 func better(a, b Result) bool {
@@ -323,11 +343,11 @@ func better(a, b Result) bool {
 	if a.AutoPick && a.starved != b.starved {
 		return !a.starved
 	}
-	if a.AutoPick && a.outdated != b.outdated {
-		return a.outdated < b.outdated
-	}
 	if a.AutoPick && a.unreadable != b.unreadable {
 		return !a.unreadable
+	}
+	if a.AutoPick && a.outdated != b.outdated {
+		return a.outdated < b.outdated
 	}
 	if a.AutoPick && a.sticky != b.sticky {
 		return a.sticky
@@ -371,15 +391,22 @@ func outseeds(a, b Result) bool {
 
 func sameRelease(a, b parse.Release) bool {
 	return a.Group != "" && strings.EqualFold(a.Group, b.Group) && a.Resolution == b.Resolution &&
-		a.Batch == b.Batch && a.Episode == b.Episode && a.EpisodeEnd == b.EpisodeEnd
+		a.Batch == b.Batch && a.Episode == b.Episode && a.EpisodeEnd == b.EpisodeEnd &&
+		sameOrUnstated(a.Codec, b.Codec) && sameOrUnstated(a.Source, b.Source)
 }
 
-func Ideal(r Result, prefs Preferences) bool {
+func sameOrUnstated(a, b string) bool { return a == "" || b == "" || a == b }
+
+func TopResolution(r Result, prefs Preferences) bool {
 	top := 0.0
 	for _, t := range prefs.Ladder {
 		top = max(top, resolutionRank(t.Resolution, prefs))
 	}
-	if r.resRank < top {
+	return resolutionRank(r.Release.Resolution, prefs) >= top
+}
+
+func Ideal(r Result, prefs Preferences) bool {
+	if !TopResolution(r, prefs) || foreignOnly(r.Release, prefs) {
 		return false
 	}
 	if r.SeaDexBest || len(prefs.PreferGroups) == 0 {
@@ -430,14 +457,6 @@ func thin(r Result) bool { return r.Torrent.SeedersKnown && r.Torrent.Seeders < 
 
 func thinFilm(r Result) bool { return r.Film != nil && thin(r) }
 
-func Best(cands []Candidate, prefs Preferences) (Result, bool) {
-	ranked := Rank(cands, prefs)
-	if len(ranked) == 0 || !ranked[0].AutoPick {
-		return Result{}, false
-	}
-	return ranked[0], true
-}
-
 func evaluate(c Candidate, prefs Preferences) Result {
 	r := Result{Candidate: c, AutoPick: true}
 	rel := c.Release
@@ -445,7 +464,7 @@ func evaluate(c Candidate, prefs Preferences) Result {
 
 	r.Playable = prefs.HardwareTranscode || !needsSoftwareTranscode(rel)
 	if !r.Playable {
-		r.add("needs software transcoding on this machine; a seek may stall")
+		r.add("this computer converts it slowly, so skipping may pause")
 	}
 
 	if r.Rejections = evaluateSpecs(c, prefs); len(r.Rejections) > 0 {
@@ -498,7 +517,7 @@ func evaluate(c Candidate, prefs Preferences) Result {
 	switch {
 	case rel.Batch:
 		r.Score -= batchPenalty
-		r.add("batch, needs an extra step to find the episode")
+		r.add("a pack of several episodes")
 	case rel.Episode == 0:
 		r.Score -= unknownScopePenalty
 		r.add("episode not stated in the name")
@@ -506,7 +525,7 @@ func evaluate(c Candidate, prefs Preferences) Result {
 
 	switch {
 	case !c.Torrent.SeedersKnown:
-		r.add("swarm size unknown")
+		r.add("number of people sharing it is unknown")
 	case c.Torrent.Seeders > 0:
 		r.Score += min(math.Log1p(float64(c.Torrent.Seeders))*seedWeight, maxSeedBonus)
 		r.addf("%d seeders", c.Torrent.Seeders)
@@ -522,12 +541,16 @@ func evaluate(c Candidate, prefs Preferences) Result {
 	return r
 }
 
+func foreignOnly(rel parse.Release, prefs Preferences) bool {
+	return len(prefs.SubLanguages) > 0 && len(rel.Subtitles) > 0 && !parse.HasSubtitleLanguage(rel, prefs.SubLanguages)
+}
+
 func (r *Result) applySubtitles(rel parse.Release, prefs Preferences) {
 	if len(prefs.SubLanguages) == 0 || len(rel.Subtitles) == 0 {
 		return
 	}
 
-	if parse.HasSubtitleLanguage(rel, prefs.SubLanguages) {
+	if !foreignOnly(rel, prefs) {
 		r.Score += subLanguageBonus
 		r.addf("subtitles in %s", strings.Join(rel.Subtitles, ", "))
 		return
@@ -538,7 +561,7 @@ func (r *Result) applySubtitles(rel parse.Release, prefs Preferences) {
 	r.addf("subtitles only in %s", strings.Join(rel.Subtitles, ", "))
 	if rel.HardSub {
 		r.Score -= hardSubbedPenalty
-		r.add("hardsubbed, the track cannot be turned off")
+		r.add("subtitles are part of the picture and can't be turned off")
 	}
 }
 
@@ -546,7 +569,11 @@ func (r *Result) applyLadder(rel parse.Release, prefs Preferences) bool {
 	for i, tier := range prefs.Ladder {
 		if tier.matches(rel) {
 			r.Score += float64(len(prefs.Ladder)-i) * tierStep
-			r.addf("matches quality tier %d", i+1)
+			if i == 0 {
+				r.add("the quality you prefer")
+			} else {
+				r.add("a quality you accept")
+			}
 			return true
 		}
 	}
@@ -600,11 +627,12 @@ func lastResort(out []Result, prefs Preferences) {
 		fresh := !r.Torrent.Published.IsZero() && time.Since(r.Torrent.Published) < fallbackAge
 		out[i].Fallback = !r.ByHand && !fresh && len(r.Rejections) > 0 && len(evaluateSpecs(r.Candidate, lifted)) == 0
 	}
-	if slices.ContainsFunc(out, func(r Result) bool { return r.AutoPick }) {
+	if slices.ContainsFunc(out, func(r Result) bool { return r.AutoPick && !r.unreadable }) {
 		return
 	}
+	foreign := slices.ContainsFunc(out, func(r Result) bool { return r.AutoPick })
 	for i := range out {
-		if out[i].Fallback {
+		if out[i].Fallback && !(foreign && out[i].unreadable) {
 			out[i] = liftFallback(out[i])
 		}
 	}
@@ -623,7 +651,38 @@ func Fallbacks(results []Result) []Result {
 			out = append(out, liftFallback(r))
 		}
 	}
+	bestFirst(out)
 	return out
+}
+
+func SpecialPacks(results []Result, prefs Preferences) []Result {
+	if slices.ContainsFunc(results, func(r Result) bool { return r.AutoPick || r.RejectedOnlyAsRaw() }) {
+		return nil
+	}
+	var out []Result
+	for _, r := range results {
+		if !r.OnePart || r.Movie || r.Film != nil || !r.Release.Batch || r.Release.EpisodeEnd > 0 ||
+			r.ByHand || len(r.Rejections) != 1 || r.Rejections[0].Rule != "size" {
+			continue
+		}
+		r.AutoPick, r.Blocked, r.Rejections = true, "", nil
+		r.FileLimit = r.SizeLimit(prefs)
+		r.Reasons = append(slices.Clone(r.Reasons), "the special is only inside this pack")
+		out = append(out, r)
+	}
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && better(out[j], out[j-1]); j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
+func (r Result) EpisodeBytes() int64 {
+	if r.FileLimit > 0 {
+		return min(r.Candidate.EpisodeBytes(), r.FileLimit)
+	}
+	return r.Candidate.EpisodeBytes()
 }
 
 func (r *Result) addf(format string, args ...any) {

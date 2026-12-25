@@ -1,8 +1,10 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -11,6 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"yoru/internal/anilist"
+	"yoru/internal/library"
+	"yoru/internal/mal"
 	"yoru/internal/player"
 	"yoru/internal/store"
 )
@@ -25,7 +30,7 @@ func decode(w http.ResponseWriter, r *http.Request, out any) bool {
 
 func epKey(episode int) string { return fmt.Sprint(episode) }
 
-var undoGrace = 15 * time.Second
+var undoGrace = time.Minute
 
 var playerNotes = map[string]bool{"ended": true, "end-stuck": true, "countdown-cleared": true, "next": true, "previous": true, "subtitles": true}
 
@@ -59,6 +64,7 @@ func (s *Server) progress(w http.ResponseWriter, r *http.Request) {
 		Played   float64 `json:"played"`
 		Paused   bool    `json:"paused"`
 		Final    bool    `json:"final"`
+		Still    bool    `json:"still"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -75,8 +81,21 @@ func (s *Server) progress(w http.ResponseWriter, r *http.Request) {
 		maps.DeleteFunc(s.pageReported, func(_ string, at time.Time) bool { return time.Since(at) >= pageWins })
 	}
 	s.pageReported[key] = time.Now()
+	if body.Final {
+		delete(s.pageOn, key)
+	} else {
+		s.pageOn[key] = time.Now()
+	}
 	s.tvMu.Unlock()
-	watched, err := s.savePosition(ctx, body.AnimeID, body.Episode, body.Position, body.Duration, body.Played)
+	var watched bool
+	var err error
+	if body.Still {
+		var done map[int]bool
+		done, err = s.store.WatchedEpisodes(ctx, body.AnimeID)
+		watched = done[body.Episode]
+	} else {
+		watched, err = s.savePosition(ctx, body.AnimeID, body.Episode, body.Position, body.Duration, body.Played)
+	}
 	if err != nil {
 		s.fail(w, "save playback", err)
 		return
@@ -93,12 +112,20 @@ func (s *Server) progress(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, map[string]any{"saved": true, "watched": watched})
 }
 
+func (s *Server) onAPage(animeID, episode int) bool {
+	s.tvMu.Lock()
+	defer s.tvMu.Unlock()
+	maps.DeleteFunc(s.pageOn, func(_ string, at time.Time) bool { return time.Since(at) >= watchingFor })
+	_, on := s.pageOn[sessionID(animeID, episode)]
+	return on
+}
+
 func (s *Server) savePosition(ctx context.Context, animeID, episode int, position, duration, played float64) (bool, error) {
 	return s.saveState(ctx, episode, store.PlaybackState{AnimeID: animeID, Position: position, Duration: duration, Played: played})
 }
 
 func (s *Server) saveState(ctx context.Context, episode int, p store.PlaybackState) (bool, error) {
-	p.EpKey, p.Ending = epKey(episode), s.endingFor(ctx, p.AnimeID, episode)
+	p.EpKey, p.Ending = epKey(episode), cmp.Or(s.endingFor(ctx, p.AnimeID, episode, p.Duration), p.Ending)
 	watched, newly, err := s.store.SavePlaybackFinished(ctx, p)
 	if err != nil {
 		return false, err
@@ -161,53 +188,65 @@ func (s *Server) skips(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	chapters := s.chapterSkips(animeID, episode, player.SkipNames(prefs.String("playback.skip_chapters")))
-	ranges := player.Merge(player.From(own, "marked"), chapters)
+	chapters := s.chapterSkips(animeID, episode, float64(duration), player.SkipNames(prefs.String("playback.skip_chapters")))
+	marked, found, elsewhere := player.ForLength(own, float64(duration))
+	ranges := player.Merge(marked, chapters)
 	sharing := prefs.Bool("skips.share")
-	if sharing || !player.HasPart(ranges, "op") || !player.HasPart(ranges, "ed") {
-		if s.enricher != nil {
-			if err := s.enricher.Skips(ctx, animeID, episode, duration); err != nil {
-				s.log.Debug("fetch skip times", "anime", animeID, "err", err)
-			}
-		}
-		stored, err := s.store.SkipRanges(ctx, animeID, episode)
+	stored, err := s.store.SkipRanges(ctx, animeID, episode)
+	if err != nil {
+		s.fail(w, "skip ranges", err)
+		return
+	}
+	asking, failed := false, false
+	if s.enricher != nil && (sharing || library.SkipsWanted(ranges, stored, prefs)) {
+		answered, err := s.enricher.SkipsWithin(ctx, animeID, episode, duration, library.SkipsWait)
 		if err != nil {
+			s.log.Debug("fetch skip times", "anime", animeID, "err", err)
+		}
+		asking, failed = !answered, err != nil
+		if stored, err = s.store.SkipRanges(ctx, animeID, episode); err != nil {
 			s.fail(w, "skip ranges", err)
 			return
 		}
-		ranges = player.Merge(ranges, stored)
-		if sharing && s.enricher != nil && duration > 0 {
-			for _, c := range chapters {
-				if !player.HasPart(stored, c.Part()) {
-					go s.shareSkip(animeID, episode, c, float64(duration))
-				}
+	}
+	ranges = player.Merge(ranges, stored)
+	if sharing && !asking && !failed && len(marked) > 0 {
+		go s.shareMarks(animeID, episode)
+	}
+	if sharing && !asking && s.enricher != nil && duration > 0 {
+		for _, c := range chapters {
+			if !player.HasPart(stored, c.Part()) {
+				go s.shareSkip(animeID, episode, c, float64(duration))
 			}
 		}
 	}
-	ranges = player.Merge(ranges, player.From(own, "found"))
+	ranges = player.Merge(ranges, found)
 
 	var missing []string
 	for _, part := range []string{"op", "ed"} {
-		if !player.HasPart(ranges, part) {
+		if !player.HasPart(ranges, part) && !s.store.FoundRejected(ctx, animeID, episode, part) {
 			missing = append(missing, part)
 		}
 	}
+	finding := asking || s.findSkipsSoon(animeID, episode, missing)
 	send(w, http.StatusOK, map[string]any{
-		"ranges":  ranges,
-		"finding": s.findSkipsSoon(animeID, episode, missing),
+		"ranges":  player.Merge(ranges, elsewhere),
+		"finding": finding,
+		"later":   !finding && s.findSkipsLater(animeID, episode, missing),
+		"failed":  failed,
 		"share":   sharing,
 	})
 }
 
-func (s *Server) endingFor(ctx context.Context, animeID, episode int) float64 {
+func (s *Server) endingFor(ctx context.Context, animeID, episode int, duration float64) float64 {
 	prefs, err := s.store.Prefs(ctx, animeID)
 	if err != nil || prefs.String("sync.progress_at") != store.EndingThreshold {
 		return 0
 	}
 	own, _ := s.store.OwnSkips(ctx, animeID, episode)
 	stored, _ := s.store.SkipRanges(ctx, animeID, episode)
-	return player.EndingStart(player.Merge(player.From(own, "marked"), s.chapterSkips(animeID, episode, nil), stored,
-		player.From(own, "found")))
+	marked, found, elsewhere := player.ForLength(own, duration)
+	return player.EndingStart(player.Merge(marked, s.chapterSkips(animeID, episode, duration, nil), stored, found, elsewhere))
 }
 
 func (s *Server) shareSkip(animeID, episode int, r player.SkipRange, length float64) {
@@ -218,11 +257,11 @@ func (s *Server) shareSkip(animeID, episode int, r player.SkipRange, length floa
 	}
 }
 
-func (s *Server) chapterSkips(animeID, episode int, names []string) []player.SkipRange {
+func (s *Server) chapterSkips(animeID, episode int, length float64, names []string) []player.SkipRange {
 	if s.streams == nil {
 		return nil
 	}
-	session, ok := s.streams.Episode(sessionID(animeID, episode))
+	session, ok := s.streams.EpisodeOf(sessionID(animeID, episode), length)
 	if !ok || session.Info == nil {
 		return nil
 	}
@@ -242,6 +281,9 @@ func (s *Server) setWatched(w http.ResponseWriter, r *http.Request) {
 		Episode  int   `json:"episode"`
 		Watched  *bool `json:"watched"`
 		Undoable bool  `json:"undoable"`
+		Through  int   `json:"through"`
+
+		Undo *store.BeforeMark `json:"undo"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -250,16 +292,31 @@ func (s *Server) setWatched(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusBadRequest, map[string]any{"error": "animeId and episode are required"})
 		return
 	}
+	if body.Undo != nil {
+		s.undoWatched(w, r, body.AnimeID, body.Episode, *body.Undo)
+		return
+	}
 
 	ctx := r.Context()
 	watched := body.Watched == nil || *body.Watched
+	answer := map[string]any{"animeId": body.AnimeID, "episode": body.Episode, "watched": watched}
 
 	var err error
+	if watched && body.Undoable {
+		before, err := s.store.BeforeMark(ctx, body.AnimeID, body.Episode)
+		if err != nil {
+			s.fail(w, "set watched", err)
+			return
+		}
+		answer["undo"] = before
+	}
 	if watched && body.Undoable && s.cache != nil {
 		s.cache.HoldAutoDelete(body.AnimeID, undoGrace)
 	}
 	if watched {
 		_, err = s.store.MarkWatched(ctx, body.AnimeID, body.Episode)
+	} else if body.Through >= body.Episode {
+		err = s.store.UnwatchRun(ctx, body.AnimeID, body.Episode, body.Through)
 	} else {
 		err = s.store.Unwatch(ctx, body.AnimeID, body.Episode)
 	}
@@ -284,7 +341,52 @@ func (s *Server) setWatched(w http.ResponseWriter, r *http.Request) {
 			autoDelete(ctx)
 		})
 	}
-	send(w, http.StatusOK, map[string]any{"animeId": body.AnimeID, "episode": body.Episode, "watched": watched})
+	send(w, http.StatusOK, answer)
+}
+
+func (s *Server) undoWatched(w http.ResponseWriter, r *http.Request, animeID, episode int, before store.BeforeMark) {
+	if before.Status != "" && !store.ValidStatus(before.Status) || before.Progress < 0 || before.Repeat < 0 {
+		send(w, http.StatusBadRequest, map[string]any{"error": "nothing to undo"})
+		return
+	}
+	ctx := r.Context()
+	if err := s.store.UndoMark(ctx, animeID, episode, before); err != nil {
+		s.fail(w, "undo watched", err)
+		return
+	}
+	if before.Listed {
+		s.pushSoon(animeID)
+	} else {
+		prefs, err := s.store.AnimePrefs(ctx, animeID)
+		if err != nil {
+			s.fail(w, "undo watched", err)
+			return
+		}
+		if s.syncer != nil {
+			err = s.syncer.Remove(ctx, animeID)
+		} else {
+			err = s.store.RemoveListEntry(ctx, animeID)
+		}
+		if err != nil {
+			s.log.Warn("undo watched", "anime", animeID, "err", err)
+			send(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		for _, key := range []string{"autodownload.enabled", "autodownload.want"} {
+			if prefs[key] == "" {
+				continue
+			}
+			if err := s.store.SetAnimePref(ctx, animeID, key, prefs[key]); err != nil {
+				s.log.Warn("automatic downloads after undo", "anime", animeID, "err", err)
+			}
+		}
+		if before.Followed {
+			if err := s.store.SetFollow(ctx, animeID, true); err != nil {
+				s.log.Warn("follow after undo", "anime", animeID, "err", err)
+			}
+		}
+	}
+	send(w, http.StatusOK, map[string]any{"animeId": animeID, "episode": episode, "watched": before.Watched})
 }
 
 func (s *Server) pushSoon(animeID int) {
@@ -329,6 +431,7 @@ func (s *Server) setStatus(w http.ResponseWriter, r *http.Request) {
 		AnimeID int    `json:"animeId"`
 		Status  string `json:"status"`
 		Score   *int   `json:"score"`
+		OnlyNew bool   `json:"onlyNew"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -354,18 +457,44 @@ func (s *Server) setStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	if body.OnlyNew {
+		entry, err := s.store.ListEntry(ctx, body.AnimeID)
+		if err != nil {
+			s.fail(w, "read list entry", err)
+			return
+		}
+		if entry.Status != "" {
+			send(w, http.StatusOK, map[string]any{"animeId": body.AnimeID, "status": entry.Status})
+			return
+		}
+	}
+	before, err := s.store.ListEntry(ctx, body.AnimeID)
+	if err != nil {
+		s.fail(w, "read list entry", err)
+		return
+	}
 	if err := s.store.SetListStatus(ctx, body.AnimeID, body.Status, score); err != nil {
 		s.fail(w, "set status", err)
 		return
 	}
 
-	if err := s.store.SetFollow(ctx, body.AnimeID,
-		body.Status == store.StatusCurrent || body.Status == store.StatusRepeating); err != nil {
-		s.log.Warn("follow on status change", "anime", body.AnimeID, "err", err)
+	watching := body.Status == store.StatusCurrent || body.Status == store.StatusRepeating
+	stillPlanned := body.Status == "PLANNING" && (before.Status == "" || before.Status == "PLANNING")
+	if !watching && !stillPlanned {
+		if err := s.store.Unfollow(ctx, body.AnimeID); err != nil {
+			s.log.Warn("follow on status change", "anime", body.AnimeID, "err", err)
+		}
 	}
 
 	s.pushSoon(body.AnimeID)
-	send(w, http.StatusOK, map[string]any{"animeId": body.AnimeID, "status": body.Status})
+	send(w, http.StatusOK, s.withNotify(ctx, body.AnimeID, map[string]any{"animeId": body.AnimeID, "status": body.Status}))
+}
+
+func (s *Server) withNotify(ctx context.Context, animeID int, answer map[string]any) map[string]any {
+	if f, err := s.store.FollowOf(ctx, animeID); err == nil {
+		answer["notify"] = f
+	}
+	return answer
 }
 
 func (s *Server) removeStatus(w http.ResponseWriter, r *http.Request) {
@@ -381,10 +510,22 @@ func (s *Server) removeStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		s.log.Warn("remove from list", "anime", animeID, "err", err)
-		send(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		reason := "Couldn't remove the show, so it's still on your list. Check your accounts in Settings and try again."
+		fromMAL := strings.HasPrefix(err.Error(), "remove from MyAnimeList")
+		switch {
+		case errors.Is(err, library.ErrMALReconnect):
+			reason = "MyAnimeList needs you to sign in again. Reconnect it in Settings, then remove the show."
+		case errors.Is(err, library.ErrReconnect):
+			reason = "AniList needs you to sign in again. Reconnect it in Settings, then remove the show."
+		case fromMAL && mal.Unreachable(err):
+			reason = "MyAnimeList isn't answering, so the show is still on your list. Try again later."
+		case strings.HasPrefix(err.Error(), "remove from AniList") && (errors.Is(err, anilist.ErrBusy) || anilist.Unreachable(r.Context(), err)):
+			reason = "AniList isn't answering, so the show is still on your list. Try again later."
+		}
+		send(w, http.StatusBadGateway, map[string]any{"error": reason})
 		return
 	}
-	send(w, http.StatusOK, map[string]any{"animeId": animeID, "removed": true})
+	send(w, http.StatusOK, s.withNotify(r.Context(), animeID, map[string]any{"animeId": animeID, "removed": true}))
 }
 
 func (s *Server) dismissResume(w http.ResponseWriter, r *http.Request) {

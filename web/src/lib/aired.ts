@@ -1,5 +1,6 @@
 import type { ScheduleItem } from './api'
-import { relativeTime } from './format'
+import { sinceLabel } from './format'
+import { timeLeft } from './libraryText'
 import { useAired, useNow } from './queries'
 
 export const RANGES = [
@@ -17,7 +18,7 @@ export function useOutNow(range: Range) {
   const since = now - hours * 3600
   const aired = (query.data?.items ?? [])
     .filter((item) => item.airingAt <= now && item.airingAt >= since)
-    .sort((a, b) => b.airingAt - a.airingAt)
+    .toSorted((a, b) => b.airingAt - a.airingAt)
   const unwatched = new Set(aired.filter((item) => item.onList && !item.watched).map((item) => item.animeId)).size
   return { query, aired, unwatched }
 }
@@ -34,7 +35,8 @@ export function releaseState(item: ScheduleItem, now: number): ReleaseState | nu
   if (item.watched && item.airingAt <= now) return { word: 'Watched', tone: 'done' }
   if (item.out) return { word: 'Ready to play', tone: 'ready' }
   if (item.watch && item.airingAt <= now) {
-    return { word: 'Not found yet', tone: 'wait', checked: item.checkedAt ? `checked ${relativeTime(item.checkedAt)}` : undefined }
+    if (item.noSites) return { word: 'No release sites yet', tone: 'wait' }
+    return { word: 'Not found yet', tone: 'wait', checked: item.checkedAt ? `checked ${sinceLabel(item.checkedAt)}` : undefined }
   }
   return null
 }
@@ -45,9 +47,8 @@ export const TONE_TEXT: Record<ReleaseTone, string> = {
   wait: 'text-base-400',
 }
 
-export function minutesLeft(item: ScheduleItem): number | null {
-  if (!item.position || !item.duration || item.watched) return null
-  return Math.max(1, Math.round((item.duration - item.position) / 60))
+export function leftWords(item: ScheduleItem): string | null {
+  return item.position && item.duration && !item.watched ? timeLeft(item.position, item.duration) : null
 }
 
 export interface ShowRelease {

@@ -14,13 +14,11 @@ type torrentUnlockActions struct {
 }
 
 type clientUnlockHandlers struct {
-	torrentActions     map[*Torrent]torrentUnlockActions
-	changedPieceStates map[*Piece]struct{}
+	torrentActions map[*Torrent]torrentUnlockActions
 }
 
 func (me *clientUnlockHandlers) init() {
 	g.MakeMap(&me.torrentActions)
-	g.MakeMap(&me.changedPieceStates)
 }
 
 func (me *clientUnlockHandlers) deferUpdateTorrentRegularTrackerAnnouncing(t *Torrent) {
@@ -54,10 +52,6 @@ func (me *clientUnlockHandlers) run(logger *slog.Logger) {
 	since := time.Since(started)
 	if since > 20*time.Millisecond {
 		logger.Warn("client unlock handlers took a long time", "duration", since, "trackers", trackers)
-	}
-	for p := range me.changedPieceStates {
-		p.publishStateChange()
-		delete(me.changedPieceStates, p)
 	}
 	panicif.NotEq(len(me.torrentActions), 0)
 }

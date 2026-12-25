@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -57,27 +58,68 @@ func TestBusyFromTheStartUntilTheFirstRunEnds(t *testing.T) {
 	waitFor(t, func() bool { return !s.Busy("watch", "later") })
 }
 
-func TestRetimeKeepsTheShortRetryAfterAFailedStart(t *testing.T) {
-	old := startRetryAfter
-	startRetryAfter = 100 * time.Millisecond
-	t.Cleanup(func() { startRetryAfter = old })
+func TestADailyJobThatFailsAtTheStartIsTriedAgainTheSameDay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduler()
+		var runs atomic.Int32
+		var online atomic.Bool
+		s.Add(Job{
+			Name: "corpus", Every: 24 * time.Hour, OnStart: true,
+			Run: func(context.Context) error {
+				runs.Add(1)
+				if !online.Load() {
+					return errors.New("offline")
+				}
+				return nil
+			},
+		})
+		s.Start(t.Context())
+		time.Sleep(40 * time.Minute)
+		synctest.Wait()
+		if n := runs.Load(); n != 4 {
+			t.Fatalf("%d runs in the first 40 minutes offline, want 4 (at 0, 5, 15 and 35)", n)
+		}
+		online.Store(true)
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if n := runs.Load(); n != 5 {
+			t.Fatalf("%d runs an hour after the internet came back, want 5", n)
+		}
+		time.Sleep(20 * time.Hour)
+		synctest.Wait()
+		if n := runs.Load(); n != 5 {
+			t.Fatalf("%d runs, want the daily pace after a good run", n)
+		}
+	})
+}
 
-	s := newScheduler()
-	var runs atomic.Int32
-	s.Add(Job{
-		Name: "sync", Every: time.Hour, OnStart: true,
-		Run: func(context.Context) error {
-			if runs.Add(1) == 1 {
-				return errors.New("offline")
-			}
-			return nil
-		},
+func TestRetimeKeepsTheShortRetryAfterAFailedStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduler()
+		var runs atomic.Int32
+		s.Add(Job{
+			Name: "sync", Every: time.Hour, OnStart: true,
+			Run: func(context.Context) error {
+				if runs.Add(1) == 1 {
+					return errors.New("offline")
+				}
+				return nil
+			},
+		})
+		s.Start(t.Context())
+		synctest.Wait()
+		if n := runs.Load(); n != 1 {
+			t.Fatalf("%d runs at the start, want 1", n)
+		}
+		s.Retime("sync")
+		synctest.Wait()
+		if n := runs.Load(); n != 1 {
+			t.Fatalf("a retime ran the job early: %d runs", n)
+		}
+		time.Sleep(startRetryAfter)
+		synctest.Wait()
+		if n := runs.Load(); n != 2 {
+			t.Fatalf("%d runs after the short retry, want 2", n)
+		}
 	})
-	s.Start(t.Context())
-	waitFor(t, func() bool {
-		st := s.Status()[0]
-		return runs.Load() == 1 && !st.Running && st.NextRun.After(st.LastRun)
-	})
-	s.Retime("sync")
-	waitFor(t, func() bool { return runs.Load() == 2 })
 }

@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { cx } from '../lib/format'
+import { useAccess } from '../lib/queries'
 import { useRoomToasts, type Room, type ToastLine } from '../lib/together'
 import { Button, TextInput } from './ui'
 
@@ -48,6 +49,7 @@ export function StrayCard({
   busy,
   error,
   onSuggest,
+  onPlay,
   onBack,
   onLeave,
 }: {
@@ -58,6 +60,7 @@ export function StrayCard({
   busy: boolean
   error: string
   onSuggest: () => void
+  onPlay?: () => void
   onBack: () => void
   onLeave: () => void
 }) {
@@ -66,12 +69,19 @@ export function StrayCard({
       <div className="max-w-md space-y-3">
         <h2 className="text-base font-semibold text-white">You're in a room</h2>
         <p className="text-sm text-base-300">
-          The room is watching {roomTitle || 'something else'}, episode {roomEpisode}. The host changes what's playing.
+          The room is watching {roomTitle || 'something else'}, episode {roomEpisode}.
+          {onPlay ? " You can change what's playing now." : " The host changes what's playing."}
         </p>
         <div className="flex flex-wrap justify-center gap-2">
-          <Button variant="primary" onClick={onSuggest} disabled={busy}>
-            {busy ? 'Suggesting…' : `Suggest ${title ? 'this' : 'this episode'} to the room`}
-          </Button>
+          {onPlay ? (
+            <Button variant="primary" onClick={onPlay}>
+              Play for everyone
+            </Button>
+          ) : (
+            <Button variant="primary" onClick={onSuggest} disabled={busy}>
+              {busy ? 'Suggesting…' : `Suggest ${title ? 'this' : 'this episode'} to the room`}
+            </Button>
+          )}
           <Button variant="secondary" onClick={onBack}>
             Back to the room
           </Button>
@@ -108,6 +118,7 @@ export function JoinCard({
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const fallback = host ? 'Host' : 'Friend'
+  const renames = useAccess().data?.host === true
   const join = async () => {
     setBusy(true)
     setError('')
@@ -152,7 +163,7 @@ export function JoinCard({
           />
           <span className="flex gap-2">
             {onCancel && (
-              <Button variant="ghost" onClick={onCancel} disabled={busy}>
+              <Button variant="ghost" onClick={onCancel} disabled={busy && !host}>
                 Cancel
               </Button>
             )}
@@ -161,7 +172,10 @@ export function JoinCard({
             </Button>
           </span>
         </div>
-        <p className="text-xs text-base-500">How everyone in the room sees you. Left empty, you're {fallback}.</p>
+        <p className="text-xs text-base-500">
+          {renames ? 'How everyone in the room sees you, and your name in Yoru.' : 'How everyone in the room sees you.'} Left empty,
+          you're {fallback}.
+        </p>
       </form>
       {error && <p className="text-sm text-red-300">{error}</p>}
     </section>
@@ -215,25 +229,31 @@ export function RoomToast({ room, line, big = false }: { room: Room; line: Toast
 
 export function TogetherToasts({ room, on, big = false }: { room: Room; on: boolean; big?: boolean }) {
   const { lines, more } = useRoomToasts(room, on)
-  const waiting = room.view?.state.waiting && room.waitingFor.length > 0
+  const waiting = !!room.view?.state.waiting && room.waitingFor.length > 0
+  const waitingLine = `Waiting for ${room.waitingFor.length === 1 ? room.waitingFor[0] : `${room.waitingFor.length} people`}…`
   return (
-    <div
-      aria-hidden
-      className={cx(
-        'pointer-events-none absolute top-16 right-3 z-10 flex w-72 max-w-[70%] flex-col items-end gap-1.5 sm:top-4 sm:right-4',
-        big && 'lg:top-6 lg:right-6 lg:w-[26rem] lg:max-w-[40%] lg:gap-2',
-      )}
-    >
-      {waiting && (
-        <span className={cx('rounded-full bg-base-950/75 px-3 py-1 text-xs text-amber-200 backdrop-blur-sm', big && 'lg:px-4 lg:py-1.5 lg:text-sm')}>
-          Waiting for {room.waitingFor.length === 1 ? room.waitingFor[0] : `${room.waitingFor.length} people`}…
-        </span>
-      )}
-      {lines.map((line) => (
-        <RoomToast key={line.id} room={room} line={line} big={big} />
-      ))}
-      <MoreToasts more={more} big={big} />
-    </div>
+    <>
+      <p role="status" className="sr-only">
+        {on && waiting ? waitingLine : ''}
+      </p>
+      <div
+        aria-hidden
+        className={cx(
+          'pointer-events-none absolute top-16 right-3 z-10 flex w-72 max-w-[70%] flex-col items-end gap-1.5 sm:top-4 sm:right-4',
+          big && 'lg:top-6 lg:right-6 lg:w-[26rem] lg:max-w-[40%] lg:gap-2',
+        )}
+      >
+        {waiting && (
+          <span className={cx('rounded-full bg-base-950/75 px-3 py-1 text-xs text-amber-200 backdrop-blur-sm', big && 'lg:px-4 lg:py-1.5 lg:text-sm')}>
+            {waitingLine}
+          </span>
+        )}
+        {lines.map((line) => (
+          <RoomToast key={line.id} room={room} line={line} big={big} />
+        ))}
+        <MoreToasts more={more} big={big} />
+      </div>
+    </>
   )
 }
 

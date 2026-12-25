@@ -2,6 +2,9 @@ package library
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
@@ -86,6 +89,37 @@ func TestSavedAnswersAreNeverWrittenBack(t *testing.T) {
 		if _, _, ok, _ := st.AnimeRecord(context.Background(), id); ok {
 			t.Errorf("anime %d written from a saved answer", id)
 		}
+	}
+}
+
+func TestAPageFetchedBeforeARefreshDoesNotUndoIt(t *testing.T) {
+	st := rememberStore(t)
+	ctx := context.Background()
+	old := sampleMedia(9)
+	if _, err := st.SaveCorpus(ctx, []store.CorpusEntry{mediaToEntry(old)}); err != nil {
+		t.Fatal(err)
+	}
+	moved := *old.NextAiring
+	moved.AiringAt += 7 * 24 * 3600
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"data":{"Page":{"media":[
+			{"id":9,"title":{"romaji":"Show"},"status":"RELEASING","nextAiringEpisode":{"episode":12,"airingAt":%d}},
+			{"id":10,"title":{"romaji":"New"},"status":"RELEASING"}]}}}`, moved.AiringAt)
+	}))
+	t.Cleanup(srv.Close)
+	imp := NewImporter(st, anilist.New(discard(), anilist.WithEndpoint(srv.URL), anilist.WithoutRateLimit()), discard())
+	if _, err := imp.Hydrate(ctx, []int{9, 10}); err != nil {
+		t.Fatal(err)
+	}
+
+	page, _ := anilist.WithServed(ctx)
+	imp.Remember(page, []anilist.Media{old, sampleMedia(10)})
+	eventually(t, "the show search didn't know to be added", func() bool {
+		missing, err := st.NotInCorpus(ctx, []int{10})
+		return err == nil && len(missing) == 0
+	})
+	if a, _, _, err := st.AnimeRecord(ctx, 9); err != nil || a.NextAiringAt == nil || *a.NextAiringAt != moved.AiringAt {
+		t.Errorf("err %v; the next episode isn't at the refreshed time any more", err)
 	}
 }
 

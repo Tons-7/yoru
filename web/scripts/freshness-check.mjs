@@ -62,10 +62,11 @@ const violet = await mark.first().locator('span').first().evaluate(rgb, 'borderT
 check(violet[2] > violet[1] + 40 && violet[2] > 150 && violet[0] > 80, 'with a violet spinner', violet.join(','))
 await page.screenshot({ path: `${SHOTS}/freshness-updating.png` })
 check(await until(() => page.locator('main a[href^="/anime/"]').first().isVisible()), 'the saved answers are on screen meanwhile')
+const onScreen = () => ['trending', 'season', 'upcoming'].map((sort) => [...asked].find(([url]) => url.includes(`sort=${sort}&perPage=20`))?.[1] ?? 0)
 check(
-  await until(async () => asked.size > 0 && [...asked.values()].every((n) => n >= 3), 20000),
+  await until(async () => onScreen().every((n) => n >= 3), 45000),
   'each one is asked again by itself until it is current',
-  JSON.stringify([...asked.values()]),
+  JSON.stringify(onScreen()),
 )
 behind = false
 check(await until(async () => (await state()) === 'fresh', 30000), 'then it says Up to date again', (await state()) ?? 'missing')

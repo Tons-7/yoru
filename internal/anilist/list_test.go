@@ -72,7 +72,7 @@ func TestSetProgressOmitsUnsetFields(t *testing.T) {
 		io.WriteString(w, `{"data":{"SaveMediaListEntry":{"id":1}}}`)
 	})
 
-	if _, err := c.SetProgress(context.Background(), 100, 7, "", nil, 0, 0, false); err != nil {
+	if _, err := c.SetProgress(context.Background(), 100, 7, "", nil, 0, 0, false, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range []string{"status", "completedAt", "repeat", "scoreRaw"} {
@@ -84,7 +84,7 @@ func TestSetProgressOmitsUnsetFields(t *testing.T) {
 		t.Fatalf("progress = %v, want 7", vars["progress"])
 	}
 
-	if _, err := c.SetProgress(context.Background(), 100, 12, "COMPLETED", &FuzzyDate{new(2026), new(8), new(8)}, 2, 85, false); err != nil {
+	if _, err := c.SetProgress(context.Background(), 100, 12, "COMPLETED", &FuzzyDate{new(2026), new(8), new(8)}, 2, 85, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if vars["status"] != "COMPLETED" {
@@ -103,11 +103,13 @@ func TestSetProgressOmitsUnsetFields(t *testing.T) {
 		t.Fatal("a formatted score was sent alongside the raw one")
 	}
 
-	if _, err := c.SetProgress(context.Background(), 100, 12, "", nil, 0, 0, true); err != nil {
+	if _, err := c.SetProgress(context.Background(), 100, 12, "", nil, 0, 0, true, true); err != nil {
 		t.Fatal(err)
 	}
-	if v, present := vars["scoreRaw"]; !present || v != float64(0) {
-		t.Fatalf("scoreRaw = %v (sent %v), want an explicit 0", v, present)
+	for _, key := range []string{"scoreRaw", "repeat"} {
+		if v, present := vars[key]; !present || v != float64(0) {
+			t.Fatalf("%s = %v (sent %v), want an explicit 0", key, v, present)
+		}
 	}
 }
 

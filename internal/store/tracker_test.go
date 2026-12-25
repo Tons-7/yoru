@@ -76,7 +76,7 @@ func TestMarkPushedClearsAndLocalChangeReopens(t *testing.T) {
 	seedTracked(t, s, 154587, 52991, 28)
 	watch(t, s, 154587, 10)
 
-	if err := s.MarkPushed(ctx, "mal", 154587, 10, "CURRENT", 0); err != nil {
+	if err := s.MarkPushed(ctx, "mal", 154587, 10, "CURRENT", 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	pending, _ := s.PendingMALPushes(ctx, "mal", 50)
@@ -100,7 +100,7 @@ func TestStatusChangeAloneIsPending(t *testing.T) {
 
 	seedTracked(t, s, 154587, 52991, 28)
 	watch(t, s, 154587, 10)
-	s.MarkPushed(ctx, "mal", 154587, 10, "CURRENT", 0)
+	s.MarkPushed(ctx, "mal", 154587, 10, "CURRENT", 0, 0)
 
 	if _, err := s.w.ExecContext(ctx,
 		`UPDATE list_entry SET status = 'DROPPED' WHERE anime_id = ?`, 154587); err != nil {
@@ -133,7 +133,7 @@ func TestPendingMALPushTargetsOneAnime(t *testing.T) {
 		t.Fatalf("entry = %+v", got)
 	}
 
-	s.MarkPushed(ctx, "mal", 2, 7, "CURRENT", 0)
+	s.MarkPushed(ctx, "mal", 2, 7, "CURRENT", 0, 0)
 	got, err = s.PendingMALPush(ctx, "mal", 2)
 	if err != nil {
 		t.Fatal(err)
@@ -149,7 +149,7 @@ func TestTrackersDoNotShareState(t *testing.T) {
 
 	seedTracked(t, s, 154587, 52991, 28)
 	watch(t, s, 154587, 10)
-	s.MarkPushed(ctx, "anilist", 154587, 10, "CURRENT", 0)
+	s.MarkPushed(ctx, "anilist", 154587, 10, "CURRENT", 0, 0)
 
 	pending, _ := s.PendingMALPushes(ctx, "mal", 50)
 	if len(pending) != 1 {

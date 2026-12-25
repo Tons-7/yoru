@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -240,9 +241,9 @@ func TestPauseAppliesAcrossCallers(t *testing.T) {
 	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"data":{}}`)
 	})
+	start := time.Now()
 	c.pauseFor(300 * time.Millisecond)
 
-	start := time.Now()
 	if err := c.Query(context.Background(), "{}", nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -277,24 +278,25 @@ func TestAwaitPauseRespectsContext(t *testing.T) {
 }
 
 func TestBackgroundRequestsLetAPersonGoFirst(t *testing.T) {
-	c := testClient(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"data":{}}`) })
-	c.limiter = rate.NewLimiter(rate.Every(100*time.Millisecond), 5)
-	c.limiter.AllowN(time.Now(), 4)
+	synctest.Test(t, func(t *testing.T) {
+		c := answering(func(*http.Request) (*http.Response, error) { return reply(200, `{"data":{}}`), nil })
+		c.limiter = rate.NewLimiter(rate.Every(100*time.Millisecond), 5)
+		c.limiter.AllowN(time.Now(), 4)
 
-	start := time.Now()
-	if err := c.Query(context.Background(), "{x}", nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(start); took > 300*time.Millisecond {
-		t.Errorf("a person's request waited %v", took)
-	}
+		start := time.Now()
+		if err := c.Query(t.Context(), "{person}", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took > 0 {
+			t.Errorf("a person's request waited %v", took)
+		}
 
-	c.limiter.AllowN(time.Now(), int(c.limiter.Tokens()))
-	start = time.Now()
-	if err := c.Query(Background(context.Background()), "{x}", nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(start); took < 250*time.Millisecond {
-		t.Errorf("a background request went after %v, before the reserve refilled", took)
-	}
+		start = time.Now()
+		if err := c.Query(Background(t.Context()), "{behind}", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took < 250*time.Millisecond {
+			t.Errorf("a background request went after %v, before the reserve refilled", took)
+		}
+	})
 }

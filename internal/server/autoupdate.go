@@ -18,7 +18,7 @@ func (s *Server) busyWith(ctx context.Context) []string {
 	rooms := len(s.rooms)
 	s.togetherMu.Unlock()
 	var out []string
-	if s.streams != nil && len(s.streams.Sources()) > 0 {
+	if s.streams != nil && len(s.streams.Sources()) > 0 || s.playback != nil && s.playback.PlayerOpen() {
 		out = append(out, "The open episode stops")
 	}
 	if s.othersWatching() {
@@ -56,7 +56,7 @@ func (s *Server) AutoUpdate(ctx context.Context) {
 			continue
 		}
 		if st.Latest.Version == tried && time.Since(triedAt) < autoUpdateRetry || !s.autoUpdates(ctx) ||
-			st.Latest.Version == s.updater.FailedVersion() {
+			st.Latest.Version == s.updater.FailedVersion() || s.notInstalled.Load() == st.Latest.Version {
 			continue
 		}
 		tried, triedAt = st.Latest.Version, time.Now()

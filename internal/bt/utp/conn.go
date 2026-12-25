@@ -17,7 +17,11 @@ type Conn struct {
 	lastAck          uint16
 	lastTimeDiff     uint32
 	peerWndSize      uint32
+	sentWndSize      uint32
 	cur_window       uint32
+	sendWindow       uint32
+	steadyFrom       uint32
+	slowedDown       time.Time
 	connKey          connKey
 
 	readBuf         []byte
@@ -86,18 +90,19 @@ func (c *Conn) wndSize() uint32 {
 
 func (c *Conn) makePacket(_type st, connID, seqNr uint16, payload []byte) (p []byte) {
 	var selAck selectiveAckBitmask
-	for i := 1; i < len(c.inbound); i++ {
+	for i := 1; i < len(c.inbound) && i <= maxSelectiveAckBits; i++ {
 		if c.inbound[i].seen {
 			selAck.SetBit(i - 1)
 		}
 	}
+	c.sentWndSize = c.wndSize()
 	h := header{
 		Type:          _type,
 		Version:       1,
 		ConnID:        connID,
 		SeqNr:         seqNr,
 		AckNr:         c.ack_nr,
-		WndSize:       c.wndSize(),
+		WndSize:       c.sentWndSize,
 		Timestamp:     c.timestamp(),
 		TimestampDiff: c.lastTimeDiff,
 	}
@@ -173,6 +178,9 @@ func (c *Conn) write(_type st, connID uint16, payload []byte, seqNr uint16) (n i
 		payload = payload[:maxPayloadSize]
 	}
 	err = c.send(_type, connID, payload, seqNr)
+	if _type == stData && !errors.Is(err, net.ErrClosed) {
+		err = nil
+	}
 	if err != nil {
 		c.destroy(fmt.Errorf("error sending packet: %s", err))
 		return
@@ -237,9 +245,12 @@ func (c *Conn) ack(nr uint16) {
 	s := c.unackedSends[i]
 	latency, first := s.Ack()
 	if first {
+		c.speedUp(s.payloadSize)
 		c.cur_window -= s.payloadSize
 		c.updateCanWrite()
-		c.addLatency(latency)
+		if s._type != stSyn || s.numResends == 0 {
+			c.addLatency(latency)
+		}
 	}
 	for len(c.unackedSends) != 0 {
 		if !c.unackedSends[0].acked.IsSet() {
@@ -273,8 +284,27 @@ func (c *Conn) seqSend(seqNr uint16) *send {
 
 func (c *Conn) resendTimeout() time.Duration {
 	l := c.latency()
-	ret := missinggo.JitterDuration(3*l, l)
-	return ret
+	return max(missinggo.JitterDuration(3*l, l), minResendTimeout)
+}
+
+func (c *Conn) speedUp(arrived uint32) {
+	if c.cur_window < c.sendWindow/2 {
+		return
+	}
+	if c.sendWindow >= c.steadyFrom {
+		arrived = arrived * packetsPerRoundTrip * maxPayloadSize / c.sendWindow
+	}
+	c.sendWindow = min(c.sendWindow+arrived, maxSendWindow)
+}
+
+func (c *Conn) slowDown() {
+	if time.Since(c.slowedDown) < c.latency() {
+		return
+	}
+	c.slowedDown = time.Now()
+	c.sendWindow = max(c.sendWindow*4/5, minSendWindow)
+	c.steadyFrom = c.sendWindow
+	c.updateCanWrite()
 }
 
 func (c *Conn) ackSkipped(seqNr uint16) {
@@ -289,8 +319,9 @@ func (c *Conn) ackSkipped(seqNr uint16) {
 	switch send.acksSkipped {
 	case 3, 60:
 		ackSkippedResends.Add(1)
+		c.slowDown()
 		send.resend()
-		send.resendTimer.Reset(c.resendTimeout() * time.Duration(send.numResends))
+		send.resendTimer.Reset(c.resendTimeout() * time.Duration(max(1, send.numResends)))
 	default:
 	}
 }
@@ -317,6 +348,7 @@ func (c *Conn) processDelivery(h header, payload []byte) {
 	defer c.lazyDestroy()
 	c.assertHeader(h)
 	c.peerWndSize = h.WndSize
+	c.updateCanWrite()
 	c.applyAcks(h)
 	if h.Timestamp == 0 {
 		c.lastTimeDiff = 0
@@ -354,6 +386,9 @@ func (c *Conn) processDelivery(h header, payload []byte) {
 		}
 		return
 	}
+	if inboundIndex > 0 && uint32(len(payload)) > c.wndSize() {
+		return
+	}
 	for inboundIndex >= len(c.inbound) {
 		c.inbound = append(c.inbound, recv{})
 	}
@@ -369,7 +404,11 @@ func (c *Conn) applyAcks(h header) {
 		case extensionTypeSelectiveAck:
 			c.ackSkipped(h.AckNr + 1)
 			bitmask := selectiveAckBitmask{ext.Bytes}
-			for i := 0; i < bitmask.NumBits(); i++ {
+			received := bitmask.NumBits()
+			for received > 0 && !bitmask.BitIsSet(received-1) {
+				received--
+			}
+			for i := 0; i < received; i++ {
 				if bitmask.BitIsSet(i) {
 					nr := h.AckNr + 2 + uint16(i)
 					c.ack(nr)
@@ -442,10 +481,19 @@ func (c *Conn) writeFin() {
 }
 
 func (c *Conn) destroy(reason error) {
-	c.destroyed.Set()
+	if !c.destroyed.Set() {
+		return
+	}
 	if c.err == nil {
 		c.err = reason
 	}
+	c.packetReadTimeoutTimer.Stop()
+	for _, s := range c.unackedSends {
+		if s.resendTimer != nil {
+			s.resendTimer.Stop()
+		}
+	}
+	c.inbound, c.inboundWnd = nil, 0
 	c.detach()
 }
 
@@ -478,6 +526,9 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		c.updateReadBufNotEmpty()
 		if n != 0 {
 			c.processInbound()
+			if c.sentWndSize < minMTU && c.wndSize() >= readBufferLen/2 && !c.destroyed.IsSet() {
+				c.pendSendState()
+			}
 			return
 		}
 		if c.gotFin.IsSet() || c.closed.IsSet() {
@@ -515,7 +566,7 @@ func (c *Conn) String() string {
 func (c *Conn) updateCanWrite() {
 	c.canWrite.SetBool(c.synAcked &&
 		len(c.unackedSends) < maxUnackedSends &&
-		c.cur_window <= c.peerWndSize)
+		(c.cur_window == 0 || c.cur_window+maxPayloadSize <= min(c.peerWndSize, c.sendWindow)))
 }
 
 func (c *Conn) Write(p []byte) (n int, err error) {
@@ -559,8 +610,7 @@ func (c *Conn) Write(p []byte) (n int, err error) {
 
 func (c *Conn) detach() {
 	s := c.socket
-	_, ok := s.conns[c.connKey]
-	if !ok {
+	if s.conns[c.connKey] != c {
 		return
 	}
 	delete(s.conns, c.connKey)

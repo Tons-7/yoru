@@ -63,6 +63,10 @@ if (process.platform !== 'win32') {
   process.exit(failures ? 1 : 0)
 }
 
+const open = ['mpv.exe', 'vlc.exe'].filter((name) => commandLines(name).length > 0)
+check(open.length === 0, 'no mpv or VLC is open before the test', open.length ? `close ${open.join(' and ')} first` : '')
+if (open.length) process.exit(1)
+
 await post('/api/local/paths', { paths: [LIB] })
 await post('/api/local/scan', {})
 let files = []

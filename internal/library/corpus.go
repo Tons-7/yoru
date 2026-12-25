@@ -69,8 +69,14 @@ func (i *Ingester) Run(ctx context.Context, force bool) (Report, error) {
 		if err != nil {
 			return rep, errors.Join(seedErr, fmt.Errorf("fetch titles: %w", err))
 		}
-		rep.Linked = i.linkNew(anilist.Background(ctx), recent, !before.IsZero())
-		if err := i.store.MarkSource(ctx, "animeapi", upstream); err != nil {
+		announce := !before.IsZero()
+		if announce {
+			if recent, err = i.store.SeasonChecks(ctx); err != nil {
+				return rep, errors.Join(seedErr, err)
+			}
+		}
+		rep.Linked = i.linkNew(anilist.Background(ctx), recent, announce)
+		if err := i.mark(ctx, "animeapi", upstream); err != nil {
 			return rep, errors.Join(seedErr, err)
 		}
 	}
@@ -85,18 +91,32 @@ func (i *Ingester) due(ctx context.Context, name string, every time.Duration, fo
 	if err != nil {
 		return true, err
 	}
-	return at.IsZero() || time.Since(at) > every, nil
+	return at.IsZero() || time.Since(at) > every || !i.store.DataNoted(ctx, name), nil
 }
 
 func (i *Ingester) seed(ctx context.Context) (int, error) {
 	i.log.Info("seeding title corpus")
 
+	known, err := i.store.KnownIDs(ctx)
+	if err != nil {
+		return 0, err
+	}
+	lastYear := time.Now().Year() - 1
 	batch := make([]store.CorpusEntry, 0, 2000)
 	var total, titles int
 
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
+		}
+		var recent []int
+		for _, e := range batch {
+			if _, seen := known[e.AniListID]; !seen && e.AniListID > 0 && e.Year >= lastYear {
+				recent = append(recent, e.AniListID)
+			}
+		}
+		if err := i.store.QueueSeasonCheck(ctx, recent); err != nil {
+			return err
 		}
 		n, err := i.store.SaveCorpus(ctx, batch)
 		if err != nil {
@@ -123,7 +143,12 @@ func (i *Ingester) seed(ctx context.Context) (int, error) {
 	}
 
 	i.log.Info("corpus seeded", "anime", total, "titles", titles)
-	return total, i.store.MarkSource(ctx, "manami", count)
+	return total, i.mark(ctx, "manami", count)
+}
+
+func (i *Ingester) mark(ctx context.Context, source string, records int) error {
+	seen, at := i.fetcher.Made(source)
+	return errors.Join(i.store.MarkSource(ctx, source, records), i.store.NoteData(ctx, source, seen, at))
 }
 
 func (i *Ingester) discover(ctx context.Context) ([]int, int, error) {
@@ -148,7 +173,6 @@ func (i *Ingester) discover(ctx context.Context) ([]int, int, error) {
 }
 
 func (i *Ingester) fetchTitles(ctx context.Context, ids []int) (fetched, titles, dead int, recent []int, err error) {
-	thisYear := time.Now().Year()
 	for start := 0; start < len(ids); start += batchSize {
 		chunk := ids[start:min(start+batchSize, len(ids))]
 
@@ -160,13 +184,17 @@ func (i *Ingester) fetchTitles(ctx context.Context, ids []int) (fetched, titles,
 
 		entries := make([]store.CorpusEntry, 0, len(media))
 		found := make(map[int]struct{}, len(media))
+		var fresh []int
 		for _, m := range media {
 			found[m.ID] = struct{}{}
 			entries = append(entries, mediaToEntry(m))
-			airing := m.Status != nil && (*m.Status == "RELEASING" || *m.Status == "NOT_YET_RELEASED")
-			if airing || (m.StartDate.Year != nil && *m.StartDate.Year >= thisYear-1) {
-				recent = append(recent, m.ID)
+			if recentlyMade(m) {
+				fresh = append(fresh, m.ID)
 			}
+		}
+		recent = append(recent, fresh...)
+		if err := i.store.QueueSeasonCheck(ctx, fresh); err != nil {
+			return fetched, titles, dead, recent, err
 		}
 
 		n, err := i.store.SaveCorpus(ctx, entries)
@@ -190,6 +218,13 @@ func (i *Ingester) fetchTitles(ctx context.Context, ids []int) (fetched, titles,
 	return fetched, titles, dead, recent, nil
 }
 
+func recentlyMade(m anilist.Media) bool {
+	if m.Status != nil && (*m.Status == "RELEASING" || *m.Status == "NOT_YET_RELEASED") {
+		return true
+	}
+	return m.StartDate.Year != nil && *m.StartDate.Year >= time.Now().Year()-1
+}
+
 func (i *Ingester) linkNew(ctx context.Context, ids []int, announce bool) int {
 	const maxIDs, maxWalks, maxAnnounce = 100, 20, 1000
 	if i.Relations == nil || len(ids) == 0 {
@@ -205,7 +240,8 @@ func (i *Ingester) linkNew(ctx context.Context, ids []int, announce bool) int {
 
 	walked, failed := 0, 0
 	for start := 0; start < len(ids) && (announce || walked < maxWalks); start += 25 {
-		media, err := i.al.Relations(ctx, ids[start:min(start+25, len(ids))])
+		batch := ids[start:min(start+25, len(ids))]
+		media, err := i.al.Relations(ctx, batch)
 		if err != nil {
 			i.log.Warn("relations of new anime", "err", err)
 			if failed++; failed >= 2 {
@@ -233,6 +269,9 @@ func (i *Ingester) linkNew(ctx context.Context, ids []int, announce bool) int {
 				walked++
 			}
 		}
+		if err := i.store.SeasonChecked(ctx, batch); err != nil {
+			i.log.Warn("clear season checks", "err", err)
+		}
 	}
 	if walked > 0 {
 		i.log.Info("new anime linked to saved shows", "count", walked)
@@ -243,6 +282,12 @@ func (i *Ingester) linkNew(ctx context.Context, ids []int, announce bool) int {
 var seasonNews = map[string]bool{"CURRENT": true, "REPEATING": true, "COMPLETED": true, "PAUSED": true, "PLANNING": true}
 
 func (i *Ingester) announceSeason(ctx context.Context, m anilist.RelatedMedia) {
+	if own, err := i.store.ListEntry(ctx, m.ID); err != nil || own.Status != "" {
+		return
+	}
+	if f, err := i.store.FollowOf(ctx, m.ID); err == nil && f.On {
+		return
+	}
 	for _, e := range m.Relations.Edges {
 		if e.Type != "PREQUEL" || e.Node.Type != "ANIME" {
 			continue

@@ -17,6 +17,7 @@ type Job struct {
 	Name    string
 	Every   time.Duration
 	OnStart bool
+	Steady  bool
 	Run     Func
 
 	Interval func() time.Duration
@@ -161,18 +162,30 @@ func (s *Scheduler) loop(ctx context.Context, name string, delay time.Duration) 
 		if !s.sleep(ctx, e, wait, retry) {
 			return
 		}
+		if e.overslept(time.Now()) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wakeSettle):
+			}
+		}
 		s.execute(ctx, e)
+		if e.job.every() > longestStartRetry {
+			e.mu.Lock()
+			startRetry = e.consecutive > 0
+			e.mu.Unlock()
+		}
 	}
 }
 
 func (e *entry) due(retry bool) time.Duration {
 	every := e.job.every()
-	if retry {
-		return min(every, startRetryAfter)
-	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.consecutive > 0 {
+	if retry && e.consecutive > 0 {
+		return min(every, longestStartRetry, startRetryAfter<<min(max(e.consecutive-1, 0), 6))
+	}
+	if e.consecutive > 0 && !e.job.Steady {
 		return backoff(every, e.consecutive)
 	}
 	return every
@@ -182,15 +195,26 @@ func (s *Scheduler) sleep(ctx context.Context, e *entry, wait time.Duration, ret
 	started := time.Now()
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+	clock := time.NewTicker(time.Minute)
+	defer clock.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return false
 		case <-timer.C:
 			return true
+		case <-clock.C:
+			if e.overslept(time.Now()) {
+				return true
+			}
 		case <-e.retime:
-			next := started.Add(e.due(retry))
+			wait := e.due(retry)
 			e.mu.Lock()
+			from := started
+			if e.lastOK.After(from) {
+				from = e.lastOK
+			}
+			next := from.Add(wait)
 			e.nextRun = next
 			e.mu.Unlock()
 			timer.Reset(max(0, time.Until(next)))
@@ -211,10 +235,24 @@ func (s *Scheduler) Retime(names ...string) {
 
 var startRetryAfter = 5 * time.Minute
 
+const longestStartRetry = 6 * time.Hour
+
 func backoff(base time.Duration, failures int) time.Duration {
 	capped := math.Min(float64(failures), 5)
 	wait := time.Duration(float64(base) * math.Pow(2, capped))
-	return max(min(wait, 6*time.Hour), base)
+	longest := 6 * time.Hour
+	if base < time.Hour {
+		longest = 30 * time.Minute
+	}
+	return max(min(wait, longest), base)
+}
+
+var wakeSettle = 30 * time.Second
+
+func (e *entry) overslept(now time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return now.Round(0).Sub(e.nextRun.Round(0)) > time.Minute
 }
 
 func (s *Scheduler) execute(ctx context.Context, e *entry) error {
@@ -241,6 +279,7 @@ func (s *Scheduler) finish(ctx context.Context, e *entry, run Func) error {
 
 	e.mu.Lock()
 	e.running, e.runs, e.took = false, e.runs+1, took
+	recovered := err == nil && e.consecutive > 0
 	if err != nil {
 		e.failures++
 		e.consecutive++
@@ -251,6 +290,9 @@ func (s *Scheduler) finish(ctx context.Context, e *entry, run Func) error {
 	}
 	e.mu.Unlock()
 
+	if recovered {
+		s.Retime(e.job.Name)
+	}
 	if err != nil {
 		s.log.Warn("job failed", "job", e.job.Name, "err", err, "took", took.Round(time.Millisecond))
 	}

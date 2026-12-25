@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -87,6 +89,88 @@ func TestActivityListsOtherDevicesPlaying(t *testing.T) {
 	report(phone, true)
 	if got := activity(); len(got) != 1 {
 		t.Errorf("one device pausing took the other with it: %v", got)
+	}
+}
+
+func TestActivityCountsTheFriendsInARoom(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	guests := func() any {
+		t.Helper()
+		var out map[string]any
+		json.Unmarshal(h.host(t, "GET", "/api/app/activity", "").Body.Bytes(), &out)
+		return out["guests"]
+	}
+	if got := guests(); got != float64(0) {
+		t.Fatalf("without a room: %v guests", got)
+	}
+	room, _ := openRoom(t, h)
+	if got := guests(); got != float64(0) {
+		t.Errorf("alone in the room: %v guests, want 0", got)
+	}
+	left := &togetherMember{ID: "kim", Name: "Kim", Admitted: true}
+	room.members = append(room.members, left, &togetherMember{ID: "alex", Name: "Alex", Admitted: true, Connected: true},
+		&togetherMember{ID: "sam", Name: "Sam", Connected: true})
+	if got := guests(); got != float64(1) {
+		t.Errorf("with one friend in, one gone and one still asking: %v guests, want 1", got)
+	}
+	room.ended = true
+	if got := guests(); got != float64(0) {
+		t.Errorf("after the room ended: %v guests", got)
+	}
+}
+
+func TestLeavingNamesWhoStillWatches(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	seedShow(t, h, 7, 12)
+	if got := h.server.ExitStops(t.Context()); len(got) != 0 {
+		t.Fatalf("nobody watches, yet %q", got)
+	}
+	phone := httptest.NewRequest("POST", "/api/progress", nil)
+	phone.RemoteAddr = "192.168.1.50:5555"
+	phone.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Mobile Safari/537.36")
+	h.server.noteWatching(phone, 7, 3, false)
+	room, _ := openRoom(t, h)
+	room.members = append(room.members, &togetherMember{ID: "alex", Name: "Alex", Admitted: true, Connected: true})
+	want := []string{
+		"Chrome on Android is watching " + h.store.ShownTitle(t.Context(), 7) + ", episode 3",
+		"Your watch-together room, with 1 friend in it",
+	}
+	if got := h.server.ExitStops(t.Context()); !slices.Equal(got, want) {
+		t.Errorf("leaving stops %q, want %q", got, want)
+	}
+}
+
+func TestTheStartMenuSwitch(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	in, has, is, other, set := false, hasStartMenu, inStartMenu, otherInStartMenu, setInStartMenu
+	t.Cleanup(func() { hasStartMenu, inStartMenu, otherInStartMenu, setInStartMenu = has, is, other, set })
+	hasStartMenu = true
+	inStartMenu = func(string) bool { return in }
+	otherInStartMenu = func(string) string { return "" }
+	setInStartMenu = func(_ string, on bool) error { in = on; return nil }
+	shows := func(method, path, body string) bool {
+		t.Helper()
+		rec := h.host(t, method, path, body)
+		var out struct {
+			StartMenu struct{ On bool }
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body)
+		}
+		return out.StartMenu.On
+	}
+	if shows("GET", "/api/app/startup", "") {
+		t.Error("on before it was turned on")
+	}
+	if !shows("POST", "/api/app/start-menu", `{"on":true}`) || !in {
+		t.Error("turning it on added nothing")
+	}
+	if shows("POST", "/api/app/start-menu", `{"on":false}`) || in {
+		t.Error("turning it off removed nothing")
+	}
+	hasStartMenu = false
+	if rec := h.host(t, "GET", "/api/app/startup", ""); strings.Contains(rec.Body.String(), "startMenu") {
+		t.Errorf("a computer without a Start menu offers one: %s", rec.Body)
 	}
 }
 

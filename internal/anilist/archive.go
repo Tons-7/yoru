@@ -26,12 +26,42 @@ func (c *Client) archiver() Archive {
 	return c.archive
 }
 
-const downFor = 30 * time.Second
+const (
+	downFor   = 30 * time.Second
+	pageTry   = 8 * time.Second
+	pageLimit = 15 * time.Second
+)
 
 func (c *Client) markDown() {
 	c.mu.Lock()
-	c.downUntil = time.Now().Add(downFor)
+	c.downUntil, c.unanswered = time.Now().Add(downFor), true
 	c.mu.Unlock()
+}
+
+func (c *Client) markUp() {
+	c.mu.Lock()
+	c.downUntil, c.unanswered = time.Time{}, false
+	c.mu.Unlock()
+}
+
+func (c *Client) noteKept(ctx context.Context) {
+	c.mu.Lock()
+	unanswered := c.unanswered
+	c.mu.Unlock()
+	if !unanswered {
+		servedFrom(ctx).noteLive()
+	}
+}
+
+var ErrDown = errors.New("AniList isn't answering right now")
+
+type pageKey struct{}
+
+func forPage(ctx context.Context) context.Context {
+	if servedFrom(ctx) == nil || ctx.Value(backgroundKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, pageKey{}, true)
 }
 
 func (c *Client) Down() bool { return c.isDown() }
@@ -50,35 +80,6 @@ func archiveKey(body []byte, account string) string {
 		sum.Write([]byte(account))
 	}
 	return hex.EncodeToString(sum.Sum(nil))
-}
-
-func signedInKey(body []byte) string {
-	sum := sha256.New()
-	sum.Write(body)
-	sum.Write([]byte{1})
-	return hex.EncodeToString(sum.Sum(nil))
-}
-
-type savedKey struct {
-	own, older string
-}
-
-func savedKeyFor(body []byte, account string) savedKey {
-	k := savedKey{own: archiveKey(body, account)}
-	if account != "" {
-		k.older = signedInKey(body)
-	}
-	return k
-}
-
-func loadSaved(ctx context.Context, archive Archive, k savedKey) ([]byte, time.Time, bool) {
-	if body, at, ok := archive.LoadAnswer(ctx, k.own); ok {
-		return body, at, true
-	}
-	if k.older == "" {
-		return nil, time.Time{}, false
-	}
-	return archive.LoadAnswer(ctx, k.older)
 }
 
 func Unreachable(ctx context.Context, err error) bool { return unreachable(ctx, err) }
@@ -182,18 +183,20 @@ func ownAnswer(ctx context.Context) context.Context { return context.WithValue(c
 
 func keepsAnswers(ctx context.Context) bool { return ctx.Value(ownKey{}) == nil }
 
-func (c *Client) fromArchive(ctx context.Context, key savedKey, out any) bool {
+func (c *Client) fromArchive(ctx context.Context, key string, out any) bool {
 	served, archive := servedFrom(ctx), c.archiver()
 	if served == nil || archive == nil || !keepsAnswers(ctx) {
 		return false
 	}
-	body, at, ok := loadSaved(ctx, archive, key)
+	body, at, ok := archive.LoadAnswer(ctx, key)
 	if !ok || decodeInto(body, out) != nil {
 		return false
 	}
 	served.noteSaved(at)
 	return true
 }
+
+var recheckWait = 10 * time.Second
 
 const recheckQuery = `query Recheck { Page(perPage: 1) { pageInfo { total } } }`
 
@@ -203,13 +206,15 @@ func (c *Client) Recheck(ctx context.Context) error {
 	c.downUntil = time.Time{}
 	c.mu.Unlock()
 	var out struct{}
-	err := c.QueryFresh(ctx, recheckQuery, nil, &out)
-	if err != nil {
-		c.mu.Lock()
-		if c.downUntil.Before(was) {
-			c.downUntil = was
-		}
-		c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, recheckWait)
+	defer cancel()
+	err := c.QueryFresh(context.WithValue(ctx, anonymousKey{}, true), recheckQuery, nil, &out)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		c.unanswered = false
+	} else if c.downUntil.Before(was) {
+		c.downUntil = was
 	}
 	return err
 }

@@ -1,31 +1,33 @@
-import { useCallback, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { ConfirmInline } from './ui'
+import { RemoveNote } from './Rating'
 import { LIST_STATUSES, type ListStatus } from '../lib/api'
 import { useRemoveStatus, useSetStatus } from '../lib/queries'
 import { cx } from '../lib/format'
-import { useAnchorBox, useDismiss, useModalFocus } from '../lib/hooks'
+import { toast } from '../lib/toast'
+import { useAnchorBox, useDismiss, useModalFocus, walkMenu } from '../lib/hooks'
 
 export function StatusMenu({
   animeId,
+  title,
   current,
   compact,
   quiet,
   tile,
-  onDone,
   onNotInterested,
 }: {
   animeId: number
+  title?: string
   current?: string | null
   compact?: boolean
   quiet?: boolean
   tile?: boolean
-  onDone?: () => void
   onNotInterested?: () => void
 }) {
   const [open, setOpen] = useState(false)
   const close = useCallback(() => setOpen(false), [])
-  const ref = useDismiss<HTMLDivElement>(close, open)
+  const ref = useDismiss<HTMLDivElement>(close, open, true)
   const trigger = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   useModalFocus(menuRef, open)
@@ -33,6 +35,26 @@ export function StatusMenu({
   const [confirmRewatch, setConfirmRewatch] = useState(false)
   const remove = useRemoveStatus()
   const [confirmRemove, setConfirmRemove] = useState(false)
+  const error = setStatus.error ?? remove.error
+  const done = () => {
+    setConfirmRewatch(false)
+    setConfirmRemove(false)
+    setOpen(false)
+  }
+  const change = (status: ListStatus) => {
+    remove.reset()
+    setStatus.mutate({ animeId, status }, { onSuccess: done })
+  }
+  const takeOff = () => {
+    setStatus.reset()
+    remove.mutate(animeId, { onSuccess: done })
+  }
+  const failed = useEffectEvent((e: Error) => {
+    if (!open) toast(`Couldn't change your list: ${e.message}`)
+  })
+  useEffect(() => {
+    if (error) failed(error)
+  }, [error])
 
   const active = LIST_STATUSES.find((s) => s.value === current)
 
@@ -52,7 +74,7 @@ export function StatusMenu({
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={active ? `Listed as ${active.label}` : 'Add to list'}
+        aria-label={`${active ? `Listed as ${active.label}` : 'Add to list'}${title ? `: ${title}` : ''}`}
         onClick={(e) => {
           e.preventDefault()
           e.stopPropagation()
@@ -72,7 +94,7 @@ export function StatusMenu({
           compact
             ? active && !quiet
               ? 'bg-accent-500 text-on-accent shadow-md shadow-black/40 hover:bg-accent-600'
-              : 'bg-base-950/60 text-white/90 backdrop-blur-sm hover:bg-base-950/80 hover:text-white'
+              : 'bg-base-950/75 text-white/90 hover:bg-base-950/90 hover:text-white'
             : 'bg-base-800 text-base-100 hover:bg-base-750',
         )}
       >
@@ -89,6 +111,8 @@ export function StatusMenu({
         <div
           ref={menuRef}
           role="menu"
+          aria-label="List status"
+          onKeyDown={walkMenu}
           data-portal-menu
           style={{ top: menu.top, bottom: menu.bottom, left: menu.left, maxHeight: menu.maxHeight }}
           className="fixed z-50 w-48 origin-top-right animate-rise overflow-y-auto overscroll-contain rounded-xl bg-base-750 p-1 shadow-panel"
@@ -96,7 +120,8 @@ export function StatusMenu({
           {LIST_STATUSES.map((status) => (
             <button
               key={status.value}
-              role="menuitem"
+              role="menuitemradio"
+              aria-checked={status.value === current}
               disabled={setStatus.isPending || remove.isPending}
               onClick={(e) => {
                 e.preventDefault()
@@ -106,15 +131,7 @@ export function StatusMenu({
                   return
                 }
                 setConfirmRewatch(false)
-                setStatus.mutate(
-                  { animeId, status: status.value as ListStatus },
-                  {
-                    onSuccess: () => {
-                      setOpen(false)
-                      onDone?.()
-                    },
-                  },
-                )
+                change(status.value)
               }}
               className={cx(
                 'flex min-h-10 w-full items-center justify-between rounded-lg px-2.5 text-left text-sm transition-colors pointer-coarse:min-h-11',
@@ -128,44 +145,27 @@ export function StatusMenu({
             </button>
           ))}
           {confirmRewatch && (
-            <Confirming note="Progress and ticks reset">
+            <Confirming>
               <ConfirmInline
+                note="Progress and ticks reset"
                 label={setStatus.isPending ? 'Starting…' : 'Rewatch'}
                 tone="accent"
                 size="sm"
                 pending={setStatus.isPending}
-                onConfirm={() =>
-                  setStatus.mutate(
-                    { animeId, status: 'REPEATING' },
-                    {
-                      onSuccess: () => {
-                        setConfirmRewatch(false)
-                        setOpen(false)
-                        onDone?.()
-                      },
-                    },
-                  )
-                }
+                onConfirm={() => change('REPEATING')}
                 onCancel={() => setConfirmRewatch(false)}
               />
             </Confirming>
           )}
           {current &&
             (confirmRemove ? (
-              <Confirming note="Also removes it from AniList and MyAnimeList">
+              <Confirming>
                 <ConfirmInline
+                  note={<RemoveNote />}
                   label={remove.isPending ? 'Removing…' : 'Remove'}
                   size="sm"
                   pending={remove.isPending}
-                  onConfirm={() =>
-                    remove.mutate(animeId, {
-                      onSuccess: () => {
-                        setConfirmRemove(false)
-                        setOpen(false)
-                        onDone?.()
-                      },
-                    })
-                  }
+                  onConfirm={takeOff}
                   onCancel={() => setConfirmRemove(false)}
                 />
               </Confirming>
@@ -196,12 +196,23 @@ export function StatusMenu({
               Not interested
             </button>
           )}
-          {(setStatus.isError || remove.isError) && (
-            <p className="mt-1 border-t border-base-700 px-2.5 pt-1.5 pb-1 text-xs text-red-300">
-              {((setStatus.error ?? remove.error) as Error).message}
-            </p>
+          {error && (
+            <div className="mt-1 border-t border-base-700 pt-1.5">
+              <p role="alert" className="px-2.5 pb-1 text-xs text-red-300">{error.message}</p>
+              <button
+                role="menuitem"
+                onClick={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  if (setStatus.isError) change(setStatus.variables.status)
+                  else takeOff()
+                }}
+                className="flex min-h-10 w-full items-center rounded-lg px-2.5 text-left text-sm text-base-100 transition-colors hover:bg-base-700 pointer-coarse:min-h-11"
+              >
+                Try again
+              </button>
+            </div>
           )}
-
         </div>,
         document.body,
       )}
@@ -209,13 +220,12 @@ export function StatusMenu({
   )
 }
 
-function Confirming({ note, children }: { note: string; children: ReactNode }) {
+function Confirming({ children }: { children: ReactNode }) {
   return (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="mt-1 flex flex-wrap items-center gap-2 border-t border-base-700 px-2.5 py-2"
+      className="mt-1 flex flex-wrap items-center gap-2 border-t border-base-700 px-2.5 py-2 **:data-confirm-note:basis-full"
     >
-      <span className="basis-full text-xs text-base-400">{note}</span>
       {children}
     </div>
   )

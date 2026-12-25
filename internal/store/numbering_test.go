@@ -166,9 +166,6 @@ func TestSaveEpisodesKeepsAliasesAndPrunesStaleRows(t *testing.T) {
 	if alias, _ := s.EpisodeAlias(ctx, 7, 1); alias.Tvdb != 41 || alias.Absolute != 407 {
 		t.Errorf("alias = %+v", alias)
 	}
-	if got := (EpisodeAlias{Tvdb: 42}).Numbers(); len(got) != 1 || got[0] != 42 {
-		t.Errorf("numbers = %v", got)
-	}
 
 	if err := s.EnsureAnime(ctx, 8); err != nil {
 		t.Fatal(err)
@@ -176,10 +173,10 @@ func TestSaveEpisodesKeepsAliasesAndPrunesStaleRows(t *testing.T) {
 	if _, err := s.SaveEpisodes(ctx, 8, []metadata.Episode{{Number: 1, TvdbNumber: 1, Absolute: 1}}); err != nil {
 		t.Fatal(err)
 	}
-	if alias, _ := s.EpisodeAlias(ctx, 8, 1); len(alias.Numbers()) != 0 {
+	if alias, _ := s.EpisodeAlias(ctx, 8, 1); alias.Tvdb != 0 || alias.Absolute != 0 {
 		t.Errorf("alias = %+v, want none", alias)
 	}
-	if alias, _ := s.EpisodeAlias(ctx, 9, 1); len(alias.Numbers()) != 0 {
+	if alias, _ := s.EpisodeAlias(ctx, 9, 1); alias.Tvdb != 0 || alias.Absolute != 0 {
 		t.Errorf("unknown show has alias %+v", alias)
 	}
 
@@ -189,7 +186,7 @@ func TestSaveEpisodesKeepsAliasesAndPrunesStaleRows(t *testing.T) {
 	if _, err := s.SaveEpisodes(ctx, 10, []metadata.Episode{{Number: 1, TvdbNumber: 2}}); err != nil {
 		t.Fatal(err)
 	}
-	if alias, _ := s.EpisodeAlias(ctx, 10, 1); len(alias.Numbers()) != 0 || alias.StatedTvdb {
+	if alias, _ := s.EpisodeAlias(ctx, 10, 1); alias.Tvdb != 0 || alias.Absolute != 0 || alias.StatedTvdb {
 		t.Errorf("a special's number: alias = %+v, want none, left to the franchise count", alias)
 	}
 }

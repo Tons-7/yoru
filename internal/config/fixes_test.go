@@ -49,7 +49,7 @@ func TestSecondLaunchTakesACleanExitAsTheHandOff(t *testing.T) {
 		}
 		return nil, ""
 	}
-	showTab = func(string) { tabs++ }
+	showTab = func(string) error { tabs++; return nil }
 	t.Cleanup(func() { showWindow, showTab = oldWindow, oldTab })
 
 	OpenApp(context.Background(), "http://localhost:4321", "P", nil)

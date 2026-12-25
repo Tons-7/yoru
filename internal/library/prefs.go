@@ -73,13 +73,6 @@ func defaultScorePrefs() scorePrefs { return score.DefaultPreferences() }
 func prefsFromSettings(p store.Prefs) scorePrefs {
 	prefs := score.DefaultPreferences()
 
-	var tiers []string
-	if err := json.Unmarshal([]byte(p.String("quality.ladder")), &tiers); err == nil && len(tiers) > 0 {
-		prefs.Ladder = make([]score.Tier, 0, len(tiers))
-		for _, t := range tiers {
-			prefs.Ladder = append(prefs.Ladder, score.ParseTier(t))
-		}
-	}
 	prefs.Ladder = withCodec(prefs.Ladder, p.String("quality.codec"))
 	if limit := p.String("quality.prefer"); limit == "720p" || limit == "480p" {
 		prefs.Ladder = upTo(limit, prefs.Ladder)

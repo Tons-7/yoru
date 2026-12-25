@@ -95,7 +95,7 @@ func TestASeasonThenAnEpisodeIsNotARange(t *testing.T) {
 		"Show Seasons 1-3/Show - 05.mkv":                  0,
 		"Show Season 1-3/Show - 05.mkv":                   0,
 	} {
-		if got := pathSeason(name); got != want {
+		if got := PathSeason(name); got != want {
 			t.Errorf("%q: season %d, want %d", name, got, want)
 		}
 	}

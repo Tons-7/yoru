@@ -49,6 +49,7 @@ func (pc *PeerConn) messageWriterRunner() {
 	}()
 	defer pc.locker().Unlock()
 	defer pc.close()
+	defer func() { pc.lost = pc.lost || !pc.closed.IsSet() }()
 	defer pc.locker().Lock()
 	pc.messageWriter.run(pc.t.cl.config.KeepAliveTimeout)
 }
@@ -69,10 +70,7 @@ type peerConnMsgWriter struct {
 	writeCond   chansync.BroadcastCond
 	writeBuffer *peerConnMsgWriterBuffer
 
-	totalWriteDuration    time.Duration
-	totalBytesWritten     int64
-	totalDataBytesWritten int64
-	dataUploadRate        float64
+	dataUploadRate float64
 }
 
 func (cn *peerConnMsgWriter) run(keepAliveTimeout time.Duration) {
@@ -106,7 +104,6 @@ func (cn *peerConnMsgWriter) run(keepAliveTimeout time.Duration) {
 		}
 		var err error
 		startedWriting := time.Now()
-		startingBufLen := frontBuf.Len()
 		for frontBuf.Len() != 0 {
 			next := frontBuf.Bytes()
 			var n int
@@ -126,9 +123,6 @@ func (cn *peerConnMsgWriter) run(keepAliveTimeout time.Duration) {
 		writeDuration := time.Since(startedWriting)
 		cn.mu.Lock()
 		cn.dataUploadRate = float64(frontBuf.pieceDataBytes) / writeDuration.Seconds()
-		cn.totalWriteDuration += writeDuration
-		cn.totalBytesWritten += int64(startingBufLen)
-		cn.totalDataBytesWritten += int64(frontBuf.pieceDataBytes)
 		cn.mu.Unlock()
 		frontBuf.pieceDataBytes = 0
 		lastWrite = time.Now()
@@ -160,6 +154,12 @@ func (cn *peerConnMsgWriter) write(msg pp.Message) bool {
 
 func (cn *peerConnMsgWriter) writeBufferFull() bool {
 	return cn.writeBuffer.Len() >= writeBufferHighWaterLen
+}
+
+func (cn *peerConnMsgWriter) unsentReplies() int {
+	cn.mu.Lock()
+	defer cn.mu.Unlock()
+	return cn.writeBuffer.Len() - cn.writeBuffer.pieceDataBytes
 }
 
 func (cn *peerConnMsgWriter) backedUp() bool {

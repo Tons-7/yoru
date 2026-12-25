@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -92,13 +94,78 @@ func (t Torrent) announce() []string {
 	return t.Trackers
 }
 
+const maxOwnTrackers = 40
+
 func trackersOf(magnet string) []string {
 	_, query, ok := strings.Cut(magnet, "?")
 	if !ok {
 		return nil
 	}
 	values, _ := url.ParseQuery(query)
-	return values["tr"]
+	own := values["tr"]
+	return own[:min(len(own), maxOwnTrackers)]
+}
+
+const connectTimeout = 10 * time.Second
+
+func newHTTPClient(connect time.Duration) *http.Client {
+	client := &http.Client{Timeout: 30 * time.Second}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport := base.Clone()
+		transport.DialContext = (&net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}).DialContext
+		transport.TLSHandshakeTimeout = connect
+		client.Transport = transport
+	}
+	return client
+}
+
+type failuresKey struct{}
+
+type Failures struct {
+	mu   sync.Mutex
+	errs []error
+}
+
+func CollectFailures(ctx context.Context) (context.Context, *Failures) {
+	f := &Failures{}
+	return context.WithValue(ctx, failuresKey{}, f), f
+}
+
+func (f *Failures) Errors() []error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.errs)
+}
+
+func (f *Failures) note(errs []error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.errs = append(f.errs, errs...)
+}
+
+type hurryKey struct{}
+
+func Hurried(ctx context.Context) context.Context {
+	return context.WithValue(ctx, hurryKey{}, true)
+}
+
+type slowSite struct{}
+
+func (slowSite) Error() string { return "no answer yet" }
+func (slowSite) Timeout() bool { return true }
+
+var errSlowSite = slowSite{}
+
+func patienceLeft(waiting map[int]Source) (time.Duration, bool) {
+	var left time.Duration
+	for _, src := range waiting {
+		site, ok := src.(interface{ patience() time.Duration })
+		if !ok {
+			return 0, false
+		}
+		left = max(left, site.patience())
+	}
+	return left, true
 }
 
 type Multi struct {
@@ -112,19 +179,45 @@ func (m Multi) Search(ctx context.Context, q Query) ([]Torrent, error) {
 		torrents []Torrent
 		err      error
 	}
-	results := make([]result, len(m.Sources))
-
-	var wg sync.WaitGroup
+	type answer struct {
+		site int
+		result
+	}
+	answers := make(chan answer, len(m.Sources))
+	waiting := map[int]Source{}
 	for i, src := range m.Sources {
-		wg.Go(func() {
+		waiting[i] = src
+		go func() {
 			t, err := src.Search(ctx, q)
 			if err != nil {
 				err = fmt.Errorf("%s: %w", src.Name(), err)
 			}
-			results[i] = result{torrents: t, err: err}
-		})
+			answers <- answer{i, result{torrents: t, err: err}}
+		}()
 	}
-	wg.Wait()
+
+	results := make([]result, len(m.Sources))
+	hurried := ctx.Value(hurryKey{}) != nil
+	answered := false
+	for len(waiting) > 0 {
+		var enough <-chan time.Time
+		if left, known := patienceLeft(waiting); hurried && answered && known {
+			if left <= 0 {
+				for i, src := range waiting {
+					results[i].err = fmt.Errorf("%s: %w", src.Name(), errSlowSite)
+				}
+				break
+			}
+			enough = time.After(left)
+		}
+		select {
+		case a := <-answers:
+			results[a.site] = a.result
+			delete(waiting, a.site)
+			answered = answered || a.err == nil
+		case <-enough:
+		}
+	}
 
 	seen := make(map[string]int)
 	var out []Torrent
@@ -162,6 +255,9 @@ func (m Multi) Search(ctx context.Context, q Query) ([]Torrent, error) {
 
 	if len(errs) == len(results) && len(errs) > 0 {
 		return nil, errors.Join(errs...)
+	}
+	if f, ok := ctx.Value(failuresKey{}).(*Failures); ok {
+		f.note(errs)
 	}
 	return out, nil
 }

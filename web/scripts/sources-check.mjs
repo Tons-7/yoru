@@ -22,11 +22,14 @@ const scratch = join(tmpdir(), 'yoru-sources-e2e')
 const root = join(scratch, 'root')
 const appdata = join(scratch, 'appdata')
 const shots = join(scratch, 'shots')
-const binCache = join(tmpdir(), 'yoru-e2e-bin')
+const binCache = process.env.YORU_BIN_DIR ?? join(tmpdir(), 'yoru-e2e-bin')
 const yoruExe = join(binCache, exe('yoru'))
 const configPath = join(root, 'config.toml')
 
+const ANILIST_PORT = Number(PORT) + 1000
+
 let server
+let anilist
 let failures = 0
 const check = (ok, label, detail = '') => {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}${detail ? ` — ${detail}` : ''}`)
@@ -66,7 +69,10 @@ async function start(name) {
   const logFd = openSync(join(scratch, `${name}.log`), 'w')
   server = spawn(yoruExe, [], {
     cwd: root,
-    env: { ...process.env, YORU_ROOT: root, LOCALAPPDATA: appdata, APPDATA: appdata, YORU_NO_WINDOW: '1' },
+    env: {
+      ...process.env, YORU_ROOT: root, LOCALAPPDATA: appdata, APPDATA: appdata, YORU_NO_WINDOW: '1',
+      YORU_ANILIST_API: `http://127.0.0.1:${ANILIST_PORT}`, YORU_UPDATE_API: 'http://127.0.0.1:9',
+    },
     stdio: ['ignore', logFd, logFd],
     detached: process.platform !== 'win32',
   })
@@ -108,16 +114,14 @@ async function expectUnconfigured(page, label) {
     60000,
   )
   check(told, `${label}: playing says to add a release site`)
-  const another = await page.getByRole('button', { name: 'Try another release' }).click({ timeout: 10000 }).then(() => true, () => false)
-  check(another, `${label}: the error offers another release`)
-  check(
-    await until(
-      () => page.getByRole('dialog').getByText(/no release sites yet/i).isVisible().catch(() => false),
-      10000,
-    ),
-    `${label}: the release picker says the same`,
-  )
   await page.screenshot({ path: join(shots, `${label}-watch.png`) })
+  const add = page.getByRole('link', { name: 'Add a release site' })
+  check(await add.click({ timeout: 10000 }).then(() => true, () => false), `${label}: with a button to add one`)
+  check(
+    await until(() => page.getByRole('heading', { name: 'Release sites' }).first().isVisible().catch(() => false), 10000),
+    `${label}: which opens the release sites`,
+    page.url(),
+  )
 }
 
 try {
@@ -135,9 +139,13 @@ try {
     const r1 = spawnSync('pnpm run build', [], { cwd: webDir, shell: true, stdio: 'inherit' })
     if (r1.status !== 0) throw new Error('web build failed')
     mkdirSync(binCache, { recursive: true })
-    const r2 = spawnSync('go', ['build', '-o', yoruExe, './cmd/yoru'], { cwd: repo, stdio: 'inherit' })
+    rmSync(join(binCache, 'cover.mark'), { force: true })
+    const gui = process.platform === 'win32' ? ['-ldflags', '-H windowsgui'] : []
+    const r2 = spawnSync('go', ['build', ...gui, '-o', yoruExe, './cmd/yoru'], { cwd: repo, stdio: 'inherit' })
     if (r2.status !== 0) throw new Error('go build failed')
   }
+
+  anilist = spawn(process.execPath, [join(scriptDir, 'anilist-cache.mjs'), String(ANILIST_PORT)], { stdio: 'ignore', detached: process.platform !== 'win32' })
 
   const browser = await chromium.launch()
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
@@ -238,6 +246,7 @@ try {
   failures++
 } finally {
   killTree(server)
+  killTree(anilist)
   console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)
   if (process.env.KEEP === '1') {
     console.log(`scratch kept at ${scratch}`)

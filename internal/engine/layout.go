@@ -27,7 +27,9 @@ func newLayout(base string) *layout {
 		packs: map[metainfo.Hash]map[string][]string{}}
 }
 
-func (l *layout) top(name string, hash metainfo.Hash) string {
+func (l *layout) top(name string, hash metainfo.Hash) string { return l.pick(name, hash, nil) }
+
+func (l *layout) pick(name string, hash metainfo.Hash, inTheWay func(top string) bool) string {
 	name = safeName(name)
 	if !safeComponent(name) {
 		name = hash.HexString()
@@ -57,7 +59,7 @@ func (l *layout) top(name string, hash metainfo.Hash) string {
 			taken = true
 		}
 	}
-	if taken {
+	if taken || inTheWay != nil && l.base != "" && inTheWay(name) {
 		name = suffixed(name, hash)
 	}
 	l.tops[hash] = name
@@ -156,7 +158,7 @@ func (l *layout) shared(path string, hash metainfo.Hash, others []*bt.Torrent) b
 			continue
 		}
 		for _, f := range o.Files() {
-			if samePath(l.filePath(o, f), path) {
+			if under(l.filePath(o, f), path) {
 				return true
 			}
 		}

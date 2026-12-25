@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState, type RefObject } from 'react'
 import type Hls from 'hls.js'
+import type { Fragment } from 'hls.js'
 import type JASSUB from 'jassub'
 import jassubWorkerUrl from './subtitle-worker?worker&url'
 import jassubWasmUrl from 'jassub/dist/wasm/jassub-worker.wasm?url'
@@ -8,9 +9,26 @@ import type { PgsRenderer } from 'libpgs'
 import pgsWorkerUrl from 'libpgs/dist/libpgs.worker.js?url'
 import { api, type SkipRange, type StreamInfo, type SubtitleTrack } from '../lib/api'
 import { restyle as restyleASS, type SubLook } from './subLook'
+import { giveJapaneseFont, japaneseLines } from './japanese'
 import { airplayHere } from './airplay'
 import { setFloating } from '../lib/miniplayer'
+import { reach } from '../lib/reach'
 import { jump } from '../lib/seekIntent'
+
+export function warmPlayer() {
+  void import('hls.js').catch(() => {})
+  void import('jassub').catch(() => {})
+}
+
+interface Incoming {
+  now?: Fragment
+  last?: Fragment
+}
+
+function pieceTimes(piece?: Fragment): { pc: number; link: number } {
+  const { start = 0, first = 0, end = 0 } = piece?.stats.loading ?? {}
+  return first ? { pc: first - start, link: (end || performance.now()) - first } : { pc: 0, link: 0 }
+}
 
 function noteSubtitles(streamId: string, detail: Record<string, unknown>) {
   const [animeId, episode] = streamId.split('-').map(Number)
@@ -39,6 +57,7 @@ export function useHlsSource(
   const error = current?.message ?? null
   const hls = useRef<Hls | null>(null)
   const streamEnded = useRef(false)
+  const incoming = useRef<Incoming>({})
   const readStart = useEffectEvent(() => startAt)
   const gone = useEffectEvent(() => onGone?.())
   const undecodable = useEffectEvent(() => !!onUndecodable?.())
@@ -57,11 +76,38 @@ export function useHlsSource(
     let native = false
     streamEnded.current = false
     let seek: (() => void) | undefined
+    let stopWaiting: (() => void) | undefined
     let recoveries = 0
     let recoveredAt = 0
+    let unread = 0
+    let reread: (() => void) | undefined
+    const unloaded = () => {
+      setError("The episode's stream could not be loaded.")
+      stopWaiting ??= reach.subscribe(() => {
+        if (!reach.gone()) reopen()
+      })
+      void reach.check()
+    }
+    let reloaded = false
+    const refused = async () => {
+      const status = await fetch(playlist, { credentials: 'same-origin' }).then(
+        (res) => res.status,
+        () => 0,
+      )
+      if (cancelled) return
+      if (status === 404) return gone()
+      if (status !== 200) return unloaded()
+      if (!reloaded) {
+        reloaded = true
+        video.load()
+        return
+      }
+      if (!undecodable()) setError("This device can't decode this release.")
+    }
     const onMediaError = () => {
       if (!native) return
       const code = video.error?.code
+      if (code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED && video.readyState < HTMLMediaElement.HAVE_METADATA) return void refused()
       const decode = code === MediaError.MEDIA_ERR_DECODE || code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
       if (decode && undecodable()) return
       setError(decode ? "This device can't decode this release." : 'Playback failed')
@@ -69,8 +115,15 @@ export function useHlsSource(
     video.addEventListener('error', onMediaError)
     const onSeeking = () => {
       streamEnded.current = false
+      reread?.()
     }
     video.addEventListener('seeking', onSeeking)
+    const onTheTV = () =>
+      !!(video as HTMLVideoElement & { webkitCurrentPlaybackTargetIsWireless?: boolean }).webkitCurrentPlaybackTargetIsWireless
+    const onWireless = () => {
+      if (!native && !onTheTV() && alternative.current && video.currentSrc && !video.currentSrc.startsWith('blob:')) reopen()
+    }
+    video.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', onWireless)
 
     void (async () => {
       const loaded = await import('hls.js').catch(() => null)
@@ -100,6 +153,7 @@ export function useHlsSource(
 
       const start = readStart()
       const instance = new HlsCtor({
+        preferManagedMediaSource: airplayHere() && !!readAirplay(),
         startPosition: start > 0 ? start : -1,
         maxBufferLength: 20,
         maxMaxBufferLength: 60,
@@ -130,6 +184,17 @@ export function useHlsSource(
         },
       })
 
+      instance.on(HlsCtor.Events.FRAG_LOADING, (_event, data) => {
+        incoming.current.now = data.frag
+      })
+      instance.on(HlsCtor.Events.FRAG_LOADED, (_event, data) => {
+        incoming.current = { last: data.frag }
+      })
+
+      let buffered = false
+      instance.on(HlsCtor.Events.FRAG_BUFFERED, () => {
+        buffered = true
+      })
       instance.on(HlsCtor.Events.BUFFER_EOS, () => {
         streamEnded.current = true
       })
@@ -144,7 +209,21 @@ export function useHlsSource(
         }
         if (data.response?.code === 422) {
           instance.stopLoad()
-          setError("Yoru couldn't convert this release to play here. Try another release, or mpv.", true)
+          setError("Yoru couldn't convert this release to play here. Try another release, or play it in another app with Open or save.", true)
+          return
+        }
+        if (data.response?.code === 424) {
+          instance.stopLoad()
+          clearTimeout(unread)
+          reread = () => {
+            clearTimeout(unread)
+            reread = undefined
+            setFailure(null)
+            instance.startLoad(-1)
+          }
+          if (video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+            setError("Yoru can't read this part of the file. The drive may be away, or the file isn't complete.")
+          } else unread = window.setTimeout(reread, 5000)
           return
         }
         if (REFUSED_CODEC.has(data.details) && undecodable()) {
@@ -163,9 +242,9 @@ export function useHlsSource(
               data.details === HlsCtor.ErrorDetails.MANIFEST_PARSING_ERROR
             ) {
               instance.stopLoad()
-              setError("The episode's stream could not be loaded.")
+              unloaded()
             } else {
-              instance.startLoad()
+              instance.startLoad(buffered ? -1 : video.currentTime || (start > 0 ? start : -1))
             }
             break
           case HlsCtor.ErrorTypes.MEDIA_ERROR: {
@@ -177,7 +256,7 @@ export function useHlsSource(
                 instance.stopLoad()
                 break
               }
-              setError("This browser can't decode this release. Try mpv, or another release.")
+              setError("This browser can't decode this release. Try another release, or play it in another app with Open or save.")
               break
             }
             if (recoveries === 2) instance.swapAudioCodec()
@@ -198,6 +277,9 @@ export function useHlsSource(
         if (!remote || !airplayHere() || cancelled) return
         video.removeAttribute('disableremoteplayback')
         const source = (alternative.current ??= video.ownerDocument.createElement('source'))
+        source.onerror = () => {
+          if (!cancelled && onTheTV()) setError("The TV couldn't play this episode.")
+        }
         source.type = 'application/x-mpegURL'
         source.src = remote
         if (source.parentNode !== video) video.append(source)
@@ -212,8 +294,12 @@ export function useHlsSource(
 
     return () => {
       cancelled = true
+      stopWaiting?.()
+      incoming.current = {}
+      clearTimeout(unread)
       video.removeEventListener('error', onMediaError)
       video.removeEventListener('seeking', onSeeking)
+      video.removeEventListener('webkitcurrentplaybacktargetiswirelesschanged', onWireless)
       hls.current?.destroy()
       hls.current = null
       alternative.current?.remove()
@@ -225,7 +311,7 @@ export function useHlsSource(
     }
   }, [video, playlist])
 
-  return { error, final: !!current?.final, hls, streamEnded }
+  return { error, final: !!current?.final, hls, streamEnded, incoming }
 }
 
 export function useSeekRecovery(video: HTMLVideoElement | null, hls: RefObject<Hls | null>) {
@@ -261,8 +347,16 @@ export function useSeekRecovery(video: HTMLVideoElement | null, hls: RefObject<H
       cancelAnimationFrame(paintHandle)
     }
 
+    let later = false
+    const rest = () => {
+      unwatch()
+      later = true
+    }
+
     const arm = () => {
       window.clearInterval(timer)
+      if (video.paused) return rest()
+      later = false
       watch()
       const framesAtSeek = frames
       const paintedAtSeek = painted
@@ -273,7 +367,8 @@ export function useSeekRecovery(video: HTMLVideoElement | null, hls: RefObject<H
           unwatch()
           return
         }
-        if (video.paused || video.seeking || video.readyState < 3) return
+        if (video.paused) return rest()
+        if (video.seeking || video.readyState < 3) return
         if (video.ownerDocument.visibilityState !== 'visible') return
         if (painted - paintedAtSeek < 10) return
         if (video.currentTime - timeAtSeek < 3) return
@@ -288,10 +383,16 @@ export function useSeekRecovery(video: HTMLVideoElement | null, hls: RefObject<H
       }, 1000)
     }
 
+    const onPlay = () => {
+      if (later && !video.seeking) arm()
+    }
+
     video.addEventListener('seeked', arm)
+    video.addEventListener('play', onPlay)
     return () => {
       unwatch()
       video.removeEventListener('seeked', arm)
+      video.removeEventListener('play', onPlay)
     }
   }, [video, hls])
 }
@@ -321,7 +422,7 @@ export function useKeepAlive(
       if (!video.paused && !video.ended) void ping()
     }, KEEPALIVE_EVERY)
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void ping()
+      if (document.visibilityState === 'visible' && !video.paused && !video.ended) void ping()
     }
     document.addEventListener('visibilitychange', onVisible)
     video.addEventListener('play', kick)
@@ -338,8 +439,21 @@ export function useKeepAlive(
 const STALL_COUNTS = 2_000
 const SLOW_STALLS = 2
 const SLOW_WINDOW = 90_000
+const LONG_PIECE = 20_000
+const ARRIVED_LATELY = 5_000
 
-export function useSlowLink(video: HTMLVideoElement | null, onSlow?: () => void) {
+function watchArrival(incoming: RefObject<Incoming>) {
+  let bytes = 0
+  let at = 0
+  return () => {
+    const got = incoming.current.now?.stats.loaded ?? 0
+    if (got > bytes) at = Date.now()
+    bytes = got
+    return Date.now() - at < ARRIVED_LATELY
+  }
+}
+
+export function useSlowLink(video: HTMLVideoElement | null, incoming: RefObject<Incoming>, onSlow?: () => void) {
   const slow = useEffectEvent(() => onSlow?.())
   const watching = !!onSlow
   useEffect(() => {
@@ -352,7 +466,8 @@ export function useSlowLink(video: HTMLVideoElement | null, onSlow?: () => void)
     }
     const resumed = () => {
       const now = Date.now()
-      if (since && now - since >= STALL_COUNTS) {
+      const { pc, link } = pieceTimes(incoming.current.last)
+      if (since && now - since >= STALL_COUNTS && link >= pc) {
         stalls = [...stalls.filter((at) => now - at < SLOW_WINDOW), now]
         if (stalls.length >= SLOW_STALLS) {
           stalls = []
@@ -368,17 +483,82 @@ export function useSlowLink(video: HTMLVideoElement | null, onSlow?: () => void)
     const sought = () => {
       seeking = false
     }
+    const emptied = () => {
+      since = 0
+      stalls = []
+    }
+    const arriving = watchArrival(incoming)
+    let told: Fragment | undefined
+    const id = window.setInterval(() => {
+      const piece = incoming.current.now
+      if (!arriving() || !piece || piece === told || pieceTimes(piece).link < LONG_PIECE) return
+      if (video.ownerDocument.visibilityState !== 'visible' || video.readyState > HTMLMediaElement.HAVE_CURRENT_DATA) return
+      if (video.ended || (video.paused && video.played.length > 0)) return
+      told = piece
+      emptied()
+      slow()
+    }, 1000)
+    video.addEventListener('emptied', emptied)
     video.addEventListener('waiting', waiting)
     video.addEventListener('playing', resumed)
     video.addEventListener('seeking', seek)
     video.addEventListener('seeked', sought)
     return () => {
+      window.clearInterval(id)
+      video.removeEventListener('emptied', emptied)
       video.removeEventListener('waiting', waiting)
       video.removeEventListener('playing', resumed)
       video.removeEventListener('seeking', seek)
       video.removeEventListener('seeked', sought)
     }
-  }, [video, watching])
+  }, [video, watching, incoming])
+}
+
+const STEADY_PIECES = 5
+const RATED_PIECES = 10
+const WORTH_SECONDS = 120
+
+export function useSteadyLink(
+  video: HTMLVideoElement | null,
+  incoming: RefObject<Incoming>,
+  onSteady?: (bitsPerSecond: number, playedSeconds: number) => void,
+) {
+  const steady = useEffectEvent((rate: number, played: number) => onSteady?.(rate, played))
+  const watching = !!onSteady
+  useEffect(() => {
+    if (!video || !watching) return
+    let played = 0
+    let pieces: { bits: number; ms: number }[] = []
+    let counted: Fragment | undefined
+    const restart = () => {
+      played = 0
+      pieces = []
+    }
+    const waiting = () => {
+      if (!video.seeking) restart()
+    }
+    const id = window.setInterval(() => {
+      const piece = incoming.current.last
+      if (piece && piece !== counted) {
+        counted = piece
+        const { loading, loaded } = piece.stats
+        pieces = [...pieces, { bits: loaded * 8, ms: Math.max(1, loading.end - loading.start) }].slice(-RATED_PIECES)
+      }
+      if (video.paused || video.ended || video.seeking || video.ownerDocument.visibilityState !== 'visible') return
+      played++
+      if (pieces.length < STEADY_PIECES || !(video.duration - video.currentTime > WORTH_SECONDS)) return
+      const bits = pieces.reduce((sum, p) => sum + p.bits, 0)
+      const ms = pieces.reduce((sum, p) => sum + p.ms, 0)
+      steady((bits / ms) * 1000, played)
+    }, 1000)
+    video.addEventListener('waiting', waiting)
+    video.addEventListener('emptied', restart)
+    return () => {
+      window.clearInterval(id)
+      video.removeEventListener('waiting', waiting)
+      video.removeEventListener('emptied', restart)
+    }
+  }, [video, watching, incoming])
 }
 
 const STUCK_SECONDS = 15
@@ -386,10 +566,13 @@ const STUCK_SEEKING_SECONDS = 45
 const STUCK_REBUILDS = 2
 const STUCK_APART_MS = 60_000
 const STUCK_START_MS = 45_000
+const NUDGE = 0.05
+const RECOVERED_AFTER = 0.5
 
 export function useStallWatchdog(
   video: HTMLVideoElement | null,
   hls: RefObject<Hls | null>,
+  incoming: RefObject<Incoming>,
   streamId?: string,
   onStuck?: () => void,
 ) {
@@ -403,9 +586,12 @@ export function useStallWatchdog(
     let asking = false
     let played = false
     const since = Date.now()
+    const arriving = watchArrival(incoming)
     const id = window.setInterval(() => {
       const t = video.currentTime
-      if (video.ownerDocument.visibilityState !== 'visible' || video.paused || video.ended || t !== at) {
+      const loading = arriving() && video.readyState <= HTMLMediaElement.HAVE_CURRENT_DATA
+      const unseen = video.ownerDocument.visibilityState !== 'visible' && (!played || airplayHere())
+      if (unseen || video.paused || video.ended || Math.abs(t - at) > NUDGE * 2) {
         if (at >= 0 && t > at && !video.seeking) played = true
         at = t
         still = 0
@@ -413,7 +599,7 @@ export function useStallWatchdog(
       }
       still++
       if (!played && Date.now() - since < STUCK_START_MS) return
-      if (still < (video.seeking ? STUCK_SEEKING_SECONDS : STUCK_SECONDS) || asking || rebuilds >= STUCK_REBUILDS || Date.now() - rebuiltAt < STUCK_APART_MS) return
+      if (loading || still < (video.seeking ? STUCK_SEEKING_SECONDS : STUCK_SECONDS) || asking || rebuilds >= STUCK_REBUILDS || Date.now() - rebuiltAt < STUCK_APART_MS) return
       asking = true
       api
         .get<{ complete: boolean; ranges: Array<[number, number]> }>(`/api/stream/${streamId}/loaded`)
@@ -431,7 +617,7 @@ export function useStallWatchdog(
         })
     }, 1000)
     return () => window.clearInterval(id)
-  }, [video, streamId])
+  }, [video, streamId, incoming])
 
   useEffect(() => {
     if (!video) return
@@ -439,14 +625,13 @@ export function useStallWatchdog(
     let last = -1
     let stalledFor = 0
     let attempts = 0
+    let triedAt = 0
 
     const id = window.setInterval(() => {
       const t = video.currentTime
-      if (
-        video.ownerDocument.visibilityState !== 'visible' ||
-        video.paused || video.ended || video.seeking || t !== last
-      ) {
-        if (t !== last) attempts = 0
+      const unseen = video.ownerDocument.visibilityState !== 'visible' && (video.played.length === 0 || airplayHere())
+      if (unseen || video.paused || video.ended || video.seeking || t !== last) {
+        if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && Math.abs(t - triedAt) > RECOVERED_AFTER) attempts = 0
         last = t
         stalledFor = 0
         return
@@ -461,7 +646,8 @@ export function useStallWatchdog(
 
       stalledFor = 0
       attempts++
-      if (attempts === 1) video.currentTime = t + 0.05
+      triedAt = t
+      if (attempts === 1) video.currentTime = t + NUDGE
       else hls.current?.recoverMediaError()
     }, 1000)
 
@@ -479,7 +665,9 @@ export interface SubtitleLook {
 
 type ASSStyle = Awaited<ReturnType<JASSUB['renderer']['getStyles']>>[number]
 
-const TYPESET_STYLE = /sign|song|kara|title|logo|note|insert|\b(op|ed)\b/i
+const TYPESET_STYLE = /sign|song|kara|(?:^|[^b])title|logo|note|insert|\b(op|ed)\b/i
+
+const SUBTITLE_RETRIES = 2
 
 function scriptHeight(text: string): number {
   const y = Number(/^\s*PlayResY\s*:\s*(\d+)/im.exec(text)?.[1])
@@ -561,16 +749,24 @@ export function useSubtitles(
       const settle = () => !cancelled && setReadyFor(drawn)
 
       const load = async (what: string): Promise<Response | null> => {
-        for (let said = false; !cancelled; await new Promise((r) => setTimeout(r, 30_000))) {
+        let broken = 0
+        let wait = 30_000
+        for (let said = false; !cancelled; await new Promise((r) => setTimeout(r, wait))) {
           const res = await fetch(track.url).catch(() => null)
           if (cancelled || res?.ok) return res
+          wait = !res && !said ? 5000 : 30_000
           if (!said) {
             const error = res ? ((await res.json().catch(() => null)) as { error?: string } | null)?.error : null
             onProblem?.(error ?? `Couldn't load ${what}`)
             said = true
             settle()
           }
-          if (res?.status !== 409) return null
+          if (res && res.status !== 409 && (res.status < 500 || ++broken > SUBTITLE_RETRIES)) return null
+          if (res?.status === 409) {
+            const asked = Date.now()
+            await untilWatching(video, () => cancelled)
+            wait = Math.max(0, 30_000 - (Date.now() - asked))
+          }
         }
         return null
       }
@@ -583,6 +779,7 @@ export function useSubtitles(
         if (cancelled) return
         const pgs = new PgsRenderer({ video, workerUrl: pgsWorkerUrl, timeOffset: -lookRef.current.delay })
         pictures.current = pgs
+        video.parentElement?.lastElementChild?.classList.add('PGS')
         await pgs.loadFromBuffer(data).catch(() => onProblem?.("Couldn't read these picture subtitles"))
         if (!cancelled) {
           pgs.renderAtTimestamp(-1)
@@ -591,10 +788,12 @@ export function useSubtitles(
         return settle()
       }
 
-      const { default: Renderer } = await import('jassub')
-      const first = track.whole
-        ? await load('these subtitles').then((r) => r?.text() ?? null)
-        : await fetch(track.url).then((r) => (r.ok ? r.text() : null), () => null)
+      const [{ default: Renderer }, first] = await Promise.all([
+        import('jassub'),
+        track.whole
+          ? load('these subtitles').then((r) => r?.text() ?? null)
+          : fetch(track.url).then((r) => (r.ok ? r.text() : null)).catch(() => null),
+      ])
       if (cancelled) return settle()
       if (first === null) {
         noteSubtitles(stream.id, { what: 'first load failed', track: track.index, live: !track.whole })
@@ -622,6 +821,7 @@ export function useSubtitles(
       } catch (err) {
         console.error('subtitle renderer failed to start:', err)
         noteSubtitles(stream.id, { what: 'renderer failed', err: String(err) })
+        if (!cancelled) onProblem?.("Subtitles can't be shown in this browser")
       }
       if (cancelled) return
 
@@ -669,6 +869,11 @@ export function useSubtitles(
         elsewhere?.clearTimeout(refit)
       }
       repaint.current = resync
+      if (japaneseLines(track.language, whole)) {
+        void giveJapaneseFont(renderer)
+          .then(() => !cancelled && resync())
+          .catch(() => {})
+      }
 
       let originals: ASSStyle[] | null = null
       let height = scriptHeight(whole)
@@ -686,10 +891,10 @@ export function useSubtitles(
           originals ??= await worker.getStyles()
           if (!originals.length) originals = null
           await Promise.all(
-            (originals ?? []).map((s, i) => {
-              if (TYPESET_STYLE.test(s.Name)) return undefined
+            (originals ?? []).map(async (s, i) => {
+              if (TYPESET_STYLE.test(s.Name)) return
               const styled = restyleASS({ ...s, FontSize: s.FontSize * scale }, preset, raised)
-              return worker.setStyle(rise > 0 && styled.Alignment <= 3 ? { ...styled, MarginV: styled.MarginV + rise } : styled, i)
+              await worker.setStyle(rise > 0 && styled.Alignment <= 3 ? { ...styled, MarginV: styled.MarginV + rise } : styled, i)
             }),
           )
           await worker._wasm
@@ -714,7 +919,7 @@ export function useSubtitles(
           originals = null
           applied = lookKey(1, '', false, 0)
           void restyle.current?.().catch(() => {})
-        }, (detail) => noteSubtitles(stream.id, detail)).catch(() => {})
+        }, (detail) => noteSubtitles(stream.id, detail), () => onProblem?.("Couldn't load the subtitles. Still trying.")).catch(() => {})
       }
     })()
 
@@ -789,6 +994,7 @@ const FILL_FRESH = 1_000
 const FILL_EVERY = 15_000
 const FILL_QUIET = 45_000
 const FILL_AHEAD = 120
+const FILL_FAILURES = 8
 
 function bufferedEnd(video: HTMLVideoElement): number {
   const at = video.currentTime
@@ -811,6 +1017,7 @@ async function keepFilling(
   cancelled: () => boolean,
   onTrack: (text: string) => void,
   note: (detail: Record<string, unknown>) => void,
+  tellMissing: () => void,
 ) {
   const worker = renderer.renderer
   if (!worker?.setTrack) return
@@ -820,7 +1027,9 @@ async function keepFilling(
   let askedUpTo = 0
   let failing = ''
   let missingNoted = false
+  let failures = 0
   const failed = (why: string) => {
+    if (!loaded && ++failures === FILL_FAILURES) tellMissing()
     if (why !== failing) note({ what: 'fill failed', why, at: Math.round(video.currentTime) })
     failing = why
   }
@@ -860,6 +1069,7 @@ async function keepFilling(
         continue
       }
 
+      failures = 0
       const complete = res.headers.get('X-Yoru-Complete') === 'true'
       const text = await res.text()
       const incoming = dialogues(text)
@@ -956,7 +1166,7 @@ export function skipKind(kind: string): SkipName | undefined {
   return undefined
 }
 
-export type AutoSkip = { op: boolean; ed: boolean; recap: boolean; preview: boolean }
+export type AutoSkip = { op: boolean; ed: boolean; recap: boolean; preview: boolean; chapter?: boolean }
 
 function wanted(kind: SkipName | undefined, on: AutoSkip): boolean {
   switch (kind) {
@@ -970,7 +1180,7 @@ function wanted(kind: SkipName | undefined, on: AutoSkip): boolean {
     case 'eyecatch':
       return on.preview
     case 'chapter':
-      return true
+      return on.chapter !== false
     default:
       return false
   }
@@ -987,6 +1197,7 @@ export function useAutoSkip(
   ranges: SkipRange[],
   enabled: AutoSkip,
   onKept?: (range: SkipRange) => void,
+  episode?: string,
 ) {
   const skipped = useRef<Set<string>>(new Set())
   const [last, setLast] = useState<Skipped | null>(null)
@@ -1001,9 +1212,15 @@ export function useAutoSkip(
     setLast(next)
   }, [])
 
+  const skippedIn = useRef<string | undefined>(undefined)
   useEffect(() => {
+    if (!episode || skippedIn.current === episode) return
+    skippedIn.current = episode
     skipped.current.clear()
-  }, [ranges])
+    if (pending.current) onKeptRef.current?.(pending.current)
+    pending.current = null
+    setLast(null)
+  }, [episode])
 
   useEffect(() => {
     if (!video || ranges.length === 0) return
@@ -1039,6 +1256,16 @@ export function useAutoSkip(
     return () => window.clearTimeout(id)
   }, [last])
 
+  useEffect(() => {
+    if (!video) return
+    const onSeeking = () => {
+      const skippedTo = Math.min(pending.current?.end ?? 0, video.duration || Infinity)
+      if (video.currentTime < skippedTo - 0.5) pending.current = null
+    }
+    video.addEventListener('seeking', onSeeking)
+    return () => video.removeEventListener('seeking', onSeeking)
+  }, [video])
+
   const dismiss = useCallback(() => {
     pending.current = null
     setLast(null)
@@ -1050,7 +1277,7 @@ export function useAutoSkip(
     },
     [offer],
   )
-  return { skipped: last, dismiss, note }
+  return { skipped: episode ? last : null, dismiss, note }
 }
 
 export function useDocumentPiP(container: HTMLElement | null) {
@@ -1071,12 +1298,12 @@ export function useDocumentPiP(container: HTMLElement | null) {
     }).documentPictureInPicture
 
     if (dpip.window) {
+      window.focus()
       comeBack.current?.()
       dpip.window.close()
       return
     }
 
-    const rect = container.getBoundingClientRect()
     const pip = await dpip.requestWindow(pipSize(container))
 
     for (const sheet of Array.from(document.styleSheets)) {
@@ -1098,12 +1325,17 @@ export function useDocumentPiP(container: HTMLElement | null) {
     pip.document.title = document.title
     pip.document.body.style.margin = '0'
     pip.document.body.style.background = '#000'
+    for (const name of ['data-theme', 'data-black']) {
+      const value = document.documentElement.getAttribute(name)
+      if (value !== null) pip.document.documentElement.setAttribute(name, value)
+    }
     pip.document.documentElement.style.height = '100%'
     pip.document.body.style.height = '100%'
 
     const placeholder = document.createElement('div')
     placeholder.style.cssText = [
-      `height:${Math.round(rect.height)}px`,
+      'width:100%',
+      'aspect-ratio:16/9',
       'display:grid',
       'place-items:center',
       'background:#000',
@@ -1161,7 +1393,7 @@ type WebkitVideo = HTMLVideoElement & {
 
 export function useVideoPiP(video: HTMLVideoElement | null) {
   const [active, setActive] = useState(false)
-  const v = video as WebkitVideo | null
+  const v: WebkitVideo | null = video
   const supported =
     !!v && ((document.pictureInPictureEnabled && !v.disablePictureInPicture) || typeof v.webkitSetPresentationMode === 'function')
   useEffect(() => {
@@ -1240,6 +1472,8 @@ export interface Sheet {
   working?: boolean
 }
 
+const SHEET_MISSING_TRIES = 8
+
 export function useThumbnails(streamId?: string, video?: HTMLVideoElement | null): Sheet | undefined {
   const [found, setFound] = useState<{ stream: string; sheet: Sheet }>()
 
@@ -1252,13 +1486,25 @@ export function useThumbnails(streamId?: string, video?: HTMLVideoElement | null
 
     let asked = false
     let fast = true
+    let missing = 0
+    const again = () => {
+      if (cancelled) return
+      fast = false
+      timer = window.setTimeout(ask, 15_000)
+    }
     const ask = async () => {
       try {
-        if (asked && (!fast || document.hidden)) await untilWatching(video ?? null, () => cancelled)
+        while (asked && !cancelled && (video?.ownerDocument ?? document).hidden) await new Promise((r) => setTimeout(r, 1000))
         asked = true
         if (cancelled) return
         const res = await fetch(`/api/stream/${streamId}/thumbnails`)
-        if (!res.ok || cancelled) return
+        if (cancelled) return
+        if (!res.ok) {
+          if (res.status === 404 && video?.paused) await untilWatching(video, () => cancelled)
+          if (res.status !== 404 || ++missing <= SHEET_MISSING_TRIES) again()
+          return
+        }
+        missing = 0
         const body = (await res.json()) as Omit<Sheet, 'url'>
         if (cancelled || !body.interval) return
 
@@ -1269,7 +1515,9 @@ export function useThumbnails(streamId?: string, video?: HTMLVideoElement | null
         }
         fast = !!body.working || (!body.ready && Date.now() - opened < 20_000)
         timer = window.setTimeout(ask, fast ? 1500 : 15_000)
-      } catch {}
+      } catch {
+        again()
+      }
     }
     void ask()
 
@@ -1281,6 +1529,23 @@ export function useThumbnails(streamId?: string, video?: HTMLVideoElement | null
   }, [streamId, video])
 
   return found && found.stream === streamId ? found.sheet : undefined
+}
+
+export function useDrawnSheet(sheet?: Sheet): Sheet | undefined {
+  const [drawn, setDrawn] = useState(sheet)
+  useEffect(() => {
+    if (!sheet || sheet.url === drawn?.url) return
+    let live = true
+    const show = () => live && setDrawn(sheet)
+    const picture = new Image()
+    picture.src = sheet.url
+    picture.decode().then(show, show)
+    return () => {
+      live = false
+    }
+  }, [sheet, drawn?.url])
+  const stream = (s?: Sheet) => s?.url.split('?')[0]
+  return sheet && drawn && stream(drawn) === stream(sheet) ? drawn : sheet
 }
 
 export function useFreshFrames(video: HTMLVideoElement | null, enabled: boolean): boolean {
@@ -1305,6 +1570,10 @@ export function useFreshFrames(video: HTMLVideoElement | null, enabled: boolean)
       handle = request(onFrame)
     }
     handle = request(onFrame)
+    if (video.paused && !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      shown = true
+      setFresh(true)
+    }
 
     const stale = () => {
       shown = false

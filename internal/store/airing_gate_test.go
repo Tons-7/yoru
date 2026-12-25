@@ -22,8 +22,8 @@ func TestAiredKnowsOnlyTheNextEpisode(t *testing.T) {
 			t.Errorf("aired(%d) at %+d = %v, want %v", tt.episode, tt.now-at, got, tt.want)
 		}
 	}
-	if !aired(3, 0, 0, at) {
-		t.Error("with no schedule at all, nothing can be held back")
+	if !aired(3, 0, 0, at) || !aired(6, 6, 0, at) || !aired(6, 0, at+3600, at) {
+		t.Error("without both an episode and its time, nothing can be held back")
 	}
 }
 

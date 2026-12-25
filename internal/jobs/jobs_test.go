@@ -312,4 +312,19 @@ func TestBackoffNeverGoesUnderTheInterval(t *testing.T) {
 	if got := backoff(time.Minute, 2); got != 4*time.Minute {
 		t.Fatalf("backoff = %s, want 4m", got)
 	}
+	if got := backoff(15*time.Minute, 5); got != 30*time.Minute {
+		t.Fatalf("a 15 minute job waits %s after a long outage, want 30m", got)
+	}
+}
+
+func TestAJobLateFromSleepWaitsForTheNetwork(t *testing.T) {
+	now := time.Now()
+	e := &entry{nextRun: now.Add(-6 * time.Hour)}
+	if !e.overslept(now) {
+		t.Error("a run six hours late wasn't seen as waking up")
+	}
+	e.nextRun = now.Add(-time.Second)
+	if e.overslept(now) {
+		t.Error("a run on time was held back")
+	}
 }

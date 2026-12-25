@@ -24,7 +24,8 @@ export function parseNotes(text: string): Block[] {
     } else if (item) {
       flush()
       const kind = /^[-*+]/.test(line) ? 'ul' : 'ol'
-      if (last && last.kind === kind) last.items.push(item[1])
+      const before = blocks.at(-1)
+      if (before && before.kind === kind) before.items.push(item[1])
       else blocks.push({ kind, items: [item[1]] })
     } else if (para.length === 0 && raw.startsWith(' ') && last && (last.kind === 'ul' || last.kind === 'ol')) {
       last.items[last.items.length - 1] += ` ${line}`

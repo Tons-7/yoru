@@ -1,9 +1,9 @@
 package certs
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -36,6 +36,8 @@ type duck struct {
 	state         string
 	problem       string
 	addrProblem   string
+	addrStuck     bool
+	renewProblem  string
 	ip            string
 	pointed       time.Time
 	confirmed     time.Time
@@ -54,6 +56,35 @@ func (d *duck) ready() bool {
 func (d *duck) set(state, problem string) {
 	d.mu.Lock()
 	d.state, d.problem = state, problem
+	if state == StateReady {
+		d.renewProblem = ""
+	}
+	d.mu.Unlock()
+}
+
+const (
+	duckRefused = "duckdns.org refused the name or token; check both on duckdns.org"
+	duckOdd     = "duckdns.org isn't answering properly right now"
+)
+
+func certProblem(err error) string {
+	switch {
+	case strings.Contains(err.Error(), "got (KO"):
+		return duckRefused
+	case strings.Contains(err.Error(), "DuckDNS"):
+		return duckOdd
+	}
+	return "the certificate service didn't give one"
+}
+
+func (d *duck) certFailed(err error, renewal bool) {
+	problem := certProblem(err)
+	if !renewal || !d.ready() {
+		d.set(StateError, problem)
+		return
+	}
+	d.mu.Lock()
+	d.renewProblem = problem
 	d.mu.Unlock()
 }
 
@@ -72,6 +103,7 @@ type Status struct {
 	IP         string `json:"ip,omitempty"`
 	AtHome     *bool  `json:"atHome,omitempty"`
 	HomeAnswer string `json:"homeAnswer,omitempty"`
+	Own        string `json:"own,omitempty"`
 }
 
 func (s *Source) Status() Status {
@@ -79,11 +111,15 @@ func (s *Source) Status() Status {
 	d := s.duck
 	s.mu.RUnlock()
 	if d == nil {
-		return Status{State: StateOff}
+		own := ""
+		if names := s.Names(); len(names) > 0 {
+			own = names[0]
+		}
+		return Status{State: StateOff, Own: own}
 	}
 	d.mu.Lock()
 	out := Status{Domain: d.domain, State: d.state, Problem: d.problem, IP: d.ip, HomeAnswer: d.homeSaw}
-	addr := d.addrProblem
+	addr, stuck, renew := d.addrProblem, d.addrStuck, d.renewProblem
 	if d.home != "" {
 		at := d.home == "yes"
 		out.AtHome = &at
@@ -102,8 +138,16 @@ func (s *Source) Status() Status {
 	}
 	if d.ready() {
 		out.State, out.Problem = StateReady, ""
-		if addr != "" {
+		switch {
+		case renew != "":
+			out.Problem = "the certificate could not be renewed: " + cmp.Or(addr, renew)
+		case addr != "":
 			out.Problem = "the name's address could not be updated: " + addr
+		}
+	} else if addr != "" {
+		out.Problem = addr
+		if stuck {
+			out.State = StateError
 		}
 	}
 	return out
@@ -152,9 +196,8 @@ func (s *Source) UseDuckDNS(typed, token string) error {
 				if err == nil {
 					err = errors.New("the certificate authority refused")
 				}
-				if renewal, _ := data["renewal"].(bool); !renewal || !d.ready() {
-					d.set(StateError, plainProblem(err, token))
-				}
+				renewal, _ := data["renewal"].(bool)
+				d.certFailed(err, renewal)
 				s.log.Warn("https certificate", "name", domain, "err", plainProblem(err, token))
 			}
 			return nil
@@ -200,7 +243,8 @@ const duckRetry = 10 * time.Minute
 
 var (
 	duckFirstRetry = 30 * time.Second
-	duckIPCheck    = 5 * time.Minute
+	duckIPCheck    = 30 * time.Second
+	duckHomeCheck  = 5 * time.Minute
 )
 
 var manageCert = func(ctx context.Context, cfg *certmagic.Config, domain string) error {
@@ -210,7 +254,7 @@ var manageCert = func(ctx context.Context, cfg *certmagic.Config, domain string)
 func (s *Source) runDuck(ctx context.Context, d *duck) {
 	managed := manageCert(ctx, d.config, d.domain)
 	if err := managed; err != nil {
-		d.set(StateError, plainProblem(err, d.token))
+		d.set(StateError, certProblem(err))
 		s.log.Warn("https certificate", "name", d.domain, "err", plainProblem(err, d.token))
 	} else if d.ready() {
 		d.set(StateReady, "")
@@ -226,8 +270,8 @@ func (s *Source) runDuck(ctx context.Context, d *duck) {
 		if err == nil {
 			break
 		}
-		if !d.ready() {
-			d.notPointed(plainProblem(err, d.token), managed == nil && wait == duckFirstRetry)
+		if managed != nil || wait != duckFirstRetry {
+			d.stick()
 		}
 		s.log.Warn("duckdns address update", "name", d.domain, "err", plainProblem(err, d.token), "again_in", wait)
 		select {
@@ -238,8 +282,11 @@ func (s *Source) runDuck(ctx context.Context, d *duck) {
 		wait = min(wait*2, duckRetry)
 	}
 
-	tick := time.NewTicker(duckIPCheck)
+	tick := time.NewTicker(duckHomeCheck)
 	defer tick.Stop()
+	address := time.NewTimer(duckIPCheck)
+	defer address.Stop()
+	wait = duckFirstRetry
 	settled := time.After(time.Until(d.pointedAt().Add(homeSettle)))
 	for {
 		select {
@@ -247,13 +294,23 @@ func (s *Source) runDuck(ctx context.Context, d *duck) {
 			return
 		case <-settled:
 			s.checkHome(ctx, d)
-		case <-tick.C:
-			if err := s.pointDuck(ctx, d); err != nil {
-				s.log.Warn("duckdns address update", "name", d.domain, "err", err)
+		case <-address.C:
+			next, before := duckIPCheck, d.pointedAt()
+			err := s.pointDuck(ctx, d)
+			switch {
+			case errors.Is(err, errNoAddress), err == nil:
+				wait = duckFirstRetry
+			default:
+				next = wait
+				wait = min(wait*2, duckHomeCheck)
+				s.log.Warn("duckdns address update", "name", d.domain, "err", err, "again_in", next)
 			}
-			if wait := time.Until(d.pointedAt().Add(homeSettle)); wait > 0 {
-				settled = time.After(wait)
-			} else {
+			if at := d.pointedAt(); !at.Equal(before) {
+				settled = time.After(time.Until(at.Add(homeSettle)))
+			}
+			address.Reset(next)
+		case <-tick.C:
+			if time.Until(d.pointedAt().Add(homeSettle)) <= 0 {
 				s.checkHome(ctx, d)
 			}
 		}
@@ -262,13 +319,10 @@ func (s *Source) runDuck(ctx context.Context, d *duck) {
 
 const homeSettle = 2 * time.Minute
 
-func (d *duck) notPointed(problem string, first bool) {
+func (d *duck) stick() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !first || d.state != StateWorking {
-		d.state = StateError
-	}
-	d.problem = problem
+	d.addrStuck = true
+	d.mu.Unlock()
 }
 
 func (d *duck) pointedAt() time.Time {
@@ -301,6 +355,10 @@ func (s *Source) checkHome(ctx context.Context, d *duck) {
 		s.log.Debug("ask this network for the name", "name", d.domain, "err", err)
 		return
 	}
+	addrs = slices.DeleteFunc(addrs, func(a string) bool {
+		at := net.ParseIP(a)
+		return at != nil && (at.IsUnspecified() || at.IsLoopback())
+	})
 	d.mu.Lock()
 	was := d.home
 	d.home, d.homeSaw = home, strings.Join(addrs, ", ")
@@ -316,9 +374,31 @@ func (s *Source) CheckHome(ctx context.Context) Status {
 	d := s.duck
 	s.mu.RUnlock()
 	if d != nil {
-		s.checkHome(ctx, d)
+		s.askAgain(ctx, d)
 	}
 	return s.Status()
+}
+
+func (s *Source) askAgain(ctx context.Context, d *duck) {
+	s.checkHome(ctx, d)
+	if !d.elsewhere() {
+		return
+	}
+	if err := s.pointDuck(ctx, d); err != nil {
+		s.log.Warn("duckdns address update", "name", d.domain, "err", err)
+		return
+	}
+	s.checkHome(ctx, d)
+}
+
+func (d *duck) elsewhere() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.home != "no" || d.homeSaw == "" {
+		return false
+	}
+	d.confirmed = time.Time{}
+	return true
 }
 
 func (s *Source) HomeBlocked() bool {
@@ -333,19 +413,57 @@ func (s *Source) HomeBlocked() bool {
 	return d.home == "no"
 }
 
+var (
+	errDuckRefused = errors.New(duckRefused)
+	errNoAddress   = errors.New("this machine has no network address right now")
+)
+
+func (s *Source) DuckAccepts(ctx context.Context, typed, token string) bool {
+	domain, err := DuckDomain(typed)
+	ip := s.lanIP()
+	if token = strings.TrimSpace(token); err != nil || token == "" || ip == "" {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return !errors.Is(s.askDuck(ctx, domain, token, ip), errDuckRefused)
+}
+
+func (s *Source) askDuck(ctx context.Context, domain, token, ip string) error {
+	q := url.Values{"domains": {strings.TrimSuffix(domain, duckSuffix)}, "token": {token}, "ip": {ip}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, DuckUpdateURL+"?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		s.log.Info("ask duckdns.org", "err", plainProblem(err, token))
+		return errors.New("duckdns.org could not be reached")
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 64))
+	switch answer := string(body); {
+	case strings.HasPrefix(answer, "KO"):
+		return errDuckRefused
+	case !strings.HasPrefix(answer, "OK"):
+		return errors.New(duckOdd)
+	}
+	return nil
+}
+
 func (s *Source) pointDuck(ctx context.Context, d *duck) (err error) {
 	defer func() {
 		d.mu.Lock()
 		if err != nil {
 			d.addrProblem = err.Error()
 		} else {
-			d.addrProblem = ""
+			d.addrProblem, d.addrStuck = "", false
 		}
 		d.mu.Unlock()
 	}()
 	ip := s.lanIP()
 	if ip == "" {
-		return errors.New("this machine has no network address right now")
+		return errNoAddress
 	}
 	d.mu.Lock()
 	same := d.ip == ip && time.Since(d.confirmed) < 6*time.Hour
@@ -354,21 +472,10 @@ func (s *Source) pointDuck(ctx context.Context, d *duck) (err error) {
 		return nil
 	}
 
-	q := url.Values{"domains": {strings.TrimSuffix(d.domain, duckSuffix)}, "token": {d.token}, "ip": {ip}}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, DuckUpdateURL+"?"+q.Encode(), nil)
-	if err != nil {
+	if err := s.askDuck(ctx, d.domain, d.token, ip); err != nil {
 		return err
-	}
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("could not reach duckdns.org: %w", urlless(err))
-	}
-	defer res.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(res.Body, 64))
-	if !strings.HasPrefix(string(body), "OK") {
-		return errors.New("duckdns.org refused the name or token; check both on duckdns.org")
 	}
 	d.mu.Lock()
 	if d.ip != ip {

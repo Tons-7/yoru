@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"yoru/internal/config"
 	"yoru/internal/indexer"
+	"yoru/internal/library"
 	"yoru/internal/store"
 )
 
@@ -67,6 +69,9 @@ func (s *Server) sitesList(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, "release sites", err)
 		return
 	}
+	if !fromHost(r) {
+		body["configPath"] = ""
+	}
 	send(w, http.StatusOK, body)
 }
 
@@ -112,6 +117,15 @@ func (s *Server) saveSites(w http.ResponseWriter, r *http.Request) {
 	if s.sites != nil {
 		s.sites.Set(sites)
 	}
+	s.derivingMu.Lock()
+	clear(s.deriveFailed)
+	s.derivingMu.Unlock()
+	if s.watcher != nil {
+		s.watcher.RulesChanged()
+	}
+	if s.jobs != nil && len(sites) > 0 {
+		s.jobs.Trigger("release-watch")
+	}
 	s.log.Info("release sites saved", "sites", len(sites))
 	s.sitesList(w, r)
 }
@@ -138,7 +152,12 @@ func (s *Server) testSite(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, context.DeadlineExceeded):
 		send(w, http.StatusBadGateway, map[string]any{"error": fmt.Sprintf("no answer within %d seconds", int(siteTestTimeout.Seconds()))})
 	case err != nil:
-		send(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		s.log.Warn("test release site", "url", cleaned[0].URL, "err", err)
+		host := cleaned[0].URL
+		if u, bad := url.Parse(host); bad == nil {
+			host = u.Host
+		}
+		send(w, http.StatusBadGateway, map[string]any{"error": library.SiteProblem(fmt.Errorf("%s: %w", host, err))})
 	case len(results) == 0:
 		send(w, http.StatusBadGateway, map[string]any{"error": "the site answered with no results; check the address and type"})
 	default:

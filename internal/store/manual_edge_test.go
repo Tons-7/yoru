@@ -12,11 +12,11 @@ func TestPushedRecordsWhatTheTrackerWasTold(t *testing.T) {
 		t.Fatalf("seen=%v err=%v before any push", seen, err)
 	}
 	s.ImportList(ctx, []Anime{{ID: 1, Romaji: "Show"}}, nil, ImportMerge)
-	if err := s.MarkPushed(ctx, "mal", 1, 4, "CURRENT", 70); err != nil {
+	if err := s.MarkPushed(ctx, "mal", 1, 4, "CURRENT", 70, 2); err != nil {
 		t.Fatal(err)
 	}
 	e, seen, err := s.Pushed(ctx, "mal", 1)
-	if err != nil || !seen || e.Progress != 4 || e.Status != "CURRENT" || e.Score != 70 {
+	if err != nil || !seen || e.Progress != 4 || e.Status != "CURRENT" || e.Score != 70 || e.Repeat != 2 {
 		t.Fatalf("pushed = %+v seen=%v err=%v", e, seen, err)
 	}
 	if _, seen, _ := s.Pushed(ctx, "anilist", 1); seen {
@@ -30,7 +30,7 @@ func TestScoreChangeAloneIsPendingForMAL(t *testing.T) {
 	mal := 52991
 	s.ImportList(ctx, []Anime{{ID: 1, Romaji: "Show", MalID: &mal}}, nil, ImportMerge)
 	s.MarkWatched(ctx, 1, 3)
-	s.MarkPushed(ctx, "mal", 1, 3, "CURRENT", 0)
+	s.MarkPushed(ctx, "mal", 1, 3, "CURRENT", 0, 0)
 	if p, _ := s.PendingMALPushes(ctx, "mal", 10); len(p) != 0 {
 		t.Fatalf("pending = %+v before any change", p)
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"yoru/internal/anilist"
+	"yoru/internal/indexer"
 	"yoru/internal/jobs"
 	"yoru/internal/library"
 	"yoru/internal/store"
@@ -59,6 +60,7 @@ type scheduleItem struct {
 	Watched    bool    `json:"watched"`
 	Out        bool    `json:"out"`
 	Watch      bool    `json:"watch,omitempty"`
+	NoSites    bool    `json:"noSites,omitempty"`
 	CheckedAt  int64   `json:"checkedAt,omitempty"`
 	Position   float64 `json:"position,omitempty"`
 	Duration   float64 `json:"duration,omitempty"`
@@ -75,6 +77,7 @@ type scheduleDay struct {
 	Weekday string         `json:"weekday"`
 	Today   bool           `json:"today"`
 	Items   []scheduleItem `json:"items"`
+	Missing bool           `json:"missing,omitempty"`
 }
 
 var jst = time.FixedZone("JST", 9*3600)
@@ -83,13 +86,18 @@ func zoneFor(offsetMinutes int) *time.Location {
 	return time.FixedZone("local", offsetMinutes*60)
 }
 
-func midnight(t time.Time, offsetMinutes int) time.Time {
-	return midnightIn(t, zoneFor(offsetMinutes))
-}
-
 func midnightIn(t time.Time, zone *time.Location) time.Time {
 	local := t.In(zone)
-	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, zone)
+	start := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, zone)
+	for start.Day() != local.Day() {
+		start = start.Add(15 * time.Minute)
+	}
+	return start
+}
+
+func daysAfter(start int64, zone *time.Location, days int) time.Time {
+	first := time.Unix(start, 0).In(zone)
+	return time.Date(first.Year(), first.Month(), first.Day()+days, 12, 0, 0, 0, zone)
 }
 
 func scheduleZone(name string, offsetMinutes int) *time.Location {
@@ -99,10 +107,6 @@ func scheduleZone(name string, offsetMinutes int) *time.Location {
 		}
 	}
 	return zoneFor(offsetMinutes)
-}
-
-func groupByDay(items []scheduleItem, offsetMinutes int, start int64, count int) []scheduleDay {
-	return groupByDayIn(items, zoneFor(offsetMinutes), start, count)
 }
 
 func groupByDayIn(items []scheduleItem, zone *time.Location, start int64, count int) []scheduleDay {
@@ -116,17 +120,16 @@ func groupByDayIn(items []scheduleItem, zone *time.Location, start int64, count 
 	days := make([]scheduleDay, 0, count)
 	index := map[string]int{}
 
-	cursor := time.Unix(start, 0).In(zone)
-	for range count {
-		date := cursor.Format("2006-01-02")
+	for i := range count {
+		noon := daysAfter(start, zone, i)
+		date := noon.Format("2006-01-02")
 		index[date] = len(days)
 		days = append(days, scheduleDay{
 			Date:    date,
-			Weekday: cursor.Format("Monday"),
+			Weekday: noon.Format("Monday"),
 			Today:   date == today,
 			Items:   []scheduleItem{},
 		})
-		cursor = cursor.AddDate(0, 0, 1)
 	}
 
 	for _, item := range items {
@@ -138,9 +141,16 @@ func groupByDayIn(items []scheduleItem, zone *time.Location, start int64, count 
 	return days
 }
 
+func markMissing(days []scheduleDay, failed [][2]int64, zone *time.Location, start int64) {
+	for i := range days {
+		from, to := midnightIn(daysAfter(start, zone, i), zone).Unix(), midnightIn(daysAfter(start, zone, i+1), zone).Unix()
+		days[i].Missing = slices.ContainsFunc(failed, func(span [2]int64) bool { return span[0] < to && span[1] > from })
+	}
+}
+
 const scheduleDayFetches = 4
 
-func (s *Server) scheduleDays(ctx context.Context, start, end int64) ([]anilist.ScheduleEntry, bool, error) {
+func (s *Server) scheduleDays(ctx context.Context, start, end int64) ([]anilist.ScheduleEntry, [][2]int64, error) {
 	const day = 24 * 3600
 	var spans [][2]int64
 	for from := start; from < end; from += day {
@@ -160,19 +170,21 @@ func (s *Server) scheduleDays(ctx context.Context, start, end int64) ([]anilist.
 	wg.Wait()
 	err := errors.Join(errs...)
 	if err == nil {
-		return slices.Concat(parts...), false, nil
+		return slices.Concat(parts...), nil, nil
 	}
 	loaded := slices.ContainsFunc(errs, func(e error) bool { return e == nil })
 	if !loaded || ctx.Err() != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	s.log.Warn("schedule days missing", "err", err)
+	var failed [][2]int64
 	for i, e := range errs {
 		if e != nil {
 			parts[i] = nil
+			failed = append(failed, spans[i])
 		}
 	}
-	return slices.Concat(parts...), true, nil
+	return slices.Concat(parts...), failed, nil
 }
 
 func (s *Server) schedule(w http.ResponseWriter, r *http.Request) {
@@ -202,8 +214,11 @@ func (s *Server) schedule(w http.ResponseWriter, r *http.Request) {
 		start = midnightIn(time.Unix(start, 0), zone).Unix()
 	}
 	end := time.Unix(start, 0).In(zone).AddDate(0, 0, days).Unix()
+	if grouped {
+		end = midnightIn(daysAfter(start, zone, days), zone).Unix()
+	}
 
-	entries, partial, err := s.scheduleDays(r.Context(), start, end)
+	entries, missing, err := s.scheduleDays(r.Context(), start, end)
 	if err != nil {
 		s.fail(w, "schedule", err)
 		return
@@ -218,31 +233,28 @@ func (s *Server) schedule(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.log.Warn("show delays", "err", err)
 	}
-	onList, err := s.store.ListProgress(r.Context())
+	onList, err := s.store.ListEntries(r.Context())
 	if err != nil {
-		s.log.Warn("list progress", "err", err)
+		s.log.Warn("list entries", "err", err)
 	}
 	global, err := s.store.Prefs(r.Context(), 0)
 	alertsOn := grouped && err == nil && global.String("notify.enabled") != "false"
 	adultOK := err == nil && global.Bool("home.adult_picks")
-	alerting := map[int]bool{}
-	alerts := func(id int) bool {
-		if !alertsOn {
-			return false
+	var alerts map[int]bool
+	if alertsOn {
+		ids := make([]int, 0, len(entries))
+		for _, e := range entries {
+			ids = append(ids, e.MediaID)
 		}
-		on, seen := alerting[id]
-		if !seen {
-			f, _ := s.store.FollowOf(r.Context(), id)
-			on = f.On
-			alerting[id] = on
+		if alerts, err = s.store.FollowsOf(r.Context(), ids); err != nil {
+			s.log.Warn("alerts of the schedule", "err", err)
 		}
-		return on
 	}
 
 	mineOnly := q.Get("mine") == "true"
 	titles := s.store.TitleMode(r.Context(), 0)
 	items := make([]scheduleItem, 0, len(entries))
-	coverage := map[int]library.Coverage{}
+	coverage, noSites := map[int]library.Coverage{}, s.sites == nil || !indexer.Configured(s.sites.General())
 	if s.watcher != nil {
 		coverage = s.watcher.Coverage(r.Context())
 	}
@@ -266,10 +278,17 @@ func (s *Server) schedule(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("resume points", "err", err)
 	}
 	now := time.Now().Unix()
+	upcoming := map[int]int{}
+	for _, e := range entries {
+		if first, ok := upcoming[e.MediaID]; int64(e.AiringAt) > now && (!ok || e.Episode < first) {
+			upcoming[e.MediaID] = e.Episode
+		}
+	}
 
 	for n, e := range entries {
-		progress, listed := onList[e.MediaID]
-		if mineOnly && !listed || e.Media.IsAdult && !listed && !adultOK {
+		entry, listed := onList[e.MediaID]
+		progress, mine := entry.Progress, listed && entry.Status != "DROPPED"
+		if mineOnly && !mine || e.Media.IsAdult && !listed && !adultOK {
 			continue
 		}
 
@@ -283,8 +302,8 @@ func (s *Server) schedule(w http.ResponseWriter, r *http.Request) {
 			Thumb:      e.Media.CoverImage.Medium,
 			Colour:     e.Media.CoverImage.Color,
 			Format:     e.Media.Format,
-			OnList:     listed,
-			Alerts:     alerts(e.MediaID),
+			OnList:     mine,
+			Alerts:     alerts[e.MediaID],
 			Progress:   progress,
 			Show:       &shows[n],
 		}
@@ -294,10 +313,12 @@ func (s *Server) schedule(w http.ResponseWriter, r *http.Request) {
 		item.Title = store.PickTitle(titles, item.Romaji, item.English)
 		item.JSTWeekday = time.Unix(int64(e.AiringAt), 0).In(jst).Format("Monday")
 
-		if listed && e.Episode > 1 {
-			if behind := (e.Episode - 1) - progress; behind > 0 {
-				item.Behind = behind
+		if mine {
+			reached := e.Episode
+			if first, ok := upcoming[e.MediaID]; ok {
+				reached = min(reached, first)
 			}
+			item.Behind = max(reached-1-progress, 0)
 		}
 		item.Watched = listed && progress >= e.Episode
 		key := [2]int{e.MediaID, e.Episode}
@@ -305,7 +326,7 @@ func (s *Server) schedule(w http.ResponseWriter, r *http.Request) {
 			aired := int64(e.AiringAt) <= now
 			item.Out = aired && ready[key]
 			if c, ok := coverage[e.MediaID]; ok && !item.Out && aired && c.Searches(e.Episode) {
-				item.Watch = true
+				item.Watch, item.NoSites = true, noSites && !e.Media.IsAdult
 				if at, ok := s.watcher.CheckedAt(e.MediaID, e.Episode); ok {
 					item.CheckedAt = at.Unix()
 				}
@@ -327,12 +348,14 @@ func (s *Server) schedule(w http.ResponseWriter, r *http.Request) {
 		"start": start,
 		"end":   end,
 	}
-	if partial {
+	if len(missing) > 0 {
 		body["partial"] = true
 	}
 
 	if grouped {
-		body["days"] = groupByDayIn(items, zone, start, days)
+		byDay := groupByDayIn(items, zone, start, days)
+		markMissing(byDay, missing, zone, start)
+		body["days"] = byDay
 	}
 	send(w, http.StatusOK, body)
 }

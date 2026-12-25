@@ -71,15 +71,6 @@ func (p Piece) Offset() int64 {
 	return int64(p.i) * p.Info.PieceLength
 }
 
-func (p Piece) V1Hash() (ret g.Option[Hash]) {
-	if !p.Info.HasV1() {
-		return
-	}
-	copy(ret.Value[:], p.Info.Pieces[p.i*HashSize:(p.i+1)*HashSize])
-	ret.Ok = true
-	return
-}
-
 func (p Piece) Index() int {
 	return p.i
 }

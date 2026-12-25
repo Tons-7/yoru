@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -61,8 +62,60 @@ func (s *Store) SetHandPaused(ctx context.Context, hash string, paused bool) err
 }
 
 func (s *Store) DropTorrentFile(ctx context.Context, infoHash string, fileIndex int) error {
-	_, err := s.w.ExecContext(ctx, `DELETE FROM torrent_file WHERE lower(info_hash) = lower(?) AND file_index = ?`, infoHash, fileIndex)
-	return err
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	held, err := chosenEpisodes(ctx, tx, `AND file_index = ?`, infoHash, fileIndex)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM torrent_file WHERE lower(info_hash) = lower(?) AND file_index = ?`, infoHash, fileIndex); err != nil {
+		return err
+	}
+	if err := chooseOlderCopies(ctx, tx, held); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func chosenEpisodes(ctx context.Context, tx *sql.Tx, only string, args ...any) ([]EpisodeRef, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT anime_id, ep_key FROM torrent_file
+		WHERE lower(info_hash) = lower(?) AND selected = 1 AND anime_id IS NOT NULL AND ep_key IS NOT NULL `+only, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var held []EpisodeRef
+	for rows.Next() {
+		var r EpisodeRef
+		if err := rows.Scan(&r.AnimeID, &r.EpKey); err != nil {
+			return nil, err
+		}
+		held = append(held, r)
+	}
+	return held, rows.Err()
+}
+
+func chooseOlderCopies(ctx context.Context, tx *sql.Tx, episodes []EpisodeRef) error {
+	for _, ep := range episodes {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE torrent_file SET selected = 1
+			WHERE rowid = (
+			    SELECT f.rowid FROM torrent_file f
+			    JOIN torrent t ON t.info_hash = f.info_hash
+			    JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index = f.file_index AND c.complete = 1
+			    WHERE f.anime_id = ?1 AND f.ep_key = ?2
+			    ORDER BY t.added_at DESC LIMIT 1)
+			  AND NOT EXISTS (SELECT 1 FROM torrent_file s WHERE s.anime_id = ?1 AND s.ep_key = ?2 AND s.selected = 1)`,
+			ep.AnimeID, ep.EpKey); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) DropFileCache(ctx context.Context, infoHash string, fileIndex int) error {
@@ -95,7 +148,9 @@ func (s *Store) ShowTorrents(ctx context.Context, animeID int) (map[string]bool,
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT DISTINCT lower(f.info_hash) FROM torrent_file f
 		JOIN cache_entry c ON c.info_hash = f.info_hash
-		WHERE f.anime_id = ? AND f.selected = 1`, animeID)
+		WHERE f.anime_id = ? AND f.selected = 1
+		  AND NOT EXISTS (SELECT 1 FROM torrent_file g WHERE g.info_hash = f.info_hash AND g.anime_id = f.anime_id
+		                  AND g.selected = 1 AND g.picked < 0)`, animeID)
 	if err != nil {
 		return nil, err
 	}

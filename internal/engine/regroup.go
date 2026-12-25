@@ -22,8 +22,11 @@ func connected(t *bt.Torrent) []bt.PeerInfo {
 	conns := t.PeerConns()
 	out := make([]bt.PeerInfo, 0, len(conns))
 	for _, c := range conns {
-		if c.RemoteAddr != nil {
-			out = append(out, bt.PeerInfo{Addr: c.RemoteAddr, Source: c.Discovery})
+		if c.RemoteAddr == nil {
+			continue
+		}
+		if addr, ok := c.DialAddr(); ok {
+			out = append(out, bt.PeerInfo{Addr: addr, Source: c.Discovery})
 		}
 	}
 	return out

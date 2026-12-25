@@ -38,7 +38,7 @@ export const luminance = (rgb: RGB) => {
 }
 
 export const contrast = (a: RGB, b: RGB) => {
-  const [x, y] = [luminance(a), luminance(b)].sort((m, n) => n - m)
+  const [x, y] = [luminance(a), luminance(b)].toSorted((m, n) => n - m)
   return (x + 0.05) / (y + 0.05)
 }
 

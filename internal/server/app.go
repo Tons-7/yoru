@@ -3,9 +3,11 @@ package server
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +18,27 @@ import (
 	"yoru/internal/shortcut"
 	"yoru/internal/tray"
 )
+
+var openLink = config.OpenLink
+
+func (s *Server) openOutside(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		URL string `json:"url"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	u, err := url.Parse(body.URL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		send(w, http.StatusBadRequest, map[string]any{"error": "only web addresses open in the browser"})
+		return
+	}
+	if err := openLink(u.String()); err != nil {
+		s.fail(w, "open a link in the browser", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
 
 func (s *Server) appExit(w http.ResponseWriter, r *http.Request) {
 	if s.exit == nil {
@@ -47,12 +70,50 @@ func (s *Server) appStartup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.sendStartup(w, exe)
+}
+
+func (s *Server) sendStartup(w http.ResponseWriter, exe string) {
 	on, err := shortcut.AtSignIn(exe)
 	if err != nil {
 		s.fail(w, "start at sign-in", err)
 		return
 	}
-	send(w, http.StatusOK, map[string]any{"on": on, "tray": tray.Available, "awakeProblem": s.awakeProblem()})
+	out := map[string]any{"on": on, "tray": tray.Available, "awakeProblem": s.awakeProblem(), "other": shortcut.OtherAtSignIn(exe)}
+	if hasStartMenu {
+		out["startMenu"] = map[string]any{"on": inStartMenu(exe), "other": otherInStartMenu(exe)}
+	}
+	send(w, http.StatusOK, out)
+}
+
+var (
+	hasStartMenu     = shortcut.HasStartMenu
+	inStartMenu      = shortcut.InStartMenu
+	otherInStartMenu = shortcut.OtherInStartMenu
+	setInStartMenu   = shortcut.SetInStartMenu
+)
+
+func (s *Server) appStartMenu(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		On bool `json:"on"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if !hasStartMenu {
+		send(w, http.StatusConflict, map[string]any{"error": "This computer has no Start menu."})
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		s.fail(w, "find Yoru's program", err)
+		return
+	}
+	if err := setInStartMenu(exe, body.On); err != nil {
+		s.fail(w, "change the Start menu", err)
+		return
+	}
+	s.sendStartup(w, exe)
 }
 
 type watching struct {
@@ -84,12 +145,34 @@ func watcherKey(r *http.Request) string {
 	return clientAddr(r) + " " + r.UserAgent()
 }
 
+type playingOn struct {
+	Device  string `json:"device"`
+	Title   string `json:"title"`
+	Episode int    `json:"episode"`
+}
+
 func (s *Server) appActivity(w http.ResponseWriter, r *http.Request) {
-	type entry struct {
-		Device  string `json:"device"`
-		Title   string `json:"title"`
-		Episode int    `json:"episode"`
+	send(w, http.StatusOK, map[string]any{"watching": s.playingElsewhere(r.Context()), "guests": s.roomGuests()})
+}
+
+func (s *Server) ExitStops(ctx context.Context) []string {
+	var out []string
+	for _, p := range s.playingElsewhere(ctx) {
+		line := p.Device + " is watching " + cmp.Or(p.Title, "an episode")
+		if p.Episode > 0 {
+			line += fmt.Sprintf(", episode %d", p.Episode)
+		}
+		out = append(out, line)
 	}
+	if guests := s.roomGuests(); guests == 1 {
+		out = append(out, "Your watch-together room, with 1 friend in it")
+	} else if guests > 1 {
+		out = append(out, fmt.Sprintf("Your watch-together room, with %d friends in it", guests))
+	}
+	return out
+}
+
+func (s *Server) playingElsewhere(ctx context.Context) []playingOn {
 	s.watchingMu.Lock()
 	var now []watching
 	for addr, v := range s.watching {
@@ -100,12 +183,19 @@ func (s *Server) appActivity(w http.ResponseWriter, r *http.Request) {
 		now = append(now, v)
 	}
 	s.watchingMu.Unlock()
-	out := []entry{}
+	out := []playingOn{}
 	for _, v := range now {
-		out = append(out, entry{Device: v.device, Title: s.store.ShownTitle(r.Context(), v.animeID), Episode: v.episode})
+		out = append(out, playingOn{Device: v.device, Title: s.store.ShownTitle(ctx, v.animeID), Episode: v.episode})
 	}
-	slices.SortFunc(out, func(a, b entry) int { return cmp.Compare(a.Device, b.Device) })
-	send(w, http.StatusOK, map[string]any{"watching": out})
+	slices.SortFunc(out, func(a, b playingOn) int { return cmp.Compare(a.Device, b.Device) })
+	if len(out) == 0 && s.linkInUse() {
+		out = append(out, playingOn{Device: "Another app or TV"})
+	}
+	if s.playback != nil && s.playback.PlayerOpen() {
+		animeID, episode, _ := s.playback.External()
+		out = append(out, playingOn{Device: "The video player on this PC", Title: s.store.ShownTitle(ctx, animeID), Episode: episode})
+	}
+	return out
 }
 
 func (s *Server) appShow(w http.ResponseWriter, r *http.Request) {

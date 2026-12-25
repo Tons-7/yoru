@@ -1,9 +1,11 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"slices"
 	"strconv"
 	"time"
@@ -19,13 +21,15 @@ type DirtyEntry struct {
 	CompletedAt string
 
 	Repeat int
+	Undone int
 
 	Score int
 
 	ScoreCleared bool
 	Dirty        bool
 
-	Changed int64
+	Changed       int64
+	RemoteUpdated int
 }
 
 func (s *Store) MarkWatched(ctx context.Context, animeID, episode int) (bool, error) {
@@ -67,15 +71,17 @@ func (s *Store) MarkWatched(ctx context.Context, animeID, episode int) (bool, er
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE list_entry SET
 		    repeat_count = repeat_count + CASE WHEN status = 'REPEATING' THEN 1 ELSE 0 END,
+		    repeat_undone = CASE WHEN status = 'REPEATING' THEN 0 ELSE repeat_undone END,
 		    completed_from_repeat = CASE WHEN status = 'REPEATING' THEN 1 ELSE 0 END,
-		    completed_at = CASE WHEN status = 'REPEATING' AND completed_at IS NOT NULL THEN completed_at ELSE ?1 END,
+		    completed_at = coalesce(completed_at, ?1),
+		    progress_before = NULL,
 		    status = 'COMPLETED', dirty = 1,
-		    local_updated_at = max(?, local_updated_at + 1)
-		WHERE anime_id = ?
+		    local_updated_at = max(?2, local_updated_at + 1)
+		WHERE anime_id = ?3
 		  AND status NOT IN ('COMPLETED', 'DROPPED', 'PAUSED')
-		  AND progress > 0
-		  AND progress >= (SELECT episode_count FROM anime WHERE id = ? AND episode_count > 0)`,
-		today, now, animeID, animeID); err != nil {
+		  AND min(progress, ?4) >= (SELECT episode_count FROM anime
+		                          WHERE id = ?3 AND episode_count > 0 AND coalesce(next_episode, 0) <= episode_count)`,
+		today, now, animeID, episode); err != nil {
 		return false, err
 	}
 
@@ -84,13 +90,54 @@ func (s *Store) MarkWatched(ctx context.Context, animeID, episode int) (bool, er
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE playback SET watched = 1, dismissed = 1 WHERE anime_id = ? AND ep_key = ?`,
-		animeID, strconv.Itoa(episode)); err != nil {
+		`UPDATE playback SET watched = 1, dismissed = 1, watched_at = ? WHERE anime_id = ? AND ep_key = ?`,
+		now, animeID, strconv.Itoa(episode)); err != nil {
 		return false, err
 	}
 
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE playback SET dismissed = 1
+			WHERE anime_id = ? AND dismissed = 0 AND `+numberedEpisode+` AND CAST(ep_key AS INTEGER) <= ?`,
+			animeID, episode); err != nil {
+			return false, err
+		}
+	}
 	return n > 0, tx.Commit()
+}
+
+const numberedEpisode = `ep_key GLOB '[1-9]*' AND ep_key NOT GLOB '*[^0-9]*'`
+
+func listProgress(ctx context.Context, tx *sql.Tx, animeID int) (progress int, listed bool, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT progress FROM list_entry WHERE anime_id = ?`, animeID).Scan(&progress)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return progress, err == nil, err
+}
+
+func followProgress(ctx context.Context, tx *sql.Tx, animeID, before int, at int64) error {
+	after, listed, err := listProgress(ctx, tx, animeID)
+	if err != nil || !listed || after == before {
+		return err
+	}
+	if after < before {
+		_, err = tx.ExecContext(ctx, `
+			WITH fresh(yes) AS (SELECT EXISTS (SELECT 1 FROM list_entry WHERE anime_id = ?1 AND status = 'REPEATING'))
+			UPDATE playback SET watched = 0, dismissed = 0,
+			    position_s = CASE WHEN watched = 1 OR (SELECT yes FROM fresh) THEN 0 ELSE position_s END,
+			    played_s = CASE WHEN watched = 1 OR (SELECT yes FROM fresh) THEN 0 ELSE played_s END
+			WHERE anime_id = ?1 AND (watched = 1 OR dismissed = 1)
+			  AND `+numberedEpisode+` AND CAST(ep_key AS INTEGER) > ?2`, animeID, after)
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE playback SET dismissed = 1
+		WHERE anime_id = ? AND dismissed = 0 AND `+numberedEpisode+`
+		  AND CAST(ep_key AS INTEGER) > ? AND CAST(ep_key AS INTEGER) <= ? AND last_played_at <= ?`,
+		animeID, before, after, at)
+	return err
 }
 
 var ListStatuses = []string{"CURRENT", "COMPLETED", "PAUSED", "DROPPED", "PLANNING", "REPEATING"}
@@ -122,6 +169,10 @@ func (s *Store) UndismissResume(ctx context.Context, animeID int, epKey string) 
 }
 
 func (s *Store) Unwatch(ctx context.Context, animeID, episode int) error {
+	return s.UnwatchRun(ctx, animeID, episode, math.MaxInt32)
+}
+
+func (s *Store) UnwatchRun(ctx context.Context, animeID, episode, through int) error {
 	if animeID == 0 || episode <= 0 {
 		return nil
 	}
@@ -137,19 +188,22 @@ func (s *Store) Unwatch(ctx context.Context, animeID, episode int) error {
 		    completed_at = CASE WHEN status = 'COMPLETED' AND completed_from_repeat = 0 THEN NULL ELSE completed_at END,
 		    repeat_count = repeat_count - CASE
 		        WHEN status = 'COMPLETED' AND completed_from_repeat = 1 AND repeat_count > 0 THEN 1 ELSE 0 END,
+		    repeat_undone = CASE
+		        WHEN status = 'COMPLETED' AND completed_from_repeat = 1 AND repeat_count > 0 THEN repeat_count
+		        ELSE repeat_undone END,
 		    status = CASE
 		        WHEN status = 'COMPLETED' AND completed_from_repeat = 1 THEN 'REPEATING'
 		        WHEN status = 'COMPLETED' THEN 'CURRENT' ELSE status END,
-		    completed_from_repeat = 0,
+		    completed_from_repeat = 0, progress_before = NULL,
 		    local_updated_at = max(?3, local_updated_at + 1), dirty = 1
-		WHERE anime_id = ?1 AND (progress > ?2 OR status = 'COMPLETED')`,
-		animeID, episode-1, time.Now().Unix()); err != nil {
+		WHERE anime_id = ?1 AND (progress > ?2 OR status = 'COMPLETED') AND progress <= ?4`,
+		animeID, episode-1, time.Now().Unix(), through); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE playback SET watched = 0, position_s = 0, played_s = 0
-		WHERE anime_id = ? AND ep_key GLOB '[0-9]*' AND CAST(ep_key AS INTEGER) >= ?`,
-		animeID, episode); err != nil {
+		UPDATE playback SET watched = 0, position_s = 0, played_s = 0, dismissed = 0
+		WHERE anime_id = ? AND ep_key GLOB '[0-9]*' AND CAST(ep_key AS INTEGER) BETWEEN ? AND ?`,
+		animeID, episode, through); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -180,6 +234,8 @@ type RemoteEntry struct {
 	Progress int
 	Score    int
 	Repeat   int
+	Finished string
+	Updated  time.Time
 
 	Since int64
 }
@@ -195,11 +251,25 @@ func (s *Store) ApplyRemote(ctx context.Context, r RemoteEntry) (bool, error) {
 		return false, err
 	}
 
-	var completed any
+	var finished, switched any
 	if r.Status == "COMPLETED" {
-		completed = time.Now().Format("2006-01-02")
+		finished = nullable(r.Finished)
+		day := r.Updated
+		if day.IsZero() {
+			day = time.Now()
+		}
+		switched = cmp.Or(r.Finished, day.Local().Format("2006-01-02"))
 	}
-	res, err := s.w.ExecContext(ctx, `
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	before, listed, err := listProgress(ctx, tx, r.AnimeID)
+	if err != nil {
+		return false, err
+	}
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO list_entry (id, anime_id, status, progress, score, repeat_count, completed_at,
 		                        remote_updated_at, local_updated_at, dirty)
 		VALUES ((SELECT min(coalesce(min(id), 0), 0) - 1 FROM list_entry), ?1, nullif(?2, ''), ?3, ?4, ?5, ?6, 0, ?7, 1)
@@ -207,17 +277,31 @@ func (s *Store) ApplyRemote(ctx context.Context, r RemoteEntry) (bool, error) {
 		    completed_from_repeat = CASE WHEN coalesce(nullif(?2, ''), list_entry.status) IS list_entry.status
 		        THEN list_entry.completed_from_repeat ELSE 0 END,
 		    status = coalesce(nullif(?2, ''), list_entry.status),
-		    progress = ?3, score = ?4, repeat_count = max(list_entry.repeat_count, ?5),
-		    completed_at = CASE WHEN list_entry.status IN ('COMPLETED', 'REPEATING') AND list_entry.completed_at IS NOT NULL
-		        THEN list_entry.completed_at ELSE coalesce(?6, list_entry.completed_at) END,
+		    progress = ?3, score = ?4, repeat_count = ?5,
+		    repeat_undone = CASE WHEN ?5 > list_entry.repeat_count THEN 0 ELSE list_entry.repeat_undone END,
+		    score_cleared = CASE WHEN ?4 = 0 AND list_entry.score > 0 THEN 1 WHEN ?4 > 0 THEN 0 ELSE list_entry.score_cleared END,
+		    completed_at = CASE
+		        WHEN list_entry.status IN ('COMPLETED', 'REPEATING') AND list_entry.completed_at IS NOT NULL THEN list_entry.completed_at
+		        WHEN list_entry.status = 'COMPLETED' THEN ?6
+		        ELSE coalesce(?9, list_entry.completed_at) END,
+		    progress_before = NULL,
 		    local_updated_at = max(?7, list_entry.local_updated_at + 1), dirty = 1
 		WHERE list_entry.local_updated_at <= ?8`,
-		r.AnimeID, r.Status, r.Progress, r.Score, r.Repeat, completed, time.Now().Unix(), r.Since)
+		r.AnimeID, r.Status, r.Progress, r.Score, r.Repeat, finished, time.Now().Unix(), r.Since, switched)
 	if err != nil {
 		return false, err
 	}
 	n, _ := res.RowsAffected()
-	return n > 0, nil
+	if n > 0 && listed {
+		at := r.Updated
+		if at.IsZero() {
+			at = time.Now()
+		}
+		if err := followProgress(ctx, tx, r.AnimeID, before, at.Unix()); err != nil {
+			return false, err
+		}
+	}
+	return n > 0, tx.Commit()
 }
 
 func (s *Store) SetListStatus(ctx context.Context, animeID int, status string, score int) error {
@@ -243,31 +327,54 @@ func (s *Store) SetListStatus(ctx context.Context, animeID int, status string, s
 	defer tx.Rollback()
 
 	var previous sql.NullString
+	var seen int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT status FROM list_entry WHERE anime_id = ?`, animeID).Scan(&previous); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		`SELECT status, progress FROM list_entry WHERE anime_id = ?`, animeID).Scan(&previous, &seen); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	starting := status == StatusRepeating && previous.String != StatusRepeating
-	finishing := status == "COMPLETED" && previous.String == StatusRepeating
+	rewatched := status == "COMPLETED" && previous.String == StatusRepeating
+	finishing, cancelled := rewatched && seen > 0, rewatched && seen == 0
+
+	var all int
+	if status == "COMPLETED" && previous.String != "COMPLETED" {
+		if err := tx.QueryRowContext(ctx, `
+			SELECT coalesce(episode_count, 0) FROM anime
+			WHERE id = ? AND coalesce(status, '') NOT IN ('RELEASING', 'NOT_YET_RELEASED')`, animeID).
+			Scan(&all); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO list_entry (id, anime_id, status, progress, score, completed_at,
+		INSERT INTO list_entry (id, anime_id, status, progress, progress_before, score, completed_at,
 		                        remote_updated_at, local_updated_at, dirty)
-		VALUES ((SELECT min(coalesce(min(id), 0), 0) - 1 FROM list_entry), ?1, ?2, 0,
+		VALUES ((SELECT min(coalesce(min(id), 0), 0) - 1 FROM list_entry), ?1, ?2, ?8, CASE WHEN ?8 > 0 THEN 0 END,
 		        CASE WHEN ?3 < 0 THEN 0 ELSE ?3 END, ?4, 0, ?5, 1)
 		ON CONFLICT(anime_id) DO UPDATE SET
 		    status = excluded.status,
-		    progress = CASE WHEN ?6 THEN 0 ELSE list_entry.progress END,
+		    progress = CASE
+		        WHEN ?6 THEN 0
+		        WHEN list_entry.status = 'COMPLETED' AND excluded.status <> 'COMPLETED'
+		            THEN coalesce(list_entry.progress_before, list_entry.progress)
+		        ELSE max(list_entry.progress, ?8) END,
+		    progress_before = CASE
+		        WHEN list_entry.status = 'COMPLETED' AND excluded.status = 'COMPLETED' THEN list_entry.progress_before
+		        WHEN ?8 > list_entry.progress AND NOT ?9 THEN list_entry.progress END,
 		    score = CASE WHEN ?3 < 0 THEN list_entry.score ELSE ?3 END,
 		    score_cleared = CASE WHEN ?3 = 0 THEN 1 WHEN ?3 > 0 THEN 0 ELSE list_entry.score_cleared END,
 		    repeat_count = list_entry.repeat_count + CASE WHEN ?7 THEN 1 ELSE 0 END,
+		    repeat_undone = CASE WHEN ?7 THEN 0 ELSE list_entry.repeat_undone END,
 		    completed_from_repeat = CASE WHEN ?7 THEN 1 WHEN excluded.status IS list_entry.status
 		        THEN list_entry.completed_from_repeat ELSE 0 END,
-		    completed_at = CASE WHEN list_entry.status IN ('COMPLETED', 'REPEATING') AND list_entry.completed_at IS NOT NULL
-		        THEN list_entry.completed_at ELSE coalesce(excluded.completed_at, list_entry.completed_at) END,
+		    completed_at = CASE
+		        WHEN list_entry.status = 'COMPLETED' AND excluded.status NOT IN ('COMPLETED', 'REPEATING')
+		            AND list_entry.progress_before IS NOT NULL AND list_entry.completed_from_repeat = 0 THEN NULL
+		        WHEN list_entry.status IN ('COMPLETED', 'REPEATING') AND list_entry.completed_at IS NOT NULL THEN list_entry.completed_at
+		        ELSE coalesce(excluded.completed_at, list_entry.completed_at) END,
 		    local_updated_at = max(excluded.local_updated_at, list_entry.local_updated_at + 1),
 		    dirty = 1`,
-		animeID, status, score, completed, now, starting, finishing); err != nil {
+		animeID, status, score, completed, now, starting, finishing, all, cancelled); err != nil {
 		return err
 	}
 
@@ -279,6 +386,14 @@ func (s *Store) SetListStatus(ctx context.Context, animeID int, status string, s
 	}
 	if status == "COMPLETED" && previous.String != "COMPLETED" {
 		if _, err := tx.ExecContext(ctx, `UPDATE playback SET dismissed = 1 WHERE anime_id = ?`, animeID); err != nil {
+			return err
+		}
+	}
+	if status == StatusCurrent && previous.String == "COMPLETED" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE playback SET dismissed = 0
+			WHERE anime_id = ?1 AND `+numberedEpisode+`
+			  AND CAST(ep_key AS INTEGER) > (SELECT progress FROM list_entry WHERE anime_id = ?1)`, animeID); err != nil {
 			return err
 		}
 	}
@@ -376,12 +491,12 @@ func (s *Store) ListEntry(ctx context.Context, animeID int) (DirtyEntry, error) 
 	err := s.r.QueryRowContext(ctx, `
 		SELECT e.id, e.anime_id, coalesce(e.status,''), e.progress,
 		       coalesce(a.episode_count, 0), coalesce(e.started_at,''), coalesce(e.completed_at,''),
-		       e.repeat_count, e.score, e.score_cleared, e.dirty, e.local_updated_at
+		       e.repeat_count, e.repeat_undone, e.score, e.score_cleared, e.dirty, e.local_updated_at, e.remote_updated_at
 		FROM list_entry e
 		LEFT JOIN anime a ON a.id = e.anime_id
 		WHERE e.anime_id = ?`, animeID).Scan(
-		&d.ID, &d.AnimeID, &d.Status, &d.Progress, &d.Episodes, &d.StartedAt, &d.CompletedAt, &d.Repeat, &d.Score,
-		&d.ScoreCleared, &d.Dirty, &d.Changed)
+		&d.ID, &d.AnimeID, &d.Status, &d.Progress, &d.Episodes, &d.StartedAt, &d.CompletedAt, &d.Repeat, &d.Undone, &d.Score,
+		&d.ScoreCleared, &d.Dirty, &d.Changed, &d.RemoteUpdated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DirtyEntry{}, nil
 	}
@@ -397,6 +512,8 @@ func (s *Store) RemoveListEntry(ctx context.Context, animeID int) error {
 	for _, q := range []string{
 		`DELETE FROM list_entry WHERE anime_id = ?`,
 		`DELETE FROM tracker_push WHERE anime_id = ?`,
+		`DELETE FROM anime_pref WHERE anime_id = ?
+		 AND (key = 'autodownload.enabled' AND value = 'true' OR key = 'autodownload.want')`,
 	} {
 		if _, err := tx.ExecContext(ctx, q, animeID); err != nil {
 			return err

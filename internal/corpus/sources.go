@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -43,6 +44,7 @@ type Title struct {
 type Fetcher struct {
 	http *http.Client
 	urls map[string]string
+	made sync.Map
 }
 
 func NewFetcher() *Fetcher {
@@ -59,7 +61,8 @@ func NewFetcher() *Fetcher {
 
 func (f *Fetcher) SetURL(name, url string) { f.urls[name] = url }
 
-func (f *Fetcher) get(ctx context.Context, url string) (io.ReadCloser, error) {
+func (f *Fetcher) get(ctx context.Context, source string) (io.ReadCloser, error) {
+	url := f.urls[source]
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -74,6 +77,7 @@ func (f *Fetcher) get(ctx context.Context, url string) (io.ReadCloser, error) {
 		res.Body.Close()
 		return nil, fmt.Errorf("%s: HTTP %d", url, res.StatusCode)
 	}
+	f.note(source, res.Header)
 	return res.Body, nil
 }
 
@@ -97,7 +101,7 @@ type manamiRecord struct {
 func (f *Fetcher) Manami(ctx context.Context, yield func(Entry) error) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	body, err := f.get(ctx, f.urls["manami"])
+	body, err := f.get(ctx, "manami")
 	if err != nil {
 		return 0, err
 	}
@@ -170,7 +174,7 @@ func firstID(re *regexp.Regexp, sources []string) int {
 func (f *Fetcher) AnimeAPI(ctx context.Context) (map[int]Entry, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	body, err := f.get(ctx, f.urls["animeapi"])
+	body, err := f.get(ctx, "animeapi")
 	if err != nil {
 		return nil, err
 	}

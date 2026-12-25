@@ -1,6 +1,7 @@
 package bt
 
 import (
+	"cmp"
 	"hash/maphash"
 
 	"github.com/anacrolix/multiless"
@@ -24,9 +25,9 @@ func newPrioritizedItem(prio peerPriority, p PeerInfo) prioritizedPeersItem {
 
 func prioritizedLess(a, b prioritizedPeersItem) bool {
 	return multiless.New().Bool(
-		a.p.Trusted, b.p.Trusted).Uint32(
-		a.prio, b.prio).Int64(
-		a.hash, b.hash,
+		a.p.Trusted, b.p.Trusted).Then(
+		cmp.Compare(a.prio, b.prio)).Then(
+		cmp.Compare(a.hash, b.hash),
 	).Less()
 }
 

@@ -4,8 +4,11 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"yoru/internal/bt"
 	pp "yoru/internal/bt/peer_protocol"
+	"yoru/internal/torrent"
 )
 
 type fakeClock struct{ at time.Time }
@@ -37,6 +40,24 @@ func TestSilentPeersAreThoseHoldingRequestsWithNothingBack(t *testing.T) {
 	stale, holders := l.holding([]*bt.PeerConn{silent, slow, idle}, 1, rescueAfter, clock.now())
 	if holders != 1 || len(stale) != 1 || stale[0] != silent {
 		t.Errorf("piece 1: %d holders, stale %v; want the silent peer alone", holders, stale)
+	}
+}
+
+func TestALowSpeedLimitIsNotThePeersFault(t *testing.T) {
+	e := &Engine{downLimit: rate.NewLimiter(rate.Inf, 256<<10)}
+	if d := e.limitDelay(); d != 0 {
+		t.Errorf("no limit holds data back for %s", d)
+	}
+	e.SetLimits(torrent.Limits{DownloadBytes: 10 << 10})
+	if d := e.limitDelay(); d != 0 {
+		t.Errorf("an unused limit holds data back for %s", d)
+	}
+	now := time.Now()
+	for range 4 {
+		e.downLimit.ReserveN(now, 128<<10)
+	}
+	if d := e.limitDelay(); d < 20*time.Second || d > 30*time.Second {
+		t.Errorf("256 KiB behind at 10 KiB/s = %s, want about 25s", d)
 	}
 }
 

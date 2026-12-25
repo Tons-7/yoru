@@ -25,7 +25,7 @@ func TestRandomRetriesInsideTheLearnedTotal(t *testing.T) {
 	})
 
 	for i := range 20 {
-		c.totals.set("|Rare|0", 400)
+		c.totals.set("|Rare|0", 400, false)
 		m, err := c.Random(context.Background(), "", []string{"Rare"}, 0)
 		if err != nil {
 			t.Fatalf("attempt %d: %v (pages %v)", i, err, pages)
@@ -62,6 +62,35 @@ func TestRandomFindsANarrowFilterBehindAPlaceholderTotal(t *testing.T) {
 	}
 }
 
+func TestRandomWidensStepByStepAfterAHit(t *testing.T) {
+	var pages []float64
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Variables map[string]any `json:"variables"`
+		}
+		decode(t, r, &req)
+		pages = append(pages, req.Variables["page"].(float64))
+		io.WriteString(w, `{"data":{"Page":{"pageInfo":{"total":5000},"media":[{"id":7}]}}}`)
+	})
+	for i := range 20 {
+		clear(c.totals.by)
+		pages = nil
+		for range 5 {
+			if _, err := c.Random(context.Background(), "", []string{"Sports"}, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for press, widest := range []float64{500, 1000, 2000, 4000, 5000} {
+			if pages[press] > widest {
+				t.Fatalf("round %d, press %d drew place %v, want at most %v", i, press+1, pages[press], widest)
+			}
+		}
+		if n, _ := c.totals.get("|Sports|0"); n != 5000 {
+			t.Fatalf("the range stops at %d of 5000", n)
+		}
+	}
+}
+
 func TestRandomStopsAtAnEmptyTotal(t *testing.T) {
 	requests := 0
 	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -70,8 +99,8 @@ func TestRandomStopsAtAnEmptyTotal(t *testing.T) {
 	})
 
 	for range 3 {
-		if _, err := c.Random(context.Background(), "MOVIE", []string{"Mecha"}, 2026); err != errNoMatch {
-			t.Fatalf("err = %v, want errNoMatch", err)
+		if _, err := c.Random(context.Background(), "MOVIE", []string{"Mecha"}, 2026); err != ErrNoMatch {
+			t.Fatalf("err = %v, want ErrNoMatch", err)
 		}
 	}
 	if requests != 1 {

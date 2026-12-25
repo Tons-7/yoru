@@ -14,7 +14,7 @@ import (
 )
 
 func TestScheduleFetchesEachDayOnceAndKeepsMidnightEpisodes(t *testing.T) {
-	start := midnight(time.Now().Add(-48*time.Hour), 0).Unix()
+	start := midnightIn(time.Now().Add(-48*time.Hour), time.UTC).Unix()
 	const day = 24 * 3600
 	airings := []int64{start, start + 3600, start + day, start + day + 7200, start + 2*day, start + 3*day - 1}
 	var asked atomic.Int32

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"yoru/internal/store"
@@ -46,7 +47,7 @@ func TestAReplacedEpisodeLeavesThePackItSharedAndTheDisk(t *testing.T) {
 		t.Fatalf("episodes to tidy %+v; the replaced episode of a shared pack is missing", eps)
 	}
 
-	dropSuperseded(ctx, st, torrent.NewClient(srv.URL), discard(), 1, "2")
+	dropSuperseded(ctx, st, torrent.NewClient(srv.URL), discard(), 1, "2", nil)
 	if len(removed) != 0 {
 		t.Fatalf("removed %v before the replacement was whole", removed)
 	}
@@ -56,7 +57,7 @@ func TestAReplacedEpisodeLeavesThePackItSharedAndTheDisk(t *testing.T) {
 	}
 	delete(engine.ids, 50)
 	engine.ids[52] = thirdHash
-	dropSuperseded(ctx, st, torrent.NewClient(srv.URL), discard(), 1, "2")
+	dropSuperseded(ctx, st, torrent.NewClient(srv.URL), discard(), 1, "2", nil)
 	if left, _ := st.SupersededFiles(ctx, 1, "2"); len(left) == 0 {
 		t.Fatal("forgot the old copy while its pack was out of the engine; its bytes would stay on disk uncounted")
 	}
@@ -78,5 +79,65 @@ func TestAReplacedEpisodeLeavesThePackItSharedAndTheDisk(t *testing.T) {
 	}
 	if rec, ok, _ := st.TorrentForEpisode(ctx, 1, "3"); !ok || !strings.EqualFold(rec.InfoHash, otherHash) {
 		t.Errorf("episode 3 is %+v, want it still in the pack", rec)
+	}
+}
+
+func TestTheEngineIsNotAskedAboutACopyThatStillWaits(t *testing.T) {
+	var asked atomic.Int32
+	engine := newFakeEngine()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		engine.handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	tc := torrent.NewClient(srv.URL)
+	_, st := pausableQueue(t)
+	ctx := t.Context()
+	recordPack(t, st, otherHash, "2", "3")
+	engine.ids[50] = otherHash
+	if err := st.SetCacheBytes(ctx, otherHash, 2, 14, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, ep := range []string{"2", "3"} {
+		if err := st.RecordTorrent(ctx, store.TorrentRecord{InfoHash: thirdHash + ep, Name: ep, AnimeID: 1, EpKey: ep,
+			FilePath: ep + ".mkv", TotalSize: 100}); err != nil {
+			t.Fatal(err)
+		}
+		dropSuperseded(ctx, st, tc, discard(), 1, ep, nil)
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("%d requests for copies whose replacement isn't whole", n)
+	}
+}
+
+func TestACopyThatJustFinishedWaitsForItsReplacement(t *testing.T) {
+	for _, finished := range []bool{true, false} {
+		engine := newFakeEngine()
+		srv := httptest.NewServer(engine.handler())
+		t.Cleanup(srv.Close)
+		tc := torrent.NewClient(srv.URL)
+		_, st := pausableQueue(t)
+		ctx := t.Context()
+		engine.finished[otherHash] = finished
+		for id, hash := range map[int]string{50: otherHash, 51: thirdHash} {
+			engine.ids[id] = hash
+		}
+		for _, hash := range []string{otherHash, thirdHash} {
+			if err := st.RecordTorrent(ctx, store.TorrentRecord{InfoHash: hash, Name: hash, AnimeID: 1, EpKey: "2",
+				FilePath: "2.mkv", TotalSize: 100}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dropSuperseded(ctx, st, tc, discard(), 1, "2", nil)
+		if gone := engine.wasDeleted(otherHash); gone == finished {
+			t.Fatalf("finished %v: deleted %v before the replacement was whole", finished, gone)
+		}
+		if err := st.SetCacheBytes(ctx, thirdHash, 0, 100, true); err != nil {
+			t.Fatal(err)
+		}
+		dropSuperseded(ctx, st, tc, discard(), 1, "2", nil)
+		if !engine.wasDeleted(otherHash) {
+			t.Errorf("finished %v: the old copy stays after the replacement is whole", finished)
+		}
 	}
 }

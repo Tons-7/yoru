@@ -34,7 +34,7 @@ func TestFontHeader(t *testing.T) {
 		"truncated.ttf": {sfnt("\x00\x01\x00\x00", filled)[:60], fontBroken},
 		"woff.woff":     {append([]byte("wOFF"), tail...), fontWhole},
 		"woff-holes":    {append([]byte("wOFF"), make([]byte, 8000)...), fontArriving},
-		"arriving.ttf":  {make([]byte, 64), fontArriving},
+		"arriving.ttf":  {make([]byte, 64), fontBlank},
 		"empty.ttf":     {nil, fontBroken},
 		"html.ttf":      {[]byte("<html>"), fontBroken},
 	} {

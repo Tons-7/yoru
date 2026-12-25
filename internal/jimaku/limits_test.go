@@ -49,7 +49,7 @@ func TestJimakuSaysWhatWentWrong(t *testing.T) {
 		}
 	}
 	status = http.StatusBadGateway
-	if err := c.Check(t.Context(), "k"); err == nil || !strings.Contains(err.Error(), "502") {
+	if err := c.Check(t.Context(), "k"); err == nil || !strings.Contains(Cause(err).Error(), "502") {
 		t.Errorf("502: %v", err)
 	}
 	if _, err := c.Files(t.Context(), "k", 5, 1); err == nil {
@@ -57,6 +57,18 @@ func TestJimakuSaysWhatWentWrong(t *testing.T) {
 	}
 	if _, err := NewAt("http://127.0.0.1:1", http.DefaultClient).Fetch(t.Context(), "k", "http://127.0.0.1:1/x.ass"); err == nil || !strings.Contains(err.Error(), "Jimaku") {
 		t.Errorf("unreachable: %v", err)
+	}
+}
+
+func TestABlockPageIsNotAWrongKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, "<html>Access denied</html>")
+	}))
+	defer srv.Close()
+	if err := NewAt(srv.URL, srv.Client()).Check(t.Context(), "k"); !errors.Is(err, ErrBlocked) {
+		t.Errorf("a block page: %v, want ErrBlocked", err)
 	}
 }
 

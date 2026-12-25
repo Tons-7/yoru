@@ -91,6 +91,27 @@ func TestChannelsFollowTheDevice(t *testing.T) {
 	}
 }
 
+func TestDataSaverSendsStereo(t *testing.T) {
+	saver, middle := Want{Height: 480, Rate: 1_200_000}, Want{Height: 720, Rate: 3_000_000}
+	for _, tt := range []struct {
+		track  Stream
+		want   Want
+		copied bool
+	}{
+		{Stream{Codec: "aac", Channels: 6}, saver, false},
+		{Stream{Codec: "eac3", Channels: 6}, saver, false},
+		{Stream{Codec: "aac", Channels: 2}, saver, true},
+		{Stream{Codec: "aac", Channels: 6}, middle, true},
+		{Stream{Codec: "aac", Channels: 6}, Want{}, true},
+	} {
+		info := &MediaInfo{Video: &Stream{Codec: "h264", BitDepth: 8, Height: 1080}, Audio: []Stream{tt.track}}
+		p := planWith(info, "libx264", 0, sound.Options{}, ParseCaps("ac3,eac3,ch6"), tt.want)
+		if p.AudioCopy != tt.copied || !tt.copied && (p.AudioCodec != "aac" || p.Channels != 2) {
+			t.Errorf("%s %dch at %dp: copied %v, %s with %d channels", tt.track.Codec, tt.track.Channels, tt.want.Height, p.AudioCopy, p.AudioCodec, p.Channels)
+		}
+	}
+}
+
 func TestNewestFormatTheDevicePlays(t *testing.T) {
 	hevc10 := &MediaInfo{Video: &Stream{Codec: "hevc", BitDepth: 10, Height: 1080}, Audio: []Stream{{Codec: "aac", Channels: 2}}}
 	both := map[string]string{"av1": "av1_nvenc", "hevc": "hevc_nvenc"}
@@ -131,7 +152,7 @@ func TestNewestFormatTheDevicePlays(t *testing.T) {
 	}
 
 	s := &Session{Plan: Plan{VideoCodec: "hevc_nvenc"}, encoder: "h264_nvenc", Info: hevc10}
-	if args := strings.Join(s.videoArgs(), " "); !strings.Contains(args, "-tag:v hvc1") || !strings.Contains(args, "-pix_fmt yuv420p") {
+	if args := strings.Join(s.videoArgs(0), " "); !strings.Contains(args, "-tag:v hvc1") || !strings.Contains(args, "-pix_fmt yuv420p") {
 		t.Errorf("hevc args miss the Apple tag or 8-bit output: %s", args)
 	}
 }
@@ -148,7 +169,7 @@ func TestEveryNewerEncoderAsksForQuality(t *testing.T) {
 		"av1_vaapi":         "-rc_mode CQP -global_quality " + av1QIndex,
 	} {
 		s := &Session{Plan: Plan{VideoCodec: codec}, encoder: "h264_nvenc", Info: hevc10}
-		args := strings.Join(s.videoArgs(), " ")
+		args := strings.Join(s.videoArgs(0), " ")
 		if !strings.Contains(args, want) {
 			t.Errorf("%s: %s, want %q", codec, args, want)
 		}
@@ -157,7 +178,7 @@ func TestEveryNewerEncoderAsksForQuality(t *testing.T) {
 		}
 
 		s.Plan.MaxRate = 1200000
-		capped := strings.Join(s.videoArgs(), " ")
+		capped := strings.Join(s.videoArgs(0), " ")
 		if !strings.Contains(capped, "-b:v 900000") || !strings.Contains(capped, "-maxrate 1200000") {
 			t.Errorf("%s under a cap aims below it: %s", codec, capped)
 		}
@@ -167,7 +188,7 @@ func TestEveryNewerEncoderAsksForQuality(t *testing.T) {
 	}
 
 	s := &Session{Plan: Plan{VideoCodec: "av1_nvenc", MaxRate: 1200000}, encoder: "h264_nvenc", Info: hevc10}
-	if args := strings.Join(s.videoArgs(), " "); !strings.Contains(args, "-cq 34") || strings.Contains(args, "-b:v") {
+	if args := strings.Join(s.videoArgs(0), " "); !strings.Contains(args, "-cq 34") || strings.Contains(args, "-b:v") {
 		t.Errorf("NVIDIA keeps its quality target under a cap: %s", args)
 	}
 	intel := map[string]string{"av1": "av1_qsv", "hevc": "hevc_qsv"}
@@ -312,7 +333,7 @@ func TestEncoderOptions(t *testing.T) {
 	tuned := map[string][]string{"h264_nvenc": {"-spatial-aq", "1"}}
 	args := func(codec string) string {
 		s := &Session{Plan: Plan{VideoCodec: codec}, encoder: codec, tuned: tuned}
-		return strings.Join(s.videoArgs(), " ")
+		return strings.Join(s.videoArgs(0), " ")
 	}
 	if got := args("h264_nvenc"); !strings.Contains(got, "-spatial-aq 1") {
 		t.Errorf("nvenc: %s", got)
@@ -321,7 +342,7 @@ func TestEncoderOptions(t *testing.T) {
 		t.Errorf("libx264: %s", got)
 	}
 	s := &Session{Info: &MediaInfo{Video: &Stream{Codec: "hevc"}}, Plan: Plan{VideoCopy: true}}
-	if got := s.videoArgs(); !slices.Equal(got, []string{"-c:v", "copy", "-tag:v", "hvc1"}) {
+	if got := s.videoArgs(0); !slices.Equal(got, []string{"-c:v", "copy", "-tag:v", "hvc1"}) {
 		t.Errorf("hevc copy: %v", got)
 	}
 }

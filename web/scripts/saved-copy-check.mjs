@@ -40,19 +40,20 @@ await page.route('**/api/discover**', async (route) => {
   await route.fulfill({ response: res, headers })
 })
 await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
-const banner = page.getByRole('status').filter({ hasText: 'saved copy' })
+const banner = page.getByRole('status').filter({ hasText: 'saved copy' }).locator('xpath=../..')
 check(await until(() => banner.isVisible()), 'the banner shows while answers are saved copies')
 check(/1d ago/.test(await banner.innerText().catch(() => '')), 'and says how old', await banner.innerText().catch(() => ''))
 await page.screenshot({ path: `${SHOTS}/saved-copy-banner.png` })
 
 await page.route('**/api/anilist/recheck', (route) =>
-  route.fulfill({ status: 200, contentType: 'application/json', body: '{"live":false}' }),
+  route.fulfill({ status: 200, contentType: 'application/json', body: '{"live":false,"cause":"certificate"}' }),
 )
 await banner.getByRole('button', { name: 'Try now' }).click()
 check(
   await until(() => banner.getByRole('button', { name: /Still down/ }).isVisible()),
   'a recheck that fails says Still down',
 )
+check(/Wi-Fi sign-in/.test(await banner.innerText().catch(() => '')), 'and points at the network when that is the cause')
 await page.unroute('**/api/anilist/recheck')
 
 await page.unrouteAll({ behavior: 'ignoreErrors' })

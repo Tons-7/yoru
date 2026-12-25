@@ -3,6 +3,8 @@ package library
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,17 +35,59 @@ func TestCancelledRaceDiscardsWhatWarmed(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		eventually(t, "the worse release to warm", func() bool { return torrentsAdded(engine) == 2 })
+		defer cancel()
+		warmed := func() bool {
+			engine.mu.Lock()
+			defer engine.mu.Unlock()
+			return len(engine.added) == 2 && slices.Contains(engine.sent, otherHash)
+		}
+		for end := time.Now().Add(4 * time.Second); !warmed(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Error("the worse release never warmed")
+				return
+			}
+		}
 		time.Sleep(300 * time.Millisecond)
-		cancel()
 	}()
 	if _, _, _, _, _, err := p.attach(ctx, PlayRequest{AnimeID: 1, Episode: 1, Season: 1, Prefs: score.DefaultPreferences()}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("attach = %v, want the cancel", err)
 	}
+	time.Sleep(300 * time.Millisecond)
 	if engine.wasDeleted(otherHash) {
 		t.Fatal("the warmed release was deleted before a retry could use it")
 	}
-	eventually(t, "the warmed release to be discarded", func() bool { return engine.wasDeleted(otherHash) })
+	if engine.wasDeleted(goodHash) {
+		t.Fatal("the release still connecting was deleted before a retry could use it")
+	}
+	eventually(t, "both releases to be discarded", func() bool { return engine.wasDeleted(otherHash) && engine.wasDeleted(goodHash) })
+}
+
+func TestTheStageGoesBackToSearchingWhenAHeldReleaseIsGivenUp(t *testing.T) {
+	engine := newFakeEngine(goodHash)
+	engine.ids[1] = goodHash
+	p := newPlayback(t, engine, nil)
+	ctx := context.Background()
+	name := "[Group] Sousou no Frieren - 01 [1080p].mkv"
+	if err := p.store.RecordTorrent(ctx, store.TorrentRecord{
+		InfoHash: goodHash, EngineID: 1, Name: name, Title: name, AnimeID: 1, EpKey: "1", FilePath: name, TotalSize: 1 << 30,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p.EnterStage(1, 1, Stage{Step: "search"})
+	req := PlayRequest{AnimeID: 1, Episode: 1, Season: 1, Prefs: score.DefaultPreferences()}
+	rec, found, err := p.store.PlayableForEpisode(ctx, 1, "1")
+	if err != nil || !found {
+		t.Fatalf("held release: found %v, %v", found, err)
+	}
+	if _, ok, err := p.resumeHeld(ctx, req, rec, found); ok || err != nil {
+		t.Fatalf("a dead release resumed: %v, %v", ok, err)
+	}
+	if engine.isPaused(1) {
+		t.Fatal("the held release was never tried")
+	}
+	if s, _ := p.Stage(1, 1); s.Step != "search" || s.Release != "" {
+		t.Fatalf("stage = %+v, want a plain search", s)
+	}
 }
 
 func TestAFailedCandidateDoesNotHoldTheNextBack(t *testing.T) {
@@ -92,7 +136,7 @@ func TestPlayerExitReleasesTheEpisode(t *testing.T) {
 	pl.events <- player.Event{Kind: player.EventPosition, Position: 10, Duration: 1400}
 	pl.events <- player.Event{Kind: player.EventExit}
 	close(pl.events)
-	p.track(pl, 1, 5, 1, p.trackGen.Load(), 0)
+	p.track(pl, desktopRun{animeID: 1, episode: 5, season: 1})
 
 	entries, _ := p.store.CacheEntries(ctx)
 	for _, e := range entries {
@@ -108,32 +152,73 @@ func TestPlayerExitReleasesTheEpisode(t *testing.T) {
 	}
 }
 
-func TestStaleTrackerDoesNotUnpin(t *testing.T) {
+func TestLeavingAnEpisodeTheQueueLoadsResumesTheOthers(t *testing.T) {
 	engine := newFakeEngine()
 	engine.ids[1] = goodHash
+	engine.ids[2] = otherHash
 	p := newPlayback(t, engine, nil)
-	ctx := context.Background()
+	ctx := t.Context()
 	if err := p.store.RecordTorrent(ctx, store.TorrentRecord{
-		InfoHash: goodHash, EngineID: 1, Name: "x", AnimeID: 1, EpKey: "5", FilePath: "x.mkv", TotalSize: 100,
+		InfoHash: goodHash, EngineID: 1, Name: "[Group] Sousou no Frieren - 05 [1080p].mkv", AnimeID: 1, EpKey: "5", FilePath: "x.mkv", TotalSize: 100,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.store.PinCache(ctx, goodHash, 0, true); err != nil {
 		t.Fatal(err)
 	}
+	p.yielded = []string{otherHash}
+	engine.paused[2] = true
 
-	old := &fakePlayer{events: make(chan player.Event, 1)}
-	gen := p.trackGen.Load()
-	done := make(chan struct{})
-	go func() { p.track(old, 1, 5, 1, gen, 0); close(done) }()
-	p.trackGen.Add(1)
-	old.events <- player.Event{Kind: player.EventExit}
-	close(old.events)
-	<-done
+	p.LeftToQueue(ctx, 1, 5)
 
-	entries, _ := p.store.CacheEntries(ctx)
-	if len(entries) != 1 || !entries[0].Pinned {
-		t.Fatalf("entries = %+v, want the episode still pinned", entries)
+	if engine.isPaused(1) {
+		t.Error("the episode the queue still loads was paused")
+	}
+	if engine.isPaused(2) {
+		t.Error("the download that made room for the episode stays paused")
+	}
+}
+
+func TestStaleTrackerDoesNotUnpin(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		anime, episode int
+		pinned         bool
+	}{
+		{"nothing newer is known", 0, 0, true},
+		{"the same episode opened again", 1, 5, true},
+		{"the next episode opened", 1, 6, false},
+		{"the same number of another show opened", 2, 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := newFakeEngine()
+			engine.ids[1] = goodHash
+			p := newPlayback(t, engine, nil)
+			ctx := context.Background()
+			if err := p.store.RecordTorrent(ctx, store.TorrentRecord{
+				InfoHash: goodHash, EngineID: 1, Name: "x", AnimeID: 1, EpKey: "5", FilePath: "x.mkv", TotalSize: 100,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.store.PinCache(ctx, goodHash, 0, true); err != nil {
+				t.Fatal(err)
+			}
+
+			old := &fakePlayer{events: make(chan player.Event, 1)}
+			gen := p.trackGen.Load()
+			p.trackEp.Store(uint64(tc.anime)<<32 | uint64(tc.episode))
+			done := make(chan struct{})
+			go func() { p.track(old, desktopRun{animeID: 1, episode: 5, season: 1, gen: gen}); close(done) }()
+			p.trackGen.Add(1)
+			old.events <- player.Event{Kind: player.EventExit}
+			close(old.events)
+			<-done
+
+			entries, _ := p.store.CacheEntries(ctx)
+			if len(entries) != 1 || entries[0].Pinned != tc.pinned {
+				t.Fatalf("entries = %+v, want episode 5 pinned: %v", entries, tc.pinned)
+			}
+		})
 	}
 }
 
@@ -154,6 +239,26 @@ func TestHandPickLeavesThePreparedReleaseAlone(t *testing.T) {
 	}
 	if _, ok := pref.TakePrepared(1, 1); !ok {
 		t.Fatal("the hand pick consumed the release resolved for the ordinary play")
+	}
+}
+
+func TestAReleaseNoSiteListsPlaysByItsHash(t *testing.T) {
+	quickRace(t)
+	for name, sites := range map[string]indexer.Source{"not listed": fixedIndexer{}, "no sites": nil} {
+		engine := newFakeEngine()
+		p := newPlayback(t, engine, nil)
+		p.finder = NewFinder(p.store, sites, discard())
+		play := func(episode int) (*Session, error) {
+			return p.Start(context.Background(), PlayRequest{AnimeID: 1, Episode: episode, Season: 1,
+				Prefs: score.DefaultPreferences(), InfoHash: goodHash})
+		}
+		session, err := play(1)
+		if err != nil || session.InfoHash != goodHash || session.Title != "Frieren - 01.mkv" {
+			t.Fatalf("%s: session %+v, %v; want the room's release with the torrent's own name", name, session, err)
+		}
+		if _, err := play(2); err == nil || strings.Contains(err.Error(), goodHash) {
+			t.Fatalf("%s: episode 2 from a torrent of episode 1: %v", name, err)
+		}
 	}
 }
 
@@ -190,7 +295,7 @@ func TestDubNotificationAfterTheSubArrives(t *testing.T) {
 	source := &fixedIndexer{results: []indexer.Torrent{
 		release("1111111111111111111111111111111111111111", "[Group] Bleach - Sennen Kessen-hen - Kashin Tan - 06 [1080p].mkv", 40),
 	}}
-	w := NewWatcher(st, NewFinder(st, source, discard()), source, discard()).
+	w := NewWatcher(st, NewFinder(st, source, discard()), discard()).
 		WithDownloader(NewDownloader(st, NewPrefetcher(st, nil, nil, discard()), nil, discard()))
 	rep, err := w.Poll(ctx)
 	if err != nil || rep.Notified != 0 || rep.Downloaded != 1 {
@@ -222,7 +327,7 @@ func TestAutoDownloadFollowsTheShowNotTheNotifyFilter(t *testing.T) {
 	source := fixedIndexer{results: []indexer.Torrent{
 		release("1111111111111111111111111111111111111111", "[Group] Bleach - Sennen Kessen-hen - Kashin Tan - 06 [1080p][English Dub].mkv", 40),
 	}}
-	w := NewWatcher(st, NewFinder(st, source, discard()), source, discard()).
+	w := NewWatcher(st, NewFinder(st, source, discard()), discard()).
 		WithDownloader(NewDownloader(st, NewPrefetcher(st, nil, nil, discard()), nil, discard()))
 	rep, err := w.Poll(ctx)
 	if err != nil {

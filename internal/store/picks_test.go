@@ -42,12 +42,21 @@ func TestSequelsMissed(t *testing.T) {
 	if err := s.SaveRelations(ctx, []int{1, 7}, rels); err != nil {
 		t.Fatal(err)
 	}
-	ids, err := s.SequelsMissed(ctx, 20)
+	ids, err := s.SequelsMissed(ctx, 20, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(ids, []int{2}) {
 		t.Errorf("missed = %v, want [2]: only the one off the list, not the planned film or the favourite", ids)
+	}
+	if _, err := s.w.Exec(`UPDATE anime SET is_adult = 1 WHERE id = 2`); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := s.SequelsMissed(ctx, 20, false); len(ids) != 0 {
+		t.Errorf("adult titles off: missed = %v, want none", ids)
+	}
+	if ids, _ := s.SequelsMissed(ctx, 20, true); !slices.Equal(ids, []int{2}) {
+		t.Errorf("adult titles on: missed = %v, want [2]", ids)
 	}
 	if known, err := s.Known(ctx); err != nil || !known[3] || !known[9] || known[2] {
 		t.Errorf("known = %v (%v), want the planned 3 and the favourite 9, not 2", known, err)

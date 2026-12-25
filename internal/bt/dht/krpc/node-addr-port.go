@@ -1,10 +1,9 @@
 package krpc
 
 import (
+	"cmp"
 	"net"
 	"net/netip"
-
-	"github.com/anacrolix/multiless"
 )
 
 type NodeAddrPort struct {
@@ -27,8 +26,8 @@ func (me NodeAddrPort) IP() net.IP {
 }
 
 func (l NodeAddrPort) Compare(r NodeAddrPort) int {
-	return multiless.EagerOrdered(
-		multiless.New().Cmp(l.Addr().Compare(r.Addr())),
-		l.Port(), r.Port(),
-	).OrderingInt()
+	return cmp.Or(
+		l.Addr().Compare(r.Addr()),
+		cmp.Compare(l.Port(), r.Port()),
+	)
 }

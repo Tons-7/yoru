@@ -1,6 +1,9 @@
 package sound
 
 import (
+	"math"
+	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -39,8 +42,43 @@ func TestChainFollowsTheLayout(t *testing.T) {
 	if eight := Chain(Options{Voice: "medium"}, 8); !strings.Contains(eight, "0.736*FC") {
 		t.Errorf("7.1 is folded to 5.1 first and lifted the same: %s", eight)
 	}
-	if m := Chain(Options{Voice: "medium"}, 1); strings.Contains(m, "pan=") || strings.Contains(m, "dialoguenhance") || !strings.Contains(m, "equalizer") {
-		t.Errorf("mono has nothing to lift the voice over: %s", m)
+	if m := Chain(Options{Voice: "medium"}, 1); strings.Contains(m, "dialoguenhance") || !strings.HasPrefix(m, presence+",volume=6dB,"+bothSides) {
+		t.Errorf("mono medium = %s", m)
+	}
+}
+
+func TestMonoKeepsItsLoudness(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("no ffmpeg on PATH")
+	}
+	level := func(chain string) float64 {
+		t.Helper()
+		out, err := exec.Command(ffmpeg, "-hide_banner", "-f", "lavfi", "-i", "sine=frequency=400:duration=1,volume=-6dB",
+			"-af", strings.TrimPrefix(chain+",volumedetect", ","), "-f", "null", "-").CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", chain, err, out)
+		}
+		_, after, _ := strings.Cut(string(out), "max_volume: ")
+		value, _, _ := strings.Cut(after, " dB")
+		db, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			t.Fatalf("%s: %q", chain, value)
+		}
+		return db
+	}
+	plain := level("")
+	for name, tc := range map[string]struct {
+		o    Options
+		lift float64
+	}{
+		"headphones":   {Options{Headphones: true}, 0},
+		"voice medium": {Options{Voice: "medium"}, 6},
+		"voice high":   {Options{Voice: "high"}, 12},
+	} {
+		if got := level(Chain(tc.o, 1)) - plain; math.Abs(got-tc.lift) > 1.5 {
+			t.Errorf("%s changes a mono episode by %.1f dB, want %.0f", name, got, tc.lift)
+		}
 	}
 }
 

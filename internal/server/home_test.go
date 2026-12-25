@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -111,6 +112,59 @@ func TestForYouLeavesOutAShowAniListLost(t *testing.T) {
 	items, _ := body["items"].([]any)
 	if code != http.StatusOK || len(items) != 1 || items[0].(map[string]any)["id"] != float64(10) {
 		t.Fatalf("for you: %d %v, want 10 from the show still there", code, body)
+	}
+}
+
+func TestAdultTitlesStayOutOfTheRailsUnlessAllowed(t *testing.T) {
+	show := func(id int, adult bool) string {
+		n := strconv.Itoa(id)
+		return `{"id":` + n + `,"status":"FINISHED","isAdult":` + strconv.FormatBool(adult) + `,"title":{"romaji":"Show ` + n + `"}}`
+	}
+	h := newHarness(t, config.Config{}, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "mediaRecommendation") {
+			io.WriteString(w, `{"data":{"Media":{"genres":[],"recommendations":{"nodes":[{"rating":9,"mediaRecommendation":`+show(10, false)+
+				`},{"rating":8,"mediaRecommendation":`+show(11, true)+`},{"rating":7,"mediaRecommendation":`+show(12, true)+`}]}}}}`)
+			return
+		}
+		io.WriteString(w, `{"data":{"Page":{"pageInfo":{"hasNextPage":false},"media":[`+show(2, false)+`,`+show(3, true)+`]}}}`)
+	})
+	ctx := context.Background()
+	seedList(t, h, map[int][2]any{1: {"COMPLETED", 0}, 12: {"PLANNING", 0}})
+	if err := h.store.SaveRelations(ctx, []int{1},
+		[]store.Relation{{AnimeID: 1, RelatedID: 2, Kind: "SEQUEL"}, {AnimeID: 1, RelatedID: 3, Kind: "SEQUEL"}}); err != nil {
+		t.Fatal(err)
+	}
+	listed := func(target string) string {
+		t.Helper()
+		code, body := h.call(t, "GET", target, "")
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %v", target, code, body)
+		}
+		ids := []string{}
+		for _, it := range body["items"].([]any) {
+			ids = append(ids, strconv.Itoa(int(it.(map[string]any)["id"].(float64))))
+		}
+		slices.Sort(ids)
+		return strings.Join(ids, " ")
+	}
+	if got := listed("/api/home/sequels"); got != "2" {
+		t.Errorf("sequels: %s, want 2", got)
+	}
+	if got := listed("/api/recommend?anime=1"); got != "10 12" {
+		t.Errorf("more like this: %s, want 10 and 12, which is on the list", got)
+	}
+	if _, err := h.db.W.Exec(`UPDATE anime SET is_adult = 1 WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if got := listed("/api/recommend?anime=1"); got != "10 11 12" {
+		t.Errorf("more like an adult show: %s, want all three", got)
+	}
+	if err := h.store.SetSetting(ctx, "home.adult_picks", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if got := listed("/api/home/sequels"); got != "2 3" {
+		t.Errorf("sequels with adult titles allowed: %s, want 2 and 3", got)
 	}
 }
 

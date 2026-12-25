@@ -7,6 +7,8 @@ import (
 var (
 	englishTag  = regexp.MustCompile(`(?i)^(en|eng|english)$|\benglish\b|\bdub\b`)
 	japaneseTag = regexp.MustCompile(`(?i)^(ja|jp|jpn|japanese)$|\bjapanese\b`)
+
+	commentaryTag = regexp.MustCompile(`(?i)\bcomment(ary|aries|ator)?\b`)
 )
 
 func ChooseAudio(info *MediaInfo, want string) int {
@@ -21,15 +23,18 @@ func ChooseAudio(info *MediaInfo, want string) int {
 		lang = japaneseTag
 	}
 	if lang != nil {
-		for i, a := range info.Audio {
-			if lang.MatchString(a.Language) {
-				return i
-			}
+		if i := pickAudio(info.Audio, func(a Stream) bool { return lang.MatchString(a.Language) }); i >= 0 {
+			return i
 		}
-		for i, a := range info.Audio {
-			if lang.MatchString(a.Title) {
-				return i
-			}
+		if i := pickAudio(info.Audio, func(a Stream) bool { return lang.MatchString(a.Title) }); i >= 0 {
+			return i
+		}
+	}
+	if want == "sub" {
+		if i := pickAudio(info.Audio, func(a Stream) bool {
+			return !englishTag.MatchString(a.Language) && !englishTag.MatchString(a.Title)
+		}); i >= 0 {
+			return i
 		}
 	}
 	for i, a := range info.Audio {
@@ -38,6 +43,22 @@ func ChooseAudio(info *MediaInfo, want string) int {
 		}
 	}
 	return 0
+}
+
+func pickAudio(tracks []Stream, fits func(Stream) bool) int {
+	found := -1
+	for i, a := range tracks {
+		if !fits(a) || commentaryTag.MatchString(a.Title) {
+			continue
+		}
+		if a.Default {
+			return i
+		}
+		if found < 0 {
+			found = i
+		}
+	}
+	return found
 }
 
 func (s *Session) AudioTrack() int {
@@ -70,6 +91,7 @@ func (s *Session) SetAudioTrack(n int) bool {
 	}
 	s.audioTrack = n
 	s.replan()
+	s.headerChanged()
 	s.headFrom, s.headTo = -1, -1
 	s.barren, s.broken = 0, nil
 	s.mu.Unlock()

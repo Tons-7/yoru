@@ -58,3 +58,14 @@ func TestTenBitIsKeptInReserveBehindAPickableRelease(t *testing.T) {
 		}
 	}
 }
+
+func TestTheSharpestReserveComesFirst(t *testing.T) {
+	small := seeded("[SeaDex] Show - 01 (BD 480p Hi10 FLAC)", 1<<30, 90)
+	small.SeaDexBest, small.SeaDexGroup = true, true
+	sharp := seeded("[Kametsu] Show - 01 (1080p Hi10 FLAC)", 1<<30, 8)
+	plain := seeded("[Other] Show - 01 [1080p].mkv", 200<<20, 3)
+	more := Fallbacks(Rank([]Candidate{small, sharp, plain}, DefaultPreferences()))
+	if len(more) != 2 || more[0].Torrent.Title != sharp.Torrent.Title {
+		t.Fatalf("reserve %+v; want the 1080p one first", more)
+	}
+}

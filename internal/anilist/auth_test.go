@@ -123,29 +123,3 @@ func TestViewer(t *testing.T) {
 		t.Fatalf("score format = %q", v.MediaListOptions.ScoreFormat)
 	}
 }
-
-func TestSeason(t *testing.T) {
-	var vars map[string]any
-	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Variables map[string]any `json:"variables"`
-		}
-		json.NewDecoder(r.Body).Decode(&req)
-		vars = req.Variables
-		io.WriteString(w, `{"data":{"Page":{"media":[{"id":1}]}}}`)
-	})
-
-	got, err := c.Season(context.Background(), "SUMMER", 2026, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("got %d results", len(got))
-	}
-	if vars["season"] != "SUMMER" || vars["year"].(float64) != 2026 {
-		t.Fatalf("vars = %v", vars)
-	}
-	if p := vars["perPage"].(float64); p > 50 {
-		t.Fatalf("perPage = %v, exceeds the server-side cap", p)
-	}
-}

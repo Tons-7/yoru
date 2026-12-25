@@ -1,9 +1,9 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Link } from 'react-router-dom'
+import { Link, NavigationType, useNavigationType } from 'react-router-dom'
 import { api, hasFiller, type Episode } from '../lib/api'
-import { airTime, clockTime, cx, motion, relativeTime } from '../lib/format'
+import { airTime, clockTime, cx, motion, relativeTime, sinceLabel } from '../lib/format'
 import {
   refreshDownloads,
   refreshListState,
@@ -15,15 +15,18 @@ import {
   useSetPref,
   useUpNextEdit,
 } from '../lib/queries'
-import { isUnaired } from '../lib/episodes'
-import { cannotSave, saveEpisodes, savedKey, useSaved } from '../lib/offline'
+import { inHand, notOutYet } from '../lib/libraryText'
+import { sortDownloads, type EpisodeRow as EpisodeDownload } from '../lib/downloads'
+import { cannotSave, retrySave, saveEpisodes, savedKey, useSaved } from '../lib/offline'
+import { useDeviceWord } from '../lib/shelf'
 import { buttonClass } from '../lib/ui'
 import { readKey, writeKey } from '../lib/storage'
+import { toast } from '../lib/toast'
 import { Badge, Button, CloseButton, ConfirmInline, SearchInput, Segmented } from './ui'
 import { MoreMenu, type MoreItem } from './MoreMenu'
 import { useInUpNext } from '../lib/upnext'
 import { conceal, reveal, useRevealed } from '../lib/spoilers'
-import { useAnchorBox, useDismiss, useModalFocus } from '../lib/hooks'
+import { useAnchorBox, useDismiss, useFocusBack, useModalFocus, walkOptions } from '../lib/hooks'
 
 const PAGE_SIZE = 50
 const DAY = 86_400_000
@@ -38,6 +41,14 @@ function EpisodeKind({ episode }: { episode: Episode }) {
       {episode.recap && <Badge tone="recap">Recap</Badge>}
     </span>
   )
+}
+
+function hides(episode: Episode) {
+  return !!episode.spoiler && !!(episode.titleEn || episode.titleJa || episode.overview || episode.still)
+}
+
+function isHere(episode: Episode, pulling: Map<number, Pull>, failed: Set<number>) {
+  return !!episode.local || (episode.onDisk && !pulling.has(episode.number) && !failed.has(episode.number))
 }
 
 function airDay(unix: number) {
@@ -58,8 +69,19 @@ function outWhen(unix: number | undefined, now: number, withTime = true) {
 
 type Show = 'all' | 'unwatched' | 'downloaded'
 type Art = 'still' | 'tile'
+type Pull = { word: string; percent: number }
+type Here = 'saved' | 'saving' | 'paused' | 'failed'
 
-const views = new Map<number, { term: string; show: Show; page: number; placedFor?: string; at: number }>()
+const HERE_WORDS: Record<Here, string> = {
+  saved: 'On this device',
+  saving: 'Saving to this device',
+  paused: 'Save paused',
+  failed: "Couldn't save",
+}
+
+const arriving = (pull?: Pull) => !!pull && pull.word !== 'Queued for download'
+
+const views = new Map<string, { term: string; show: Show; page: number; placedFor?: string; place?: number; at: number }>()
 
 export function EpisodeList({
   animeId,
@@ -68,6 +90,8 @@ export function EpisodeList({
   compact,
   selectable,
   upNext,
+  unreleased = false,
+  count = 0,
 }: {
   animeId: number
   episodes: Episode[]
@@ -75,20 +99,30 @@ export function EpisodeList({
   compact?: boolean
   selectable?: boolean
   upNext?: number
+  unreleased?: boolean
+  count?: number
 }) {
   const now = useNow()
+  const device = useDeviceWord()
+  const viewKey = `${animeId} ${compact ? 'player' : 'page'}`
+  const place = current ?? upNext
+  const cameBack = useNavigationType() === NavigationType.Pop
   const [kept] = useState(() => {
-    const v = views.get(animeId)
-    return v && Date.now() - v.at < 2000 ? v : undefined
+    const v = views.get(viewKey)
+    if (!v || Date.now() - v.at < 2000) return v
+    if (!cameBack) return undefined
+    return v.place === place ? v : { ...v, placedFor: undefined }
   })
   const [term, setTerm] = useState(kept?.term ?? '')
   const [show, setShow] = useState<Show>(kept?.show ?? 'all')
   const [page, setPage] = useState(kept?.page ?? 0)
-  const view = useRef({ term, show, page, placedFor: kept?.placedFor })
+  const view = useRef({ term, show, page, placedFor: kept?.placedFor, place })
 
+  const root = useRef<HTMLDivElement>(null)
+  const byKey = useRef(false)
   const [selecting, setSelecting] = useState(false)
   const [picked, setPicked] = useState<Set<number>>(() => new Set())
-  const [note, setNote] = useState<string | null>(null)
+  const [unsaved, setUnsaved] = useState<string | null>(null)
   const [why, setWhy] = useState(false)
   const [confirmAll, setConfirmAll] = useState(false)
   const qc = useQueryClient()
@@ -96,27 +130,55 @@ export function EpisodeList({
   const downloads = useDownloads()
   const access = useAccess()
   const guest = !!access.data && !access.data.host
-  const { saved, jobs } = useSaved()
+  const { saved, jobs, status } = useSaved()
   const savedHere = useMemo(() => new Set(saved.map((e) => e.key)), [saved])
-  const savingHere = useMemo(() => new Set(jobs.map((j) => savedKey(j.animeId, j.episode))), [jobs])
+  const savingHere = useMemo(() => new Map(jobs.map((j) => [savedKey(j.animeId, j.episode), j])), [jobs])
+  const hereOf = (key: string): Here | undefined => {
+    if (savedHere.has(key)) return 'saved'
+    const job = savingHere.get(key)
+    if (!job) return undefined
+    const phase = status.get(key)?.phase
+    if (phase === 'failed' || job.failed) return 'failed'
+    return phase === 'paused' || (job.paused && !phase) ? 'paused' : 'saving'
+  }
   const prefs = usePrefs()
-  const busy = useMemo(() => {
-    const set = new Set<number>()
-    for (const q of queue.data?.items ?? []) if (q.animeId === animeId && q.state !== 'failed') set.add(q.episode)
-    for (const d of downloads.data?.items ?? []) {
-      if (d.animeId === animeId && d.percent < 100) for (const e of d.episodes) set.add(Number(e))
+  const sorted = useMemo(() => sortDownloads(downloads.data?.items ?? [], queue.data?.items ?? []), [queue.data, downloads.data])
+  const pulling = useMemo(() => {
+    const map = new Map<number, Pull>()
+    const s = sorted
+    const put = (rows: EpisodeDownload[], word: (d: EpisodeDownload) => string) => {
+      for (const d of rows) {
+        if (d.animeId === animeId) for (const e of d.episodes) map.set(Number(e), { word: word(d), percent: Math.floor(d.percent) })
+      }
     }
+    put(s.ahead, () => 'Loaded ahead')
+    put(s.held, (d) => (d.queued?.state === 'pending' ? 'Queued for download' : 'Download paused'))
+    put(s.active, (d) => (d.after ? 'Queued for download' : 'Downloading'))
+    for (const d of s.finished) if (d.animeId === animeId) for (const e of d.episodes) map.delete(Number(e))
+    return map
+  }, [sorted, animeId])
+  const finished = useMemo(() => sorted.finished.filter((d) => d.animeId === animeId), [sorted, animeId])
+  const busy = useMemo(() => {
+    const set = new Set([...pulling].filter(([, pull]) => pull.word !== 'Loaded ahead').map(([episode]) => episode))
+    for (const q of queue.data?.items ?? []) if (q.animeId === animeId && q.state !== 'failed') set.add(q.episode)
     return set
-  }, [queue.data, downloads.data, animeId])
-  const failedEps = useMemo(
-    () => new Set((queue.data?.items ?? []).filter((q) => q.animeId === animeId && q.state === 'failed').map((q) => q.episode)),
-    [queue.data, animeId],
-  )
+  }, [queue.data, pulling, animeId])
+  const failedEps = useMemo(() => {
+    const got = new Set(finished.flatMap((d) => d.episodes.map(Number)))
+    const failed = (queue.data?.items ?? []).filter((q) => q.animeId === animeId && q.state === 'failed' && !got.has(q.episode))
+    return new Set(failed.map((q) => q.episode))
+  }, [queue.data, finished, animeId])
   const showPrefs = usePrefs(animeId)
-  const deleteMode = showPrefs.data?.effective['cache.autodelete'] ?? prefs.data?.effective['cache.autodelete'] ?? 'off'
+  const tidy = showPrefs.data?.effective ?? prefs.data?.effective
+  const deleteMode = tidy?.['cache.autodelete'] ?? 'off'
+  const staying = useMemo(() => {
+    if (tidy?.['cache.autodelete_downloads'] === 'true') return new Set<number>()
+    const going = new Set(finished.filter((d) => !d.kept).flatMap((d) => d.episodes.map(Number)))
+    return new Set(finished.flatMap((d) => d.episodes.map(Number)).filter((n) => !going.has(n)))
+  }, [finished, tidy])
   const setPref = useSetPref()
   const showsAll = showPrefs.data?.overrides?.['display.spoilers'] === 'off'
-  const anyHidden = episodes.some((e) => e.spoiler)
+  const anyHidden = episodes.some(hides)
   const setSpoilers = (value: string) =>
     setPref.mutate(
       { key: 'display.spoilers', value, animeId },
@@ -128,9 +190,18 @@ export function EpisodeList({
       },
     )
   const listed = useInUpNext(animeId)
-  const upNextEdit = useUpNextEdit()
-  const toggleUpNext = (episode: number) =>
-    listed.has(episode) ? upNextEdit.remove.mutate({ animeId, episode }) : upNextEdit.add.mutate({ animeId, episode })
+  const { add, remove } = useUpNextEdit()
+  const addUpNext = add.mutate
+  const removeUpNext = remove.mutate
+  const toggleUpNext = useCallback(
+    (episode: number, on: boolean) => {
+      if (on) return removeUpNext({ animeId, episode })
+      const shown = qc.getQueryData<{ title?: string; anime?: { cover?: string; coverImage?: { extraLarge?: string } } }>(['anime', animeId])
+      const cover = shown?.anime?.cover ?? shown?.anime?.coverImage?.extraLarge
+      addUpNext({ animeId, episode, title: shown?.title, cover })
+    },
+    [animeId, qc, addUpNext, removeUpNext],
+  )
 
   const download = useMutation({
     meta: { inline: true },
@@ -138,15 +209,29 @@ export function EpisodeList({
       api.post<{ queued: number }>('/api/download/episodes', { animeId, episodes: numbers }),
     onSuccess: (res, numbers) => {
       refreshDownloads(qc)
-      setNote(
+      toast(
         res.queued === 0
           ? 'Already queued or downloaded'
-          : `Queued ${res.queued} of ${numbers.length} episode${numbers.length === 1 ? '' : 's'}`,
+          : `Queued ${res.queued} of ${numbers.length} episode${numbers.length === 1 ? '' : 's'}${queue.data?.paused ? '. Downloads are paused.' : ''}`,
+        'info',
       )
+      const left = [...picked].filter((n) => !numbers.includes(n))
+      if (left.length === 0) return stopSelecting()
+      setPicked(new Set(left))
+      setConfirmMany(false)
+    },
+  })
+  const lineUp = useMutation({
+    meta: { inline: true },
+    mutationFn: (numbers: number[]) => api.post<{ added: number }>('/api/upnext', { animeId, episodes: numbers }),
+    onSuccess: ({ added }) => {
+      for (const queryKey of [['upnext'], ['upnext-after']]) void qc.invalidateQueries({ queryKey })
+      toast(added === 0 ? 'Already in Up next' : `Added ${added} episode${added === 1 ? '' : 's'} to Up next`, 'info')
       stopSelecting()
     },
   })
   const markAll = useMutation({
+    meta: { inline: true },
     mutationFn: (episode: number) => api.post('/api/watched', { animeId, episode, watched: true }),
     onSettled: () => {
       setConfirmAll(false)
@@ -154,35 +239,48 @@ export function EpisodeList({
     },
   })
   const [confirmMany, setConfirmMany] = useState(false)
+  const noteKeyboard = () => {
+    byKey.current = !!root.current?.querySelector('[data-select-episodes]:focus-visible, [role="toolbar"] :focus-visible')
+  }
   const stopSelecting = () => {
+    noteKeyboard()
     setSelecting(false)
     setPicked(new Set())
     setConfirmMany(false)
   }
-  const toggle = (number: number) =>
-    setPicked((prev) => {
-      const next = new Set(prev)
-      if (next.has(number)) next.delete(number)
-      else next.add(number)
-      return next
-    })
+  useEffect(() => {
+    if (!byKey.current) return
+    byKey.current = false
+    const next = selecting ? '[aria-label="Stop selecting"]' : '[data-select-episodes]'
+    root.current?.querySelector<HTMLElement>(next)?.focus({ preventScroll: true })
+  }, [selecting])
+  const toggle = useCallback(
+    (number: number) =>
+      setPicked((prev) => {
+        const next = new Set(prev)
+        if (next.has(number)) next.delete(number)
+        else next.add(number)
+        return next
+      }),
+    [],
+  )
 
   const { aired, later } = useMemo(() => {
     const out: Episode[] = []
     const notOut = new Set<number>()
     for (const e of episodes) {
-      if (isUnaired(e, now) || (notOut.size > 0 && !e.airDate)) {
+      if (notOutYet(e, now, unreleased) || (notOut.size > 0 && !e.airDate && !inHand(e) && !e.watched && !e.found)) {
         notOut.add(e.number)
         if (notOut.size > 1) continue
       }
       out.push(e)
     }
     return { aired: out, later: notOut }
-  }, [episodes, now])
+  }, [episodes, now, unreleased])
 
   const released = aired.filter((e) => !later.has(e.number))
   const watchedCount = released.filter((e) => e.watched).length
-  const downloadedCount = released.filter((e) => e.onDisk).length
+  const downloadedCount = released.filter((e) => isHere(e, pulling, failedEps)).length
   const art: Art = aired.some((e) => e.still) ? 'still' : 'tile'
   const allPlanned = released.length > 0 && released.every((e) => e.planned)
   const planned = released.some((e) => e.planned)
@@ -191,28 +289,41 @@ export function EpisodeList({
   const [, reorder] = useState(0)
   const newest = long && readKey(`yoru.episodes.newest.${animeId}`) === '1'
 
+  const q = useDeferredValue(term).trim().toLowerCase()
+  const byNumber = Number.isInteger(Number(q)) && Number(q) > 0
+  const byWords = q !== '' && !byNumber
+  const isRevealed = useRevealed()
+  const secret = (e: Episode) => hides(e) && e.number !== current && !isRevealed(animeId, e.number)
+  const secrets = byWords ? aired.filter(secret).map((e) => e.number).join() : ''
+  const words = useMemo(() => {
+    if (!byWords) return null
+    const skipped = new Set(secrets.split(','))
+    return new Map(
+      aired
+        .filter((e) => !skipped.has(String(e.number)))
+        .map((e) => [e.number, `${e.titleEn ?? ''} ${e.titleJa ?? ''} ${e.overview ?? ''}`.toLowerCase()]),
+    )
+  }, [aired, byWords, secrets])
   const filtered = useMemo(() => {
     let list = aired
     if (show === 'unwatched') list = list.filter((e) => !e.watched)
-    if (show === 'downloaded') list = list.filter((e) => e.onDisk)
-    const q = term.trim().toLowerCase()
-    if (q) {
-      const asNumber = Number(q)
-      list =
-        Number.isInteger(asNumber) && asNumber > 0
-          ? list.filter((e) => String(e.display || e.number).includes(q))
-          : list.filter((e) => `${e.titleEn ?? ''} ${e.titleJa ?? ''} ${e.overview ?? ''}`.toLowerCase().includes(q))
-    }
-    return newest ? list.toReversed() : list
-  }, [aired, term, show, newest])
+    if (show === 'downloaded') list = list.filter((e) => isHere(e, pulling, failedEps))
+    if (words) list = list.filter((e) => words.get(e.number)?.includes(q))
+    else if (q) list = list.filter((e) => String(e.display || e.number).includes(q))
+    if (newest) list = list.toReversed()
+    if (!q || words) return list
+    const exact = list.findIndex((e) => String(e.display || e.number) === q)
+    return exact > 0 ? [list[exact], ...list.toSpliced(exact, 1)] : list
+  }, [aired, q, words, show, newest, pulling, failedEps])
 
   const firstUnwatched = useMemo(() => aired.find((e) => !e.watched && !later.has(e.number)), [aired, later])
   const marking = (from: number, to: number) => {
-    if (deleteMode === 'now') return aired.some((e) => e.onDisk && !e.watched && e.number >= from && e.number <= to)
-    if (deleteMode === 'keep2') return aired.some((e) => e.onDisk && e.number <= to - 2)
+    const goes = (e: Episode) => e.onDisk && !staying.has(e.number)
+    if (deleteMode === 'now') return aired.some((e) => goes(e) && !e.watched && e.number >= from && e.number <= to)
+    if (deleteMode === 'keep2') return aired.some((e) => goes(e) && e.number <= to - 2)
     return false
   }
-  const lastWatched = useMemo(() => [...aired].reverse().find((e) => e.watched), [aired])
+  const lastWatched = useMemo(() => aired.findLast((e) => e.watched), [aired])
   const lastOut = released[released.length - 1]
   const canMarkAll = !!lastOut && !lastOut.watched && !!firstUnwatched && firstUnwatched.number < lastOut.number
   const allFrom = firstUnwatched ? firstUnwatched.display || firstUnwatched.number : 0
@@ -223,19 +334,29 @@ export function EpisodeList({
   const paged = pages > 1 ? filtered.slice(at * PAGE_SIZE, (at + 1) * PAGE_SIZE) : filtered
   const selectableAll = filtered.filter((e) => !later.has(e.number)).map((e) => e.number)
   const pageNumbers = paged.filter((e) => !later.has(e.number)).map((e) => e.number)
-  const pickedInOrder = () => [...picked].sort((a, b) => a - b)
+  const pickedInOrder = () => [...picked].toSorted((a, b) => a - b)
+  const listedNumbers = new Set(selectableAll)
+  const notShown = [...picked].filter((n) => !listedNumbers.has(n)).length
+  const pick = (numbers: number[], on: boolean) =>
+    setPicked((prev) => {
+      const next = new Set(prev)
+      for (const n of numbers) {
+        if (on) next.add(n)
+        else next.delete(n)
+      }
+      return next
+    })
 
   const [placedFor, setPlacedFor] = useState<string | undefined>(kept?.placedFor)
   useEffect(() => {
-    view.current = { term, show, page, placedFor }
+    view.current = { term, show, page, placedFor, place }
   })
   useEffect(
     () => () => {
-      views.set(animeId, { ...view.current, at: Date.now() })
+      views.set(viewKey, { ...view.current, at: Date.now() })
     },
-    [animeId],
+    [viewKey],
   )
-  const place = current ?? upNext
   const placeKey = current != null ? `${animeId} playing ${current}` : `${animeId} next`
   if (place && placedFor !== placeKey) {
     const index = filtered.findIndex((e) => e.number === place)
@@ -295,15 +416,19 @@ export function EpisodeList({
   )
 
   const searchable = episodes.length > 12
-  const total = episodes.length
+  const more = Math.max(episodes.length, count) > released.length
   const done = released.length > 0 && watchedCount === released.length
   const filterOptions: { value: Show; label: string; hidden?: boolean }[] = [
     { value: 'all', label: 'All' },
-    { value: 'unwatched', label: 'Unwatched', hidden: watchedCount === 0 },
-    { value: 'downloaded', label: 'Downloaded', hidden: downloadedCount === 0 },
+    { value: 'unwatched', label: 'Unwatched', hidden: watchedCount === 0 && show !== 'unwatched' },
+    { value: 'downloaded', label: 'Downloaded', hidden: downloadedCount === 0 && show !== 'downloaded' },
   ]
   const filterCount = filterOptions.filter((o) => !o.hidden).length
-  const spoilerSwitch = anyHidden || showsAll
+  const spoilerSwitch =
+    anyHidden || (showsAll && prefs.data?.effective['display.spoilers'] !== 'off' && episodes.some((e) => !e.watched))
+  const unsearched = secrets && (
+    <p className="text-[13px] text-base-500">Hidden titles aren't searched.</p>
+  )
   const tools = filterCount > 1 || spoilerSwitch || (canMarkAll && !selecting) || searchable || pages > 1
 
   const progress = (
@@ -318,16 +443,16 @@ export function EpisodeList({
         <>
           <span className="font-semibold text-base-100 tabular-nums">{watchedCount}</span> of{' '}
           <span className="tabular-nums">{released.length}</span>
-          {total > released.length ? ' out' : ''} watched
+          {more ? ' out' : ''} watched
         </>
       )}
-      {total > released.length && <span className="text-base-500"> · {total} in total</span>}
+      {count > released.length && <span className="text-base-500"> · {count} in total</span>}
       {downloadedCount > 0 && <span className="text-base-500"> · {downloadedCount} downloaded</span>}
     </p>
   )
 
   return (
-    <div className="space-y-3">
+    <div ref={root} className="space-y-3">
       {!compact && (
         <div className="space-y-2.5">
           <div className="flex min-h-11 items-center justify-between gap-3">
@@ -335,8 +460,11 @@ export function EpisodeList({
             {selectable && !selecting && (
               <Button
                 size="sm"
+                data-select-episodes
                 onClick={() => {
-                  setNote(null)
+                  noteKeyboard()
+                  setUnsaved(null)
+                  download.reset()
                   setConfirmAll(false)
                   setSelecting(true)
                 }}
@@ -355,20 +483,6 @@ export function EpisodeList({
                 style={{ width: `${(watchedCount / released.length) * 100}%` }}
               />
             </div>
-          )}
-
-          {download.isError && (
-            <Failure
-              what="Couldn't queue them"
-              error={download.error}
-              pending={download.isPending}
-              onRetry={() => download.mutate(download.variables ?? [])}
-            />
-          )}
-          {note && (
-            <p role="status" className="text-[13px] text-base-400">
-              {note}
-            </p>
           )}
 
           {tools && (
@@ -450,6 +564,7 @@ export function EpisodeList({
           aria-label="Search episodes"
         />
       )}
+      {unsearched}
 
       {planned && (
         <div className="text-[13px] leading-5 text-base-500">
@@ -478,7 +593,7 @@ export function EpisodeList({
 
       <ul
         ref={list}
-        className={cx('space-y-1.5', compact && 'max-h-[70vh] overflow-y-auto overscroll-contain scrollbar-thin')}
+        className={cx('space-y-1.5', compact && 'max-h-[70vh] overflow-y-auto scrollbar-thin sm:overscroll-contain')}
       >
         {paged.map((episode) => (
           <EpisodeRow
@@ -502,19 +617,22 @@ export function EpisodeList({
             upNext={episode.number === upNext}
             compact={compact}
             selected={picked.has(episode.number)}
-            onToggle={selecting ? () => toggle(episode.number) : undefined}
+            onToggle={selecting ? toggle : undefined}
             queued={busy.has(episode.number)}
             failed={failedEps.has(episode.number)}
             listed={listed.has(episode.number)}
-            onUpNext={() => toggleUpNext(episode.number)}
-            notFound={!allPlanned && !!episode.planned && !episode.found && !episode.onDisk && !episode.local}
+            onUpNext={toggleUpNext}
+            pullWord={pulling.get(episode.number)?.word}
+            pullPercent={pulling.get(episode.number)?.percent}
+            notFound={
+              (episode.missing && episode.number !== current && !arriving(pulling.get(episode.number))) ||
+              (!allPlanned && !!episode.planned && !episode.found && !episode.onDisk && !episode.local && !episode.watched)
+                ? ['Not found yet', episode.checkedAt && `checked ${sinceLabel(episode.checkedAt, now)}`].filter(Boolean).join(' · ')
+                : ''
+            }
             guest={guest}
             here={
-              savedHere.has(savedKey(animeId, episode.number))
-                ? 'saved'
-                : savingHere.has(savedKey(animeId, episode.number))
-                  ? 'saving'
-                  : undefined
+              hereOf(savedKey(animeId, episode.number))
             }
             autoDeletes={
               !episode.watched &&
@@ -529,7 +647,11 @@ export function EpisodeList({
         ))}
         {paged.length === 0 && (
           <li className="surface p-6 text-center text-sm text-base-500">
-            {show === 'unwatched' ? 'All caught up.' : show === 'downloaded' ? 'Nothing downloaded yet.' : 'No episode matches that.'}
+            {term.trim() || show === 'all'
+              ? 'No episode matches that.'
+              : show === 'unwatched'
+                ? 'All caught up.'
+                : 'Nothing downloaded yet.'}
           </li>
         )}
       </ul>
@@ -539,39 +661,67 @@ export function EpisodeList({
       {!compact && selecting && (
         <EpisodeSelectBar
           count={picked.size}
-          total={selectableAll.length}
+          total={released.length}
+          notShown={notShown}
+          guest={guest}
           paged={pages > 1}
           pageChosen={pageNumbers.length > 0 && pageNumbers.every((n) => picked.has(n))}
           allChosen={selectableAll.length > 0 && selectableAll.every((n) => picked.has(n))}
-          onPage={(on) =>
-            setPicked((prev) => {
-              const next = new Set(prev)
-              for (const n of pageNumbers) {
-                if (on) next.add(n)
-                else next.delete(n)
-              }
-              return next
-            })
-          }
+          noneListed={selectableAll.length === 0}
+          onPage={(on) => pick(pageNumbers, on)}
           onAll={(on) => {
             setConfirmMany(false)
-            setPicked(new Set(on ? selectableAll : []))
+            if (on) pick(selectableAll, true)
+            else setPicked(new Set())
           }}
           onClose={stopSelecting}
           confirming={confirmMany}
           pending={download.isPending}
-          onDownload={() => (picked.size > 24 ? setConfirmMany(true) : download.mutate(pickedInOrder()))}
+          onDownload={() => {
+            setUnsaved(null)
+            lineUp.reset()
+            if (picked.size > 24) setConfirmMany(true)
+            else download.mutate(pickedInOrder())
+          }}
           onConfirm={() => download.mutate(pickedInOrder(), { onSettled: () => setConfirmMany(false) })}
           onBack={() => setConfirmMany(false)}
+          adding={lineUp.isPending}
+          onUpNext={() => {
+            setUnsaved(null)
+            download.reset()
+            lineUp.mutate(pickedInOrder())
+          }}
           onSave={
             guest
               ? () => {
                   const reason = cannotSave()
-                  if (!reason) saveEpisodes(pickedInOrder().map((episode) => ({ animeId, episode })))
-                  setNote(reason ?? `Saving ${picked.size} to this device: see Downloads, On this device`)
+                  if (reason) return setUnsaved(reason)
+                  saveEpisodes(pickedInOrder().map((episode) => ({ animeId, episode })))
+                  toast(`Saving ${picked.size} to this ${device}: see Downloads, This ${device}`, 'info')
                   stopSelecting()
                 }
               : undefined
+          }
+          problem={
+            unsaved ? (
+              <p role="alert" className="text-[13px] text-red-300">
+                {unsaved}
+              </p>
+            ) : download.isError ? (
+              <Failure
+                what="Couldn't queue them"
+                error={download.error}
+                pending={download.isPending}
+                onRetry={() => download.mutate(download.variables ?? [])}
+              />
+            ) : lineUp.isError ? (
+              <Failure
+                what="Couldn't add them to Up next"
+                error={lineUp.error}
+                pending={lineUp.isPending}
+                onRetry={() => lineUp.mutate(lineUp.variables ?? [])}
+              />
+            ) : undefined
           }
         />
       )}
@@ -582,9 +732,12 @@ export function EpisodeList({
 function EpisodeSelectBar({
   count,
   total,
+  notShown,
+  guest,
   paged,
   pageChosen,
   allChosen,
+  noneListed,
   onPage,
   onAll,
   onClose,
@@ -593,13 +746,19 @@ function EpisodeSelectBar({
   onDownload,
   onConfirm,
   onBack,
+  adding,
+  onUpNext,
   onSave,
+  problem,
 }: {
   count: number
   total: number
+  notShown: number
+  guest: boolean
   paged: boolean
   pageChosen: boolean
   allChosen: boolean
+  noneListed: boolean
   onPage: (on: boolean) => void
   onAll: (on: boolean) => void
   onClose: () => void
@@ -608,15 +767,26 @@ function EpisodeSelectBar({
   onDownload: () => void
   onConfirm: () => void
   onBack: () => void
+  adding: boolean
+  onUpNext: () => void
   onSave?: () => void
+  problem?: ReactNode
 }) {
+  const opener = useFocusBack(confirming)
   return (
     <div className="sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-30 sm:bottom-4">
       <div
         role="toolbar"
         aria-label="Selected episodes"
+        onKeyDown={(e) => {
+          if (e.key !== 'Escape' || !confirming || pending) return
+          e.preventDefault()
+          e.stopPropagation()
+          onBack()
+        }}
         className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-card bg-base-750 p-2 shadow-panel"
       >
+        {problem && <div className="basis-full px-2 py-1">{problem}</div>}
         {confirming ? (
           <>
             <p className="min-w-0 flex-1 pl-2 text-sm text-base-100 tabular-nums">
@@ -634,23 +804,29 @@ function EpisodeSelectBar({
             <CloseButton onClick={onClose} label="Stop selecting" />
             <p aria-live="polite" className="mr-1 text-sm whitespace-nowrap text-base-200 tabular-nums">
               <span className="font-semibold text-white">{count.toLocaleString()}</span> of {total.toLocaleString()} selected
+              {notShown > 0 && ` · ${notShown.toLocaleString()} not shown`}
             </p>
             {paged && (
               <Button variant="ghost" size="sm" onClick={() => onPage(!pageChosen)}>
                 {pageChosen ? 'Clear page' : 'Select page'}
               </Button>
             )}
-            <Button variant="ghost" size="sm" onClick={() => onAll(!allChosen)} disabled={total === 0}>
+            <Button variant="ghost" size="sm" onClick={() => onAll(!allChosen)} disabled={noneListed}>
               {allChosen ? 'Clear all' : 'Select all'}
             </Button>
-            <span className="ml-auto flex items-center gap-2">
+            <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
+              <Button onClick={onUpNext} disabled={count === 0 || adding}>
+                {adding ? 'Adding…' : 'Add to Up next'}
+              </Button>
               {onSave && (
                 <Button onClick={onSave} disabled={count === 0}>
                   Save here
                 </Button>
               )}
-              <Button variant="primary" onClick={onDownload} disabled={count === 0 || pending} className="tabular-nums">
-                {pending ? 'Queuing…' : count === 0 ? 'Download' : `Download ${count.toLocaleString()}`}
+              <Button ref={opener} variant="primary" onClick={onDownload} disabled={count === 0 || pending} className="tabular-nums">
+                {pending
+                  ? 'Queuing…'
+                  : ['Download', count > 0 && count.toLocaleString(), guest && 'to the PC'].filter(Boolean).join(' ')}
               </Button>
             </span>
           </>
@@ -694,7 +870,7 @@ function RangeMenu({
 }) {
   const [open, setOpen] = useState(false)
   const close = useCallback(() => setOpen(false), [])
-  const ref = useDismiss<HTMLDivElement>(close, open)
+  const ref = useDismiss<HTMLDivElement>(close, open, true)
   const trigger = useRef<HTMLButtonElement>(null)
 
   const box = useAnchorBox(trigger, open)
@@ -723,6 +899,8 @@ function RangeMenu({
           <div
             ref={listRef}
             role="listbox"
+            aria-label="Episode pages"
+            onKeyDown={walkOptions}
             data-portal-menu
             style={{
               top: Math.min(box.bottom + 6, window.innerHeight - 300),
@@ -788,7 +966,7 @@ function Glyph({ d, className }: { d: string; className?: string }) {
   )
 }
 
-function EpisodeRow({
+const EpisodeRow = memo(function EpisodeRow({
   animeId,
   episode,
   art,
@@ -801,6 +979,8 @@ function EpisodeRow({
   selected,
   onToggle,
   queued,
+  pullWord,
+  pullPercent = 0,
   failed,
   unaired,
   out,
@@ -817,7 +997,7 @@ function EpisodeRow({
   art: Art
   watched: boolean
   listed: boolean
-  onUpNext: () => void
+  onUpNext: (episode: number, listed: boolean) => void
   unaired: boolean
   out: string
   outDay: string
@@ -827,15 +1007,19 @@ function EpisodeRow({
   upNext?: boolean
   compact?: boolean
   selected?: boolean
-  onToggle?: () => void
+  onToggle?: (episode: number) => void
   queued?: boolean
+  pullWord?: string
+  pullPercent?: number
   failed?: boolean
-  notFound: boolean
+  notFound: string
   guest: boolean
-  here?: 'saved' | 'saving'
+  here?: Here
   autoDeletes: boolean
 }) {
   const row = useRef<HTMLLIElement>(null)
+  const synopsis = useId()
+  const pull: Pull | undefined = pullWord ? { word: pullWord, percent: pullPercent } : undefined
 
   useEffect(() => {
     if (!active || !compact) return
@@ -852,9 +1036,10 @@ function EpisodeRow({
 
   const number = episode.display || episode.number
   const isRevealed = useRevealed()
-  const hidden = !!episode.spoiler && !active && !isRevealed(animeId, episode.number)
+  const hidden = hides(episode) && !active && !isRevealed(animeId, episode.number)
   const named = !!(episode.titleEn || episode.titleJa)
-  const title = hidden ? 'Title hidden' : episode.titleEn || episode.titleJa || `Episode ${number}`
+  const secret = named ? 'title and synopsis' : episode.overview ? 'synopsis' : 'picture'
+  const title = hidden && named ? 'Title hidden' : episode.titleEn || episode.titleJa || `Episode ${number}`
   const resumeAt = episode.resumable && typeof episode.position === 'number' && !unaired ? episode.position : undefined
   const played =
     resumeAt !== undefined && episode.duration ? Math.min(100, (resumeAt / episode.duration) * 100) : watched ? 100 : 0
@@ -873,17 +1058,20 @@ function EpisodeRow({
     wasQueued.current = queued
   }, [failed, queued, resetFetch])
   const isQueued = (fetch.isSuccess && !failed) || queued
-  const canDownload = !episode.onDisk && !episode.local
+  const canDownload = !episode.local && (!episode.onDisk || !!failed || pull?.word === 'Loaded ahead')
 
   const [confirming, setConfirming] = useState(false)
   const mark = useMutation({
+    meta: { inline: true },
     mutationFn: (next: boolean) =>
       api.post('/api/watched', { animeId, episode: episode.number, watched: next }),
     onSettled: () => {
       setConfirming(false)
       refreshListState(qc)
+      return qc.invalidateQueries({ queryKey: ['episodes', animeId] }, { cancelRefetch: false })
     },
   })
+  const ticked = mark.isPending ? mark.variables : watched
 
   const spans = watched ? unmarksTo !== undefined : marksFrom !== undefined
   const deletes = autoDeletes
@@ -894,6 +1082,7 @@ function EpisodeRow({
     : marksFrom !== undefined
       ? `Mark ${marksFrom} to ${number} watched`
       : 'Mark watched'
+  const tickName = spans ? tickLabel : `Mark episode ${number} ${watched ? 'not watched' : 'watched'}`
 
   const digits = String(number).length
   const picture =
@@ -985,14 +1174,25 @@ function EpisodeRow({
   const facts: { node: ReactNode; className?: string }[] = []
   if (state) facts.push(state)
   if (listed) facts.push({ node: 'In Up next', className: 'font-medium text-accent-300' })
+  if (hasFiller(episode) || episode.recap) facts.push({ node: <EpisodeKind episode={episode} /> })
+  if (!unaired && notFound) facts.push({ node: notFound })
   if (!unaired) {
-    if (episode.onDisk) facts.push({ node: <Fact icon={ICON.download} word="Downloaded" compact={compact} done /> })
-    else if (episode.local) facts.push({ node: <Fact icon={ICON.folder} word="In your library" compact={compact} done /> })
-    else if (isQueued) facts.push({ node: <Fact icon={ICON.clock} word="Queued for download" compact={compact} /> })
-    if (here) {
+    if (pull && !episode.local) {
       facts.push({
-        node: <Fact icon={ICON.phone} word={here === 'saved' ? 'On this device' : 'Saving to this device'} compact={compact} done={here === 'saved'} />,
+        node: (
+          <>
+            <Fact icon={pull.word === 'Downloading' ? ICON.download : ICON.clock} word={pull.word} compact={compact} />
+            {pull.percent > 0 && pull.word !== 'Loaded ahead' && <span className="text-base-400 tabular-nums"> {pull.percent}%</span>}
+          </>
+        ),
       })
+    } else if (failed && !episode.local) facts.push({ node: 'Download failed', className: 'text-red-300' })
+    else if (episode.onDisk) facts.push({ node: <Fact icon={ICON.download} word="Downloaded" compact={compact} done /> })
+    else if (episode.local) facts.push({ node: <Fact icon={ICON.folder} word="Local file" compact={compact} done /> })
+    else if (isQueued) facts.push({ node: <Fact icon={ICON.clock} word="Queued for download" compact={compact} /> })
+    if (here === 'failed') facts.push({ node: HERE_WORDS.failed, className: 'text-red-300' })
+    else if (here) {
+      facts.push({ node: <Fact icon={ICON.phone} word={HERE_WORDS[here]} compact={compact} done={here === 'saved'} /> })
     }
     if (episode.runtime) facts.push({ node: `${episode.runtime} min` })
     if (!compact && episode.airDate) facts.push({ node: airDay(episode.airDate) })
@@ -1000,14 +1200,12 @@ function EpisodeRow({
       facts.push({
         node: (
           <span title="MyAnimeList members' rating, out of 5" className="text-amber-300">
-            ★ {episode.score.toFixed(1)}
+            ★ {episode.score.toFixed(1)}/5
           </span>
         ),
       })
     }
-    if (notFound) facts.push({ node: 'Not found yet' })
   }
-  if (hasFiller(episode) || episode.recap) facts.push({ node: <EpisodeKind episode={episode} /> })
 
   const text = (
     <span className="block min-w-0 flex-1">
@@ -1018,7 +1216,7 @@ function EpisodeRow({
           unaired || hidden ? 'text-base-400' : watched && !active ? 'text-base-100/70' : 'text-base-100',
         )}
       >
-        {art === 'still' && (named || hidden) && <span className="tabular-nums">{number}. </span>}
+        {art === 'still' && named && <span className="tabular-nums">{number}. </span>}
         {title}
       </span>
       {facts.length > 0 && (
@@ -1035,10 +1233,11 @@ function EpisodeRow({
         episode.overview &&
         (hidden ? (
           <span className="mt-0.5 hidden text-[13px] text-base-500 sm:block">
-            Title and synopsis hidden to avoid spoilers
+            {named ? 'Title and synopsis' : 'Synopsis'} hidden to avoid spoilers
           </span>
         ) : (
           <span
+            id={synopsis}
             className={cx(
               'mt-0.5 hidden text-[13px] leading-5 text-base-400',
               art === 'still' ? 'sm:line-clamp-2' : 'sm:line-clamp-1',
@@ -1054,12 +1253,22 @@ function EpisodeRow({
     active ? 'playing' : upNext ? 'next' : '',
     watched ? 'watched' : '',
     resumeAt !== undefined ? `resume at ${clockTime(resumeAt)}` : '',
-    episode.onDisk ? 'downloaded' : episode.local ? 'in your library' : isQueued ? 'queued for download' : '',
-    here === 'saved' ? 'on this device' : here === 'saving' ? 'saving to this device' : '',
+    pull && !episode.local
+      ? `${pull.word.toLowerCase()}${pull.percent > 0 && pull.word !== 'Loaded ahead' ? ` ${pull.percent}%` : ''}`
+      : failed && !episode.local
+        ? 'download failed'
+        : episode.onDisk
+          ? 'downloaded'
+          : episode.local
+            ? 'local file'
+            : isQueued
+              ? 'queued for download'
+              : '',
+    here ? HERE_WORDS[here].toLowerCase() : '',
     listed ? 'in Up next' : '',
     episode.runtime ? `${episode.runtime} minutes` : '',
     episode.score ? `rated ${episode.score.toFixed(1)} of 5` : '',
-    notFound ? 'not found yet' : '',
+    notFound.toLowerCase(),
     hasFiller(episode) ? (episode.filler === 'mixed' ? 'part filler' : 'filler') : '',
     episode.recap ? 'recap' : '',
   ].filter(Boolean)
@@ -1073,6 +1282,7 @@ function EpisodeRow({
           !active && {
             label: 'Play',
             to: `/watch/${animeId}/${episode.number}`,
+            replace: compact,
             icon: <Glyph d={ICON.play} />,
             disabled: unaired,
             note: unaired ? <span className="text-sky-300">{outDay}</span> : undefined,
@@ -1089,12 +1299,12 @@ function EpisodeRow({
         [
           {
             label: listed ? 'Remove from Up next' : 'Add to Up next',
-            run: onUpNext,
+            run: () => onUpNext(episode.number, listed),
             icon: <Glyph d={listed ? ICON.listRemove : ICON.listAdd} />,
             disabled: unaired && !listed,
           },
           canDownload && {
-            label: isQueued ? 'Queued for download' : fetch.isPending ? 'Queuing…' : 'Download',
+            label: isQueued ? 'Queued for download' : fetch.isPending ? 'Queuing…' : guest ? 'Download to the PC' : 'Download',
             run: () => fetch.mutate(),
             icon: <Glyph d={isQueued ? ICON.clock : ICON.download} />,
             disabled: unaired || fetch.isPending || isQueued,
@@ -1103,8 +1313,8 @@ function EpisodeRow({
           guest &&
             (here
               ? {
-                  label: here === 'saved' ? 'On this device' : 'Saving to this device',
-                  to: '/saved',
+                  label: here === 'failed' ? `${HERE_WORDS.failed} · Try again` : HERE_WORDS[here],
+                  ...(here === 'failed' ? { run: () => retrySave(savedKey(animeId, episode.number)) } : { to: '/saved' }),
                   icon: <Glyph d={ICON.phone} />,
                 }
               : {
@@ -1116,9 +1326,9 @@ function EpisodeRow({
                 }),
         ],
         [
-          !!episode.spoiler &&
+          hides(episode) &&
             !active && {
-              label: hidden ? 'Show title and synopsis' : 'Hide title and synopsis',
+              label: `${hidden ? 'Show' : 'Hide'} ${secret}`,
               run: () => (hidden ? reveal : conceal)(animeId, episode.number),
               icon: <Glyph d={hidden ? ICON.eye : ICON.eyeOff} />,
             },
@@ -1146,19 +1356,25 @@ function EpisodeRow({
   const toggleButton = !onToggle && (
     <button
       type="button"
-      onClick={() => (confirming ? setConfirming(false) : spans || deletes ? setConfirming(true) : mark.mutate(!watched))}
-      disabled={mark.isPending || unaired}
-      aria-label={tickLabel}
+      onClick={() => {
+        if (mark.isPending) return
+        if (confirming) setConfirming(false)
+        else if (spans || deletes) setConfirming(true)
+        else mark.mutate(!watched)
+      }}
+      disabled={unaired}
+      aria-disabled={mark.isPending || undefined}
+      aria-label={tickName}
       title={unaired ? out : tickLabel}
       className={cx(
         'tap press relative flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full transition-[background-color,color,transform] sm:h-10 sm:min-w-10',
-        watched
+        ticked
           ? cx('text-emerald-400 hover:bg-emerald-400/10', pill && 'sm:bg-emerald-400/15 sm:pr-3.5 sm:pl-2.5 sm:hover:bg-emerald-400/25')
           : 'text-base-500 hover:bg-base-800 hover:text-base-200 disabled:text-base-600 disabled:hover:bg-transparent',
       )}
     >
-      {watched ? <DoneGlyph /> : <RingGlyph />}
-      {pill && watched && <span className="hidden text-[13px] font-medium text-emerald-300 sm:inline">Watched</span>}
+      {ticked ? <DoneGlyph /> : <RingGlyph />}
+      {pill && ticked && <span className="hidden text-[13px] font-medium text-emerald-300 sm:inline">Watched</span>}
     </button>
   )
 
@@ -1172,7 +1388,8 @@ function EpisodeRow({
   const pad = art === 'tile' ? (compact ? 'py-1.5' : 'py-2.5 sm:py-1.5') : 'py-2'
   const lead = 'flex min-w-0 flex-1 items-center gap-3 pr-2 pl-3'
 
-  const failures = !onToggle && (confirming || mark.isError || fetch.isError) && (
+  const markFailed = mark.isError && !confirming && mark.variables !== watched
+  const failures = !onToggle && (confirming || markFailed || fetch.isError) && (
     <div className="space-y-2 px-3 pb-2.5">
       {confirming && (
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -1196,7 +1413,7 @@ function EpisodeRow({
           />
         </div>
       )}
-      {mark.isError && !confirming && (
+      {markFailed && (
         <Failure
           what="Couldn't mark"
           error={mark.error}
@@ -1237,7 +1454,7 @@ function EpisodeRow({
       ) : onToggle ? (
         <button
           type="button"
-          onClick={onToggle}
+          onClick={() => onToggle(episode.number)}
           aria-pressed={selected}
           className={cx('flex w-full items-center gap-3 px-3 text-left', pad)}
         >
@@ -1257,8 +1474,10 @@ function EpisodeRow({
         <div className="flex items-center pr-1 sm:pr-2">
           <Link
             to={`/watch/${animeId}/${episode.number}`}
+            replace={compact}
             aria-current={active ? 'true' : undefined}
             aria-label={[hidden ? `Episode ${number}` : `Episode ${number}: ${title}`, ...stateWords].join(', ')}
+            aria-describedby={!compact && !hidden && episode.overview ? synopsis : undefined}
             className={cx(
               lead,
               pad,
@@ -1274,7 +1493,7 @@ function EpisodeRow({
       {failures}
     </li>
   )
-}
+})
 
 function Fact({ icon, word, compact, done }: { icon: string; word: string; compact?: boolean; done?: boolean }) {
   return (
@@ -1301,8 +1520,8 @@ function Failure({
       <p role="alert" className="mr-auto min-w-0 text-[13px] text-red-300">
         {what}: {(error as Error).message}
       </p>
-      <Button size="sm" onClick={onRetry} disabled={pending} aria-label={`${what}. Retry`}>
-        Retry
+      <Button size="sm" onClick={onRetry} disabled={pending} aria-label={`${what}. Try again`}>
+        Try again
       </Button>
     </div>
   )

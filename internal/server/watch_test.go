@@ -139,6 +139,41 @@ func TestListStatusIsSavedAndUnknownOnesRefused(t *testing.T) {
 	}
 }
 
+func TestAStatusOnlyForNewShowsLeavesAListedShowAlone(t *testing.T) {
+	h := watchHarness(t)
+	set := func(body string) string {
+		t.Helper()
+		code, got := h.call(t, "POST", "/api/status", body)
+		if code != http.StatusOK {
+			t.Fatalf("%s answered %d %v", body, code, got)
+		}
+		status, _ := got["status"].(string)
+		return status
+	}
+
+	if got := set(`{"animeId":1,"status":"PLANNING","onlyNew":true}`); got != "PLANNING" {
+		t.Errorf("a show not on the list answered %q, want PLANNING", got)
+	}
+	if e := progressOf(t, h); e.Status != "PLANNING" {
+		t.Fatalf("entry is %q, want the new show added as PLANNING", e.Status)
+	}
+
+	set(`{"animeId":1,"status":"COMPLETED","score":70}`)
+	if got := set(`{"animeId":1,"status":"PLANNING","score":10,"onlyNew":true}`); got != "COMPLETED" {
+		t.Errorf("a show already on the list answered %q, want the status it has, COMPLETED", got)
+	}
+	if e := progressOf(t, h); e.Status != "COMPLETED" || e.Score != 70 {
+		t.Errorf("entry is %s scored %d, want COMPLETED 70 untouched", e.Status, e.Score)
+	}
+
+	if got := set(`{"animeId":1,"status":"PLANNING"}`); got != "PLANNING" {
+		t.Errorf("without onlyNew it answered %q, want PLANNING", got)
+	}
+	if e := progressOf(t, h); e.Status != "PLANNING" {
+		t.Errorf("entry is %s, want PLANNING", e.Status)
+	}
+}
+
 func historyCount(t *testing.T, h *harness) int {
 	t.Helper()
 	code, body := h.call(t, "GET", "/api/history", "")
@@ -189,6 +224,16 @@ func TestDismissingTakesAnEpisodeOutOfContinueWatching(t *testing.T) {
 	}
 	if len(page.Items) != 0 {
 		t.Errorf("a dismissed episode is still offered to continue: %v", page.Items)
+	}
+
+	if code, body := h.call(t, "POST", "/api/continue/dismiss", `{"animeId":1,"episode":1,"undo":true}`); code != http.StatusOK || body["dismissed"] != false {
+		t.Fatalf("Undo answered %d %v", code, body)
+	}
+	if page, err := h.store.ContinueWatching(ctx, store.Paging{Page: 1, PerPage: 10}); err != nil || len(page.Items) != 1 {
+		t.Errorf("Undo left %v in Continue, want the episode back (%v)", page.Items, err)
+	}
+	if at, err := h.store.ResumeAt(ctx, 1, "1"); err != nil || at != 300 {
+		t.Errorf("after Undo the episode resumes at %v, want 300 (%v)", at, err)
 	}
 	if code, _ := h.call(t, "POST", "/api/continue/dismiss", `{"animeId":1}`); code != http.StatusBadRequest {
 		t.Errorf("a dismiss without an episode answered %d, want 400", code)
@@ -244,16 +289,6 @@ func TestNotificationsAreReadAndDeletedOneOrAll(t *testing.T) {
 	h.call(t, "DELETE", "/api/notifications", "")
 	if items, _ := unread(t, h); items != 0 {
 		t.Errorf("%d notifications left after deleting all", items)
-	}
-}
-
-func TestFollowNeedsAShow(t *testing.T) {
-	h := watchHarness(t)
-	if code, body := h.call(t, "POST", "/api/follow", `{"animeId":1,"enabled":true}`); code != http.StatusOK || body["following"] != true {
-		t.Errorf("answered %d %v", code, body)
-	}
-	if code, _ := h.call(t, "POST", "/api/follow", `{"enabled":true}`); code != http.StatusBadRequest {
-		t.Errorf("a follow without a show answered %d, want 400", code)
 	}
 }
 
@@ -343,5 +378,44 @@ func TestSkipsPreferTheViewersMark(t *testing.T) {
 	}
 	if op := opening(); len(op) != 0 {
 		t.Fatalf("after forgetting: %v, want no opening", op)
+	}
+}
+
+func TestProgressLeavesTheSavedPlaceWhenNothingMoved(t *testing.T) {
+	h := watchHarness(t)
+	place := func() float64 {
+		t.Helper()
+		at, err := h.store.ResumeAt(context.Background(), 1, "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	still := func(position float64) bool {
+		t.Helper()
+		code, body := h.call(t, "POST", "/api/progress",
+			fmt.Sprintf(`{"animeId":1,"episode":1,"position":%v,"duration":1400,"played":0,"paused":true,"final":true,"still":true}`, position))
+		if code != http.StatusOK || body["saved"] != true {
+			t.Fatalf("progress answered %d %v", code, body)
+		}
+		return body["watched"].(bool)
+	}
+
+	report(t, h, 300, 100)
+	report(t, h, 1080, 100)
+	if still(300) {
+		t.Error("a half watched episode came back as watched")
+	}
+	if at := place(); at != 1080 {
+		t.Errorf("closing an old paused page moved the place to %v, want 1080", at)
+	}
+	for i := 0; i < 6; i++ {
+		report(t, h, 1390, 120)
+	}
+	if !still(300) {
+		t.Error("a watched episode came back as not watched")
+	}
+	if at := place(); at != 0 {
+		t.Errorf("a finished episode resumes at %v after an old page closed", at)
 	}
 }

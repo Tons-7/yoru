@@ -25,23 +25,40 @@ func entryExe(v string) string {
 	return exe
 }
 
-func AtSignIn(exe string) (bool, error) {
+func registered() string {
 	k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	v, _, err := k.GetStringValue(runName)
+	if err != nil {
+		return ""
+	}
+	if a, err := registry.OpenKey(registry.CURRENT_USER, approvedKey, registry.QUERY_VALUE); err == nil {
+		defer a.Close()
+		if b, _, err := a.GetBinaryValue(runName); err == nil && len(b) > 0 && b[0]&1 == 1 {
+			return ""
+		}
+	}
+	return v
+}
+
+func AtSignIn(exe string) (bool, error) {
+	return strings.EqualFold(registered(), signInCommand(exe)), nil
+}
+
+func FollowMove(exe string) (bool, error) {
+	k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
 		return false, nil
 	}
 	defer k.Close()
 	v, _, err := k.GetStringValue(runName)
-	if err != nil || !strings.EqualFold(v, signInCommand(exe)) {
+	if err != nil || !stale(entryExe(v)) {
 		return false, nil
 	}
-	if a, err := registry.OpenKey(registry.CURRENT_USER, approvedKey, registry.QUERY_VALUE); err == nil {
-		defer a.Close()
-		if b, _, err := a.GetBinaryValue(runName); err == nil && len(b) > 0 && b[0]&1 == 1 {
-			return false, nil
-		}
-	}
-	return true, nil
+	return true, k.SetStringValue(runName, signInCommand(exe))
 }
 
 func SetAtSignIn(exe string, on bool) error {

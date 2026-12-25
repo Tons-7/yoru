@@ -2,11 +2,13 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -52,7 +54,8 @@ func (s *Server) streamOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if path, ok := s.localSource(r.Context(), source); ok {
+	path, own := s.localSource(r.Context(), source)
+	if own {
 		source = path
 	} else if !s.engineSource(source) {
 		send(w, http.StatusBadRequest, map[string]any{"error": "unrecognised source"})
@@ -70,35 +73,43 @@ func (s *Server) streamOpen(w http.ResponseWriter, r *http.Request) {
 	id := sessionID(animeID, episode)
 	if s.playback != nil && s.engineSource(source) {
 		s.playback.EnterStage(animeID, episode, library.Stage{Step: "start"})
-		defer s.playback.ClearStage(animeID, episode)
+		defer s.playback.Opened(context.WithoutCancel(r.Context()), animeID, episode)
 	}
 	want := s.streamWant(r.Context(), animeID, r.URL.Query().Get("quality"))
 	want.Keep = r.URL.Query().Get("keep") == "1"
-	session, err := s.streams.OpenFor(r.Context(), id, source,
-		s.readablePath(r.Context(), animeID, episode, source), transcode.ParseCaps(r.URL.Query().Get("caps")), want)
+	session, err := s.openStream(r, id, source, s.readablePath(r.Context(), animeID, episode, source), want)
 	if err != nil {
-		if s.playback != nil {
+		gone := r.Context().Err() != nil
+		time.AfterFunc(openGrace, func() {
+			if gone {
+				s.leftWhileOpening(id, animeID, episode)
+			} else {
+				s.gaveUpOpening(id, animeID, episode)
+			}
+		})
+		if gone && s.playback != nil {
 			s.playback.ResumeYielded(context.WithoutCancel(r.Context()))
 		}
-		s.fail(w, "open stream", err)
+		s.log.Error("open stream", "err", err)
+		status, words := openWords(err)
+		if own && errors.Is(err, transcode.ErrUnreadable) {
+			words = "Your own file of this episode can't be played. If it's still being copied, try again when that's done. You can also choose a release."
+		} else if _, ok := errors.AsType[*fs.PathError](err); ok && s.cfg.CacheDir != "" {
+			if _, away := os.Stat(s.cfg.CacheDir); away != nil {
+				words = "The episodes folder can't be reached. Connect its drive and try again."
+			}
+		}
+		send(w, status, map[string]any{"error": words})
 		return
 	}
 	id = session.ID
 	if r.Context().Err() != nil {
-		if s.streams.Close(id) {
-			s.downloader.Release(id)
-			s.SessionGone(id)
-			if animeID, episode, ok := parseSessionID(id); ok && s.playback != nil {
-				s.leftEpisode(context.WithoutCancel(r.Context()), id, animeID, episode)
-			}
-		}
+		s.letGo(id)
+		time.AfterFunc(openGrace, func() { s.leftWhileOpening(id, animeID, episode) })
 		if s.playback != nil {
 			s.playback.ResumeYielded(context.WithoutCancel(r.Context()))
 		}
 		return
-	}
-	if again := r.URL.Query().Get("again"); again != "" && again == session.ID && session.Holders() > 1 {
-		s.streams.Close(session.ID)
 	}
 
 	if !s.keepOpened(r.Context(), session, animeID, episode) {
@@ -106,23 +117,15 @@ func (s *Server) streamOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if want := r.URL.Query().Get("audio"); session.Holders() <= 1 && session.ApplyAudioPreference(want) {
-		session.SetAudioTrack(transcode.ChooseAudio(session.Info, want))
-	}
-	if n, err := strconv.Atoi(r.URL.Query().Get("track")); err == nil {
-		session.SetAudioTrack(n)
-	}
-	if o, any := soundFromQuery(r, session.Sound()); any {
-		session.SetSound(o)
-	}
-
 	if !want.Keep {
-		go s.prestart(session, animeID, episode)
+		at, _ := strconv.Atoi(r.URL.Query().Get("at"))
+		go s.prestart(session, animeID, episode, at)
 	}
 
 	base := "/api/stream/" + id
 	body := map[string]any{
 		"id":         id,
+		"key":        session.Key,
 		"playlist":   base + "/playlist.m3u8",
 		"duration":   session.Info.Duration,
 		"plan":       session.CurrentPlan(),
@@ -134,7 +137,7 @@ func (s *Server) streamOpen(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.rebind == nil || s.bound() {
-		airplay := grant{Source: castPrefix + id, Expires: time.Now().Add(externalFor).Unix()}
+		airplay := s.newGrant(r, castPrefix+id, time.Now().Add(externalFor))
 		body["airplay"] = s.tvBase(r) + "/c/" + s.signGrant(airplay) + "/master.m3u8"
 	}
 
@@ -143,13 +146,141 @@ func (s *Server) streamOpen(w http.ResponseWriter, r *http.Request) {
 	body["fonts"] = []any{}
 	if slices.ContainsFunc(tracks, func(t transcode.Track) bool { return !t.Pictures }) {
 		body["fontsUrl"] = base + "/fonts"
-		s.extractFontsAsync(session, base)
+		s.extractFontsAsync(session)
 	}
 	if len(tracks) == 0 && len(session.Info.Subtitles) > 0 {
 		body["imageSubtitles"] = true
 	}
+	body["unshownSubtitles"] = unshownSubtitles(session.Info)
 
 	send(w, http.StatusOK, body)
+}
+
+func (s *Server) openStream(r *http.Request, id, source, readable string, want transcode.Want) (*transcode.Session, error) {
+	q := r.URL.Query()
+	caps, again := transcode.ParseCaps(q.Get("caps")), q.Get("again")
+	session, err := s.streams.OpenFor(r.Context(), id, source, readable, caps, want)
+	if err != nil || r.Context().Err() != nil {
+		return session, err
+	}
+	held := again == session.Key && session.Holders() > 1
+	holders := session.Holders()
+	if held {
+		holders--
+	}
+	alone := holders <= 1
+	track := session.AudioTrack()
+	if want := q.Get("audio"); !alone || session.ApplyAudioPreference(want) {
+		track = transcode.ChooseAudio(session.Info, want)
+	}
+	if n, err := strconv.Atoi(q.Get("track")); err == nil && n >= 0 && n < len(session.Info.Audio) {
+		track = n
+	}
+	wanted, _ := soundFromQuery(r, session.Sound())
+	if !sound.ValidVoice(wanted.Voice) || !sound.ValidBoost(wanted.Boost) {
+		wanted = session.Sound()
+	}
+	wanted = sound.Normalized(wanted)
+	if alone || track == session.AudioTrack() && wanted == session.Sound() {
+		if held {
+			s.streams.Close(session.ID)
+		}
+		if alone {
+			session.SetAudioTrack(track)
+			session.SetSound(wanted)
+		}
+		return session, nil
+	}
+
+	mix := fnv.New32a()
+	fmt.Fprintf(mix, "%+v", wanted)
+	defer s.letGo(session.ID)
+	for n := 0; ; n++ {
+		name := fmt.Sprintf("%s-own%d-%08x", id, track, mix.Sum32())
+		if n > 0 {
+			name += fmt.Sprintf("-n%d", n)
+		}
+		own, err := s.streams.OpenFor(r.Context(), name, source, readable, caps, want)
+		if err != nil {
+			return nil, err
+		}
+		held, holders := again == own.Key && own.Holders() > 1, own.Holders()
+		if held {
+			holders--
+		}
+		if holders > 1 && (own.AudioTrack() != track || own.Sound() != wanted) {
+			s.letGo(own.ID)
+			continue
+		}
+		if held {
+			s.streams.Close(own.ID)
+		}
+		if holders <= 1 {
+			own.SetAudioTrack(track)
+			own.SetSound(wanted)
+		}
+		return own, nil
+	}
+}
+
+func (s *Server) letGo(id string) {
+	if s.streams.Close(id) {
+		s.downloader.Release(id)
+		s.SessionGone(id)
+	}
+}
+
+var openGrace = 3 * time.Second
+
+func (s *Server) gaveUpOpening(id string, animeID, episode int) {
+	if s.playback == nil {
+		return
+	}
+	if _, opening := s.playback.Stage(animeID, episode); opening {
+		return
+	}
+	ctx, cancel := detached(30 * time.Second)
+	defer cancel()
+	s.openFailed(ctx, id, animeID, episode)
+	s.playback.ResumeYielded(ctx)
+}
+
+func (s *Server) leftWhileOpening(id string, animeID, episode int) {
+	if s.playback == nil || s.streaming(animeID, episode) {
+		return
+	}
+	if _, opening := s.playback.Stage(animeID, episode); opening {
+		return
+	}
+	ctx, cancel := detached(30 * time.Second)
+	defer cancel()
+	s.downloader.Release(id)
+	s.leftEpisode(ctx, id, animeID, episode)
+}
+
+func (s *Server) openFailed(ctx context.Context, id string, animeID, episode int) {
+	if s.playback == nil || s.playback.InWindow(animeID, episode) {
+		return
+	}
+	if _, reading := s.stillReading(ctx, animeID, episode); reading {
+		return
+	}
+	s.downloader.Release(id)
+	if err := s.store.UnpinEpisode(ctx, animeID, strconv.Itoa(episode)); err != nil {
+		s.log.Warn("unpin", "anime", animeID, "episode", episode, "err", err)
+	}
+}
+
+func openWords(err error) (status int, words string) {
+	switch {
+	case errors.Is(err, transcode.ErrNoLength):
+		return http.StatusUnprocessableEntity, "This file doesn't say how long it is, so it can't play here. Play it in mpv, or choose another release."
+	case errors.Is(err, transcode.ErrNotVideo), errors.Is(err, transcode.ErrUnreadable):
+		return http.StatusUnprocessableEntity, "This file can't be played. Choose another release."
+	case errors.Is(err, transcode.ErrProbeTimeout):
+		return http.StatusBadGateway, "The start of the episode didn't arrive. Try again or choose another release."
+	}
+	return http.StatusBadGateway, "The episode couldn't be opened. Try again or choose another release."
 }
 
 func (s *Server) streamWant(ctx context.Context, animeID int, quality string) transcode.Want {
@@ -163,11 +294,14 @@ func (s *Server) streamWant(ctx context.Context, animeID int, quality string) tr
 	return want
 }
 
-func (s *Server) prestart(session *transcode.Session, animeID, episode int) {
+func (s *Server) prestart(session *transcode.Session, animeID, episode, at int) {
 	ctx, cancel := detached(30 * time.Second)
 	defer cancel()
 
-	from := s.resumeSegment(ctx, session, animeID, episode)
+	from := session.SegmentAt(float64(max(at, 0)))
+	if at <= 0 {
+		from = s.resumeSegment(ctx, session, animeID, episode)
+	}
 	if err := session.Prestart(from); err != nil {
 		s.log.Debug("prestart encoder", "session", session.ID, "from", from, "err", err)
 	}
@@ -178,6 +312,16 @@ func (s *Server) resumeSegment(ctx context.Context, session *transcode.Session, 
 		return session.SegmentAt(at)
 	}
 	return 0
+}
+
+func unshownSubtitles(info *transcode.MediaInfo) []string {
+	languages := []string{}
+	for _, sub := range info.Subtitles {
+		if sub.Codec != "" && !transcode.Renderable(sub.Codec) && !transcode.PictureSubtitle(sub.Codec) {
+			languages = append(languages, sub.Language)
+		}
+	}
+	return languages
 }
 
 func (s *Server) subtitleTracks(session *transcode.Session, base string) []transcode.Track {
@@ -220,15 +364,38 @@ type sidecar struct{ path, language, title, codec string }
 
 var sidecarCodecs = map[string]string{".ass": "ass", ".ssa": "ssa", ".srt": "subrip", ".vtt": "webvtt"}
 
+var sidecarFolders = []string{"subs", "sub", "subtitles", "ass"}
+
+func plainStem(name string) string {
+	return norm.NFC.String(strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name))))
+}
+
 func sidecars(video string) []sidecar {
 	if video == "" || strings.Contains(video, "://") {
 		return nil
 	}
 	dir, file := filepath.Split(video)
-	stem := norm.NFC.String(strings.ToLower(strings.TrimSuffix(file, filepath.Ext(file))))
-	entries, err := os.ReadDir(dir)
+	beside, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
+	}
+	others := map[string]bool{}
+	out := sidecarsIn(dir, beside, plainStem(file), others)
+	for _, e := range beside {
+		if e.IsDir() && slices.Contains(sidecarFolders, strings.ToLower(e.Name())) {
+			folder := filepath.Join(dir, e.Name())
+			within, _ := os.ReadDir(folder)
+			out = append(out, sidecarsIn(folder, within, plainStem(file), others)...)
+		}
+	}
+	return out
+}
+
+func sidecarsIn(dir string, entries []os.DirEntry, stem string, others map[string]bool) []sidecar {
+	for _, e := range entries {
+		if !e.IsDir() && sidecarCodecs[strings.ToLower(filepath.Ext(e.Name()))] == "" {
+			others[plainStem(e.Name())] = true
+		}
 	}
 	var out []sidecar
 	for _, e := range entries {
@@ -236,13 +403,20 @@ func sidecars(video string) []sidecar {
 		if codec == "" || e.IsDir() {
 			continue
 		}
-		rest, ok := strings.CutPrefix(norm.NFC.String(strings.ToLower(strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())))), stem)
+		rest, ok := strings.CutPrefix(plainStem(e.Name()), stem)
 		if !ok || (rest != "" && rest[0] != '.') {
 			continue
 		}
 		side := sidecar{path: filepath.Join(dir, e.Name()), codec: codec}
 		label := strings.TrimPrefix(rest, ".")
-		if lang, _, _ := strings.Cut(label, "."); len(lang) >= 2 && len(lang) <= 3 || lang == "english" {
+		lang, _, _ := strings.Cut(label, ".")
+		if strings.Trim(lang, "0123456789") == "" && others[stem+"."+lang] {
+			continue
+		}
+		if front, region, ok := strings.Cut(strings.ReplaceAll(lang, "_", "-"), "-"); ok && len(region) >= 2 && len(region) <= 4 {
+			lang = front
+		}
+		if len(lang) >= 2 && len(lang) <= 3 || lang == "english" {
 			side.language = lang
 		}
 		if side.language == "" || label != side.language {
@@ -253,7 +427,40 @@ func sidecars(video string) []sidecar {
 	return out
 }
 
-func (s *Server) extractFontsAsync(session *transcode.Session, base string) {
+const looseFontBytes = 32 << 20
+
+func looseFonts(video, into string) []transcode.FontFile {
+	if !slices.ContainsFunc(sidecars(video), func(side sidecar) bool { return side.codec == "ass" || side.codec == "ssa" }) {
+		return nil
+	}
+	dir := filepath.Dir(video)
+	beside, _ := os.ReadDir(dir)
+	var out []transcode.FontFile
+	left := int64(looseFontBytes)
+	for _, e := range beside {
+		if !e.IsDir() || !slices.Contains([]string{"fonts", "font"}, strings.ToLower(e.Name())) {
+			continue
+		}
+		files, _ := os.ReadDir(filepath.Join(dir, e.Name()))
+		for _, f := range files {
+			ext := strings.ToLower(filepath.Ext(f.Name()))
+			info, err := f.Info()
+			if !slices.Contains([]string{".ttf", ".otf", ".ttc"}, ext) || err != nil || !info.Mode().IsRegular() || info.Size() > left {
+				continue
+			}
+			name := fmt.Sprintf("beside-%d%s", len(out), ext)
+			raw, err := os.ReadFile(filepath.Join(dir, e.Name(), f.Name()))
+			if err != nil || os.MkdirAll(into, 0o755) != nil || os.WriteFile(filepath.Join(into, name), raw, 0o644) != nil {
+				continue
+			}
+			left -= info.Size()
+			out = append(out, transcode.FontFile{Name: name})
+		}
+	}
+	return out
+}
+
+func (s *Server) extractFontsAsync(session *transcode.Session) {
 	if s.subtitles == nil {
 		return
 	}
@@ -275,7 +482,8 @@ func (s *Server) extractFontsAsync(session *transcode.Session, base string) {
 		ctx, cancel := detached(5 * time.Minute)
 		defer cancel()
 
-		found, err := s.subtitles.ExtractFonts(ctx, s.readable(ctx, session), session.Dir(), session.Info.Attachments)
+		complete := s.sourceComplete(ctx, session)
+		found, err := s.subtitles.ExtractFonts(ctx, s.readable(ctx, session), session.Dir(), session.Info.Attachments, complete)
 		if err != nil {
 			s.log.Info("fonts not ready", "session", id, "err", err)
 			s.fontsMu.Lock()
@@ -285,8 +493,13 @@ func (s *Server) extractFontsAsync(session *transcode.Session, base string) {
 		}
 
 		fonts := []transcode.FontFile{}
-		for _, f := range found {
-			f.URL = base + "/font/" + f.Name
+		for _, f := range append(found, looseFonts(session.Source, filepath.Join(session.Dir(), "fonts"))...) {
+			raw, err := os.ReadFile(filepath.Join(session.Dir(), "fonts", f.Name))
+			if err != nil {
+				continue
+			}
+			sum := sha1.Sum(raw)
+			f.URL = "/api/font/" + hex.EncodeToString(sum[:]) + "/" + f.Name
 			fonts = append(fonts, f)
 		}
 
@@ -302,8 +515,7 @@ func (s *Server) extractFontsAsync(session *transcode.Session, base string) {
 }
 
 func (s *Server) streamFonts(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	session, ok := s.streams.Get(id)
+	session, ok := s.streams.Get(r.PathValue("id"))
 	if !ok {
 		send(w, http.StatusOK, map[string]any{"ready": false, "extracting": false, "fonts": []any{}})
 		return
@@ -315,7 +527,7 @@ func (s *Server) streamFonts(w http.ResponseWriter, r *http.Request) {
 	s.fontsMu.Unlock()
 
 	if !done && !running {
-		s.extractFontsAsync(session, "/api/stream/"+id)
+		s.extractFontsAsync(session)
 		running = true
 	}
 	if !done {
@@ -362,7 +574,7 @@ func (s *Server) readablePath(ctx context.Context, animeID, episode int, fallbac
 	if !isTorrentSource(fallback) {
 		return fallback
 	}
-	rec, found, err := s.store.TorrentForEpisode(ctx, animeID, strconv.Itoa(episode))
+	rec, found, err := s.torrentBehind(ctx, animeID, episode, fallback)
 	if err != nil || !found {
 		return fallback
 	}
@@ -371,6 +583,30 @@ func (s *Server) readablePath(ctx context.Context, animeID, episode int, fallbac
 		return fallback
 	}
 	return path
+}
+
+func (s *Server) torrentBehind(ctx context.Context, animeID, episode int, source string) (store.TorrentRecord, bool, error) {
+	key := strconv.Itoa(episode)
+	if u, err := url.Parse(source); err == nil {
+		if m := engineFileRoute.FindStringSubmatch(u.Path); m != nil {
+			engineID, _ := strconv.Atoi(m[1])
+			file, _ := strconv.Atoi(m[2])
+			if rec, found, err := s.store.TorrentInEngine(ctx, animeID, key, engineID, file); err == nil && found {
+				return rec, true, nil
+			}
+		}
+	}
+	return s.store.TorrentForEpisode(ctx, animeID, key)
+}
+
+func (s *Server) DownloadBehind(ctx context.Context, id string) (hash string, file int, ok bool) {
+	animeID, episode, named := parseSessionID(id)
+	session, open := s.streams.Peek(id)
+	if !named || !open || !isTorrentSource(session.Source) {
+		return "", 0, false
+	}
+	rec, found, err := s.torrentBehind(ctx, animeID, episode, session.Source)
+	return rec.InfoHash, rec.FileIndex, err == nil && found
 }
 
 func (s *Server) cachePath(rec store.TorrentRecord) string {
@@ -436,6 +672,10 @@ func unconvertible(w http.ResponseWriter, err error) bool {
 	if ok {
 		send(w, http.StatusUnprocessableEntity, map[string]any{"error": u.Error(), "code": "unconvertible"})
 	}
+	if errors.Is(err, transcode.ErrSourceLost) || errors.Is(err, transcode.ErrCutOff) {
+		send(w, http.StatusFailedDependency, map[string]any{"error": "Yoru can't read this part of the file.", "code": "unreadable"})
+		return true
+	}
 	return ok
 }
 
@@ -454,6 +694,11 @@ func (s *Server) streamSegment(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusNotFound, map[string]any{"error": "no such segment"})
 		return
 	}
+	if session.Kept() && !fromHost(r) {
+		var done func()
+		w, done = s.serving(w)
+		defer done()
+	}
 
 	if err := session.WaitSegment(r.Context(), n, 90*time.Second); err != nil {
 		s.log.Warn("segment", "session", session.ID, "n", n, "err", err)
@@ -462,7 +707,8 @@ func (s *Server) streamSegment(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if session.InitStale() {
+	generation, _ := strconv.Atoi(r.URL.Query().Get("g"))
+	if session.InitStale() || !session.Kept() && session.Outdated(generation) {
 		send(w, http.StatusConflict, map[string]any{"error": "the stream restarted", "code": "reopen"})
 		return
 	}
@@ -482,6 +728,10 @@ func (s *Server) streamSegment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamSubtitle(w http.ResponseWriter, r *http.Request) {
+	s.sendSubtitle(w, r, true)
+}
+
+func (s *Server) sendSubtitle(w http.ResponseWriter, r *http.Request, soon bool) {
 	session, ok := s.stream(w, r)
 	if !ok {
 		return
@@ -504,20 +754,25 @@ func (s *Server) streamSubtitle(w http.ResponseWriter, r *http.Request) {
 		}
 		side := sides[index-sidecarOffset]
 		dir := filepath.Join(session.Dir(), fmt.Sprintf("side-%d", index-sidecarOffset))
-		path, err := s.subtitles.Extract(r.Context(), side.path, dir, 0, side.codec, true)
-		if err != nil {
-			s.fail(w, "subtitle file", err)
+		path, err := s.decodedSidecar(side.path, dir)
+		if err == nil {
+			path, err = s.subtitles.Extract(r.Context(), path, dir, 0, side.codec, true)
+		}
+		if _, refused := errors.AsType[*exec.ExitError](err); refused && r.Context().Err() == nil {
+			s.log.Warn("subtitle file", "file", side.path, "err", err)
+			send(w, http.StatusUnprocessableEntity, map[string]any{"error": "This subtitle file can't be read.", "code": "bad-subtitle-file"})
 			return
 		}
-		track, err := os.ReadFile(path)
+		var track []byte
+		if err == nil {
+			track, err = os.ReadFile(path)
+		}
 		if err != nil {
-			s.fail(w, "subtitle file", err)
+			s.subtitlesFailed(w, "subtitle file", err)
 			return
 		}
 		w.Header().Set("X-Yoru-Complete", "true")
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Write(track)
+		sendTrack(w, track)
 		return
 	}
 
@@ -552,8 +807,11 @@ func (s *Server) streamSubtitle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !have {
-		path, err = s.subtitles.Extract(r.Context(), local, dir, index, codec, complete)
+	if complete {
+		start := s.subtitleStart(r.Context(), session, r.URL.Query().Get("at"))
+		path, err = s.wholeSubtitle(r.Context(), session, index, codec, start, soon && !session.Kept())
+	} else if !have {
+		path, err = s.subtitles.Extract(r.Context(), local, dir, index, codec, false)
 
 		if (err != nil || s.subtitles.Cues(dir, index, codec) == 0) && local != session.Source && !live {
 			if p, retry := s.subtitles.Extract(r.Context(), session.Source, dir, index, codec, false); retry == nil {
@@ -574,18 +832,37 @@ func (s *Server) streamSubtitle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		s.fail(w, "extract subtitle", err)
+		s.subtitlesFailed(w, "extract subtitle", err)
 		return
 	}
 
 	track, readErr := os.ReadFile(path)
 	if readErr != nil {
-		s.fail(w, "extract subtitle", fmt.Errorf("track %d: %w", index, readErr))
+		s.subtitlesFailed(w, "extract subtitle", fmt.Errorf("track %d: %w", index, readErr))
 		return
 	}
 	w.Header().Set("X-Yoru-Complete", strconv.FormatBool(complete && s.subtitles.Whole(path)))
+	sendTrack(w, track)
+}
+
+func (s *Server) subtitlesFailed(w http.ResponseWriter, op string, err error) {
+	s.log.Error(op, "err", err)
+	send(w, http.StatusBadGateway, map[string]any{"error": "These subtitles couldn't be loaded. Try another track or release."})
+}
+
+func sendTrack(w http.ResponseWriter, track []byte) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	if sw, ok := w.(*servedWriter); ok && sw.gzip && len(track) >= gzipFrom {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		zw := gzipWriters.Get().(*gzip.Writer)
+		zw.Reset(w)
+		zw.Write(track)
+		zw.Close()
+		gzipWriters.Put(zw)
+		return
+	}
 	w.Write(track)
 }
 
@@ -607,15 +884,16 @@ func (s *Server) streamPictureSubtitle(w http.ResponseWriter, r *http.Request) {
 	err = s.buildOnce(path, func(part string) error {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Minute)
 		defer cancel()
-		cmd := proc.Background(exec.CommandContext(ctx, s.cfg.Tool("ffmpeg"), "-hide_banner", "-loglevel", "error",
-			"-y", "-i", s.readable(ctx, session), "-map", fmt.Sprintf("0:%d", index), "-c:s", "copy", "-f", "sup", part))
+		args := append([]string{"-hide_banner", "-loglevel", "error", "-y"}, transcode.Input(s.readable(ctx, session))...)
+		cmd := proc.Background(exec.CommandContext(ctx, s.cfg.Tool("ffmpeg"),
+			append(args, "-map", fmt.Sprintf("0:%d", index), "-c:s", "copy", "-f", "sup", part)...))
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("%v: %s", err, bytes.TrimSpace(out))
 		}
 		return nil
 	})
 	if err != nil {
-		s.fail(w, "picture subtitles", err)
+		s.subtitlesFailed(w, "picture subtitles", err)
 		return
 	}
 	w.Header().Set("X-Yoru-Complete", "true")
@@ -624,16 +902,25 @@ func (s *Server) streamPictureSubtitle(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) keepOpened(ctx context.Context, session *transcode.Session, animeID, episode int) bool {
 	id := session.ID
-	if rec, found, err := s.store.TorrentForEpisode(ctx, animeID, strconv.Itoa(episode)); err == nil && found {
-		if err := s.store.PinPlaying(ctx, animeID, strconv.Itoa(episode), rec.InfoHash, rec.FileIndex); err != nil {
+	if rec, found, err := s.torrentBehind(ctx, animeID, episode, session.Source); err == nil && found {
+		if s.streams.OtherSource(id, session.Source) || s.playback != nil && s.playback.InWindow(animeID, episode) {
+			err = s.store.PinBeside(ctx, rec.InfoHash, rec.FileIndex)
+		} else {
+			err = s.store.PinPlaying(ctx, animeID, strconv.Itoa(episode), rec.InfoHash, rec.FileIndex)
+		}
+		if err != nil {
 			s.log.Warn("pin playing episode", "anime", animeID, "episode", episode, "err", err)
 		}
 	}
-	if s.holdWhileWatching(ctx, session) {
+	hold := s.holdWhileWatching(ctx, session)
+	if hold {
 		s.downloader.Hold(id)
 	}
 	current, ok := s.streams.Peek(id)
 	if ok && current == session {
+		if hold && s.playback != nil && session.Holders() <= 1 && !s.downloader.LetsOthersGoOn(id) {
+			s.playback.Yield(ctx, animeID, episode)
+		}
 		return true
 	}
 	if ok {
@@ -666,7 +953,7 @@ func (s *Server) sourceComplete(ctx context.Context, session *transcode.Session)
 	if !ok {
 		return false
 	}
-	rec, found, err := s.store.TorrentForEpisode(ctx, animeID, strconv.Itoa(episode))
+	rec, found, err := s.torrentBehind(ctx, animeID, episode, session.Source)
 	if err != nil {
 		return false
 	}
@@ -674,12 +961,20 @@ func (s *Server) sourceComplete(ctx context.Context, session *transcode.Session)
 }
 
 func (s *Server) torrentWhole(ctx context.Context, rec store.TorrentRecord) bool {
-	return s.store.FileComplete(ctx, rec.InfoHash, rec.FileIndex) || s.cache != nil && s.cache.Finished(ctx, rec.InfoHash)
+	if s.cache == nil {
+		return s.store.FileComplete(ctx, rec.InfoHash, rec.FileIndex)
+	}
+	return s.cache.WholeFile(ctx, rec.InfoHash, rec.FileIndex)
 }
 
 func (s *Server) streamThumbnails(w http.ResponseWriter, r *http.Request) {
-	session, ok := s.stream(w, r)
+	if s.streams == nil {
+		send(w, http.StatusServiceUnavailable, map[string]any{"error": "transcoder unavailable"})
+		return
+	}
+	session, ok := s.streams.Peek(r.PathValue("id"))
 	if !ok {
+		send(w, http.StatusNotFound, map[string]any{"error": "no such stream session"})
 		return
 	}
 	if s.thumbs == nil {
@@ -691,18 +986,19 @@ func (s *Server) streamThumbnails(w http.ResponseWriter, r *http.Request) {
 	dir := s.thumbDir(ctx, session)
 	duration, aspect := session.Info.Duration, aspectOf(session.Info)
 	sheet, ready := s.thumbs.Read(dir, duration, aspect)
+	hdr := session.Info.Video != nil && session.Info.Video.HDRCurve()
 	local := s.readable(ctx, session)
 	switch {
 	case ready || isTorrentSource(local):
 	case s.sourceComplete(ctx, session):
-		s.thumbs.Generate(local, dir, duration, aspect, s.streams.Converting())
+		sheet.Working = s.thumbs.Generate(local, dir, duration, aspect, hdr, s.streams.Converting()) || sheet.Working
 	case !s.streams.Converting():
 		if loaded, ok := s.loadedBytes(ctx, session); ok {
 			have := make([]transcode.Span, len(loaded.Ranges))
 			for i, r := range loaded.Ranges {
 				have[i] = transcode.Span{From: r.From, To: r.To}
 			}
-			s.thumbs.Fill(local, dir, duration, aspect, have)
+			sheet.Working = s.thumbs.Fill(local, dir, duration, aspect, hdr, have) || sheet.Working
 		}
 	}
 	send(w, http.StatusOK, sheet)
@@ -713,7 +1009,7 @@ func (s *Server) loadedBytes(ctx context.Context, session *transcode.Session) (t
 	if !ok || s.cache == nil {
 		return torrent.FileRanges{}, false
 	}
-	rec, found, err := s.store.TorrentForEpisode(ctx, animeID, strconv.Itoa(episode))
+	rec, found, err := s.torrentBehind(ctx, animeID, episode, session.Source)
 	if err != nil || !found {
 		return torrent.FileRanges{}, false
 	}
@@ -726,11 +1022,17 @@ func (s *Server) streamThumbSheet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := transcode.SheetFile(s.thumbDir(r.Context(), session))
-	if path == "" {
+	sheet, err := os.ReadFile(path)
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	serveFile(w, r, path, "image/jpeg")
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.Query().Has("v") {
+		w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
+	}
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(sheet))
 }
 
 type StreamHealth struct {
@@ -743,6 +1045,8 @@ type StreamHealth struct {
 
 	Speed   float64 `json:"speed,omitempty"`
 	Percent float64 `json:"percent,omitempty"`
+
+	Plan transcode.Plan `json:"plan"`
 }
 
 func (s *Server) streamHealth(w http.ResponseWriter, r *http.Request) {
@@ -751,7 +1055,7 @@ func (s *Server) streamHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	health := StreamHealth{Complete: s.sourceComplete(ctx, session), Speed: session.Speed()}
+	health := StreamHealth{Complete: s.sourceComplete(ctx, session), Speed: session.Speed(), Plan: session.CurrentPlan()}
 	if health.Complete {
 		health.Percent = 100
 		send(w, http.StatusOK, health)
@@ -763,7 +1067,7 @@ func (s *Server) streamHealth(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusOK, health)
 		return
 	}
-	rec, found, err := s.store.TorrentForEpisode(ctx, animeID, strconv.Itoa(episode))
+	rec, found, err := s.torrentBehind(ctx, animeID, episode, session.Source)
 	if err != nil || !found {
 		send(w, http.StatusOK, health)
 		return
@@ -827,12 +1131,16 @@ func loadedSeconds(loaded torrent.FileRanges, duration float64) [][2]float64 {
 func (s *Server) thumbDir(ctx context.Context, session *transcode.Session) string {
 	key := ""
 	if animeID, episode, ok := parseSessionID(session.ID); ok && isTorrentSource(session.Source) {
-		if rec, found, err := s.store.TorrentForEpisode(ctx, animeID, strconv.Itoa(episode)); err == nil && found {
+		if rec, found, err := s.torrentBehind(ctx, animeID, episode, session.Source); err == nil && found {
 			key = fmt.Sprintf("%s-%d", rec.InfoHash, rec.FileIndex)
 		}
 	}
 	if key == "" {
-		sum := sha1.Sum([]byte(session.Source))
+		file := session.Source
+		if info, err := os.Stat(file); err == nil {
+			file = fmt.Sprintf("%s|%d|%d", file, info.Size(), info.ModTime().UnixNano())
+		}
+		sum := sha1.Sum([]byte(file))
 		key = hex.EncodeToString(sum[:8])
 	}
 	dir := filepath.Join(s.cfg.CacheDir, "thumbs", key)
@@ -841,24 +1149,33 @@ func (s *Server) thumbDir(ctx context.Context, session *transcode.Session) strin
 }
 
 func aspectOf(info *transcode.MediaInfo) float64 {
-	if info == nil || info.Video == nil || info.Video.Height == 0 {
+	if info == nil || info.Video == nil {
 		return 0
 	}
-	return float64(info.Video.Width) / float64(info.Video.Height)
+	return info.Video.Aspect()
 }
 
 func (s *Server) streamFont(w http.ResponseWriter, r *http.Request) {
-	session, ok := s.stream(w, r)
-	if !ok {
-		return
+	asked := "/api/font/" + r.PathValue("hash") + "/" + r.PathValue("font")
+	var held []string
+	s.fontsMu.Lock()
+	for dir, fonts := range s.fonts {
+		for _, f := range fonts {
+			if f.URL == asked {
+				held = append(held, filepath.Join(dir, "fonts", f.Name))
+			}
+		}
 	}
-
-	name := r.PathValue("font")
-	if name == "" || strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
-		http.NotFound(w, r)
-		return
+	s.fontsMu.Unlock()
+	for _, path := range held {
+		if raw, err := os.ReadFile(path); err == nil {
+			w.Header().Set("Content-Type", "font/ttf")
+			w.Header().Set("Cache-Control", "private, max-age=2592000, immutable")
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(raw))
+			return
+		}
 	}
-	serveFile(w, r, filepath.Join(session.Dir(), "fonts", name), "font/ttf")
+	http.NotFound(w, r)
 }
 
 func (s *Server) SessionIdle(id string) {
@@ -874,8 +1191,24 @@ func (s *Server) SessionIdle(id string) {
 }
 
 func (s *Server) leftEpisode(ctx context.Context, id string, animeID, episode int) {
-	if s.stillReading(ctx, animeID, episode) {
-		s.log.Info("left the episode; another open stream still reads its torrent, so it stays as it is", "anime", animeID, "episode", episode)
+	sameTorrent, sameFile := s.stillReading(ctx, animeID, episode)
+	if sameFile {
+		s.log.Info("left the episode; another open stream still reads its file, so it stays as it is", "anime", animeID, "episode", episode)
+		if !s.streaming(animeID, episode) && len(s.linkSources()) > 0 {
+			s.leaveLater(animeID, episode)
+		}
+		return
+	}
+	if s.playback.InWindow(animeID, episode) {
+		s.log.Info("left the episode; mpv or VLC still plays it, so it stays as it is", "anime", animeID, "episode", episode)
+		return
+	}
+	if sameTorrent {
+		if err := s.store.UnpinEpisode(ctx, animeID, strconv.Itoa(episode)); err != nil {
+			s.log.Warn("unpin", "anime", animeID, "episode", episode, "err", err)
+		}
+		s.playback.ResumeYielded(context.WithoutCancel(ctx))
+		s.log.Info("left the episode; no longer marked playing, another open stream still reads its torrent", "anime", animeID, "episode", episode)
 		return
 	}
 	if !s.downloader.Downloading(id) {
@@ -883,14 +1216,7 @@ func (s *Server) leftEpisode(ctx context.Context, id string, animeID, episode in
 		s.playback.Suspend(ctx, animeID, episode)
 		return
 	}
-	hash, index, err := s.store.CachedFile(ctx, animeID, strconv.Itoa(episode))
-	if err != nil || hash == "" {
-		return
-	}
-	if err := s.store.PinCache(ctx, hash, index, false); err != nil {
-		s.log.Warn("unpin left episode", "anime", animeID, "episode", episode, "err", err)
-		return
-	}
+	s.playback.LeftToQueue(context.WithoutCancel(ctx), animeID, episode)
 	s.log.Info("left the episode; no longer marked playing, the queue keeps downloading it", "anime", animeID, "episode", episode)
 }
 
@@ -925,28 +1251,54 @@ func (s *Server) streamClose(w http.ResponseWriter, r *http.Request) {
 		s.SessionGone(id)
 	}
 	if animeID, episode, ok := parseSessionID(id); closed && ok && s.playback != nil {
-		s.leftEpisode(r.Context(), id, animeID, episode)
+		s.leftEpisode(context.WithoutCancel(r.Context()), id, animeID, episode)
 	}
 	send(w, http.StatusOK, map[string]any{"closed": closed})
 }
 
-func (s *Server) stillReading(ctx context.Context, animeID, episode int) bool {
+func (s *Server) streaming(animeID, episode int) bool {
 	if s.streams == nil {
 		return false
 	}
+	_, open := s.streams.Episode(sessionID(animeID, episode))
+	return open
+}
 
-	rec, found, err := s.store.TorrentForEpisode(ctx, animeID, strconv.Itoa(episode))
-	if err != nil || !found || rec.EngineID == 0 {
-		return false
+func (s *Server) stillReading(ctx context.Context, animeID, episode int) (sameTorrent, sameFile bool) {
+	if s.streams == nil {
+		return false, false
+	}
+	if _, open := s.streams.Episode(sessionID(animeID, episode)); open {
+		return true, true
 	}
 
-	marker := fmt.Sprintf("/torrents/%d/", rec.EngineID)
-	for _, source := range s.streams.Sources() {
-		if strings.Contains(source, marker) {
-			return true
+	key := strconv.Itoa(episode)
+	engines, err := s.store.EpisodeEngines(ctx, animeID, key)
+	if err != nil {
+		return false, false
+	}
+	for _, source := range append(s.streams.Sources(), s.linkSources()...) {
+		u, err := url.Parse(source)
+		if err != nil {
+			continue
+		}
+		m := engineFileRoute.FindStringSubmatch(u.Path)
+		if m == nil {
+			continue
+		}
+		engine, _ := strconv.Atoi(m[1])
+		index, _ := strconv.Atoi(m[2])
+		if !slices.Contains(engines, engine) {
+			continue
+		}
+		sameTorrent = true
+		_, own, err := s.store.TorrentInEngine(ctx, animeID, key, engine, index)
+		_, whole, wholeErr := s.store.TorrentInEngine(ctx, animeID, key, engine, store.WholeTorrent)
+		if own || whole || err != nil || wholeErr != nil {
+			return true, true
 		}
 	}
-	return false
+	return sameTorrent, false
 }
 
 func (s *Server) streamAudio(w http.ResponseWriter, r *http.Request) {

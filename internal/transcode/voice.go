@@ -8,17 +8,6 @@ func (s *Session) Sound() sound.Options {
 	return s.sound
 }
 
-func (s *Session) Voice() string { return s.Sound().Level() }
-
-func (s *Session) SetVoice(level string) bool {
-	if !sound.ValidVoice(level) {
-		return false
-	}
-	o := s.Sound()
-	o.Voice = level
-	return s.SetSound(o)
-}
-
 func (s *Session) SetSound(o sound.Options) bool {
 	o = sound.Normalized(o)
 	if !sound.ValidVoice(o.Voice) || !sound.ValidBoost(o.Boost) {
@@ -34,6 +23,7 @@ func (s *Session) SetSound(o sound.Options) bool {
 	}
 	s.sound = o
 	s.replan()
+	s.headerChanged()
 	s.headFrom, s.headTo = -1, -1
 	s.barren, s.broken = 0, nil
 	s.mu.Unlock()

@@ -30,6 +30,9 @@ func TestLoadWritesTemplateOnFirstRun(t *testing.T) {
 	if len(written) == 0 {
 		t.Fatal("template is empty")
 	}
+	if text := string(written); !strings.Contains(text, "MyAnimeList, an optional second list, connects in one step") || strings.Contains(text, "Register at https://myanimelist.net") {
+		t.Error("the template asks for a MyAnimeList app nobody needs")
+	}
 
 	if cfg.Addr != "127.0.0.1:4321" {
 		t.Errorf("addr = %q", cfg.Addr)
@@ -309,6 +312,24 @@ func TestDatabaseLivesUnderLocalAppData(t *testing.T) {
 	}
 }
 
+func TestALinkIntoTheEpisodesFolderIsKnown(t *testing.T) {
+	dir := t.TempDir()
+	c := Config{CacheDir: filepath.Join(dir, "episodes")}
+	if err := os.Mkdir(c.CacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(c.CacheDir, link); err != nil {
+		t.Skip(err)
+	}
+	if !c.InDownloads(filepath.Join(link, "yoru", "data")) {
+		t.Error("a folder reached through a link into the episodes folder was accepted")
+	}
+	if c.InDownloads(filepath.Join(dir, "elsewhere")) {
+		t.Error("a folder outside the episodes folder was refused")
+	}
+}
+
 func TestPathResolvesAgainstBinDir(t *testing.T) {
 	inTempDir(t)
 
@@ -318,5 +339,27 @@ func TestPathResolvesAgainstBinDir(t *testing.T) {
 	}
 	if got := cfg.Path("mpv.exe"); got != filepath.Join(cfg.BinDir, "mpv.exe") {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestAReadOnlyFolderFallsBackToTheChosenDataFolder(t *testing.T) {
+	dir := inTempDir(t)
+	mine := filepath.Join(dir, "mine")
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("data_dir = \"mine\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	was := writeProbe
+	writeProbe = func(string) error { return os.ErrPermission }
+	t.Cleanup(func() { writeProbe = was })
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(mine, "cache"); cfg.CacheDir != want {
+		t.Errorf("cache = %q, want %q", cfg.CacheDir, want)
+	}
+	if want := filepath.Join(mine, "bin"); cfg.BinDir != want {
+		t.Errorf("bin = %q, want %q", cfg.BinDir, want)
 	}
 }

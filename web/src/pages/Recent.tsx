@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { Navigate } from 'react-router-dom'
 import { usePrefFlag } from '../lib/queries'
-import { groupByDay } from '../lib/format'
+import { cx, groupByDay } from '../lib/format'
 import { byShow, RANGES, useOutNow, type Range } from '../lib/aired'
 import { ReleasedCard } from '../components/ReleasedCard'
 import { SwitchHeader } from '../components/ViewSwitch'
@@ -26,7 +26,7 @@ export function RecentView({
 }) {
   const [mine, setMine] = usePrefFlag('recent.mine')
   const { query, aired } = useOutNow(range)
-  const { data, isPending, isError, error, refetch } = query
+  const { data, isPending, isPlaceholderData, isError, error, refetch } = query
   const items = aired.filter((item) => !mine || item.onList)
   const days = groupByDay(items, (i) => i.airingAt).map(([label, group]) => [label, byShow(group)] as const)
   const shows = (list: typeof aired) => new Set(list.map((item) => item.animeId)).size
@@ -59,9 +59,17 @@ export function RecentView({
       </div>
 
       {isError && data && <RefreshFailed retry={() => refetch()} />}
+      {!isError && data?.partial && (
+        <div role="status" className="flex flex-wrap items-center gap-2 text-[13px] text-amber-200">
+          <span>Some days couldn't load.</span>
+          <Button size="sm" onClick={() => void refetch()}>
+            Try again
+          </Button>
+        </div>
+      )}
       {isError && !data ? (
         <ErrorState error={error} retry={() => refetch()} />
-      ) : isPending ? (
+      ) : isPending || (isPlaceholderData && items.length === 0) ? (
         <div className="max-h-[calc(100dvh-14rem)] overflow-hidden">
           <div className={GRID}>
             {Array.from({ length: 28 }, (_, i) => (
@@ -73,23 +81,22 @@ export function RecentView({
             ))}
           </div>
         </div>
-      ) : items.length === 0 ? (
+      ) : items.length === 0 && data?.partial ? null : items.length === 0 ? (
         <Empty
-          title="Nothing has aired in this window"
-          hint={mine ? 'Nothing from your list, at least.' : undefined}
+          title={hidden > 0 ? 'Nothing from your list has aired in this window' : 'Nothing has aired in this window'}
           action={
-            <>
+            <div className="flex flex-wrap justify-center gap-2">
               {wider && (
                 <Button onClick={() => onRange(wider.value)}>
                   Look back {wider.value === '168' ? 'a week' : wider.label.toLowerCase()}
                 </Button>
               )}
-              {mine && <Button onClick={() => setMine(false)}>Show every show</Button>}
-            </>
+              {hidden > 0 && <Button onClick={() => setMine(false)}>Show every show</Button>}
+            </div>
           }
         />
       ) : (
-        <div className="space-y-8">
+        <div aria-busy={isPlaceholderData} className={cx('space-y-8 transition-opacity duration-200', isPlaceholderData && 'opacity-50')}>
           {days.map(([label, group]) => (
             <section key={label}>
               <h2 className="mb-3 section-title">

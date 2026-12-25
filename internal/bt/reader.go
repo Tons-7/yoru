@@ -253,27 +253,15 @@ func (r *reader) readOnceAt(ctx context.Context, b []byte, pos int64) (n int, er
 		err = fmt.Errorf("reading from closed torrent: %w", err)
 		return
 	}
-	attrs := [...]any{
+	r.slogger().Error("error reading",
 		"piece", firstPieceIndex,
 		"offset", firstPieceOffset,
 		"bytes", len(b1),
-		"err", err,
-	}
-	if r.t.hasStorageCap() {
-		r.slogger().Debug("error reading from capped storage", attrs[:]...)
-	} else {
-		r.slogger().Error("error reading", attrs[:]...)
-	}
+		"err", err)
 	return
 }
 
-const cappedReadTries = 100
-
 func (r *reader) readAt(ctx context.Context, b []byte, pos int64) (n int, err error) {
-	return r.readAtTries(ctx, b, pos, cappedReadTries)
-}
-
-func (r *reader) readAtTries(ctx context.Context, b []byte, pos int64, tries int) (n int, err error) {
 	if pos >= r.length {
 		err = io.EOF
 		return
@@ -312,10 +300,6 @@ func (r *reader) readAtTries(ctx context.Context, b []byte, pos int64, tries int
 		return
 	}
 	r.slogger().Error("read failed after completion resync", "err", err)
-
-	if tries > 0 && r.t.hasStorageCap() {
-		return r.readAtTries(ctx, b, pos, tries-1)
-	}
 
 	if err == io.EOF {
 		err = io.ErrUnexpectedEOF

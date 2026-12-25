@@ -10,6 +10,12 @@ interface Asking {
   bytes: number
 }
 
+export const AUTO_DELETE_OPTIONS = [
+  { value: 'off', label: 'Off' },
+  { value: 'now', label: 'Right after watching' },
+  { value: 'keep2', label: 'Once two more are watched' },
+]
+
 export type AutoDeleteChoice = ReturnType<typeof useAutoDeleteChoice>
 
 const removesMore = (from: string, to: string) => to !== 'off' && (from === 'off' || (from === 'keep2' && to === 'now'))

@@ -61,4 +61,23 @@ func TestSkipTimesAreSharedOnceAndOnlyWhenOn(t *testing.T) {
 	if id, _ := st.Setting(ctx, "skips.submitter"); id != sub["submitterId"] {
 		t.Errorf("submitter %q, sent %v", id, sub["submitterId"])
 	}
+
+	mark := player.SkipRange{Kind: "ed", Start: 1300, End: 1420.35, Source: "marked"}
+	for _, start := range []float64{1300, 1300.2, 1310} {
+		mark.Start = start
+		if err := e.ShareSkip(ctx, 7, 3, mark, 1420); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(got) != 4 || got[2]["startTime"] != 1300.0 || got[3]["startTime"] != 1310.0 {
+		t.Fatalf("sent %v, want the first mark and then the corrected one", got[2:])
+	}
+	if got[2]["endTime"] != 1420.0 {
+		t.Errorf("an ending past the end of the episode was sent as %v", got[2]["endTime"])
+	}
+	again := op
+	again.Start = 90
+	if err := e.ShareSkip(ctx, 7, 3, again, 1420); err != nil || len(got) != 4 {
+		t.Errorf("another release's chapters were sent too: %v, %v", err, got[4:])
+	}
 }

@@ -51,7 +51,7 @@ const listed = page
   .first()
   .getByRole('button', { name: /Listed as/ })
   .first()
-check(await until(async () => (await listed.getAttribute('aria-label').catch(() => '')) === 'Listed as Completed'),
+check(await until(async () => (await listed.getAttribute('aria-label').catch(() => ''))?.startsWith('Listed as Completed: ')),
   'its card says it is completed', String(await listed.getAttribute('aria-label').catch(() => '')))
 
 if (pick) {
@@ -61,27 +61,45 @@ if (pick) {
   await card.hover({ force: true })
   const bookmark = page
     .locator(
-      `xpath=//a[@href="/anime/${pick.id}"]/ancestor::div[.//button[starts-with(@aria-label,"Listed as") or @aria-label="Add to list"]][1]`,
+      `xpath=//a[@href="/anime/${pick.id}"]/ancestor::div[.//button[starts-with(@aria-label,"Listed as") or starts-with(@aria-label,"Add to list")]][1]`,
     )
     .first()
     .getByRole('button', { name: /Listed as|Add to list/ })
     .first()
   check(await until(() => bookmark.isVisible()), 'the bookmark shows on hover')
   const label = await bookmark.getAttribute('aria-label')
-  check(label === 'Listed as On hold', 'the bookmark says which list it is on', String(label))
+  check(!!label?.startsWith('Listed as On hold: '), 'the bookmark says which list it is on', String(label))
 }
 
 const lib = await (await fetch(`${BASE}/api/library?status=&perPage=50`)).json()
-const ongoing = (lib.items ?? []).find((i) => !i.episodes && i.nextEpisode)
-if (ongoing) {
-  await page.goto(`${BASE}/library`, { waitUntil: 'domcontentloaded' })
-  const row = page.locator('div').filter({ has: page.locator(`a[href="/anime/${ongoing.id}"]`) }).first()
-  check(await until(() => row.isVisible()), 'the ongoing show is in the library')
-  const text = (await row.innerText()).replace(/\s+/g, ' ')
-  check(/Ep [\d,]+ next|Not started · [\d,]+ eps|left/.test(text), 'its card says where you are against what has aired', text.slice(0, 80))
-} else {
-  console.log('note  no show without an episode total in this library; skipped that half')
+const known = (lib.items ?? []).find((i) => i.id === ANIME)
+check(!!known, 'the show is in the library')
+const ongoing = {
+  ...known, episodes: null, status: 'CURRENT', progress: 3, airing: 'RELEASING',
+  nextEpisode: 8, nextAiringAt: Math.floor(Date.now() / 1000) + 86_400,
 }
+await page.route(/\/api\/library\?/, (route) =>
+  route.fulfill({ json: { items: [ongoing], total: 1, page: 1, perPage: 40, hasMore: false } }))
+await page.goto(`${BASE}/library?status=CURRENT`, { waitUntil: 'domcontentloaded' })
+const shelfCard = page.locator('div.group\\/card', { has: page.locator(`a[href="/anime/${ANIME}"]`) }).first()
+check(await until(() => shelfCard.isVisible()), 'an airing show without an episode total is on its shelf')
+const said = (await shelfCard.innerText().catch(() => '')).replace(/\s+/g, ' ')
+check(/Ep 4 next · 4 new|Ep 4 next 4 new/.test(said), 'its card says where you are against what has aired', said.slice(0, 80))
+
+await page.goto(`${BASE}/browse?q=${encodeURIComponent('Chainsaw Man')}`, { waitUntil: 'domcontentloaded' })
+check(await until(() => listed.isVisible()), 'the listed show is found again')
+const cardTitle = (await listed.getAttribute('aria-label')).replace(/^Listed as [^:]+: /, '')
+const removals = []
+page.on('request', (r) => r.method() === 'DELETE' && r.url().endsWith(`/api/status/${ANIME}`) && removals.push(r.url()))
+await listed.click()
+const statusMenu = page.getByRole('menu', { name: 'List status' })
+await statusMenu.getByRole('menuitem', { name: 'Remove from list' }).click()
+const confirmRemove = statusMenu.getByRole('button', { name: 'Remove', exact: true })
+check((await until(() => confirmRemove.isVisible())) && removals.length === 0, 'Remove from list asks first')
+await confirmRemove.click()
+check(await until(() => page.getByRole('button', { name: `Add to list: ${cardTitle}`, exact: true }).first().isVisible()),
+  'agreed, its bookmark turns into Add to list without a reload')
+check(removals.length === 1 && !(await (await fetch(`${BASE}/api/anime/${ANIME}`)).json()).listStatus, 'and the show is off the list')
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))
 await browser.close()

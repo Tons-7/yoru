@@ -24,6 +24,7 @@ type GPUVideo struct {
 	HDR        bool   `json:"hdr"`
 	UpscaleOff bool   `json:"upscaleOff,omitempty"`
 	HDROff     bool   `json:"hdrOff,omitempty"`
+	RTXSecond  bool   `json:"rtxSecond,omitempty"`
 }
 
 type rtxSwitch struct{ known, on bool }
@@ -42,10 +43,11 @@ func GPUVideoHere() *GPUVideo {
 	cards := graphicsCards()
 	mode, _ := mpvDriver(cards)
 	out := &GPUVideo{Upscale: mode, HDR: displayHDR()}
-	for _, c := range cards {
+	for i, c := range cards {
 		switch {
 		case isRTX(c):
 			if !out.RTX {
+				out.RTXSecond = i > 0
 				upscale, hdr := rtxSwitches(c.Name)
 				out.UpscaleOff, out.HDROff = upscale.known && !upscale.on, hdr.known && !hdr.on
 			}
@@ -77,6 +79,7 @@ func mpvDriver(cards []Card) (mode, adapter string) {
 
 const (
 	driverLabel    = "@yoru-gpu"
+	trueHDR        = "nvidia-true-hdr"
 	sdrWhite       = 203
 	maxDriverScale = 4
 )
@@ -89,6 +92,7 @@ type driverState struct {
 	screenW, screenH int
 	peak             float64
 	applied          string
+	asked            int64
 }
 
 func (d driverState) filter() string {
@@ -100,7 +104,7 @@ func (d driverState) filter() string {
 		}
 	}
 	if d.hdr && d.mode == "nvidia" && d.peak > sdrWhite && d.gamma != "" && d.gamma != "pq" && d.gamma != "hlg" {
-		opts = append(opts, "nvidia-true-hdr")
+		opts = append(opts, trueHDR)
 	}
 	if len(opts) == 0 {
 		return ""

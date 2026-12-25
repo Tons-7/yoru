@@ -96,6 +96,7 @@ func (me *regularTrackerAnnounceDispatcher) init(client *Client) {
 		nextAnnounceRecordFromPair,
 		func() (ret nextAnnounceRecord) {
 			ret.overdue = true
+			ret.When = time.Time{}.Add(1)
 			return
 		}(),
 	)
@@ -174,7 +175,6 @@ func (me *regularTrackerAnnounceDispatcher) close() {
 	for _, v := range me.trackerClients {
 		v.client.Close()
 	}
-	clear(me.trackerClients)
 }
 
 func (me *regularTrackerAnnounceDispatcher) updateTrackerAnnounceHead(url trackerAnnouncerKey) {
@@ -352,9 +352,6 @@ func (me *regularTrackerAnnounceDispatcher) addKey(key torrentTrackerAnnouncerKe
 	}
 	g.MakeMapIfNil(&me.torrentForAnnounceRequests)
 	if me.announceData.ContainsKey(key) {
-		if w, ok := me.torrentForAnnounceRequests[key.ShortInfohash]; ok && w.Value() == t {
-			return
-		}
 		me.torrentForAnnounceRequests[key.ShortInfohash] = weak.Make(t)
 		state := new(announceState)
 		me.announceStates[key] = state
@@ -589,7 +586,9 @@ func (me *regularTrackerAnnounceDispatcher) singleAnnounce(
 	me.updateAnnounceState(key, func(state *announceState) {
 		state.Err = err
 		state.lastAttemptCompleted = now
+		state.failures++
 		if err == nil {
+			state.failures = 0
 			state.lastOk = lastAnnounceOk{
 				AnnouncedEvent: req.Event,
 				Interval:       max(time.Duration(resp.Interval)*time.Second, minAnnounceInterval),
@@ -666,6 +665,7 @@ func overdueIndexCompare(a, b nextAnnounceRecord) int {
 func compareOverdue(a, b nextAnnounceInput) int {
 	return cmp.Or(
 		-extracmp.CompareBool(a.overdue, b.overdue),
+		extracmp.CompareBool(a.When.IsZero(), b.When.IsZero()),
 		a.When.Compare(b.When),
 	)
 }
@@ -692,10 +692,10 @@ func compareNextAnnounce(ar, br nextAnnounceInput) (ret int) {
 		}
 	}
 	return cmp.Or(
+		-extracmp.CompareBool(ar.torrent.Value.NeedData, br.torrent.Value.NeedData),
 		cmp.Compare(ar.infohashActive, br.infohashActive),
 		-extracmp.CompareBool(ar.torrent.Ok, br.torrent.Ok),
 		-extracmp.CompareBool(ar.torrent.Value.WantPeers, br.torrent.Value.WantPeers),
-		-extracmp.CompareBool(ar.torrent.Value.NeedData, br.torrent.Value.NeedData),
 		extracmp.CompareBool(ar.torrent.Value.HasActiveWebseedRequests, br.torrent.Value.HasActiveWebseedRequests),
 		cmp.Compare(eventOrdering[ar.AnnounceEvent], eventOrdering[br.AnnounceEvent]),
 		whenCmp,
@@ -747,7 +747,11 @@ func (me *regularTrackerAnnounceDispatcher) nextAnnounceEvent(key torrentTracker
 		if state.Err == nil || when.IsZero() {
 			return
 		}
-		minWhen := state.lastAttemptCompleted.Add(time.Minute)
+		wait := time.Minute
+		if !t.needData() || !t.wantPeers() {
+			wait = min(time.Minute<<min(max(state.failures-1, 0), 5), maxFailedAnnounceWait)
+		}
+		minWhen := state.lastAttemptCompleted.Add(wait)
 		if when.Before(minWhen) {
 			when = minWhen
 		}
@@ -755,17 +759,23 @@ func (me *regularTrackerAnnounceDispatcher) nextAnnounceEvent(key torrentTracker
 	if !state.sentCompleted && t.sawInitiallyIncompleteData && t.haveAllPieces() {
 		return tracker.Completed, announceDueNow
 	}
+	if !t.usesPeers() {
+		return tracker.None, time.Time{}
+	}
 	if lastOk.Completed.IsZero() {
 		return tracker.Started, announceDueNow
 	}
 	next := lastOk.Completed.Add(lastOk.Interval)
-	if soon := lastOk.Completed.Add(starvingReannounceAfter); lastOk.NumPeers == 0 && soon.Before(next) && t.wantPeers() && t.needData() {
+	if soon := lastOk.Completed.Add(starvingReannounceAfter); (lastOk.NumPeers == 0 || t.alone()) && soon.Before(next) && t.wantPeers() && t.needData() {
 		next = soon
 	}
 	return tracker.None, next
 }
 
-const starvingReannounceAfter = 5 * time.Minute
+const (
+	starvingReannounceAfter = 5 * time.Minute
+	maxFailedAnnounceWait   = 30 * time.Minute
+)
 
 var announceDueNow = time.Unix(1, 0)
 
@@ -779,6 +789,7 @@ type lastAnnounceOk struct {
 type announceState struct {
 	lastOk               lastAnnounceOk
 	Err                  error
+	failures             int
 	lastAttemptCompleted time.Time
 	sentCompleted        bool
 }

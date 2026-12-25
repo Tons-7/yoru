@@ -152,6 +152,12 @@ func TestTokyoToshoRequest(t *testing.T) {
 	if agent == "" {
 		t.Error("no User-Agent sent; the site answers those with an empty body")
 	}
+	if _, err := tt.Search(context.Background(), Query{Text: "Monster 2004", Category: CategoryRaw}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Get("filter") != tokyoRawCategory {
+		t.Errorf("filter = %q, want the raws", got.Get("filter"))
+	}
 }
 
 func TestTokyoToshoOmitsTermsWhenEmpty(t *testing.T) {

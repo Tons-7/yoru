@@ -24,31 +24,36 @@ type totals struct {
 }
 
 type total struct {
-	n  int
-	at time.Time
+	n    int
+	open bool
+	at   time.Time
 }
 
-const noMatchFor = 10 * time.Minute
+const (
+	noMatchFor  = 10 * time.Minute
+	randomTries = 8
+	firstRange  = 500
+)
 
-var errNoMatch = fmt.Errorf("anilist: no anime matched")
+var ErrNoMatch = fmt.Errorf("anilist: no anime matched")
 
-func (t *totals) get(key string) (n int, known bool) {
+func (t *totals) get(key string) (n int, open bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	c, ok := t.by[key]
 	if !ok || (c.n == 0 && time.Since(c.at) > noMatchFor) {
-		return 0, false
+		return firstRange, true
 	}
-	return c.n, true
+	return c.n, c.open
 }
 
-func (t *totals) set(key string, n int) {
+func (t *totals) set(key string, n int, open bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.by == nil {
 		t.by = map[string]total{}
 	}
-	t.by[key] = total{n: n, at: time.Now()}
+	t.by[key] = total{n: n, open: open, at: time.Now()}
 }
 
 func (c *Client) Random(ctx context.Context, format string, genres []string, year int) (Media, error) {
@@ -66,15 +71,12 @@ func (c *Client) Random(ctx context.Context, format string, genres []string, yea
 	}
 	key := fmt.Sprint(format, "|", strings.Join(genres, ","), "|", year)
 
-	bound, known := c.totals.get(key)
-	if known && bound == 0 {
-		return Media{}, errNoMatch
-	}
-	if !known {
-		bound = 500
+	bound, open := c.totals.get(key)
+	if bound == 0 {
+		return Media{}, ErrNoMatch
 	}
 
-	for range 8 {
+	for try := range randomTries {
 		var out struct {
 			Page struct {
 				PageInfo struct {
@@ -85,27 +87,33 @@ func (c *Client) Random(ctx context.Context, format string, genres []string, yea
 		}
 
 		page := rand.IntN(bound) + 1
+		if try == randomTries-1 {
+			page = 1
+		}
 		vars["page"] = page
 		if err := c.Query(ownAnswer(ctx), randomQuery, vars, &out); err != nil {
 			return Media{}, err
 		}
 
 		if len(out.Page.Media) > 0 {
-			if t := out.Page.PageInfo.Total; t > 0 && (!known || t < bound) {
-				bound = t
+			if t := out.Page.PageInfo.Total; t > 0 {
+				if open {
+					bound *= 2
+				}
+				bound = min(bound, t)
 			}
-			c.totals.set(key, bound)
+			c.totals.set(key, bound, open)
 			return out.Page.Media[0], nil
 		}
 		if page == 1 || out.Page.PageInfo.Total == 0 {
-			c.totals.set(key, 0)
+			c.totals.set(key, 0, false)
 			break
 		}
-		bound, known = page-1, true
+		bound, open = page-1, false
 		if t := out.Page.PageInfo.Total; t < bound {
 			bound = t
 		}
-		c.totals.set(key, bound)
+		c.totals.set(key, bound, false)
 	}
-	return Media{}, errNoMatch
+	return Media{}, ErrNoMatch
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { cx } from '../lib/format'
-import { toast } from '../lib/toast'
+import { dismissToast, toast } from '../lib/toast'
 import { useDismiss, useModalFocus } from '../lib/hooks'
 import {
   holderOf,
@@ -77,10 +77,12 @@ export function Shortcuts() {
   useModalFocus(panel, open)
   const home = usePortalHome()
   const keymap = useKeymap()
+  const undoToast = useRef(0)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (plainKey(e) === '?') setOpen((v) => !v)
+      if (plainKey(e) !== '?') return
+      if (panel.current || !document.querySelector('[aria-modal="true"]')) setOpen((v) => !v)
     }
     const show = () => setOpen(true)
     window.addEventListener('keydown', onKey)
@@ -118,12 +120,12 @@ export function Shortcuts() {
         return
       }
       const holder = holderOf(key, capturing)
-      const was = keyOf(capturing)
+      dismissToast(undoToast.current)
       setKey(capturing, key)
       setCapturing(null)
       setSaid(
         holder
-          ? `${does(capturing)}: ${named(key)}. ${does(holder)} took ${named(was)} in its place`
+          ? `${does(capturing)}: ${named(key)}. ${does(holder)} ${keyOf(holder) ? `took ${named(keyOf(holder))} in its place` : 'has no key now'}`
           : `${does(capturing)}: ${named(key)}`,
       )
     }
@@ -276,7 +278,7 @@ export function Shortcuts() {
                   const undo = resetKeys()
                   setCapturing(null)
                   setSaid('Every key is back to how it came')
-                  toast('Every key is back to how it came', 'info', { label: 'Undo', run: undo })
+                  undoToast.current = toast('Every key is back to how it came', 'info', { label: 'Undo', run: undo })
                 }}
                 disabled={!changed}
                 className="tap relative rounded-md px-2 py-1 text-xs text-base-300 transition-colors hover:bg-base-800 hover:text-white disabled:text-base-600 disabled:hover:bg-transparent"

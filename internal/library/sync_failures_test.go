@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -191,6 +192,61 @@ func TestANewSeasonIsAnnouncedOnce(t *testing.T) {
 	}
 	if len(news) != 1 || !strings.Contains(news[0], "Show 2") || !strings.Contains(news[0], "Apr 2027") {
 		t.Fatalf("announced %q, want the followed show's sequel once", news)
+	}
+}
+
+func TestASeasonSeenWhileBrowsingIsStillAnnounced(t *testing.T) {
+	st := prefetchStore(t)
+	ctx := t.Context()
+	current := "CURRENT"
+	if _, err := st.ImportList(ctx, []store.Anime{{ID: 1, Romaji: "Show"}, {ID: 3, Romaji: "Show 3"}}, []store.Entry{
+		{ID: 10, AnimeID: 1, Status: &current, UpdatedAt: 1}, {ID: 11, AnimeID: 3, Status: &current, UpdatedAt: 1},
+	}, store.ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkSource(ctx, "animeapi", 1); err != nil {
+		t.Fatal(err)
+	}
+	down := true
+	ani := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down {
+			http.Error(w, `{"data":null,"errors":[{"message":"x","status":400}]}`, http.StatusBadRequest)
+			return
+		}
+		sequel := `{"id":%d,"relations":{"edges":[{"relationType":"PREQUEL","node":{"id":1,"type":"ANIME"}}]}}`
+		fmt.Fprintf(w, `{"data":{"Page":{"media":[`+sequel+`,`+sequel+`]}}}`, 2, 3)
+	}))
+	defer ani.Close()
+	al := anilist.New(discard(), anilist.WithEndpoint(ani.URL), anilist.WithoutRateLimit())
+
+	soon, long := "NOT_YET_RELEASED", "FINISHED"
+	name := func(s string) anilist.Title { return anilist.Title{Romaji: &s} }
+	NewImporter(st, al, discard()).remember(ctx, []anilist.Media{
+		{ID: 2, Title: name("Show 2"), Status: &soon}, {ID: 3, Title: name("Show 3"), Status: &soon}, {ID: 4, Title: name("Old"), Status: &long}})
+
+	i := NewIngester(st, nil, al, discard())
+	i.Relations = NewRelations(st, al, discard())
+	check := func() int {
+		ids, err := st.SeasonChecks(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i.linkNew(ctx, ids, true)
+		got, _ := st.Notifications(ctx, false, 20)
+		return len(got)
+	}
+	if n := check(); n != 0 {
+		t.Fatalf("%d announced while AniList was down", n)
+	}
+	if ids, _ := st.SeasonChecks(ctx); len(ids) != 2 {
+		t.Fatalf("waiting = %v, want both new shows kept for the next try", ids)
+	}
+	down = false
+	if n := check(); n != 1 {
+		t.Fatalf("%d announced, want only the season that isn't on the list yet", n)
+	}
+	if ids, _ := st.SeasonChecks(ctx); len(ids) != 0 {
+		t.Errorf("still waiting: %v", ids)
 	}
 }
 

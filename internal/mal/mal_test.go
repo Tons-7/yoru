@@ -311,7 +311,7 @@ func TestSetProgressUsesTheWriteSpelling(t *testing.T) {
 	})
 	c.SetToken(Token{Access: "acc", Expires: time.Now().Add(time.Hour)})
 
-	if err := c.SetProgress(t.Context(), 52991, 11, "CURRENT", 0, 0, false); err != nil {
+	if err := c.SetProgress(t.Context(), 52991, 11, "CURRENT", 0, 0, false, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -341,7 +341,7 @@ func TestSetProgressOmitsUnknownStatus(t *testing.T) {
 	})
 	c.SetToken(Token{Access: "acc", Expires: time.Now().Add(time.Hour)})
 
-	if err := c.SetProgress(t.Context(), 1, 3, "SOMETHING_ELSE", 0, 0, false); err != nil {
+	if err := c.SetProgress(t.Context(), 1, 3, "SOMETHING_ELSE", 0, 0, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if form.Has("status") {
@@ -353,7 +353,7 @@ func TestSetProgressRejectsBadID(t *testing.T) {
 	c, _ := newClient(t, nil)
 	c.SetToken(Token{Access: "acc", Expires: time.Now().Add(time.Hour)})
 
-	if err := c.SetProgress(t.Context(), 0, 1, "CURRENT", 0, 0, false); err == nil {
+	if err := c.SetProgress(t.Context(), 0, 1, "CURRENT", 0, 0, false, false); err == nil {
 		t.Fatal("expected an error for anime id 0")
 	}
 }
@@ -367,7 +367,7 @@ func TestSetProgressSendsRewatchFields(t *testing.T) {
 	})
 	c.SetToken(Token{Access: "acc", Expires: time.Now().Add(time.Hour)})
 
-	if err := c.SetProgress(t.Context(), 5, 4, "REPEATING", 2, 0, false); err != nil {
+	if err := c.SetProgress(t.Context(), 5, 4, "REPEATING", 2, 0, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if form.Get("status") != StatusWatching || form.Get("is_rewatching") != "true" {
@@ -377,11 +377,24 @@ func TestSetProgressSendsRewatchFields(t *testing.T) {
 		t.Errorf("num_times_rewatched = %q, want 2", form.Get("num_times_rewatched"))
 	}
 
-	if err := c.SetProgress(t.Context(), 5, 12, "COMPLETED", 3, 0, false); err != nil {
+	if err := c.SetProgress(t.Context(), 5, 12, "COMPLETED", 3, 0, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if form.Get("is_rewatching") != "false" || form.Get("num_times_rewatched") != "3" {
 		t.Errorf("finishing: is_rewatching=%q num_times_rewatched=%q", form.Get("is_rewatching"), form.Get("num_times_rewatched"))
+	}
+
+	if err := c.SetProgress(t.Context(), 5, 11, "REPEATING", 0, 0, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if form.Has("num_times_rewatched") {
+		t.Errorf("num_times_rewatched = %q was sent without a count to send", form.Get("num_times_rewatched"))
+	}
+	if err := c.SetProgress(t.Context(), 5, 11, "REPEATING", 0, 0, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if form.Get("num_times_rewatched") != "0" {
+		t.Errorf("num_times_rewatched = %q, want an explicit 0", form.Get("num_times_rewatched"))
 	}
 }
 
@@ -414,8 +427,18 @@ func TestStatusMapping(t *testing.T) {
 	if got := (Entry{Status: StatusWatching}).ListStatus(); got != "CURRENT" {
 		t.Errorf("plain watching = %q, want CURRENT", got)
 	}
-	if got := (Entry{Status: StatusCompleted, Rewatching: true}).ListStatus(); got != "COMPLETED" {
+	if got := (Entry{Status: StatusCompleted, Rewatching: true, Episodes: 12, Watched: 12}).ListStatus(); got != "COMPLETED" {
 		t.Errorf("completed + is_rewatching = %q, want COMPLETED", got)
+	}
+	if got := (Entry{Status: StatusCompleted, Rewatching: true, Episodes: 12, Watched: 3}).ListStatus(); got != "REPEATING" {
+		t.Errorf("a rewatch at 3 of 12 = %q, want REPEATING", got)
+	}
+	for in, want := range map[string]string{
+		"": "", "2017": "2017-00-00", "2017-10": "2017-10-00", "2017-10-23": "2017-10-23", "soon": "", "2017-1": "",
+	} {
+		if got := fullDate(in); got != want {
+			t.Errorf("fullDate(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

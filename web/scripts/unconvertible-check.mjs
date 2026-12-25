@@ -28,14 +28,16 @@ await page.route('**/api/stream/*/*.mp4', (route) => {
   })
 })
 
+const refused = page.waitForResponse((r) => r.status() === 422, { timeout: 60_000 }).then(() => true, () => false)
 await page.goto(`${BASE}/watch/${ANIME}/1`, { waitUntil: 'domcontentloaded' })
+check(await refused, 'the player asks for the picture and is refused')
 const says = page.getByText(/couldn't convert this release/)
 check(await says.waitFor({ timeout: 5000 }).then(() => true, () => false), 'the player says the release could not be converted')
 
 const before = asked
 await sleep(3000)
 check(asked === before, 'and stops asking for it', `${asked - before} more requests`)
-check((await page.getByRole('button', { name: 'Retry', exact: true }).count()) === 0, 'no Retry, which would fail the same way')
+check((await page.getByRole('button', { name: 'Try again', exact: true }).count()) === 0, 'no Try again, which would fail the same way')
 await page.screenshot({ path: `${SHOTS}/unconvertible.png` })
 
 await page.getByRole('button', { name: 'Try another release' }).click()

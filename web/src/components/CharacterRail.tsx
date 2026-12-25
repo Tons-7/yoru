@@ -3,10 +3,10 @@ import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import { api } from '../lib/api'
 import { personName } from '../lib/format'
-import { realImage } from '../lib/people'
+import { initials, realImage } from '../lib/people'
 import { usePrefs } from '../lib/queries'
-import { Rail } from './Rail'
-import { Badge, Button, Skeleton } from './ui'
+import { Rail, RailFailed } from './Rail'
+import { Badge, Skeleton } from './ui'
 
 export interface Voice {
   id?: number
@@ -33,6 +33,9 @@ function useCharacters(animeId: number | undefined) {
   })
 }
 
+const MOST = 120
+const opened = new Set<number>()
+
 export function CharacterRail({
   animeId,
   limit = 24,
@@ -42,9 +45,9 @@ export function CharacterRail({
   limit?: number
   title?: string
 }) {
-  const { data, isPending, isError, refetch, isFetching } = useCharacters(animeId)
+  const { data, isPending, isError, refetch } = useCharacters(animeId)
   const prefs = usePrefs(animeId)
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, setExpanded] = useState(() => opened.has(animeId))
 
   const dubbed = prefs.data?.effective['audio.prefer'] === 'dub'
   const voiceOf = (c: Character) => {
@@ -54,42 +57,42 @@ export function CharacterRail({
   }
 
   const cast = data?.items ?? []
-  const shown = expanded ? cast.slice(0, 120) : cast.slice(0, limit)
+  const shown = cast.slice(0, expanded ? MOST : limit)
+  const toggle = () => {
+    if (expanded) opened.delete(animeId)
+    else opened.add(animeId)
+    setExpanded(!expanded)
+  }
 
   if (isPending) {
     return (
       <Rail title={title}>
         {Array.from({ length: 16 }, (_, i) => (
-          <Skeleton key={i} className="h-[174px] w-[116px] shrink-0 rounded-card" />
+          <div key={i} className="shrink-0">
+            <Skeleton className="h-[174px] w-[116px] rounded-card" />
+            <Skeleton className="mt-2 h-4 w-20" />
+            <Skeleton className="mt-1 h-4 w-14 pointer-coarse:mb-6.5" />
+          </div>
         ))}
       </Rail>
     )
   }
-  if (isError && cast.length === 0) {
-    return (
-      <Rail title={title}>
-        <p className="flex items-center gap-3 text-sm text-red-300">
-          Couldn't load the cast.
-          <Button size="sm" onClick={() => void refetch()} disabled={isFetching}>
-            {isFetching ? 'Trying…' : 'Retry'}
-          </Button>
-        </p>
-      </Rail>
-    )
-  }
+  if (isError && cast.length === 0) return <RailFailed title={title} retry={() => void refetch()} />
   if (cast.length === 0) return null
 
   return (
+    <div className="pointer-coarse:mb-2">
     <Rail
       title={title}
       action={
         cast.length > limit && (
           <button
             type="button"
-            onClick={() => setExpanded(!expanded)}
+            onClick={toggle}
+            aria-expanded={expanded}
             className="tap relative px-1 py-1 text-sm font-medium text-base-400 transition-colors hover:text-white"
           >
-            {expanded ? 'Show less' : cast.length > 120 ? 'Show more' : `Show all ${cast.length}`}
+            {expanded ? 'Show fewer' : cast.length > MOST ? `Show ${MOST} of ${cast.length}` : `Show all ${cast.length}`}
           </button>
         )
       }
@@ -98,6 +101,7 @@ export function CharacterRail({
         const voice = voiceOf(c)
         const name = personName(c.name)
         const voiceName = voice && personName(voice.name)
+        const spoken = dubbed && voice && voice.language !== 'English' ? `${voiceName} · ${voice.language}` : voiceName
         return (
           <div key={c.id} className="group/cast w-[116px] shrink-0 snap-start">
             <div className="relative overflow-hidden rounded-card bg-base-850">
@@ -110,7 +114,9 @@ export function CharacterRail({
                     className="h-[174px] w-[116px] object-cover transition-transform duration-300 group-hover/cast:scale-105"
                   />
                 ) : (
-                  <div className="h-[174px] w-[116px]" />
+                  <div className="grid h-[174px] w-[116px] place-items-center font-display text-2xl font-semibold text-base-600">
+                    {initials(name)}
+                  </div>
                 )}
               </Link>
               {c.role?.toUpperCase() === 'MAIN' && (
@@ -142,19 +148,20 @@ export function CharacterRail({
                 <Link
                   to={`/person/${voice.id}`}
                   aria-label={`${voiceName}, ${voice.language} voice`}
-                  className="line-clamp-2 text-[13px] leading-snug text-base-400 transition-colors hover:text-base-200"
+                  className="block text-[13px] leading-snug text-base-400 transition-colors hover:text-base-200 pointer-coarse:pb-6.5"
                   title={`${voiceName} · ${voice.language}`}
                 >
-                  {voiceName}
+                  <span className="line-clamp-2">{spoken}</span>
                 </Link>
               ) : (
                 <p className="line-clamp-2 text-[13px] leading-snug text-base-400" title={`${voiceName} · ${voice.language}`}>
-                  {voiceName}
+                  {spoken}
                 </p>
               ))}
           </div>
         )
       })}
     </Rail>
+    </div>
   )
 }

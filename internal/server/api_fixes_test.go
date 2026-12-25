@@ -2,8 +2,11 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -23,21 +26,12 @@ func TestTrackerLogoutAndKeysAreHostOnly(t *testing.T) {
 	}
 }
 
-func TestDownloadAllRefusesAnEmptyRange(t *testing.T) {
-	h, _ := downloadsHarness(t)
-	for _, body := range []string{`{"animeId":1,"from":20,"to":0}`, `{"animeId":1,"from":5,"to":3}`} {
-		if code, _ := h.call(t, "POST", "/api/download/all", body); code != http.StatusBadRequest {
-			t.Errorf("%s answered %d, want 400", body, code)
-		}
-	}
-}
-
 func TestDiscoverTellsABadSortFromAnOutage(t *testing.T) {
 	down := newHarness(t, config.Config{}, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 	})
-	if res, _ := down.do(t, "GET", "/api/discover?sort=trending"); res.StatusCode != http.StatusBadGateway {
-		t.Errorf("outage answered %d, want 502", res.StatusCode)
+	if res, _ := down.do(t, "GET", "/api/discover?sort=trending"); res.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("outage answered %d, want 503", res.StatusCode)
 	}
 	if res, _ := down.do(t, "GET", "/api/discover?sort=sideways"); res.StatusCode != http.StatusBadRequest {
 		t.Errorf("unknown sort answered %d, want 400", res.StatusCode)
@@ -93,8 +87,17 @@ func TestOfflineLibraryFolderDoesNotBlockOtherEdits(t *testing.T) {
 	if code != http.StatusOK || len(body["paths"].([]any)) != 3 {
 		t.Fatalf("adding beside an offline folder answered %d %v", code, body)
 	}
-	if code, body := h.call(t, "POST", "/api/local/paths", paths(dir, gone+"-new")); code != http.StatusBadRequest {
+	if code, body := h.call(t, "POST", "/api/local/paths", paths(dir, gone+"-new")); code != http.StatusBadRequest ||
+		!strings.Contains(fmt.Sprint(body), "this folder doesn't exist") {
 		t.Fatalf("a new missing folder answered %d %v, want 400", code, body)
+	}
+	file := filepath.Join(other, "Show - 01.mkv")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := h.call(t, "POST", "/api/local/paths", paths(dir, file)); code != http.StatusBadRequest ||
+		!strings.Contains(fmt.Sprint(body), "this is a file, not a folder") {
+		t.Fatalf("a file as a folder answered %d %v, want 400", code, body)
 	}
 }
 

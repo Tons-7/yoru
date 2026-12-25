@@ -16,14 +16,15 @@ type netAdapter struct {
 	VPN       bool     `json:"vpn"`
 }
 
-var vpnName = regexp.MustCompile(`(?i)vpn|wireguard|\bwg\d|\btun|\btap|nordlynx|proton|mullvad|windscribe|surfshark|cyberghost|ipvanish|expressvpn`)
+var vpnName = regexp.MustCompile(`(?i)vpn|wireguard|\bwg\d|\bu?tun|\btap|\bppp\d|\bipsec\d|nordlynx|proton|mullvad|windscribe|surfshark|cyberghost|ipvanish|expressvpn`)
 
 func adapters() []netAdapter {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
-	var out []netAdapter
+	ifaces, _ := net.Interfaces()
+	return describe(ifaces)
+}
+
+func describe(ifaces []net.Interface) []netAdapter {
+	out := []netAdapter{}
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue

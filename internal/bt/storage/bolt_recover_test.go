@@ -10,9 +10,11 @@ import (
 	"hash/fnv"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 
+	"go.etcd.io/bbolt"
 	bolterrors "go.etcd.io/bbolt/errors"
 
 	"yoru/internal/bt/metainfo"
@@ -116,6 +118,106 @@ func TestBoltRecoversFromZeroedDataPages(t *testing.T) {
 	expectRecovered(t, dir, b)
 }
 
+func markRootFree(t *testing.T, b []byte) {
+	t.Helper()
+	ps := boltPageSize(b)
+	meta := b[16:80]
+	if next := b[ps+16 : ps+80]; binary.LittleEndian.Uint64(next[48:56]) > binary.LittleEndian.Uint64(meta[48:56]) {
+		meta = next
+	}
+	root := binary.LittleEndian.Uint64(meta[16:24])
+	list := b[int(binary.LittleEndian.Uint64(meta[32:40]))*ps:]
+	count := int(binary.LittleEndian.Uint16(list[10:12]))
+	ids := []uint64{root}
+	for i := range count {
+		ids = append(ids, binary.LittleEndian.Uint64(list[16+8*i:]))
+	}
+	slices.Sort(ids)
+	binary.LittleEndian.PutUint16(list[10:12], uint16(len(ids)))
+	for i, id := range ids {
+		binary.LittleEndian.PutUint64(list[16+8*i:], id)
+	}
+}
+
+func TestBoltRecoversFromAStaleFreelist(t *testing.T) {
+	dir := t.TempDir()
+	b := boltWithRecords(t, dir)
+	markRootFree(t, b)
+	expectRecovered(t, dir, b)
+}
+
+func TestBoltSetReportsAStaleFreelist(t *testing.T) {
+	dir := t.TempDir()
+	b := boltWithRecords(t, dir)
+	markRootFree(t, b)
+	p := filepath.Join(dir, ".torrent.bolt.db")
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db, err := bbolt.Open(p, 0o660, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	pc := boltPieceCompletion{&guardedBolt{DB: db}}
+	for range 2 {
+		if err := pc.Set(metainfo.PieceKey{InfoHash: metainfo.Hash{1}, Index: 0}, false); err == nil {
+			t.Fatal("a write over a page the list calls free was not reported")
+		}
+	}
+}
+
+func TestBoltSetsManyPiecesIncompleteAtOnce(t *testing.T) {
+	pc, err := NewBoltPieceCompletion(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	db := pc.(*boltPieceCompletion).db
+	a, b := metainfo.Hash{0xa}, metainfo.Hash{0xb}
+	for i := range 4 {
+		pc.Set(metainfo.PieceKey{InfoHash: a, Index: i}, true)
+		pc.Set(metainfo.PieceKey{InfoHash: b, Index: i}, true)
+	}
+	writes := func() int64 { s := db.Stats(); return s.TxStats.GetWrite() }
+	many := pc.(interface {
+		SetIncomplete(metainfo.Hash, []int) error
+	})
+	before := writes()
+	if err := many.SetIncomplete(a, []int{1, 2, 9}); err != nil {
+		t.Fatal(err)
+	}
+	after := writes()
+	if after == before {
+		t.Fatal("nothing was written")
+	}
+	if err := many.SetIncomplete(a, []int{1, 2, 9}); err != nil || writes() != after {
+		t.Errorf("pieces already known as missing were written again (%v)", err)
+	}
+	for i, want := range map[int]Completion{0: {Ok: true, Complete: true}, 1: {Ok: true}, 2: {Ok: true}, 3: {Ok: true, Complete: true}, 9: {Ok: true}} {
+		if c, _ := pc.Get(metainfo.PieceKey{InfoHash: a, Index: i}); c != want {
+			t.Errorf("piece %d = %+v, want %+v", i, c, want)
+		}
+	}
+	if c, _ := pc.Get(metainfo.PieceKey{InfoHash: b, Index: 1}); !c.Complete {
+		t.Error("another torrent's piece was forgotten")
+	}
+}
+
+func TestDamagedCopiesArePrunedInABracketFolder(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "Yoru [data]")
+	os.MkdirAll(dir, 0o755)
+	p := filepath.Join(dir, ".torrent.bolt.db")
+	for _, at := range []string{"1", "2", "3"} {
+		os.WriteFile(p+".damaged-"+at, nil, 0o644)
+	}
+	pruneDamaged(p, 2)
+	left, _ := os.ReadDir(dir)
+	if len(left) != 2 || left[0].Name() != ".torrent.bolt.db.damaged-2" {
+		t.Errorf("kept %v, want the two latest copies", left)
+	}
+}
+
 func TestBoltForgetKeepsOtherTorrents(t *testing.T) {
 	pc, err := NewBoltPieceCompletion(t.TempDir())
 	if err != nil {
@@ -167,4 +269,22 @@ func TestBoltCompletionRecoversOnlyFromDamage(t *testing.T) {
 	if _, err := os.Stat(db); err != nil {
 		t.Fatalf("the held db was moved: %v", err)
 	}
+}
+
+func TestBoltRecoversFromAKeyThatPointsNowhere(t *testing.T) {
+	dir := t.TempDir()
+	b := boltWithRecords(t, dir)
+	ps := boltPageSize(b)
+	spoiled := 0
+	for at := 2 * ps; at+ps <= len(b); at += ps {
+		page := b[at:]
+		if binary.LittleEndian.Uint16(page[8:]) == 2 && binary.LittleEndian.Uint16(page[10:]) == 50 {
+			binary.LittleEndian.PutUint32(page[16+16*20+4:], 0x7ffffff0)
+			spoiled++
+		}
+	}
+	if spoiled == 0 {
+		t.Fatal("no page of records found, so this checks nothing")
+	}
+	expectRecovered(t, dir, b)
 }

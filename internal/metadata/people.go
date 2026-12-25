@@ -2,7 +2,6 @@ package metadata
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 )
@@ -101,8 +100,7 @@ func (c *Client) PersonPage(ctx context.Context, malID int) (Person, error) {
 			} `json:"anime"`
 		} `json:"data"`
 	}
-	err := c.record(ctx, "tenrai-person", TenraiPersonURL, malID,
-		func(body []byte) bool { return json.Unmarshal(body, &res) == nil && res.Data.MalID != 0 })
+	err := c.record(ctx, "tenrai-person", TenraiPersonURL, malID, &res, func() bool { return res.Data.MalID != 0 })
 	if errors.Is(err, errNoRecord) {
 		return Person{}, ErrNoPerson
 	}
@@ -150,8 +148,7 @@ func (c *Client) CharacterDetail(ctx context.Context, malID int) (CharacterPage,
 			} `json:"voices"`
 		} `json:"data"`
 	}
-	err := c.record(ctx, "tenrai-character", TenraiCharacterURL, malID,
-		func(body []byte) bool { return json.Unmarshal(body, &res) == nil && res.Data.MalID != 0 })
+	err := c.record(ctx, "tenrai-character", TenraiCharacterURL, malID, &res, func() bool { return res.Data.MalID != 0 })
 	if errors.Is(err, errNoRecord) {
 		return CharacterPage{}, ErrNoPerson
 	}

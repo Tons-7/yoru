@@ -1,0 +1,23 @@
+Third-party software in Yoru
+
+LICENSE.md covers Yoru itself. These parts keep their own licenses.
+
+Torrent engine
+    The files from other authors in internal/bt are under the Mozilla Public
+    License 2.0, whose text is below. Their source, with Yoru's changes:
+    https://github.com/Tons-7/yoru/tree/main/internal/bt
+
+JASSUB (libass), subtitle renderer
+    LGPL-2.1-or-later, with parts under other free licenses.
+    License text: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+    Source: https://github.com/ThaUnknown/jassub
+
+hls.js, browser playback
+    Apache License 2.0
+    License text: https://www.apache.org/licenses/LICENSE-2.0
+    Source: https://github.com/video-dev/hls.js
+
+More credits are in the README: https://github.com/Tons-7/yoru#readme
+
+----------------------------------------------------------------------
+

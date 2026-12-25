@@ -1,7 +1,5 @@
 package krpc
 
-type Infohash [20]byte
-
 type CompactInfohashes [][20]byte
 
 func (CompactInfohashes) ElemSize() int { return 20 }

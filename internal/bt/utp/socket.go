@@ -12,6 +12,7 @@ import (
 
 	"github.com/anacrolix/missinggo"
 	"github.com/anacrolix/missinggo/inproc"
+	"golang.org/x/time/rate"
 )
 
 var (
@@ -37,6 +38,7 @@ type Socket struct {
 	wgReadWrite sync.WaitGroup
 
 	unusedReads chan read
+	resets      *rate.Limiter
 	connDeadlines
 	ReadErr error
 }
@@ -64,6 +66,7 @@ func NewSocketFromPacketConn(pc net.PacketConn) (s *Socket, err error) {
 		backlog:     make(map[syn]struct{}, backlog),
 		pc:          pc,
 		unusedReads: make(chan read, 100),
+		resets:      rate.NewLimiter(resetsPerSecond, resetsAtOnce),
 		wgReadWrite: sync.WaitGroup{},
 	}
 	mu.Lock()
@@ -202,6 +205,13 @@ func (s *Socket) handleReceivedPacket(p read) {
 		})
 		return
 	case stReset:
+		for _, recvID := range []uint16{h.ConnID - 1, h.ConnID + 1} {
+			c, ok := s.conns[connKey{resolvedAddrStr(p.from.String()), recvID}]
+			if ok && c.send_id == h.ConnID {
+				c.destroy(errors.New("peer reset"))
+				return
+			}
+		}
 	default:
 		unexpectedPacketsRead.Add(1)
 		s.reset(p.from, h.SeqNr, h.ConnID)
@@ -212,6 +222,9 @@ func (s *Socket) handleReceivedPacket(p read) {
 }
 
 func (s *Socket) reset(addr net.Addr, ackNr, connId uint16) {
+	if !s.resets.Allow() {
+		return
+	}
 	b := make([]byte, 0, maxHeaderSize)
 	h := header{
 		Type:    stReset,
@@ -224,24 +237,14 @@ func (s *Socket) reset(addr net.Addr, ackNr, connId uint16) {
 }
 
 func (s *Socket) newConnID(remoteAddr resolvedAddrStr) (id uint16) {
-	var idsBack [0x10000]int
-	ids := idsBack[:]
-	for len(ids) != 0 {
-		i := rand.IntN(len(ids))
-		id = uint16(ids[i])
-		if id == 0 {
-			id = uint16(i)
-		} else {
-			id--
-		}
+	for range 1000 {
+		id = uint16(rand.Uint32())
 		_, ok1 := s.conns[connKey{remoteAddr, id}]
 		_, ok2 := s.conns[connKey{remoteAddr, id + 1}]
 		_, ok4 := s.conns[connKey{remoteAddr, id - 1}]
 		if !ok1 && !ok2 && !ok4 {
 			return
 		}
-		ids[i] = len(ids)
-		ids = ids[:len(ids)-1]
 	}
 	return
 }
@@ -282,6 +285,8 @@ func (s *Socket) newConn(addr net.Addr) (c *Conn) {
 		socket:           s,
 		remoteSocketAddr: addr,
 		created:          time.Now(),
+		sendWindow:       startSendWindow,
+		steadyFrom:       maxSendWindow,
 	}
 	c.sendPendingSendSendStateTimer = missinggo.StoppedFuncTimer(c.sendPendingSendStateTimerCallback)
 	c.packetReadTimeoutTimer = time.AfterFunc(packetReadTimeout, c.receivePacketTimeoutCallback)
@@ -317,6 +322,7 @@ func (s *Socket) startOutboundConn(addr net.Addr) (c *Conn, err error) {
 		log.Printf("dial registering addr: %s", c.RemoteAddr().String())
 	}
 	if !s.registerConn(c.recv_id, resolvedAddrStr(c.RemoteAddr().String()), c) {
+		c.packetReadTimeoutTimer.Stop()
 		err = errors.New("couldn't register new connection")
 		log.Println(c.recv_id, c.RemoteAddr().String())
 		for k, c := range s.conns {
@@ -428,9 +434,11 @@ func (s *Socket) ackSyn(syn syn) (c *Conn, ok bool) {
 	c.synAcked = true
 	c.updateCanWrite()
 	if !s.registerConn(c.recv_id, resolvedAddrStr(syn.addr), c) {
+		c.packetReadTimeoutTimer.Stop()
 		c = s.conns[connKey{resolvedAddrStr(syn.addr), c.recv_id}]
 		if c.send_id != syn.conn_id {
-			panic(":|")
+			s.reset(c.remoteSocketAddr, syn.seq_nr, syn.conn_id)
+			return nil, false
 		}
 		c.sendState()
 		return
@@ -515,6 +523,9 @@ func (s *Socket) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 		return
 	case <-s.connDeadlines.read.passed.LockedChan(&mu):
 		err = errTimeout
+		return
+	case <-s.destroyed.LockedChan(&mu):
+		err = net.ErrClosed
 		return
 	}
 }

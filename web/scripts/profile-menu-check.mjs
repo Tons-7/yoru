@@ -47,6 +47,7 @@ async function open(viewport, trackers) {
   const { page, button, menu } = await open({ width: 1280, height: 900 })
   await button.click()
   await menu.waitFor()
+  await menu.getByText('Not signed in').waitFor({ timeout: 15_000 }).catch(() => {})
   check(await menu.getByText('Not signed in').isVisible(), 'signed out, the menu says so')
   check(await menu.getByText('Connect AniList to sync your list').isVisible(), 'and what to do about it')
   check(await menu.getByRole('menuitem', { name: /Watching/ }).isVisible(), 'the list statuses are there')
@@ -59,7 +60,7 @@ async function open(viewport, trackers) {
     tracker('anilist', 'AniList', { user: 'Yuki' }),
     tracker('mal', 'MyAnimeList', { user: 'yuki' }),
   ])
-  await page.waitForFunction(() => document.querySelector('[aria-label="Profile and settings"]')?.textContent === 'Y')
+  await page.waitForFunction(() => document.querySelector('[aria-label^="Profile and settings"]')?.textContent === 'Y')
   check((await button.textContent()) === 'Y', "the button shows the account's initial")
   await button.click()
   await menu.waitFor()
@@ -104,7 +105,7 @@ async function open(viewport, trackers) {
     tracker('mal', 'MyAnimeList', { connected: false, configured: false }),
   ])
   const dotted = await page
-    .waitForFunction(() => document.querySelector('[aria-label="Profile and settings"] .bg-amber-400'))
+    .waitForFunction(() => document.querySelector('[aria-label^="Profile and settings, reconnect"] .bg-amber-400'))
     .then(() => true, () => false)
   check(dotted, 'the button carries a dot when a tracker needs signing in again')
   await button.click()

@@ -40,6 +40,7 @@ split('Cyberpunk: Edgerunners 2', 'Cyberpunk: Edgerunners 2', null)
 split('Steins;Gate 0', 'Steins;Gate 0', null)
 split('Mobile Suit Gundam X', 'Mobile Suit Gundam X', null)
 split('Final Fantasy VII', 'Final Fantasy VII', null)
+split('Ace of the Diamond act II', 'Ace of the Diamond act II', null)
 split('Season 2', 'Season 2', null)
 split('The Movie', 'The Movie', null)
 split('Hunting Season', 'Hunting Season', null)
@@ -92,14 +93,15 @@ check(
 check(card({ progress: 0, status: 'CURRENT', episodes: 12 }), ['Ep 1 next', '12 left', false, false, 0, 1, null], 'watching, nothing seen yet')
 check(card({ progress: 5, status: 'PAUSED' }), ['Ep 6 next', null, false, false, 0, 6, null], 'no counts known')
 
-check(outDay(now + 3 * 86400, now), 'Mon', 'within a week, the weekday')
-check(outDay(now + 9 * 86400, now), 'Nov 8', 'later, the date')
+const dated = (unix, how) => new Date(unix * 1000).toLocaleDateString(undefined, how)
+check(outDay(now + 3 * 86400, now), dated(now + 3 * 86400, { weekday: 'short' }), 'within a week, the weekday')
+check(outDay(now + 9 * 86400, now), dated(now + 9 * 86400, { month: 'short', day: 'numeric' }), 'later, the date')
 
 check(lastWatched(now - 3600, now), 'Today', 'played today')
 check(lastWatched(now - 86400, now), 'Yesterday', 'yesterday')
 check(lastWatched(now - 3 * 86400, now), '3 days ago', 'this week')
-check(lastWatched(now - 20 * 86400, now), 'Oct 10', 'earlier this year')
-check(lastWatched(now - 400 * 86400, now), 'Sep 2025', 'another year')
+check(lastWatched(now - 20 * 86400, now), dated(now - 20 * 86400, { month: 'short', day: 'numeric' }), 'earlier this year')
+check(lastWatched(now - 400 * 86400, now), dated(now - 400 * 86400, { month: 'short', year: 'numeric' }), 'another year')
 check(lastWatched(undefined, now), null, 'never played here')
 
 check(timeLeft(600, 1440), '14 min left', 'minutes left')
@@ -111,14 +113,17 @@ const ep = (episode, finished, extra = {}) => ({
   episode, position: finished ? 1400 : 600, duration: 1440, finished, progress: 0, episodes: 12,
   airing: 'FINISHED', nextEpisode: null, nextAiringAt: null, ...extra,
 })
-check(historyUpNext([ep(3, false), ep(2, true)]), { kind: 'next', episode: 3, resume: ep(3, false) }, 'up next resumes a part-watched one')
-check(historyUpNext([ep(2, true), ep(1, true)]), { kind: 'next', episode: 3, resume: null }, 'up next follows the last finished')
-check(historyUpNext([ep(2, true, { progress: 7 })]), { kind: 'next', episode: 8, resume: null }, 'list progress ahead of history wins')
-check(historyUpNext([ep(12, true)]), { kind: 'done' }, 'the last episode finished: done')
+check(historyUpNext([ep(3, false), ep(2, true)], 50), { kind: 'next', episode: 3, resume: ep(3, false) }, 'up next resumes a part-watched one')
+check(historyUpNext([ep(2, true), ep(1, true)], 50), { kind: 'next', episode: 3, resume: null }, 'up next follows the last finished')
+check(historyUpNext([ep(2, true, { progress: 7 })], 50), { kind: 'next', episode: 8, resume: null }, 'list progress ahead of history wins')
+check(historyUpNext([ep(12, true)], 50), { kind: 'done' }, 'the last episode finished: done')
+const airing = [ep(4, true, { airing: 'RELEASING', nextEpisode: 5, nextAiringAt: 99 })]
+check(historyUpNext(airing, 50), { kind: 'waiting', episode: 5, at: 99 }, 'caught up with an airing show')
+check(historyUpNext(airing, 100), { kind: 'next', episode: 5, resume: null }, 'the next episode is offered once its time has come')
 check(
-  historyUpNext([ep(4, true, { airing: 'RELEASING', nextEpisode: 5, nextAiringAt: 99 })]),
-  { kind: 'waiting', episode: 5, at: 99 },
-  'caught up with an airing show',
+  historyUpNext([ep(4, true, { airing: 'RELEASING', nextEpisode: 5 })], 100),
+  { kind: 'waiting', episode: 5, at: null },
+  'an episode without a date is still waited for',
 )
 
 console.log(failures ? `\n${failures} FAILED` : '\nall passed')

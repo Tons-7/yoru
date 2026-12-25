@@ -72,6 +72,33 @@ func TestHydratePagesPastFiftyIds(t *testing.T) {
 	}
 }
 
+func TestAShowAniListAnswersForIsBack(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"data":{"Page":{"media":[{"id":5,"title":{"romaji":"Show"},"status":"RELEASING",
+			"nextAiringEpisode":{"episode":4,"airingAt":1},"synonyms":[],"genres":[],"studios":{"nodes":[]}}]}}}`)
+	}))
+	t.Cleanup(srv.Close)
+	conn, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if err := conn.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	st, ctx := store.New(conn), t.Context()
+	if err := st.MarkDead(ctx, []int{5}); err != nil {
+		t.Fatal(err)
+	}
+	al := anilist.New(discard(), anilist.WithEndpoint(srv.URL), anilist.WithoutRateLimit())
+	if _, err := NewImporter(st, al, discard()).Hydrate(ctx, []int{5}); err != nil {
+		t.Fatal(err)
+	}
+	if !st.AiringDue(ctx, 5) {
+		t.Error("a show AniList answers for is still taken as gone")
+	}
+}
+
 func batchSizes(batches [][]int) []int {
 	out := make([]int, 0, len(batches))
 	for _, b := range batches {

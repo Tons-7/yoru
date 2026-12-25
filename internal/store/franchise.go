@@ -20,6 +20,7 @@ type Relation struct {
 type Season struct {
 	ID         int     `json:"id"`
 	Ordinal    int     `json:"ordinal"`
+	Title      string  `json:"title,omitempty"`
 	Romaji     string  `json:"romaji"`
 	English    *string `json:"english"`
 	Cover      *string `json:"cover"`
@@ -30,6 +31,7 @@ type Season struct {
 	ListStatus *string `json:"listStatus,omitempty"`
 	Progress   int     `json:"progress"`
 	OnList     bool    `json:"onList"`
+	Alerts     bool    `json:"alerts,omitempty"`
 }
 
 type Franchise struct {
@@ -39,7 +41,8 @@ type Franchise struct {
 
 type RelatedEntry struct {
 	Season
-	Kind string `json:"kind"`
+	Kind  string `json:"kind"`
+	Adult bool   `json:"-"`
 }
 
 const relatedQuery = `
@@ -48,7 +51,6 @@ WITH members AS (
     WHERE root_id = (SELECT root_id FROM franchise WHERE anime_id = ?)
     UNION SELECT ?
 ),
--- Both ways round, as edges are stored from the walked entry, or a film alone lists nothing.
 linked AS (
     SELECT r.related_id AS id, r.kind AS kind
     FROM relation r JOIN members m ON m.anime_id = r.anime_id
@@ -77,9 +79,9 @@ edges AS (
 SELECT e.id, e.kind,
        coalesce(a.title_romaji, ''), a.title_english, a.cover_url,
        coalesce(a.episode_count, c.episodes),
-       -- OVAs and films often carry a start date but no season.
        coalesce(a.season_year, c.year, cast(substr(a.start_date, 1, 4) AS INTEGER)),
-       a.format, a.status, l.status, coalesce(l.progress, 0), l.id IS NOT NULL
+       coalesce(a.format, nullif(upper(c.kind), 'UNKNOWN')), a.status, l.status, coalesce(l.progress, 0), l.id IS NOT NULL,
+       coalesce(a.is_adult, 0)
 FROM edges e
 LEFT JOIN anime a        ON a.id = e.id
 LEFT JOIN corpus_anime c ON c.anime_id = e.id
@@ -115,6 +117,11 @@ func (s *Store) MarkRelationsFetched(ctx context.Context, ids []int) error {
 	return tx.Commit()
 }
 
+func (s *Store) RelationsFetched(ctx context.Context, animeID int) bool {
+	var one int
+	return s.r.QueryRowContext(ctx, `SELECT 1 FROM relation_fetch WHERE anime_id = ?`, animeID).Scan(&one) == nil
+}
+
 func (s *Store) RelationsStale(ctx context.Context, animeID int, maxAge time.Duration) bool {
 	var age int64
 	err := s.r.QueryRowContext(ctx,
@@ -140,12 +147,27 @@ func (s *Store) Related(ctx context.Context, animeID int) ([]RelatedEntry, error
 		var e RelatedEntry
 		if err := rows.Scan(&e.ID, &e.Kind, &e.Romaji, &e.English, &e.Cover,
 			&e.Episodes, &e.Year, &e.Format, &e.Status, &e.ListStatus,
-			&e.Progress, &e.OnList); err != nil {
+			&e.Progress, &e.OnList, &e.Adult); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) RelatedToShow(ctx context.Context, animeID int) ([]RelatedEntry, error) {
+	related, err := s.Related(ctx, animeID)
+	if err != nil {
+		return related, err
+	}
+	prefs, err := s.Prefs(ctx, 0)
+	if err != nil || prefs.Bool("home.adult_picks") {
+		return related, nil
+	}
+	if adult, _ := s.IsAdult(ctx, animeID); adult {
+		return related, nil
+	}
+	return slices.DeleteFunc(related, func(e RelatedEntry) bool { return e.Adult && !e.OnList }), nil
 }
 
 func (s *Store) DeadAnime(ctx context.Context, ids []int) (map[int]bool, error) {
@@ -421,7 +443,7 @@ SELECT f.anime_id, f.ordinal,
        coalesce(a.title_romaji, ''), a.title_english, a.cover_url,
        coalesce(a.episode_count, c.episodes),
        coalesce(a.season_year, c.year, cast(substr(a.start_date, 1, 4) AS INTEGER)),
-       a.format, a.status, e.status,
+       coalesce(a.format, nullif(upper(c.kind), 'UNKNOWN')), a.status, e.status,
        coalesce(e.progress, 0), e.id IS NOT NULL
 FROM franchise f
 LEFT JOIN anime a       ON a.id = f.anime_id
@@ -465,11 +487,37 @@ func (s *Store) NextSeason(ctx context.Context, animeID int) int {
 		SELECT n.anime_id
 		FROM franchise f
 		JOIN franchise n ON n.root_id = f.root_id
-		 AND n.ordinal = (SELECT min(ordinal) FROM franchise WHERE root_id = f.root_id AND ordinal > f.ordinal)
+		 AND n.ordinal = (SELECT min(o.ordinal) FROM franchise o
+		                  LEFT JOIN list_entry l ON l.anime_id = o.anime_id
+		                  LEFT JOIN anime oa ON oa.id = o.anime_id
+		                  WHERE o.root_id = f.root_id AND o.ordinal > f.ordinal AND coalesce(l.status, '') <> 'DROPPED'
+		                    AND coalesce(oa.status, '') <> 'CANCELLED')
 		JOIN anime a ON a.id = n.anime_id AND a.status IN ('RELEASING', 'FINISHED')
 		WHERE f.anime_id = ?
 		LIMIT 1`, animeID).Scan(&id)
 	return id
+}
+
+func (s *Store) SequelPick(ctx context.Context, animeID int) (Pick, bool) {
+	sequel := s.NextSeason(ctx, animeID)
+	if sequel == 0 {
+		return Pick{}, false
+	}
+	entry, err := s.ListEntry(ctx, sequel)
+	if err != nil {
+		return Pick{}, false
+	}
+	if entry.Status == "COMPLETED" {
+		var rewatch bool
+		if err := s.r.QueryRowContext(ctx,
+			`SELECT coalesce(status, '') = 'REPEATING' OR completed_from_repeat = 1 FROM list_entry WHERE anime_id = ?`,
+			animeID).Scan(&rewatch); err != nil || !rewatch {
+			return Pick{}, false
+		}
+		entry.Progress = 0
+	}
+	next, err := s.NextEpisode(ctx, sequel, entry.Progress)
+	return Pick{AnimeID: sequel, Episode: next}, err == nil && next > 0
 }
 
 func (s *Store) soloFranchise(ctx context.Context, animeID int) (Franchise, error) {
@@ -554,6 +602,17 @@ func (s *Store) EpisodeCount(ctx context.Context, animeID int) (int, error) {
 		return 0, nil
 	}
 	return *count, nil
+}
+
+func (s *Store) LastEpisode(ctx context.Context, animeID int) int {
+	total, _ := s.EpisodeCount(ctx, animeID)
+	var open bool
+	if err := s.r.QueryRowContext(ctx,
+		`SELECT episode_count IS NULL AND coalesce(status, '') IN ('RELEASING', 'HIATUS') FROM anime WHERE id = ?`,
+		animeID).Scan(&open); err == nil && open {
+		return 0
+	}
+	return total
 }
 
 func atoiSafe(s string) (int, error) {

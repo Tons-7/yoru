@@ -2,7 +2,6 @@ package metadata
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
@@ -31,7 +30,7 @@ type Extra struct {
 	Endings      []Theme  `json:"endings,omitempty"`
 	Staff        []Credit `json:"staff,omitempty"`
 	Trailer      string   `json:"trailer,omitempty"`
-	StaffMissing bool     `json:"-"`
+	StaffMissing bool     `json:"staffMissing,omitempty"`
 }
 
 type fullResponse struct {
@@ -109,11 +108,7 @@ func (c *Client) Extra(ctx context.Context, malID int) (Extra, error) {
 	}
 
 	var full fullResponse
-	err := c.record(ctx, "tenrai-full", TenraiFullURL, malID,
-		func(body []byte) bool {
-			full = fullResponse{}
-			return json.Unmarshal(body, &full) == nil && full.Data.MalID != 0
-		})
+	err := c.record(ctx, "tenrai-full", TenraiFullURL, malID, &full, func() bool { return full.Data.MalID != 0 })
 	if errors.Is(err, errNoRecord) {
 		return Extra{}, nil
 	}
@@ -130,11 +125,7 @@ func (c *Client) Extra(ctx context.Context, malID int) (Extra, error) {
 	}
 
 	var staff staffResponse
-	err = c.record(ctx, "tenrai-staff", TenraiStaffURL, malID,
-		func(body []byte) bool {
-			staff = staffResponse{}
-			return json.Unmarshal(body, &staff) == nil && len(staff.Data) > 0
-		})
+	err = c.record(ctx, "tenrai-staff", TenraiStaffURL, malID, &staff, func() bool { return len(staff.Data) > 0 })
 	if err != nil && !errors.Is(err, errNoRecord) {
 		out.StaffMissing = true
 		return out, nil

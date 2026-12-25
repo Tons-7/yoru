@@ -69,7 +69,7 @@ func (e *Engine) routes() http.Handler {
 			case errors.Is(err, errNoFile):
 				fail(w, http.StatusNotFound, err)
 			case err != nil:
-				fail(w, http.StatusInternalServerError, err)
+				fail(w, removeStatus(err), err)
 			default:
 				e.log.Info("torrent file "+verb+"d", "id", en.id, "file", i, "name", en.t.Name())
 				reply(w, struct{}{})
@@ -105,7 +105,7 @@ func (e *Engine) routes() http.Handler {
 	})))
 	mux.HandleFunc("POST /torrents/{id}/delete", e.started(e.withEntry(func(w http.ResponseWriter, r *http.Request, en *entry) {
 		if err := e.remove(en, true); err != nil {
-			fail(w, http.StatusInternalServerError, err)
+			fail(w, removeStatus(err), err)
 			return
 		}
 		reply(w, struct{}{})
@@ -184,6 +184,13 @@ func (e *Engine) handleAdd(w http.ResponseWriter, r *http.Request) {
 	reply(w, torrent.Torrent{ID: en.id, Details: e.detail(en)})
 }
 
+func removeStatus(err error) int {
+	if errors.Is(err, torrent.ErrUnavailable) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusInternalServerError
+}
+
 func addStatus(err error) int {
 	if errors.Is(err, torrent.ErrUnavailable) {
 		return http.StatusServiceUnavailable
@@ -222,6 +229,7 @@ func (e *Engine) handleStream(w http.ResponseWriter, r *http.Request, en *entry)
 		kind = "application/octet-stream"
 	}
 	w.Header().Set("Content-Type", kind)
+	w.Header().Set("ETag", strconv.Quote(en.t.InfoHash().HexString()+"-"+strconv.Itoa(idx)))
 	http.ServeContent(w, r, name, time.Time{}, reader)
 }
 

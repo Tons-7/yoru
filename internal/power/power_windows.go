@@ -7,6 +7,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func lacksTool() bool { return false }
+
 var (
 	kernel32           = windows.NewLazySystemDLL("kernel32.dll")
 	powerCreateRequest = kernel32.NewProc("PowerCreateRequest")

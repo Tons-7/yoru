@@ -18,6 +18,14 @@ func candidate(title string, seeders int, size int64) Candidate {
 	}
 }
 
+func Best(cands []Candidate, prefs Preferences) (Result, bool) {
+	ranked := Rank(cands, prefs)
+	if len(ranked) == 0 || !ranked[0].AutoPick {
+		return Result{}, false
+	}
+	return ranked[0], true
+}
+
 func TestParseTier(t *testing.T) {
 	tests := []struct {
 		in   string
@@ -195,7 +203,7 @@ func TestUncountedSwarmIsNeitherRejectedNorRewarded(t *testing.T) {
 	if !got.AutoPick {
 		t.Fatalf("blocked as if dead: %q", got.Blocked)
 	}
-	if !slices.Contains(got.Reasons, "swarm size unknown") {
+	if !slices.Contains(got.Reasons, "number of people sharing it is unknown") {
 		t.Errorf("reasons = %v, want the unknown swarm stated", got.Reasons)
 	}
 
@@ -416,6 +424,25 @@ func TestBatchJudgedByEpisodeSizeNotTotal(t *testing.T) {
 	}
 	if r := Rank([]Candidate{batch}, prefs)[0]; !r.AutoPick {
 		t.Fatalf("blocked a usable batch: %q", r.Blocked)
+	}
+}
+
+func TestAPackOfSeveralSeasonsIsMeasuredByAllOfThem(t *testing.T) {
+	for title, want := range map[string]int64{
+		"[G] Show S1+S2 [1080p]":            2 << 30,
+		"[G] Show S01-S03 [1080p]":          (48 << 30) / 36,
+		"[G] Show S2 [1080p]":               4 << 30,
+		"[G] Show S1+S2 (01-24) [1080p]":    2 << 30,
+		"[G] Show S02 (01-12) [1080p][Dub]": 4 << 30,
+	} {
+		c := Candidate{
+			Torrent:       indexer.Torrent{Title: title, Seeders: 100, Size: 48 << 30, InfoHash: "b"},
+			Release:       parse.Parse(title),
+			TotalEpisodes: 12,
+		}
+		if got := c.EpisodeBytes(); got != want {
+			t.Errorf("%s: %d bytes an episode, want %d", title, got, want)
+		}
 	}
 }
 

@@ -46,6 +46,43 @@ func TestAirPlayGetsThePictureAndTheSubtitles(t *testing.T) {
 	}
 }
 
+func TestTheTVKeepsTheSubtitleTimingYouSet(t *testing.T) {
+	h, source := streamHarness(t)
+	code, opened := h.call(t, "POST", "/api/stream/open?id=1&episode=1&source="+source, "")
+	link, _ := opened["airplay"].(string)
+	at := strings.Index(link, "/c/")
+	if code != http.StatusOK || at < 0 {
+		t.Fatalf("open answered %d with AirPlay %q", code, link)
+	}
+	root := strings.TrimSuffix(link[at:], "master.m3u8")
+
+	if _, _, master := h.fetch(t, "GET", root+"master.m3u8?sub=3&delay=-1.5"); !bytes.Contains(master, []byte(`URI="subs-3.m3u8?delay=-1.5"`)) ||
+		!bytes.Contains(master, []byte("\nplaylist.m3u8\n")) {
+		t.Errorf("master:\n%s", master)
+	}
+	if _, _, subs := h.fetch(t, "GET", root+"subs-3.m3u8?delay=-1.5"); !bytes.Contains(subs, []byte("\nsubs-3-0.vtt?delay=-1.5\n")) {
+		t.Errorf("the track's playlist:\n%s", subs)
+	}
+	if _, _, vtt := h.fetch(t, "GET", root+"subs-3-0.vtt?delay=-1.5"); !bytes.Contains(vtt, []byte("00:00:00.000 --> 00:00:03.500")) {
+		t.Errorf("1.5 s earlier: %q", vtt)
+	}
+
+	code, cast := h.call(t, "POST", "/api/stream/"+opened["id"].(string)+"/cast?sub=eng&delay=2", "")
+	tracks, _ := cast["subtitles"].([]any)
+	if code != http.StatusOK || len(tracks) != 1 {
+		t.Fatalf("cast answered %d: %v", code, cast)
+	}
+	track := tracks[0].(map[string]any)["url"].(string)
+	if _, _, vtt := h.fetch(t, "GET", track[strings.Index(track, "/c/"):]); !bytes.Contains(vtt, []byte("00:00:03.000 --> 00:00:07.000")) {
+		t.Errorf("%s, 2 s later: %q", track, vtt)
+	}
+
+	got := string(delayCues([]byte("WEBVTT\n\n00:01.000 --> 00:02.000\ngone\n\n59:59.900 --> 01:00:01.000 line:0\nkept\n"), -2.5))
+	if got != "WEBVTT\n\n00:59:57.400 --> 00:59:58.500 line:0\nkept\n" {
+		t.Errorf("a line that ends before the start stays, or a setting is lost: %q", got)
+	}
+}
+
 func TestAirPlaySubtitlesComeAMinuteAtATime(t *testing.T) {
 	vtt := []byte("WEBVTT\n\n00:10.000 --> 00:12.000\nfirst\n\n00:59.000 --> 01:02.000\nacross\n\n01:30.000 --> 01:31.000\nsecond\n")
 	first, second := string(airplayCues(vtt, 0)), string(airplayCues(vtt, 1))

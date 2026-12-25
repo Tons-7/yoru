@@ -102,6 +102,23 @@ func duration(t *testing.T, ff, path string) float64 {
 	return float64(h*3600+mi*60) + s
 }
 
+func TestTheEndingWindowKeepsToTheEndOfAShort(t *testing.T) {
+	for _, c := range []struct{ duration, openTo, endFrom float64 }{
+		{1440, 600, 1200},
+		{300, 135, 135},
+		{180, 81, 81},
+	} {
+		_, opening := Window("op", c.duration)
+		start, length := Window("ed", c.duration)
+		if !near(opening, c.openTo) || !near(start, c.endFrom) || !near(start+length, c.duration) {
+			t.Errorf("%v s: opening to %v, ending %v for %v", c.duration, opening, start, length)
+		}
+		if start < opening {
+			t.Errorf("%v s: the ending is looked for inside the opening", c.duration)
+		}
+	}
+}
+
 func TestTheSharedSongIsFoundInBoth(t *testing.T) {
 	ff := ffmpeg(t)
 	a, b := episode(t, ff, 30, 100, 1), episode(t, ff, 70, 60, 7)

@@ -58,6 +58,15 @@ func entryExe(entry string) string {
 	return exe
 }
 
+func registered() string {
+	path, err := signInFile()
+	if err != nil {
+		return ""
+	}
+	b, _ := os.ReadFile(path)
+	return string(b)
+}
+
 func AtSignIn(exe string) (bool, error) {
 	path, err := signInFile()
 	if err != nil {
@@ -68,6 +77,18 @@ func AtSignIn(exe string) (bool, error) {
 		return false, nil
 	}
 	return err == nil && string(b) == signInEntry(exe), err
+}
+
+func FollowMove(exe string) (bool, error) {
+	path, err := signInFile()
+	if err != nil {
+		return false, err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || !stale(entryExe(string(b))) {
+		return false, nil
+	}
+	return true, os.WriteFile(path, []byte(signInEntry(exe)), 0o644)
 }
 
 func SetAtSignIn(exe string, on bool) error {

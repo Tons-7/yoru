@@ -13,10 +13,12 @@ pnpm test                   # the player check on a scratch Yoru; pass a check n
 ```
 
 `src/pages` are the routes, `src/components` shared UI, `src/player` the
-browser player (hls.js, subtitle renderer, Anime4K), `src/lib` the API client,
-queries and formatting.
+browser player (hls.js, subtitle renderer, Anime4K, smooth motion, casting),
+`src/lib` the API client, queries and formatting.
 
 Browser checks live in `scripts/` and run through `scripts/run-player-check.mjs
 <check>`, which builds Yoru and starts it in `%TEMP%\yoru-e2e` on port 4399 with
-its own data, cache and peer port. `pnpm release-check` runs the Go suite and
-all of them that need no release sites. Never point a check at a running Yoru.
+its own data, cache and peer port. They need ffmpeg in the repository's `bin/`
+(one on `PATH` is not enough) and `pnpm exec playwright install chromium` once.
+`pnpm release-check` runs the Go suite and most of them, and names the ones left
+to run by hand. Never point a check at a running Yoru.

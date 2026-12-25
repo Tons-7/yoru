@@ -3,10 +3,19 @@
 package config
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 )
+
+func DownloadsFolder() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, "Downloads")
+}
 
 func Reveal(path string) error {
 	if runtime.GOOS == "darwin" {

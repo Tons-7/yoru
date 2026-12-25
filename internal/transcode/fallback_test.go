@@ -21,6 +21,10 @@ func TestMain(m *testing.M) {
 		time.Sleep(time.Minute)
 		os.Exit(0)
 	}
+	if text := os.Getenv("YORU_FAKE_CUT"); text != "" {
+		os.WriteFile(os.Args[len(os.Args)-1], []byte(text), 0o644)
+		os.Exit(1)
+	}
 	if real := os.Getenv("YORU_FAKE_FFMPEG"); real != "" {
 		os.Exit(fakeFFmpeg(real, os.Getenv("YORU_FAKE_FAIL"), os.Args[1:]))
 	}
@@ -128,6 +132,17 @@ func TestSoftwareFailureIsNotRetried(t *testing.T) {
 
 	if s.canFallBack(4, "tcp://127.0.0.1: Connection refused\nError opening input") {
 		t.Error("a source read error is not an encoder failure")
+	}
+
+	const refused = "] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height."
+	for _, codec := range []string{"h264_amf", "hevc_qsv", "h264_videotoolbox"} {
+		s = &Session{Plan: Plan{VideoCodec: codec}, dir: t.TempDir()}
+		if !s.canFallBack(0, "[vost#0:0/"+codec+" @ 01] [enc:"+codec+" @ 02"+refused) {
+			t.Errorf("%s would not start, and nothing falls back", codec)
+		}
+		if s.canFallBack(0, "[aost#0:1/aac @ 01] [enc:aac @ 02"+refused) {
+			t.Errorf("%s was blamed for the sound", codec)
+		}
 	}
 }
 

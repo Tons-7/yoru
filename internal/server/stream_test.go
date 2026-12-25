@@ -8,11 +8,15 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"yoru/internal/config"
 	"yoru/internal/library"
@@ -119,6 +123,21 @@ func (h *harness) fetch(t *testing.T, method, target string) (int, http.Header, 
 	return rec.Code, rec.Header(), rec.Body.Bytes()
 }
 
+func TestYourOwnFileThatWontOpenMayStillBeCopying(t *testing.T) {
+	h, source := streamHarness(t)
+	files, err := h.store.LocalFiles(t.Context(), 1, false, store.Paging{Page: 1, PerPage: 10})
+	if err != nil || len(files.Items) != 1 {
+		t.Fatalf("library files: %+v, %v", files.Items, err)
+	}
+	if err := os.WriteFile(files.Items[0].Path, make([]byte, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out := h.call(t, "POST", "/api/stream/open?id=1&episode=1&source="+source, "")
+	if words, _ := out["error"].(string); code != http.StatusUnprocessableEntity || !strings.Contains(words, "still being copied") {
+		t.Errorf("open answered %d %q; want it to say the file may still be copying", code, words)
+	}
+}
+
 func TestAnEpisodeStreamsFromOpenToClose(t *testing.T) {
 	h, source := streamHarness(t)
 
@@ -185,6 +204,39 @@ func TestAnEpisodeStreamsFromOpenToClose(t *testing.T) {
 	}
 }
 
+func TestSeekPicturesAreKeptOnlyUnderAVersion(t *testing.T) {
+	h, source := streamHarness(t)
+	code, opened := h.call(t, "POST", "/api/stream/open?id=1&episode=1&source="+source, "")
+	if code != http.StatusOK {
+		t.Fatalf("open answered %d: %v", code, opened)
+	}
+	id := opened["id"].(string)
+	url := "/api/stream/" + id + "/thumbs.jpg"
+	if code, _, _ := h.fetch(t, "GET", url+"?v=1"); code != http.StatusNotFound {
+		t.Fatalf("with no pictures made yet it answered %d, want 404", code)
+	}
+
+	session, ok := h.server.streams.Get(id)
+	if !ok {
+		t.Fatal("the stream is not open")
+	}
+	dir := h.server.thumbDir(t.Context(), session)
+	for _, sheet := range []struct{ file, body string }{{"partial.jpg", "some pictures"}, {"thumbs.jpg", "every picture"}} {
+		if err := os.WriteFile(filepath.Join(dir, sheet.file), []byte(sheet.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for query, want := range map[string]string{"?v=1": "private, max-age=86400, immutable", "": "no-store"} {
+			code, header, body := h.fetch(t, "GET", url+query)
+			if code != http.StatusOK || string(body) != sheet.body || header.Get("Content-Type") != "image/jpeg" {
+				t.Errorf("%s%s answered %d %s %q", sheet.file, query, code, header.Get("Content-Type"), body)
+			}
+			if got := header.Get("Cache-Control"); got != want {
+				t.Errorf("%s%s has Cache-Control %q, want %q", sheet.file, query, got, want)
+			}
+		}
+	}
+}
+
 func TestWatchingAnEpisodeOnDiskDoesNotHoldTheQueue(t *testing.T) {
 	h, source := streamHarness(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -232,6 +284,28 @@ func TestVoiceBoostOnOpenAndMidStream(t *testing.T) {
 	}
 	if code, _ := h.call(t, "POST", base+"/sound?boost=max", ""); code != http.StatusBadRequest {
 		t.Errorf("an unknown boost answered %d, want 400", code)
+	}
+}
+
+func TestHealthSaysHowItIsPlayedNow(t *testing.T) {
+	h, source := streamHarness(t)
+	code, opened := h.call(t, "POST", "/api/stream/open?id=1&episode=1&source="+source, "")
+	if code != http.StatusOK {
+		t.Fatalf("open answered %d: %v", code, opened)
+	}
+	base := "/api/stream/" + opened["id"].(string)
+	_, health := h.call(t, "GET", base+"/health", "")
+	before, _ := health["plan"].(map[string]any)
+	if then, _ := opened["plan"].(map[string]any); before == nil || before["audioCopy"] != then["audioCopy"] {
+		t.Fatalf("health plan = %v, opened with %v", before, opened["plan"])
+	}
+	if before["audioCopy"] != true {
+		t.Fatalf("the sample's sound should be copied, plan %v", before)
+	}
+	h.call(t, "POST", base+"/sound?voice=high", "")
+	_, health = h.call(t, "GET", base+"/health", "")
+	if now, _ := health["plan"].(map[string]any); now["audioCopy"] != false {
+		t.Errorf("health plan after a voice boost = %v, want the sound converted", now)
 	}
 }
 
@@ -296,6 +370,33 @@ func TestLoadedCoversAWholeLibraryFile(t *testing.T) {
 	}
 }
 
+func TestAskingForPreviewsDoesNotKeepAStreamOpen(t *testing.T) {
+	h, source := streamHarness(t)
+	code, opened := h.call(t, "POST", "/api/stream/open?id=1&episode=1&keep=1&source="+source, "")
+	if code != http.StatusOK {
+		t.Fatalf("open answered %d: %v", code, opened)
+	}
+	id := opened["id"].(string)
+	session, ok := h.server.streams.Peek(id)
+	if !ok {
+		t.Fatal("the stream is not open")
+	}
+	used := func() string {
+		return fmt.Sprint(reflect.ValueOf(session).Elem().FieldByName("touched"))
+	}
+	before := used()
+	time.Sleep(20 * time.Millisecond)
+	if code, body := h.call(t, "GET", "/api/stream/"+id+"/thumbnails", ""); code != http.StatusOK {
+		t.Fatalf("thumbnails answered %d %v", code, body)
+	}
+	if after := used(); after != before {
+		t.Errorf("asking for previews counted as watching: %s, then %s", before, after)
+	}
+	if code, _ := h.call(t, "GET", "/api/stream/9-9/thumbnails", ""); code != http.StatusNotFound {
+		t.Errorf("previews of a stream that is not open answered %d, want 404", code)
+	}
+}
+
 func TestLoadedSecondsSpreadBytesOverTheEpisode(t *testing.T) {
 	got := loadedSeconds(torrent.FileRanges{Length: 1000, Ranges: []torrent.ByteRange{{From: 0, To: 250}, {From: 500, To: 1000}}}, 100)
 	if len(got) != 2 || got[0] != [2]float64{0, 25} || got[1] != [2]float64{50, 100} {
@@ -332,6 +433,61 @@ func TestStreamOpenPinsThePlayingTorrent(t *testing.T) {
 		}
 	}
 	t.Fatal("the held download vanished")
+}
+
+func TestOpeningAgainKeepsOtherDownloadsOutOfTheWay(t *testing.T) {
+	h, local := streamHarness(t)
+	ctx := t.Context()
+	files, err := h.store.LocalFiles(ctx, 1, false, store.Paging{Page: 1, PerPage: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paused atomic.Int32
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/torrents":
+			io.WriteString(w, `{"torrents":[{"id":1,"info_hash":"held","name":"held"},{"id":2,"info_hash":"other","name":"other"}]}`)
+		case r.URL.Path == "/torrents/2/pause":
+			paused.Add(1)
+			io.WriteString(w, `{}`)
+		case strings.Contains(r.URL.Path, "/stream/"):
+			http.ServeFile(w, r, files.Items[0].Path)
+		default:
+			io.WriteString(w, `{"state":"live","total_bytes":100,"progress_bytes":30}`)
+		}
+	}))
+	t.Cleanup(engine.Close)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h.server.playback = library.NewPlayback(h.store, nil, torrent.NewClient(engine.URL), nil, t.TempDir(), log)
+	episodes := 12
+	if _, err := h.store.ImportList(ctx, []store.Anime{{ID: 2, Romaji: "Other", Synonyms: "[]", Genres: "[]", Episodes: &episodes}}, nil, store.ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	for i, hash := range []string{"held", "other"} {
+		if err := h.store.RecordTorrent(ctx, store.TorrentRecord{InfoHash: hash, EngineID: i + 1, Name: hash, AnimeID: i + 1,
+			EpKey: "1", FilePath: "Show - 01.mkv", TotalSize: 100}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.store.SetCacheBytes(ctx, hash, 0, 30, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	open := func(source string) {
+		t.Helper()
+		if code, body := h.call(t, "POST", "/api/stream/open?id=1&episode=1&source="+url.QueryEscape(source), ""); code != http.StatusOK {
+			t.Fatalf("open answered %d: %v", code, body)
+		}
+	}
+	open(local)
+	if paused.Load() != 0 {
+		t.Error("playing your own file paused a download")
+	}
+	h.server.streams.Close(sessionID(1, 1))
+	open(engine.URL + "/torrents/1/stream/0")
+	if paused.Load() == 0 {
+		t.Error("the other download goes on taking the line from the episode being opened")
+	}
 }
 
 func TestAnOpenFinishingAfterTheCloseLetsTheEpisodeGo(t *testing.T) {

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import type { ValueRange } from '../lib/queries'
 import { buttonClass } from '../lib/ui'
 import { TextInput } from './ui'
@@ -26,6 +26,7 @@ export function useCustomValue({
   onChange: (value: string) => void
 }): { options: ValueOption[]; pick: (value: string) => void; below: ReactNode } {
   const [text, setText] = useState<string | null>(null)
+  const limits = useId()
   const fitting = presets.filter(
     (o) => !range || (range.off && o.value === '0') || (Number(o.value) >= range.min && Number(o.value) <= range.max),
   )
@@ -49,10 +50,9 @@ export function useCustomValue({
   const n = Number(text.trim().replace(',', '.'))
   const filled = text.trim() !== ''
   const ok = filled && Number.isFinite(n) && n >= lo && n <= hi
-  const save = () => {
-    if (!ok) return
+  const close = (form: Element | null) => {
+    form?.closest('[data-row]')?.querySelector<HTMLElement>('[data-control] [role="combobox"]')?.focus()
     setText(null)
-    onChange(String(Math.round(n * scale)))
   }
 
   const below = (
@@ -60,10 +60,12 @@ export function useCustomValue({
       onClick={(e) => e.stopPropagation()}
       onSubmit={(e) => {
         e.preventDefault()
-        save()
+        if (!ok) return
+        close(e.currentTarget)
+        onChange(String(Math.round(n * scale)))
       }}
       onKeyDown={(e) => {
-        if (e.key === 'Escape') setText(null)
+        if (e.key === 'Escape') close(e.currentTarget)
       }}
       className="flex flex-wrap items-center justify-end gap-2"
     >
@@ -73,6 +75,7 @@ export function useCustomValue({
         enterKeyHint="done"
         aria-label={`Custom value in ${unit}`}
         aria-invalid={filled && !ok}
+        aria-describedby={limits}
         value={text}
         onChange={(e) => setText(e.target.value)}
         className="w-24 text-right"
@@ -81,10 +84,10 @@ export function useCustomValue({
       <button type="submit" disabled={!ok} className={buttonClass('primary', 'sm')}>
         Save
       </button>
-      <button type="button" onClick={() => setText(null)} className={buttonClass('ghost', 'sm')}>
+      <button type="button" onClick={(e) => close(e.currentTarget)} className={buttonClass('ghost', 'sm')}>
         Cancel
       </button>
-      <p className={filled && !ok ? 'basis-full text-right text-xs text-amber-300' : 'basis-full text-right text-xs text-base-500'}>
+      <p id={limits} className={filled && !ok ? 'basis-full text-right text-xs text-amber-300' : 'basis-full text-right text-xs text-base-500'}>
         {shown(lo)} to {shown(hi)} {unit}
       </p>
     </form>

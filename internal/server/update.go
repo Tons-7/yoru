@@ -33,7 +33,11 @@ func (s *Server) updateRestart(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusServiceUnavailable, map[string]any{"error": "updater unavailable"})
 		return
 	}
+	staged := s.updater.Status().Staged
 	if err := s.updater.Install(); err != nil {
+		if staged != "" {
+			s.notInstalled.Store(staged)
+		}
 		send(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}

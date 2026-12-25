@@ -2,11 +2,17 @@ package library
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
+	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -44,6 +50,10 @@ type Finder struct {
 
 	seriesMu   sync.Mutex
 	seriesSeen map[int]seriesMemo
+
+	foundMu sync.Mutex
+	found   map[foundKey]foundMemo
+	none    map[[2]int]time.Time
 }
 
 type seriesMemo struct {
@@ -55,6 +65,10 @@ type asked struct {
 	words  string
 	pasted *indexer.Torrent
 	until  time.Time
+}
+
+func (a asked) pastes(t indexer.Torrent) bool {
+	return a.pasted != nil && t.Indexer != Pasted && strings.EqualFold(t.InfoHash, a.pasted.InfoHash)
 }
 
 const askedFor = 10 * time.Minute
@@ -107,7 +121,7 @@ func NewFinder(s *store.Store, idx indexer.Source, log *slog.Logger) *Finder {
 	return &Finder{store: s, indexer: idx, log: log}
 }
 
-var ErrNoSearchTitle = errors.New("no title in Latin letters to search by: choose a release by hand with Change release")
+var ErrNoSearchTitle = errors.New("this show has no title in Latin letters to search by: choose a release by hand, by typing its name or pasting a magnet link")
 
 var ErrNoIndexers = errors.New("no release sites yet: add one under Settings › Downloads › Release sites")
 
@@ -134,15 +148,22 @@ type Request struct {
 
 	Counted int
 
-	Apart, Film bool
+	SeasonLength int
+
+	Apart, Film, Movie bool
 
 	Subtitle [][]string
+
+	Words [][]string
 
 	Shows []string
 
 	Cour Cour
 
 	Prefs score.Preferences
+
+	Background bool
+	Raws       bool
 }
 
 type Cour struct {
@@ -150,16 +171,33 @@ type Cour struct {
 	Siblings []string
 	Parts    []int
 
+	Begun [][]string
+	Arcs  [][]string
+	Named [][]string
+
 	Later bool
 
 	Bases [][]string
+	Short []string
+
+	First []string
+	Names []string
+	Films []string
 }
 
 type Candidates struct {
 	Queries []string       `json:"queries"`
 	Results []score.Result `json:"results"`
 	Best    *score.Result  `json:"best,omitempty"`
+	Problem string         `json:"problem,omitempty"`
+	Asked   *Asked         `json:"asked,omitempty"`
 	req     Request
+}
+
+type Asked struct {
+	Found   int    `json:"found"`
+	Dropped int    `json:"dropped"`
+	Problem string `json:"problem,omitempty"`
 }
 
 func (f *Finder) learnRelations(ctx context.Context, animeID int) {
@@ -200,6 +238,7 @@ func (f *Finder) franchiseOf(ctx context.Context, animeID int) (store.Franchise,
 }
 
 func (f *Finder) Find(ctx context.Context, req Request) (Candidates, error) {
+	asked := foundKey{req.AnimeID, req.Episode, req.Season}
 	f.learnRelations(ctx, req.AnimeID)
 	if _, ok := ctx.Value(findMemoKey{}).(*findMemo); !ok {
 		ctx = context.WithValue(ctx, findMemoKey{}, &findMemo{franchise: map[int]store.Franchise{}})
@@ -253,10 +292,21 @@ func (f *Finder) Find(ctx context.Context, req Request) (Candidates, error) {
 	} else if adultErr != nil {
 		f.log.Warn("adult flag unreadable", "anime", req.AnimeID, "err", adultErr)
 	}
+	ctx, partial := indexer.CollectFailures(ctx)
+	looking := ctx
+	if req.Background {
+		var stop context.CancelFunc
+		looking, stop = context.WithTimeout(ctx, time.Minute)
+		defer stop()
+	}
 	var batches []searchBatch
 	switch {
 	case indexer.Configured(source):
-		batches = f.searchAll(ctx, source, queries)
+		atOnce := searchConcurrency
+		if req.Background {
+			atOnce = backgroundConcurrency
+		}
+		batches = f.searchAll(looking, source, queries, atOnce)
 		if err := allFailed(batches); err != nil {
 			if ask.pasted == nil {
 				return Candidates{}, err
@@ -265,7 +315,7 @@ func (f *Finder) Find(ctx context.Context, req Request) (Candidates, error) {
 		}
 		if countResults(batches) == 0 {
 			if short := shortTerms(titles, english); len(short) > 0 {
-				batches = append(batches, f.searchAll(ctx, source, short)...)
+				batches = append(batches, f.searchAll(looking, source, short, atOnce)...)
 			}
 		}
 	case ask.pasted == nil:
@@ -283,14 +333,42 @@ func (f *Finder) Find(ctx context.Context, req Request) (Candidates, error) {
 	seen := map[string]struct{}{}
 	var cands []score.Candidate
 	var used []string
+	down := partial.Errors()
+	if len(down) > 0 {
+		f.log.Warn("a release site did not answer", "anime", req.AnimeID, "episode", req.Episode, "problem", siteProblems(down))
+	}
+	var typed *Asked
+	swarms := knownSwarms(batches)
+	aired := f.airedIn(ctx, req, append(append([]string{}, titles...), english))
+	onlySpecial := req.Film && !req.Movie && f.onlySpecial(ctx, req.AnimeID)
 
-	for _, batch := range batches {
+	raws := req.Raws && !adult && req.Prefs.Audio != "dub" && indexer.Configured(source)
+	for i := 0; ; i++ {
+		if i == len(batches) {
+			if !raws || slices.ContainsFunc(cands, func(c score.Candidate) bool { return !c.WrongShow && !c.WrongFilm }) {
+				break
+			}
+			raws = false
+			batches = append(batches, f.rawsOf(looking, source, req, titles, english)...)
+			if i == len(batches) {
+				break
+			}
+		}
+		batch := batches[i]
 		results := batch.results
-		used = append(used, batch.query)
+		mine := i == 0 && ask.words != "" && batch.query == ask.words
+		if mine {
+			typed = &Asked{Found: len(results)}
+		}
 		if batch.err != nil {
 			f.log.Warn("indexer search failed", "query", batch.query, "err", batch.err)
+			down = append(down, batch.err)
+			if mine {
+				typed.Problem = siteProblems([]error{batch.err})
+			}
 			continue
 		}
+		used = append(used, batch.query)
 
 		for _, t := range results {
 			if _, dup := seen[t.InfoHash]; dup {
@@ -300,15 +378,23 @@ func (f *Finder) Find(ctx context.Context, req Request) (Candidates, error) {
 
 			rel := parse.Parse(t.Title)
 			pasted := t.Indexer == Pasted
+			if best, ok := swarms[strings.ToLower(t.InfoHash)]; ok && !pasted {
+				t.Seeders, t.Leechers, t.SeedersKnown = best.Seeders, best.Leechers, true
+			}
 			c := score.Candidate{
 				Torrent: t, Release: rel, TotalEpisodes: total, RuntimeMinutes: runtime,
-				WrongShow: !pasted && !identity.matches(rel, t.Title),
+				WrongShow: !pasted && (!identity.matches(rel, t.Title) || aired.contradicts(t.Title, rel) || aired.uploadedBefore(t.Published)),
 				ByHand:    pasted,
+				OnePart:   req.Film,
+				Movie:     req.Movie,
+				Own:       req.Words,
 				Season:    req.Season,
 				Counted:   req.Counted,
 				Others:    others,
 				Named:     named,
 				Held:      held[strings.ToLower(t.InfoHash)],
+
+				OnlySpecial: onlySpecial,
 			}
 			if series != nil {
 				c.Film = &series.key
@@ -325,9 +411,17 @@ func (f *Finder) Find(ctx context.Context, req Request) (Candidates, error) {
 			} else {
 				_, listed := bestByHash[strings.ToLower(t.InfoHash)]
 				if !pasted && !listed && !verifies(rel, req) {
+					if mine {
+						typed.Dropped++
+					}
+					if ask.pastes(t) {
+						delete(seen, t.InfoHash)
+					}
 					continue
 				}
 				c.Confirmed, c.Numbers, c.Episode = confirms(rel, req), numbersFor(rel, req), req.Episode
+				c.SeasonStated = req.Season > 1 && spans(rel, req.Season)
+				c.OwnCount = (pasted || listed || c.SeasonStated) && req.Alias.Tvdb <= req.Episode
 			}
 			if info, ok := bestByHash[strings.ToLower(t.InfoHash)]; ok {
 				c.SeaDexBest, c.SeaDexGroup, c.SeaDexListed = info.IsBest, true, true
@@ -337,11 +431,15 @@ func (f *Finder) Find(ctx context.Context, req Request) (Candidates, error) {
 				c.SeaDexGroup = true
 				c.SeaDexNotes, c.SeaDexCompare, c.SeaDexIncomplete = info.Notes, info.Comparison, info.Incomplete
 			}
+			if c.WrongShow && ask.pastes(t) {
+				delete(seen, t.InfoHash)
+				continue
+			}
 			cands = append(cands, c)
 		}
 	}
 
-	out := Candidates{Queries: used, Results: score.Rank(cands, req.Prefs), req: req}
+	out := Candidates{Queries: used, Results: score.Rank(cands, req.Prefs), Problem: siteProblems(down), Asked: typed, req: req}
 	if len(out.Results) > 0 && out.Results[0].AutoPick {
 		best := out.Results[0]
 		out.Best = &best
@@ -350,7 +448,24 @@ func (f *Finder) Find(ctx context.Context, req Request) (Candidates, error) {
 		pasted := out.Results[i]
 		out.Results = append([]score.Result{pasted}, slices.Delete(out.Results, i, i+1)...)
 	}
+	if out.Best != nil || out.Problem == "" && !req.Raws && !req.Background {
+		f.noteNone(asked.animeID, asked.episode, out.Best == nil && len(score.SpecialPacks(out.Results, req.Prefs)) == 0)
+	}
+	f.remember(asked, slices.Clone(out.Results))
 	return out, nil
+}
+
+func knownSwarms(batches []searchBatch) map[string]indexer.Torrent {
+	out := map[string]indexer.Torrent{}
+	for _, b := range batches {
+		for _, t := range b.results {
+			hash := strings.ToLower(t.InfoHash)
+			if best, ok := out[hash]; t.SeedersKnown && (!ok || t.Seeders > best.Seeders) {
+				out[hash] = t
+			}
+		}
+	}
+	return out
 }
 
 func allFailed(batches []searchBatch) error {
@@ -372,13 +487,17 @@ type searchFailed struct{ errs []error }
 func (e searchFailed) Unwrap() []error { return e.errs }
 
 func (e searchFailed) Error() string {
+	return "couldn't search for releases: " + siteProblems(e.errs)
+}
+
+func siteProblems(errs []error) string {
 	var parts []string
-	for _, err := range flatten(e.errs) {
-		if p := siteProblem(err); !slices.Contains(parts, p) {
+	for _, err := range flatten(errs) {
+		if p := SiteProblem(err); !slices.Contains(parts, p) {
 			parts = append(parts, p)
 		}
 	}
-	return "couldn't search for releases: " + strings.Join(parts, "; ")
+	return strings.Join(parts, "; ")
 }
 
 func flatten(errs []error) []error {
@@ -393,7 +512,7 @@ func flatten(errs []error) []error {
 	return out
 }
 
-func siteProblem(err error) string {
+func SiteProblem(err error) string {
 	site, rest, ok := strings.Cut(err.Error(), ": ")
 	if !ok {
 		return err.Error()
@@ -411,8 +530,27 @@ func siteProblem(err error) string {
 	if _, ok := errors.AsType[*net.OpError](err); ok {
 		return site + " is unreachable"
 	}
+	if invalid, ok := errors.AsType[x509.CertificateInvalidError](err); ok && invalid.Reason == x509.Expired {
+		return site + "'s certificate is not valid on today's date; check this PC's clock"
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return site + " answered with a certificate that isn't its own; your network may be blocking it"
+	}
+	if wrapped, ok := errors.AsType[*url.Error](err); ok {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return site + " closed the connection"
+		}
+		rest = wrapped.Err.Error()
+	}
 	rest = strings.TrimPrefix(rest, site+": ")
+	if paused, ok := errors.AsType[*indexer.Paused](err); ok && paused.Status == http.StatusTooManyRequests && paused.Wait > time.Minute {
+		return fmt.Sprintf("%s is busy; try again in %d minutes", site, int(math.Ceil(paused.Wait.Minutes())))
+	}
 	switch {
+	case strings.HasPrefix(rest, "HTTP 403"):
+		return site + " turned Yoru away"
+	case strings.HasPrefix(rest, "HTTP 404"):
+		return site + " has no search at that address"
 	case strings.HasPrefix(rest, "HTTP 429"):
 		return site + " is busy; try again in a minute"
 	case strings.HasPrefix(rest, "HTTP 5"):
@@ -442,6 +580,7 @@ func (f *Finder) EpisodeNumbers(ctx context.Context, animeID int) ([]int, error)
 		return nil, err
 	}
 
+	limit, firm := f.store.EpisodeLimit(ctx, animeID)
 	seen := map[int]struct{}{}
 	for _, r := range found.Results {
 		if r.WrongShow {
@@ -452,8 +591,12 @@ func (f *Finder) EpisodeNumbers(ctx context.Context, animeID int) ([]int, error)
 			continue
 		}
 		switch {
-		case rel.EpisodeEnd > rel.Episode && rel.Episode > 0:
-			for n := rel.Episode; n <= rel.EpisodeEnd && n-rel.Episode < 2000; n++ {
+		case firm && wholeSeason(rel, found.req) && (r.Torrent.Seeders > 0 || !r.Torrent.SeedersKnown) && f.store.Finished(ctx, animeID):
+			for n := 1; n <= limit && n < 2000; n++ {
+				seen[n] = struct{}{}
+			}
+		case rel.EpisodeEnd > rel.Episode:
+			for n := max(rel.Episode, 1); n <= rel.EpisodeEnd && n-rel.Episode < 2000; n++ {
 				seen[n] = struct{}{}
 			}
 		case rel.Episode > 0:
@@ -461,7 +604,6 @@ func (f *Finder) EpisodeNumbers(ctx context.Context, animeID int) ([]int, error)
 		}
 	}
 
-	limit, firm := f.store.EpisodeLimit(ctx, animeID)
 	offsets := f.earlierCounts(ctx, animeID)
 	out := make([]int, 0, len(seen))
 	for n := range seen {
@@ -581,7 +723,7 @@ func (f *Finder) numbering(ctx context.Context, req Request, titles []string, en
 	}
 	for _, t := range append([]string{english}, titles...) {
 		for _, name := range []string{t, baseTitle(t)} {
-			if n, _ := parse.NumeralSeason(name); n > 0 && !slices.Contains(req.Numerals, n) {
+			if n, roman := parse.NumeralSeason(name); n > 0 && (roman || n != req.Part) && !slices.Contains(req.Numerals, n) {
 				req.Numerals = append(req.Numerals, n)
 			}
 		}
@@ -598,12 +740,12 @@ func (f *Finder) numbering(ctx context.Context, req Request, titles []string, en
 	req.Apart = !series(format)
 	if req.Apart {
 		total, _ := f.store.EpisodeCount(ctx, req.AnimeID)
-		req.Film = total == 1 || (total == 0 && strings.EqualFold(*format, "MOVIE"))
-		if req.Film && !strings.EqualFold(*format, "MOVIE") {
-			req.Subtitle = subtitleWords(append([]string{english}, titles...))
+		req.Movie = strings.EqualFold(*format, "MOVIE")
+		req.Film = total == 1 || (total == 0 && req.Movie)
+		req.Words = subtitleWords(append([]string{english}, titles...))
+		if req.Film && !req.Movie {
+			req.Subtitle = req.Words
 		}
-	}
-	if req.Film {
 		req.Shows = f.showNames(ctx, req.AnimeID, append([]string{english}, titles...))
 	}
 
@@ -611,23 +753,43 @@ func (f *Finder) numbering(ctx context.Context, req Request, titles []string, en
 	if !req.Apart && (!req.Alias.StatedTvdb || !req.Alias.StatedAbsolute) {
 		derived := f.derivedAlias(ctx, req, titles, english)
 		if !req.Alias.StatedTvdb {
-			req.Alias.Tvdb = derived.Tvdb
+			req.Alias.Tvdb, req.Alias.TvdbSeason = derived.Tvdb, derived.TvdbSeason
 		}
 		if !req.Alias.StatedAbsolute {
 			req.Alias.Absolute = derived.Absolute
 		}
 	}
+	req.SeasonLength = f.seasonLength(ctx, req)
 	req.Cour = f.cour(ctx, req, titles, english)
 	return req
 }
 
 func (f *Finder) PackScope(ctx context.Context, animeID, episode, season int) torrent.Scope {
+	_, scope := f.packRequest(ctx, animeID, episode, season)
+	return scope
+}
+
+func (f *Finder) packRequest(ctx context.Context, animeID, episode, season int) (Request, torrent.Scope) {
 	titles, _ := f.store.SearchTitles(ctx, animeID)
 	english, _ := f.store.EnglishTitle(ctx, animeID)
 	req := f.numbering(ctx, Request{AnimeID: animeID, Episode: episode, Season: season}, titles, english)
 	named, _ := f.store.EpisodeTitles(ctx, animeID)
-	return torrent.Scope{Season: req.Season, Counted: req.Counted, Named: named,
+	return req, torrent.Scope{Season: req.Season, Counted: req.Counted, Named: named,
 		Others: otherEntries(req, append(append([]string{}, titles...), english))}
+}
+
+func (f *Finder) PackView(ctx context.Context, animeID int) PackView {
+	return PackView{Scope: f.PackScope(ctx, animeID, 1, 0), Film: f.filmKey(ctx, animeID, 1)}
+}
+
+func (f *Finder) filmKey(ctx context.Context, animeID, episode int) *film.Key {
+	if episode > 1 {
+		return nil
+	}
+	if s := f.knownSeries(ctx, animeID); s != nil {
+		return &s.key
+	}
+	return nil
 }
 
 func (f *Finder) defaultSeason(ctx context.Context, animeID int, titles []string) int {
@@ -641,14 +803,38 @@ func (f *Finder) defaultSeason(ctx context.Context, animeID int, titles []string
 	}
 	for _, t := range titles {
 		n, roman := parse.NumeralSeason(t)
-		if n == 0 {
+		if n == 0 || !roman && f.seasonTaken(ctx, animeID, n) {
 			continue
 		}
-		if roman || f.laterSeason(ctx, animeID) {
+		if roman && n != 5 && n != 10 || f.laterSeason(ctx, animeID) {
 			return n
 		}
 	}
+	if !series(f.store.Format(ctx, animeID)) {
+		return 1
+	}
+	for _, t := range titles {
+		if _, tail, ok := strings.Cut(t, ": "); ok {
+			n, roman := parse.NumeralSeason(tail)
+			if n == 0 || n != f.franchiseSeason(ctx, animeID) {
+				continue
+			}
+			if roman && n != 5 && n != 10 || f.laterSeason(ctx, animeID) {
+				return n
+			}
+		}
+	}
 	return 1
+}
+
+func (f *Finder) seasonTaken(ctx context.Context, animeID, n int) bool {
+	franchise, err := f.franchiseOf(ctx, animeID)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(franchise.Seasons, func(s store.Season) bool {
+		return s.ID != animeID && series(s.Format) && (parse.SeasonOf(s.Romaji) == n || s.English != nil && parse.SeasonOf(*s.English) == n)
+	})
 }
 
 func (f *Finder) franchiseSeason(ctx context.Context, animeID int) int {
@@ -733,8 +919,9 @@ func (f *Finder) derivedAlias(ctx context.Context, req Request, titles []string,
 		}
 	}
 
+	season := f.sameSeason(ctx, req)
 	var absolute, run int
-	var counted, split bool
+	var counted, split, foreign bool
 	for _, s := range franchise.Seasons {
 		if s.ID == req.AnimeID {
 			break
@@ -749,8 +936,8 @@ func (f *Finder) derivedAlias(ctx context.Context, req Request, titles []string,
 
 		names, _ := f.store.SearchTitles(ctx, s.ID)
 		run += *s.Episodes
-		if namedBy(bases, append(names, s.Romaji)) {
-			counted = true
+		if namedBy(bases, append(names, s.Romaji)) && (req.Season < 2 || season[s.ID]) {
+			counted, foreign = true, foreign || !season[s.ID]
 			continue
 		}
 		split = split || counted
@@ -760,11 +947,68 @@ func (f *Finder) derivedAlias(ctx context.Context, req Request, titles []string,
 	alias := store.EpisodeAlias{}
 	if run > 0 && !split {
 		alias.Tvdb = run + req.Episode
+		if !foreign {
+			alias.TvdbSeason = max(req.Season, req.Counted)
+		}
 	}
 	if absolute > 0 {
 		alias.Absolute = absolute + req.Episode
 	}
 	return alias
+}
+
+func (f *Finder) sameSeason(ctx context.Context, req Request) map[int]bool {
+	franchise, err := f.franchiseOf(ctx, req.AnimeID)
+	if err != nil {
+		return nil
+	}
+	place := map[int]int{}
+	n := 0
+	out := map[int]bool{}
+	for _, s := range franchise.Seasons {
+		if !series(s.Format) {
+			continue
+		}
+		english := ""
+		if s.English != nil {
+			english = *s.English
+		}
+		if n == 0 || max(parse.PartOf(s.Romaji), parse.PartOf(english)) < 2 {
+			n++
+		}
+		place[s.ID] = n
+		if req.Season > 1 && (parse.SeasonOf(s.Romaji) == req.Season || parse.SeasonOf(english) == req.Season) {
+			out[s.ID] = true
+		}
+	}
+	for id, at := range place {
+		if at == place[req.AnimeID] {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+func (f *Finder) seasonLength(ctx context.Context, req Request) int {
+	if req.Alias.Tvdb == 0 && req.Alias.Absolute == 0 {
+		return 0
+	}
+	parts := f.sameSeason(ctx, req)
+	if !parts[req.AnimeID] {
+		return 0
+	}
+	total := 0
+	for id := range parts {
+		n, _ := f.store.EpisodeLimit(ctx, id)
+		if n <= 0 {
+			n = f.store.LastCatalogued(ctx, id)
+		}
+		if n <= 0 {
+			return 0
+		}
+		total += n
+	}
+	return total
 }
 
 func namedBy(bases map[string]bool, names []string) bool {
@@ -796,6 +1040,8 @@ func (f *Finder) cour(ctx context.Context, req Request, titles []string, english
 		}
 		if words := significantWords(base); len(words) > 0 {
 			c.Bases = append(c.Bases, lower(words))
+		} else if name := releaseName(base); name != "" {
+			c.Short = append(c.Short, name)
 		}
 	}
 
@@ -811,11 +1057,23 @@ func (f *Finder) cour(ctx context.Context, req Request, titles []string, english
 	}
 
 	count := map[string]int{}
+	var before []string
+	taken := map[string]bool{}
 	for _, s := range franchise.Seasons {
 		if s.ID == req.AnimeID {
 			continue
 		}
 		names, _ := f.store.SearchTitles(ctx, s.ID)
+		for _, name := range names {
+			taken[undashed(name)] = true
+		}
+		if !series(s.Format) {
+			for _, name := range names {
+				if film := releaseName(name); film != "" && !slices.ContainsFunc(all, func(t string) bool { return releaseName(t) == film }) {
+					c.Films = append(c.Films, film)
+				}
+			}
+		}
 		theirs := wordSet(names...)
 		for w := range theirs {
 			if !mine[w] {
@@ -823,10 +1081,29 @@ func (f *Finder) cour(ctx context.Context, req Request, titles []string, english
 			}
 		}
 		if s.Ordinal < ordinal && series(s.Format) {
+			before = append(before, names...)
 			for _, name := range names {
 				for _, t := range all {
+					if head, tail, ok := strings.Cut(t, ": "); ok && releaseName(name) != "" && releaseName(head) == releaseName(name) {
+						c.First = append(c.First, releaseName(name))
+						if added := addedWords(tail, wordSet(head)); len(added) > 0 {
+							c.Begun = append(c.Begun, added)
+						}
+					}
 					if b := baseTitle(t); b != "" && strings.EqualFold(cleanQuery(b), cleanQuery(name)) {
 						c.Later = true
+						if added := addedWords(t, wordSet(b)); len(added) > 0 {
+							c.Begun = append(c.Begun, added)
+						}
+					}
+				}
+			}
+		}
+		if s.Ordinal > ordinal && !c.Later {
+			for _, name := range names {
+				if longerThanAny(name, all) {
+					if added := addedWords(name, mine); len(added) > 0 {
+						c.Arcs = append(c.Arcs, added)
 					}
 				}
 			}
@@ -842,18 +1119,52 @@ func (f *Finder) cour(ctx context.Context, req Request, titles []string, english
 			delete(own, w)
 		}
 	}
+	for _, t := range all {
+		if n := undashed(t); n != "" && !taken[n] {
+			c.Names = append(c.Names, n)
+		}
+	}
 	for w, n := range count {
 		if n == 1 {
 			c.Siblings = append(c.Siblings, w)
 		}
 	}
+	c.Begun = slices.DeleteFunc(c.Begun, func(words []string) bool {
+		return slices.ContainsFunc(before, func(name string) bool { return namesAny(name, [][]string{words}) })
+	})
 	for w := range own {
 		c.Own = append(c.Own, w)
+	}
+	for _, t := range all {
+		if words := slices.DeleteFunc(slices.Sorted(maps.Keys(wordSet(t))), func(w string) bool { return !own[w] }); len(words) > 0 {
+			c.Named = append(c.Named, words)
+		}
 	}
 	slices.Sort(c.Siblings)
 	slices.Sort(c.Own)
 	slices.Sort(c.Parts)
 	return c
+}
+
+func addedWords(title string, known map[string]bool) []string {
+	var out []string
+	for w := range wordSet(title) {
+		if !known[w] {
+			out = append(out, w)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func longerThanAny(name string, titles []string) bool {
+	long := releaseName(name)
+	for _, t := range titles {
+		if short := releaseName(t); short != "" && strings.HasPrefix(long, short+" ") {
+			return true
+		}
+	}
+	return false
 }
 
 func partOf(name string, titles []string) bool {
@@ -1006,16 +1317,24 @@ type searchBatch struct {
 	err     error
 }
 
-const searchConcurrency = 4
+const (
+	searchConcurrency     = 4
+	backgroundConcurrency = 2
+)
 
-func (f *Finder) searchAll(ctx context.Context, source indexer.Source, queries []string) []searchBatch {
+func (f *Finder) searchAll(ctx context.Context, source indexer.Source, queries []string, atOnce int) []searchBatch {
 	out := make([]searchBatch, len(queries))
-	slots := make(chan struct{}, searchConcurrency)
+	slots := make(chan struct{}, atOnce)
 
 	var wg sync.WaitGroup
 	for i, q := range queries {
 		wg.Go(func() {
-			slots <- struct{}{}
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				out[i] = searchBatch{query: q, err: ctx.Err()}
+				return
+			}
 			defer func() { <-slots }()
 
 			results, err := source.Search(ctx, indexer.Query{Text: q})
@@ -1026,6 +1345,18 @@ func (f *Finder) searchAll(ctx context.Context, source indexer.Source, queries [
 	return out
 }
 
+func (f *Finder) rawsOf(ctx context.Context, source indexer.Source, req Request, titles []string, english string) []searchBatch {
+	if aired, _ := f.store.EpisodeAired(ctx, req.AnimeID, req.Episode); !aired || req.Episode <= 0 {
+		return nil
+	}
+	terms := searchTerms(titles, english, req.Episode, 0, 0, nil, false)
+	if len(terms) == 0 {
+		return nil
+	}
+	results, err := source.Search(ctx, indexer.Query{Text: terms[0], Category: indexer.CategoryRaw})
+	return []searchBatch{{query: terms[0] + " raw", results: results, err: err}}
+}
+
 func marked(rel parse.Release, req Request) (own, sibling bool) {
 	words := wordSet(rel.Title)
 	for _, w := range req.Cour.Siblings {
@@ -1034,28 +1365,41 @@ func marked(rel parse.Release, req Request) (own, sibling bool) {
 	for _, w := range req.Cour.Own {
 		own = own || words[w]
 	}
-	sibling = sibling || slices.Contains(req.Cour.Parts, rel.Part)
+	sibling = sibling || slices.Contains(req.Cour.Parts, rel.Part) ||
+		(rel.Season == 0 && !req.Apart && namesAny(rel.Title, req.Cour.Arcs))
+	own = own || (!sibling && namesShow(rel, req) && namesAny(rel.Title, req.Cour.Begun))
 	samePart := rel.Part == req.Part || max(rel.Part, req.Part) <= 1 ||
 		req.Part == 0 && !slices.Contains(req.Cour.Parts, rel.Part)
 	own = own || (req.Part > 0 && rel.Part == req.Part) ||
-		(req.Season > 1 && samePart && (rel.Season == req.Season || numeralSeason(rel, req) == req.Season))
+		(req.Season > 1 && samePart && (rel.Season == req.Season || numeralSeason(rel, req) == req.Season ||
+			rel.Season == 0 && rel.Part == 0 && slices.Contains(req.Cour.Names, undashed(rel.Title))))
 	return own, sibling
+}
+
+func undashed(title string) string {
+	return releaseName(strings.ReplaceAll(title, " - ", " "))
 }
 
 func numeralSeason(rel parse.Release, req Request) int {
 	if rel.Season > 0 || rel.Part > 0 {
 		return 0
 	}
-	n, _ := parse.NumeralSeason(rel.Title)
-	if n < 2 || (slices.Contains(req.Numerals, n) && req.Season != n) {
-		return 0
+	for _, name := range altSplit.Split(rel.Title, -1) {
+		if n, _ := parse.NumeralSeason(name); n >= 2 && (!slices.Contains(req.Numerals, n) || req.Season == n) {
+			return n
+		}
 	}
-	return n
+	return 0
 }
 
 func bare(rel parse.Release, req Request) bool {
 	own, _ := marked(rel, req)
-	return req.Cour.Later && !own
+	return !own && (req.Cour.Later || namesTheFirst(rel, req))
+}
+
+func namesTheFirst(rel parse.Release, req Request) bool {
+	return !req.Apart && rel.Season <= 1 && rel.Part == 0 && !spans(rel, max(req.Season, req.Counted)) &&
+		numeralSeason(rel, req) == 0 && slices.Contains(req.Cour.First, releaseName(rel.Title))
 }
 
 func numbersFor(rel parse.Release, req Request) []int {
@@ -1066,14 +1410,39 @@ func numbersFor(rel parse.Release, req Request) []int {
 	if tvdb := req.Alias.Tvdb; tvdb > 0 && tvdbCounts(rel, req) {
 		out = append(out, tvdb)
 	}
-	if abs := req.Alias.Absolute; abs > 0 && !slices.Contains(out, abs) {
+	if abs := req.Alias.Absolute; abs > 0 && !slices.Contains(out, abs) && !countsItsOwn(rel, req) && (rel.Batch || !seasonsOwn(rel, req, abs)) {
 		out = append(out, abs)
 	}
 	return out
 }
 
 func tvdbCounts(rel parse.Release, req Request) bool {
-	return req.Alias.Tvdb > req.Episode || (req.Alias.TvdbSeason > 0 && rel.Season == req.Alias.TvdbSeason)
+	alias := req.Alias
+	if alias.TvdbSeason > 0 && max(rel.Season, numeralSeason(rel, req)) == alias.TvdbSeason {
+		return true
+	}
+	return alias.Tvdb > req.Episode && !seasonsOwn(rel, req, alias.Tvdb)
+}
+
+func seasonsOwn(rel parse.Release, req Request, n int) bool {
+	season := max(rel.Season, numeralSeason(rel, req))
+	if season < 2 || season != req.Season && season != req.Counted {
+		return false
+	}
+	return req.SeasonLength == 0 || n <= req.SeasonLength
+}
+
+func countsItsOwn(rel parse.Release, req Request) bool {
+	return rel.Batch && rel.Episode > 0 && rel.Episode <= req.Alias.Absolute-req.Episode &&
+		rel.EpisodeEnd > 0 && rel.EpisodeEnd <= req.SeasonLength && namesAny(rel.Title, req.Cour.Named)
+}
+
+func countsTheWholeShow(rel parse.Release, req Request) bool {
+	if rel.Season != 1 || rel.Batch || !names(rel, req) {
+		return false
+	}
+	return req.Alias.TvdbSeason == 1 && rel.Episode == req.Alias.Tvdb ||
+		rel.Episode == req.Alias.Absolute && (req.Season > 2 || req.Episode > 2)
 }
 
 func covers(rel parse.Release, n int) bool {
@@ -1082,6 +1451,9 @@ func covers(rel parse.Release, n int) bool {
 
 func namesShow(rel parse.Release, req Request) bool {
 	words := wordSet(rel.Title)
+	if len(words) == 0 && slices.Contains(req.Cour.Short, releaseName(rel.Title)) {
+		return true
+	}
 	for _, base := range req.Cour.Bases {
 		var hits int
 		for _, w := range base {
@@ -1117,7 +1489,8 @@ func names(rel parse.Release, req Request) bool {
 }
 
 func broadcast(rel parse.Release, req Request) bool {
-	return rel.Season > 1 && req.Cour.Later && names(rel, req)
+	stated := rel.Season == req.Season || rel.Season == req.Alias.TvdbSeason
+	return rel.Season > 1 && (stated || !req.Alias.StatedTvdb && req.Season < 2) && req.Cour.Later && names(rel, req)
 }
 
 func numbered(rel parse.Release, req Request) (stated, inBatch bool) {
@@ -1129,25 +1502,38 @@ func numbered(rel parse.Release, req Request) (stated, inBatch bool) {
 		stated = stated || rel.Episode == tvdb
 		inBatch = inBatch || covers(rel, tvdb)
 	}
-	if abs := req.Alias.Absolute; abs > 0 && names(rel, req) {
+	if abs := req.Alias.Absolute; abs > 0 && names(rel, req) && !seasonsOwn(rel, req, abs) && !countsItsOwn(rel, req) {
 		stated = stated || rel.Episode == abs
 		inBatch = inBatch || covers(rel, abs)
 	}
 	return stated, inBatch
 }
 
+var filmedInCinema = regexp.MustCompile(`(?i)\b(?:hd[\s._-]?)?cam(?:[\s._-]?rip)?\b|\bhd[\s._-]?ts\b|\btele(?:sync|cine)\b`)
+
 func confirms(rel parse.Release, req Request) bool {
-	if req.Episode <= 0 {
+	if req.Episode <= 0 || req.Movie && filmedInCinema.MatchString(rel.Raw) {
 		return false
 	}
 	if !rel.Batch && namesAny(rel.Raw, req.Subtitle) {
 		return true
 	}
-	stated, inBatch := numbered(rel, req)
-	if stated || (inBatch && rel.Episode > 0) {
+	if req.Film && rel.Batch {
+		says := !req.Movie && specialFile.MatchString(rel.Raw) || req.Movie && movieFile.MatchString(rel.Raw)
+		return says || (rel.EpisodeEnd == 0 && namesAny(rel.Raw, req.Words))
+	}
+	if req.Movie && rel.Episode == 0 && (namesAny(rel.Raw, req.Words) || rel.Season == 0 && namesAny(rel.Title, req.Cour.Named)) {
 		return true
 	}
-	return rel.Batch && rel.Episode == 0 && rel.Season > 0 && rel.Season == req.Season && !req.Cour.Later
+	stated, inBatch := numbered(rel, req)
+	if stated || (inBatch && (rel.Episode > 0 || rel.EpisodeEnd > 0)) {
+		return true
+	}
+	return wholeSeason(rel, req)
+}
+
+func wholeSeason(rel parse.Release, req Request) bool {
+	return rel.Batch && rel.Episode == 0 && rel.Season > 0 && rel.Season == req.Season && !req.Cour.Later && !bare(rel, req)
 }
 
 func verifies(rel parse.Release, req Request) bool {
@@ -1170,7 +1556,17 @@ func verifies(rel parse.Release, req Request) bool {
 		(rel.Season > 0 || slices.Contains(req.Shows, releaseName(rel.Title))) {
 		return false
 	}
+	if req.Apart && !req.Film && showsOwnEpisode(rel, req) {
+		return false
+	}
 	if rel.Special && req.Episode > 0 && !req.Apart {
+		return false
+	}
+	if listed, ours := req.Alias.ListedSeason, max(req.Season, req.Counted); !req.Apart && ours > 1 && listed > 1 && listed != ours &&
+		spans(rel, ours) && spans(rel, listed) {
+		return false
+	}
+	if !req.Apart && !rel.Batch && rel.Episode == 0 && namesFilm(rel, req) {
 		return false
 	}
 
@@ -1187,16 +1583,51 @@ func verifies(rel parse.Release, req Request) bool {
 	if req.Alias.Tvdb > req.Episode && rel.Episode == req.Alias.Tvdb && broadcast(rel, req) {
 		return true
 	}
-	if req.Season > 1 && rel.Season > 0 && rel.Season != req.Season && !spans(rel, req.Season) {
+	if req.Season > 1 && rel.Season > 0 && rel.Season != req.Season && !spans(rel, req.Season) && !countsTheWholeShow(rel, req) {
 		return false
 	}
 	if n := numeralSeason(rel, req); n > 0 && n != max(req.Season, 1) {
 		return false
 	}
-	if req.Season == 1 && rel.Season > 1 && rel.Season != req.Counted && !spans(rel, req.Counted) {
+	if strangeNumeral(rel, req) {
+		return false
+	}
+	if req.Season == 1 && rel.Season > 1 && rel.Season != req.Counted && !spans(rel, req.Counted) &&
+		(req.Counted < 2 || sibling || !namesAny(rel.Title, req.Cour.Named) || !oneSeason(rel, req)) {
 		return false
 	}
 	return true
+}
+
+const longestSeason = 60
+
+func oneSeason(rel parse.Release, req Request) bool {
+	return !rel.Batch && (rel.Season == req.Alias.ListedSeason || req.SeasonLength > 0 && req.SeasonLength <= longestSeason)
+}
+
+func strangeNumeral(rel parse.Release, req Request) bool {
+	if rel.Part == 0 {
+		return false
+	}
+	return slices.ContainsFunc(altSplit.Split(rel.Title, -1), func(name string) bool {
+		n, roman := parse.NumeralSeason(name)
+		return roman && n != req.Season && n != req.Counted && !slices.Contains(req.Numerals, n)
+	})
+}
+
+func namesFilm(rel parse.Release, req Request) bool {
+	name := releaseName(rel.Title)
+	return slices.ContainsFunc(req.Cour.Films, func(film string) bool { return name == film || strings.HasSuffix(name, " "+film) })
+}
+
+func showsOwnEpisode(rel parse.Release, req Request) bool {
+	if rel.Batch || rel.Special || rel.Episode == 0 || !slices.Contains(req.Shows, releaseName(rel.Title)) {
+		return false
+	}
+	if req.Alias.TvdbSeason > 0 && rel.Episode == req.Alias.Tvdb {
+		return false
+	}
+	return !specialFile.MatchString(rel.Raw) && !namesAny(rel.Raw, req.Words)
 }
 
 func spans(rel parse.Release, season int) bool {
@@ -1208,6 +1639,8 @@ const maxSearchTerms = 8
 var (
 	queryPunct  = regexp.MustCompile(`[?!:;,"'’“”~*<>|/\\()\[\]{}]+`)
 	querySeason = regexp.MustCompile(`(?i)\s*\b(?:S0*1|Season\s*1|1st\s+Season)\b`)
+	queryOpens  = regexp.MustCompile(`(^|\s)[-–—]+([^\s–—-])`)
+	queryCloses = regexp.MustCompile(`([^\s–—-])[-–—]+(\s|$)`)
 	querySpace  = regexp.MustCompile(`\s{2,}`)
 )
 
@@ -1215,6 +1648,8 @@ func cleanQuery(title string) string {
 	out := queryPunct.ReplaceAllString(title, " ")
 	out = querySeason.ReplaceAllString(out, "")
 	out = strings.ReplaceAll(out, ".", " ")
+	out = queryOpens.ReplaceAllString(out, "$1 $2")
+	out = queryCloses.ReplaceAllString(out, "$1 $2")
 	out = querySpace.ReplaceAllString(out, " ")
 	return strings.TrimSpace(strings.Trim(out, "-– "))
 }
@@ -1301,6 +1736,18 @@ func searchTerms(
 	}
 	for _, t := range latin {
 		push(t)
+	}
+	if episode > 0 && len(series) == 0 && len(terms) == maxSearchTerms && !slices.ContainsFunc(latin, func(t string) bool { return slices.Contains(terms, t) }) {
+		drop := len(terms) - 1
+		if narrower := slices.IndexFunc(terms, func(t string) bool { return strings.HasSuffix(t, " dual audio") }); narrower >= 0 {
+			drop = narrower
+		}
+		terms = slices.Delete(terms, drop, drop+1)
+		if base := cleanQuery(baseTitle(latin[0])); base != "" {
+			push(base)
+		} else {
+			push(latin[0])
+		}
 	}
 	return terms
 }

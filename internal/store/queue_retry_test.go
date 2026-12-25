@@ -57,6 +57,34 @@ func TestDeferredEpisodeWaitsForItsTime(t *testing.T) {
 	}
 }
 
+func TestAnEpisodeWithNoSeedersKeepsItsPlace(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedCatalogue(t, s, 100, "FINISHED", 12)
+	if _, err := s.Enqueue(ctx, 100, 1, []int{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	if next, _, _ := s.NextQueued(ctx); next.Episode != 1 {
+		t.Fatalf("started episode %d, want 1", next.Episode)
+	}
+	if err := s.Defer(ctx, 100, "1", errors.New("the seeders never answered"), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.QueuedDownloads(ctx)
+	if err != nil || len(rows) != 3 || rows[0].Episode != 1 {
+		t.Fatalf("line %+v (%v), want episode 1 still first", rows, err)
+	}
+	if next, _, _ := s.NextQueued(ctx); next.Episode != 2 {
+		t.Fatalf("started episode %d while 1 waits, want 2", next.Episode)
+	}
+	if _, err := s.w.Exec(`UPDATE download_queue SET retry_at = 1 WHERE ep_key = '1'`); err != nil {
+		t.Fatal(err)
+	}
+	if next, _, _ := s.NextQueued(ctx); next.Episode != 1 {
+		t.Errorf("started episode %d once the wait was over, want 1 before 3", next.Episode)
+	}
+}
+
 func TestAskingAgainEndsTheWait(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

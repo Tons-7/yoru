@@ -1,9 +1,13 @@
 import { lazy, Suspense, useEffect } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { Layout } from './components/Layout'
 import { Centered, LinkButton, Spinner } from './components/ui'
+import { offlineApp } from './lib/api'
+import { useDocumentTitle } from './lib/hooks'
 import { resumeSaving } from './lib/offline'
+import { refreshListState } from './lib/queries'
 import { useTheme } from './lib/theme'
 import { Home } from './pages/Home'
 
@@ -42,22 +46,23 @@ function ThemeFollower() {
   return null
 }
 
-const offline = window.location.pathname.startsWith('/saved') && new URLSearchParams(window.location.search).has('offline')
-
 export function App() {
   const { pathname } = useLocation()
+  const qc = useQueryClient()
   useEffect(() => {
-    if (!offline) resumeSaving()
-  }, [])
-  if (offline) {
+    if (!offlineApp) resumeSaving(() => refreshListState(qc))
+  }, [qc])
+  if (offlineApp) {
     return (
       <ErrorBoundary resetKey={pathname} back={{ href: '/saved?offline=1', label: 'Back to saved episodes' }}>
-        <Suspense fallback={<Loading />}>
-          <Routes>
-            <Route path="saved/:key" element={<SavedWatch offline />} />
-            <Route path="*" element={<Downloads offline />} />
-          </Routes>
-        </Suspense>
+        <main>
+          <Suspense fallback={<Loading />}>
+            <Routes>
+              <Route path="saved/:key" element={<SavedWatch offline />} />
+              <Route path="*" element={<Downloads offline />} />
+            </Routes>
+          </Suspense>
+        </main>
       </ErrorBoundary>
     )
   }
@@ -100,13 +105,14 @@ function ToSearch() {
 }
 
 function NotFound() {
+  useDocumentTitle('Page not found')
   return (
     <Centered>
       <div className="text-center">
         <p className="bg-linear-to-b from-accent-400 to-accent-600/40 bg-clip-text text-7xl font-bold tracking-tight text-transparent">
           404
         </p>
-        <p className="mt-2 text-base-200">That page does not exist.</p>
+        <h1 className="mt-2 text-base-200">That page does not exist.</h1>
         <p className="mt-1 text-sm text-base-500">The link may be old, or the show was removed.</p>
         <div className="mt-5 flex justify-center gap-2">
           <LinkButton to="/" variant="primary">

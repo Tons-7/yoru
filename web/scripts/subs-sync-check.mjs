@@ -1,4 +1,5 @@
 import { chromium } from 'playwright'
+import { canHide, hideTab } from './background-tab.mjs'
 
 const BASE = process.env.YORU_URL ?? 'http://127.0.0.1:4399'
 const LIB = process.env.YORU_LIB
@@ -45,6 +46,7 @@ const errors = []
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text().slice(0, 200)))
 page.on('pageerror', (e) => errors.push(`uncaught: ${e.message.slice(0, 200)}`))
 
+await canHide(page)
 await page.addInitScript(() => {
   window.__seeks = []
   document.addEventListener(
@@ -145,23 +147,42 @@ for (let i = 0; i < 6; i++) {
 check(samples >= 3, 'sampled the canvas while playing', `${samples} samples`)
 check(worst < 1.6, 'subtitles track the clock during normal playback', `worst offset ${worst.toFixed(2)}s (a cue spans 1.9s)`)
 
-const other = await context.newPage()
-await other.goto('about:blank')
+const due = (t) => t % 2 > 0.1 && t % 2 < 0.95
+const drawnSoon = async (first) => {
+  let r = first
+  for (const end = Date.now() + 2500; r.blank && Date.now() < end; r = await readSubtitle()) await sleep(100)
+  return r
+}
+const inSync = (r) => !r.blank && Math.abs(drift(r)) < 1.6
+const said = (r) => (r.blank ? `blank at ${r.time.toFixed(2)}` : `${drift(r).toFixed(2)}s off`)
 
 const hideFor = async (seconds, { paused = false } = {}) => {
-  if (paused) await page.evaluate(() => document.querySelector('video').pause())
+  if (paused) {
+    await page.evaluate(() => new Promise((done) => {
+      const v = document.querySelector('video')
+      const tick = () => {
+        const into = v.currentTime % 2
+        if (into > 0.3 && into < 0.7) {
+          v.pause()
+          return done()
+        }
+        requestAnimationFrame(tick)
+      }
+      tick()
+    }))
+  }
   const before = await page.evaluate(() => ({
     t: document.querySelector('video').currentTime,
     frames: window.__frames,
   }))
-  await other.bringToFront()
+  await hideTab(page, true)
   const visibility = await page.evaluate(() => document.visibilityState)
   await sleep(seconds * 1000)
-  await page.bringToFront()
+  await hideTab(page, false)
   const immediate = await readSubtitle()
   const frames = await page.evaluate(() => window.__frames)
   await sleep(1200)
-  const settled = await readSubtitle()
+  const settled = paused ? await readSubtitle() : await drawnSoon(await readSubtitle())
   return { before, visibility, immediate, settled, frames }
 }
 
@@ -177,18 +198,13 @@ check(
 )
 
 const immediateDrift = drift(away.immediate)
-const settledDrift = drift(away.settled)
 console.log(
   `     on return: t=${away.immediate.time.toFixed(2)} cue=${away.immediate.cue}` +
     ` (expected ${expectedCue(away.immediate.time)})` +
     ` | 1.2s later: t=${away.settled.time.toFixed(2)} cue=${away.settled.cue}` +
     ` (expected ${expectedCue(away.settled.time)})`,
 )
-check(
-  settledDrift === null || Math.abs(settledDrift) < 1.6,
-  'subtitles are back in sync shortly after returning',
-  settledDrift === null ? 'blank' : `${settledDrift.toFixed(2)}s`,
-)
+check(inSync(away.settled), 'subtitles are back in sync shortly after returning', said(away.settled))
 check(
   immediateDrift === null || Math.abs(immediateDrift) < 1.6,
   'subtitles are in sync at the instant of return (no stale cue)',
@@ -198,11 +214,11 @@ check(
 await page.evaluate(() => document.querySelector('video').play().catch(() => {}))
 await sleep(1500)
 away = await hideFor(8, { paused: true })
-const pausedDrift = drift(away.immediate)
+check(due(away.settled.time), 'paused while a line is due', away.settled.time.toFixed(2))
 check(
-  pausedDrift === null || Math.abs(pausedDrift) < 1.6,
+  inSync(away.settled) && (away.immediate.blank || inSync(away.immediate)),
   'a paused player comes back showing the right cue',
-  pausedDrift === null ? 'blank' : `${pausedDrift.toFixed(2)}s`,
+  `${said(away.immediate)}, then ${said(away.settled)}`,
 )
 
 await page.evaluate(() => {
@@ -212,9 +228,9 @@ await page.evaluate(() => {
   v.currentTime = 60
 })
 await sleep(500)
-await other.bringToFront()
+await hideTab(page, true)
 await sleep(12000)
-await page.bringToFront()
+await hideTab(page, false)
 await sleep(1500)
 
 const seeks = await page.evaluate(() => window.__seeks)
@@ -225,13 +241,8 @@ check(
   uninvited.length ? JSON.stringify(uninvited.slice(0, 4)) : `seeks: ${JSON.stringify(seeks)}`,
 )
 
-const after = await readSubtitle()
-const afterDrift = drift(after)
-check(
-  afterDrift === null || Math.abs(afterDrift) < 1.6,
-  'still in sync after a seek followed by a tab switch',
-  afterDrift === null ? 'blank' : `${afterDrift.toFixed(2)}s`,
-)
+const after = await drawnSoon(await readSubtitle())
+check(inSync(after), 'still in sync after a seek followed by a tab switch', said(after))
 check(errors.length === 0, 'no console errors', [...new Set(errors)].slice(0, 4).join(' | '))
 
 await browser.close()

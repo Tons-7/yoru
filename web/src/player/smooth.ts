@@ -3,7 +3,7 @@ import type { Anime4KPipeline } from 'anime4k-webgpu'
 import type { FhEngine, FhModel, FhPacer, FhStream } from './flyhigh_web'
 import { api, fetchAuthed } from '../lib/api'
 import { readKey, writeKey } from '../lib/storage'
-import { audioDelayed, delayAudio } from './audioDelay'
+import { audioDelayed, delayAudio, followOutput } from './audioDelay'
 import { nearestVideoRate } from './rates'
 
 type Lib = typeof import('./flyhigh_web')
@@ -119,6 +119,8 @@ export function deviceSmooth(): DeviceSmooth {
 export const setDeviceSmooth = (choice: DeviceSmooth) => writeKey(DEVICE_KEY, choice === 'auto' ? null : choice)
 
 export const touchDevice = () => typeof matchMedia === 'function' && matchMedia('(hover: none) and (pointer: coarse)').matches
+
+export const noWebGPU = () => (window.isSecureContext ? 'This browser has no WebGPU.' : "Needs Yoru's secure address (HTTPS).")
 
 export function smoothHere(choice: DeviceSmooth, shared: boolean): boolean {
   if (choice === 'off') return false
@@ -382,6 +384,66 @@ function dropDelaySoon(video: HTMLMediaElement) {
   )
 }
 
+const delaying = new WeakMap<HTMLMediaElement, number>()
+
+function holdDelay(video: HTMLMediaElement): () => void {
+  keepDelay(video)
+  delaying.set(video, (delaying.get(video) ?? 0) + 1)
+  let held = true
+  return () => {
+    if (!held) return
+    held = false
+    const left = (delaying.get(video) ?? 1) - 1
+    delaying.set(video, left)
+    if (left === 0) dropDelaySoon(video)
+  }
+}
+
+const blitPipeline = (device: GPUDevice, module: GPUShaderModule, format: GPUTextureFormat) =>
+  device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module, entryPoint: 'vs' },
+    fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  })
+
+export function videoCopier(device: GPUDevice, video: HTMLVideoElement, into: GPUTexture): () => void {
+  let copyWorks = true
+  let pipeline: GPURenderPipeline | undefined
+  let sampler: GPUSampler | undefined
+  return () => {
+    if (copyWorks) {
+      try {
+        device.queue.copyExternalImageToTexture({ source: video }, { texture: into }, [into.width, into.height])
+        return
+      } catch (err) {
+        if (!(err instanceof TypeError)) throw err
+        copyWorks = false
+      }
+    }
+    pipeline ??= blitPipeline(device, device.createShaderModule({ code: BLIT_VIDEO }), into.format)
+    sampler ??= device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
+    const encoder = device.createCommandEncoder()
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{ view: into.createView(), loadOp: 'clear', storeOp: 'store' }],
+    })
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(
+      0,
+      device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: device.importExternalTexture({ source: video }) },
+          { binding: 1, resource: sampler },
+        ],
+      }),
+    )
+    pass.draw(3)
+    pass.end()
+    device.queue.submit([encoder.finish()])
+  }
+}
+
 const INPUTS = 16
 const OUTPUTS = 12
 const MAX_OUTPUTS = 24
@@ -405,6 +467,7 @@ const SAMPLE_EVERY = 30
 const SAMPLE_RETRIES = 8
 const RECOVER_WINDOWS = 15
 const PRECISE_ABOVE = 1280
+const PLAIN_PAIR_SHARE = 0.6
 const PRECISE_RETRY_MS = 5 * 60_000
 const PRECISE_RETRY_MOST_MS = 2 * 60 * 60_000
 const VIDEO_FRAMES = 3
@@ -438,6 +501,7 @@ export async function presentSmooth({
   held,
   rate,
   build,
+  signal,
   onSlow,
   onLost,
 }: {
@@ -446,19 +510,21 @@ export async function presentSmooth({
   held: boolean
   rate: SmoothRate
   build?: (device: GPUDevice, input: GPUTexture, shared: boolean) => Anime4KPipeline[]
+  signal: AbortSignal
   onSlow: () => void
   onLost: () => void
 }) {
   const { engine, model, device } = await smoothEngine()
   const lib = await engineLib()
+  signal.throwIfAborted()
   const context = canvas.getContext('webgpu')
   if (!context) throw new Error('no WebGPU canvas context')
 
-  keepDelay(video)
+  const letDelayGo = holdDelay(video)
   const run = { stopped: false }
   const undo: Array<() => void> = []
   const release = () => {
-    for (const step of undo.splice(0).reverse()) {
+    for (const step of undo.splice(0).toReversed()) {
       try {
         step()
       } catch (err) {
@@ -470,7 +536,7 @@ export async function presentSmooth({
     if (!run.stopped) {
       run.stopped = true
       release()
-      dropDelaySoon(video)
+      letDelayGo()
     }
     onLost()
   }
@@ -478,11 +544,13 @@ export async function presentSmooth({
   undo.push(() => lostListeners.delete(lost))
 
   try {
-    return await start({ lib, engine, model, device, context, video, canvas, held, rate, build, onSlow, run, undo, release })
+    return await start({
+      lib, engine, model, device, context, video, canvas, held, rate, build, signal, onSlow, run, undo, release, letDelayGo,
+    })
   } catch (err) {
     run.stopped = true
     release()
-    dropDelaySoon(video)
+    letDelayGo()
     throw err
   }
 }
@@ -498,10 +566,12 @@ async function start({
   held,
   rate,
   build,
+  signal,
   onSlow,
   run,
   undo,
   release,
+  letDelayGo,
 }: {
   lib: Lib
   engine: FhEngine
@@ -513,10 +583,12 @@ async function start({
   held: boolean
   rate: SmoothRate
   build?: (device: GPUDevice, input: GPUTexture, shared: boolean) => Anime4KPipeline[]
+  signal: AbortSignal
   onSlow: () => void
   run: { stopped: boolean }
   undo: Array<() => void>
   release: () => void
+  letDelayGo: () => void
 }) {
   knownSource.tell(0)
   const view = canvas.ownerDocument.defaultView ?? window
@@ -542,6 +614,7 @@ async function start({
 
   undo.push(() => releaseAhead(engine))
   await compiledAhead(engine, device)
+  signal.throwIfAborted()
   if (run.stopped) throw new Error('stopped while starting')
   const preciseKey = (setting: SmoothRate) => `${setting}|${held ? 'held' : 'plain'}|${build ? 'up' : 'native'}|${size.height}`
   let precise = Math.max(size.width, size.height) > PRECISE_ABOVE && !preciseSlowFor(preciseKey(rate))
@@ -573,13 +646,7 @@ async function start({
 
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
   const blitModule = device.createShaderModule({ code: BLIT })
-  const pipelineFor = (module: GPUShaderModule, target: GPUTextureFormat) =>
-    device.createRenderPipeline({
-      layout: 'auto',
-      vertex: { module, entryPoint: 'vs' },
-      fragment: { module, entryPoint: 'fs', targets: [{ format: target }] },
-      primitive: { topology: 'triangle-list' },
-    })
+  const pipelineFor = (module: GPUShaderModule, target: GPUTextureFormat) => blitPipeline(device, module, target)
   const toScreen = pipelineFor(blitModule, format)
   const toSlot = pipelineFor(blitModule, 'rgba8unorm')
   let fromVideo: GPURenderPipeline | undefined
@@ -614,11 +681,10 @@ async function start({
   const upscaled = build ? groupFor(toSlot, pipelines[pipelines.length - 1].getOutputTexture()) : undefined
 
   let copyWorks = true
+  const copyVideo = upscaleInput && videoCopier(device, video, upscaleInput)
   const write = (slot: number) => {
-    if (upscaleInput && upscaled) {
-      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-        device.queue.copyExternalImageToTexture({ source: video }, { texture: upscaleInput }, [native.width, native.height])
-      }
+    if (copyVideo && upscaled) {
+      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) copyVideo()
       const encoder = device.createCommandEncoder()
       for (const p of pipelines) p.pass(encoder)
       draw(encoder, toSlot, upscaled, slotView(slot))
@@ -729,7 +795,7 @@ async function start({
 
   const pts = new Map<number, number>()
   const outPts = new Map<number, number>()
-  const outputFreeAt = new Array<number>(OUTPUTS).fill(0)
+  const outputFreeAt = Array.from({ length: OUTPUTS }, () => 0)
   const takeOutput = (now: number, due: number) => {
     let out = outputFreeAt.findIndex((t) => t <= now)
     if (out < 0) {
@@ -793,12 +859,12 @@ async function start({
     if (shown === undefined) return
     offsets.push((video.currentTime * 1000 - shown) / (video.playbackRate || 1))
     if (offsets.length < OFFSET_SAMPLES) return
-    const median = offsets.sort((x, y) => x - y)[offsets.length >> 1]
+    const median = offsets.toSorted((x, y) => x - y)[offsets.length >> 1]
     offsets.length = 0
     lag = median
     if (!audioFollows) return
     const want = Math.round(Math.min(300, Math.max(0, median)))
-    if (Math.abs(want - delayed) < 15) return
+    if (Math.abs(want - delayed) < 15) return followOutput(video)
     delayed = want
     delayAudio(video, want)
       .then((ok) => {
@@ -819,6 +885,7 @@ async function start({
   let chain = Promise.resolve()
   let handle = 0
   let dropPrecise = false
+  let stale = true
   const withoutPrecise = () => {
     dropPrecise = false
     const next = open()
@@ -836,6 +903,7 @@ async function start({
     outputFreeAt.length = OUTPUTS
     canvas.dataset.precise = '0'
     restart()
+    reseed(PLAIN_PAIR_SHARE)
     stream.warmUp()
   }
   const onFrame = (_now: number, meta: VideoFrameCallbackMetadata) => {
@@ -847,6 +915,13 @@ async function start({
       if (skipped > 0 && skipped <= MAX_SKIPPED) lostFrames += skipped
     }
     lastMedia = meta.mediaTime
+    if (dropPrecise) {
+      try {
+        withoutPrecise()
+      } catch (err) {
+        if (!run.stopped) console.warn('smooth motion: precise motion was not dropped', err)
+      }
+    }
     if (queued.length >= MAX_QUEUED) {
       lostFrames++
       return
@@ -857,11 +932,14 @@ async function start({
     let early: Promise<Classified> | undefined
     let after = -1
     try {
-      if (dropPrecise && !queued.length) withoutPrecise()
       after = written
       slot = stream.nextInput([...recent, ...queued])
       if (slot < 0) return
       write(slot)
+      if (stale) {
+        stale = false
+        present({ source: slot })
+      }
       early = after >= 0 ? nudge(stream.classify(after, slot) as Promise<Classified>) : undefined
     } catch (err) {
       if (!run.stopped) console.warn('smooth motion: a frame was skipped', err)
@@ -989,7 +1067,8 @@ async function start({
     delete canvas.dataset.precise
   })
   const quiet = (now: number, busy: boolean) => {
-    if (busy || !video.paused || video.seeking || queued.length > 0 || statsPending || waiting.length > 0) {
+    const playing = !video.paused && video.readyState > HTMLMediaElement.HAVE_CURRENT_DATA
+    if (busy || playing || video.seeking || queued.length > 0 || statsPending || waiting.length > 0) {
       quietSince = 0
       return false
     }
@@ -1102,21 +1181,27 @@ async function start({
     lag = 0
   }
   const speed = () => pacer.setOptions(performance.now(), { ...base, playback_rate: video.playbackRate })
-  const resettle = () => {
+  const reseed = (pairShare: number) => {
     const now = performance.now()
     const known = pacer.report() as { pair_cost_ms?: number; mid_cost_ms?: number }
     const usable = (ms: number | undefined): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms > 0
-    if (usable(known.pair_cost_ms)) base.pair_cost_seed_ms = known.pair_cost_ms
+    if (usable(known.pair_cost_ms)) base.pair_cost_seed_ms = known.pair_cost_ms * pairShare
     if (usable(known.mid_cost_ms)) base.mid_cost_seed_ms = known.mid_cost_ms
     pacer.setOptions(now, { ...base, playback_rate: video.playbackRate })
     pacer.modeChange(now)
   }
+  const resettle = () => reseed(1)
+  const onSeeking = () => {
+    stale = true
+  }
+  video.addEventListener('seeking', onSeeking)
   video.addEventListener('seeking', restart)
   video.addEventListener('seeking', wake)
   video.addEventListener('play', wake)
   video.addEventListener('ratechange', speed)
   document.addEventListener('fullscreenchange', resettle)
   undo.push(() => {
+    video.removeEventListener('seeking', onSeeking)
     video.removeEventListener('seeking', restart)
     video.removeEventListener('seeking', wake)
     video.removeEventListener('play', wake)
@@ -1129,8 +1214,20 @@ async function start({
   releaseAhead(engine)
   rememberKernels(engine)
   undo.push(() => rememberKernels(engine))
+  signal.throwIfAborted()
   if (run.stopped) throw new Error('stopped while starting')
 
+  if (video.paused && !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+    try {
+      const slot = stream.nextInput([])
+      if (slot >= 0) {
+        write(slot)
+        present({ source: slot })
+      }
+    } catch (err) {
+      console.warn('smooth motion: the paused picture was not drawn', err)
+    }
+  }
   handle = video.requestVideoFrameCallback(onFrame)
   raf = view.requestAnimationFrame(onTick)
   undo.push(() => {
@@ -1143,7 +1240,7 @@ async function start({
       if (run.stopped) return
       run.stopped = true
       release()
-      dropDelaySoon(video)
+      letDelayGo()
     },
     setRate: (next: SmoothRate) => {
       if (run.stopped || next === pace) return

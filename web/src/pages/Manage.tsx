@@ -1,19 +1,55 @@
-import { Fragment, useEffect, useRef, useState, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core'
+import {
+  Fragment,
+  memo,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type HTMLAttributes,
+  type ReactNode,
+} from 'react'
+import { keepPreviousData, replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type Announcements,
+  type DragEndEvent,
+} from '@dnd-kit/core'
 import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { api, ApiError, fetchAuthed, type DownloadFile, type Page } from '../lib/api'
-import { downloadLabel, PACES, readiedNote, retryNote, rowKey, sortDownloads, type DownloadPart, type DownloadSections, type EpisodeRow } from '../lib/downloads'
+import { api, ApiError, fetchAuthed, leavingPage, unloadingPage, type Page } from '../lib/api'
+import {
+  downloadLabel,
+  engineWords,
+  NETWORK_SETTING,
+  PACES,
+  readiedNote,
+  retryNote,
+  rowKey,
+  sortDownloads,
+  unanswered,
+  waitsForEngine,
+  wholePercent,
+  type DownloadPart,
+  type DownloadSections,
+  type EpisodeRow,
+} from '../lib/downloads'
 import { bytes, cx, playLabel, relativeTime, speed } from '../lib/format'
 import {
   refreshDownloads,
+  refreshLocalFiles,
   useAccess,
   useDownloadEpisodes,
   useDownloadQueue,
   useDownloads,
-  useBetterCopies,
   useDriveRoom,
   useReleaseHolds,
   useNow,
@@ -21,12 +57,12 @@ import {
   useSetPref,
   useSpeedUnit,
   type Download,
-  type DriveRoom,
   type Queued,
   type ReleaseHold,
   type BetterCopy,
 } from '../lib/queries'
 import { BetterCopyOffer } from '../components/BetterCopy'
+import { useOffers } from '../components/betterOffers'
 import { BottomSheet } from '../components/BottomSheet'
 import {
   CheckBox,
@@ -48,7 +84,8 @@ import {
 } from '../components/DownloadsBits'
 import { MoreMenu, type MoreItem } from '../components/MoreMenu'
 import { ValueMenu } from '../components/ValueMenu'
-import { cannotSave, saveEpisodes, savedKey, sendWatched, useSaved, useWatched } from '../lib/offline'
+import { useCustomValue } from '../components/CustomValue'
+import { cannotSave, saveEpisodes, savedKey, sendWatched, useSavedLists, useWatched } from '../lib/offline'
 import {
   Badge,
   Button,
@@ -61,15 +98,19 @@ import {
   Pager,
   ProgressBar,
   RefreshFailed,
+  SearchInput,
   Segmented,
   Skeleton,
   TextInput,
 } from '../components/ui'
+import { useFreeSheet } from '../lib/freeSheet'
 import { useClampPage, useDebounced, useMediaQuery } from '../lib/hooks'
 import { buttonClass } from '../lib/ui'
 import { toast } from '../lib/toast'
 import { AutoDeleteAsk } from '../components/AutoDeleteChoice'
-import { useAutoDeleteChoice } from '../lib/autoDelete'
+import { BudgetAsk } from '../components/BudgetChoice'
+import { useBudgetChoice } from '../lib/budgetChoice'
+import { AUTO_DELETE_OPTIONS, useAutoDeleteChoice, useFocusBack } from '../lib/autoDelete'
 import { ReleasePicker } from '../components/ReleasePicker'
 import {
   aboutLeft,
@@ -86,6 +127,7 @@ import {
 } from '../lib/shelf'
 import { conceal, reveal, useRevealed } from '../lib/spoilers'
 import { removeWithUndo, useHiddenKeys, type Removal } from '../lib/undo'
+import { useVisibleSaves } from '../lib/visibleSaves'
 import { DeviceFreeUp, DeviceList, DeviceSettings, DeviceStorage } from './Saved'
 import { NotificationsView } from '../components/NotificationsView'
 
@@ -151,13 +193,30 @@ interface Sortable {
 
 const lineId = (q: Pick<Queued, 'animeId' | 'epKey'>) => `q-${q.animeId}-${q.epKey}`
 
+const POINTER_DRAG = { activationConstraint: { distance: 4 } }
+const KEY_DRAG = { coordinateGetter: sortableKeyboardCoordinates }
+
+const unchanged = (was: object, is: object) => replaceEqualDeep(was, is) === was
+
+function useSteady<T extends Record<string, (...args: never[]) => void>>(verbs: T): T {
+  const latest = useRef(verbs)
+  useLayoutEffect(() => {
+    latest.current = verbs
+  })
+  const [steady] = useState(
+    () => Object.fromEntries(Object.keys(verbs).map((name) => [name, (...args: never[]) => latest.current[name](...args)])) as T,
+  )
+  return steady
+}
+
+const DRAG_HELP = { draggable: 'Press Space to pick it up, the arrow keys to move it, Space to put it down, or Escape to cancel.' }
 
 function inDroppedOrder(line: DownloadSections['line'], order: string[]): DownloadSections['line'] {
   const rank = new Map(order.map((id, i) => [id, i]))
   const at = (x: DownloadSections['line'][number], i: number) => (x.q && rank.get(lineId(x.q))) ?? order.length + i
   return line
     .map((x, i) => ({ x, r: at(x, i) }))
-    .sort((a, b) => a.r - b.r)
+    .toSorted((a, b) => a.r - b.r)
     .map(({ x }) => x)
 }
 
@@ -188,77 +247,9 @@ function Handle({ sortable, position }: { sortable: Sortable; position?: number 
   )
 }
 
-function PackEpisodes({ hash }: { hash: string }) {
-  const qc = useQueryClient()
-  const [open, setOpen] = useState(false)
-  const files = useQuery({
-    enabled: open,
-    queryKey: ['download-files', hash],
-    queryFn: () => api.get<{ items: DownloadFile[] }>(`/api/downloads/${hash}/files`),
-  })
-  const keep = useMutation({
-    mutationFn: (f: DownloadFile) =>
-      api.post(`/api/downloads/${hash}/files/${f.fileIndex}/${f.kept ? 'unkeep' : 'keep'}`),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['download-files', hash] })
-      refreshDownloads(qc)
-    },
-  })
-
-  return (
-    <div className="mt-2">
-      <button
-        onClick={() => setOpen((o) => !o)}
-        aria-expanded={open}
-        className="tap relative py-1 text-xs text-base-400 hover:text-base-200"
-      >
-        {open ? 'Hide episodes' : 'Keep episodes one by one…'}
-      </button>
-      {open && files.isPending && <Skeleton className="mt-1 h-16 w-full" />}
-      {open && files.isError && (
-        <p className="mt-1 flex flex-wrap items-center gap-2 text-xs text-red-300">
-          {(files.error as Error).message}
-          <Button size="sm" onClick={() => void files.refetch()}>
-            Try again
-          </Button>
-        </p>
-      )}
-      {open && files.isSuccess && (
-        <ul className="mt-1 grid gap-1 sm:grid-cols-2">
-          {(files.data?.items ?? []).map((f) => (
-            <li
-              key={f.fileIndex}
-              className="flex items-center justify-between rounded-md bg-base-800 px-2 py-1 text-xs"
-            >
-              <span className="text-base-300">
-                Episode {f.epKey}
-                {!f.complete && <span className="text-base-500"> · downloading</span>}
-              </span>
-              <button
-                onClick={() => keep.mutate(f)}
-                disabled={keep.isPending}
-                aria-pressed={f.kept}
-                aria-label={`Keep episode ${f.epKey}`}
-                title={f.kept ? 'Kept. Click to stop keeping it.' : 'Keep: stays until you remove it.'}
-                className={keepButton(f.kept)}
-              >
-                <KeepGlyph filled={f.kept} />
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  )
-}
-
 const pcKey = (hash: string) => `pc:${hash}`
 const episodesIn = (ds: Download[]) => ds.reduce((n, d) => n + Math.max(d.episodes.length, 1), 0)
 const sizeOf = (ds: Download[]) => ds.reduce((n, d) => n + d.bytesOnDisk, 0)
-
-interface CacheRoom extends DriveRoom {
-  totalBytes?: number
-}
 
 function setKept(qc: ReturnType<typeof useQueryClient>, infoHash: string, kept: boolean, fileIndex?: number) {
   qc.setQueryData<{ items: (Download & { parts?: DownloadPart[] })[]; count: number }>(['downloads'], (old) =>
@@ -298,8 +289,43 @@ function useVisibleDownloads() {
 const removedWords = (ds: Download[]) =>
   ds.length === 1 ? `Removed ${downloadLabel(ds[0])}` : `Removed ${episodeCount(episodesIn(ds))}`
 
+function leftWords(rows: EpisodeRow[], err: unknown): string {
+  const why = err instanceof Error ? err.message : 'something went wrong'
+  const left = episodesIn(rows)
+  return left > 1 ? `${episodeCount(left)} are still there. ${why.charAt(0).toUpperCase()}${why.slice(1)}` : why
+}
+
 const removeOne = (d: EpisodeRow) =>
   api.del(d.part ? `/api/downloads/${d.infoHash}/files/${d.part.fileIndex}` : `/api/downloads/${d.infoHash}`)
+
+async function removeEach(rows: EpisodeRow[]) {
+  const failures: { d: EpisodeRow; err: unknown }[] = []
+  const waiting = [...rows]
+  const one = async (d: EpisodeRow) => {
+    try {
+      await removeOne(d)
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 404)) failures.push({ d, err })
+    }
+  }
+  const sent: Promise<void>[] = []
+  const sendRest = () => {
+    for (const d of waiting.splice(0)) sent.push(one(d))
+  }
+  const leaving = () => {
+    unloadingPage()
+    sendRest()
+  }
+  window.addEventListener('pagehide', leaving)
+  try {
+    if (leavingPage()) sendRest()
+    for (let d = waiting.shift(); d; d = waiting.shift()) await one(d)
+    await Promise.all(sent)
+  } finally {
+    window.removeEventListener('pagehide', leaving)
+  }
+  return failures
+}
 
 function useRemoveLater() {
   const qc = useQueryClient()
@@ -317,20 +343,14 @@ function useRemoveLater() {
       failed: "Couldn't delete",
       run: async () => {
         try {
-          const failures: { d: EpisodeRow; err: unknown }[] = []
-          for (const d of left) {
-            try {
-              await removeOne(d)
-            } catch (err) {
-              if (!(err instanceof ApiError && err.status === 404)) failures.push({ d, err })
-            }
-          }
+          const failures = await removeEach(left)
           if (failures.length === 0) return
           left = failures.map((f) => f.d)
           removal.keys = left.map(rowKey)
           removal.message = removedWords(left)
-          throw failures[0].err
+          throw new Error(leftWords(left, failures[0].err))
         } finally {
+          await qc.invalidateQueries({ queryKey: ['download-queue'] })
           await qc.invalidateQueries({ queryKey: ['downloads'] })
           refreshDownloads(qc)
         }
@@ -346,18 +366,15 @@ export function Downloads({ phone = false, offline = false }: { phone?: boolean;
 
 function OnlineDownloads({ phone }: { phone: boolean }) {
   const access = useAccess()
-  const here = useSaved()
+  const here = useVisibleSaves()
   const word = useDeviceWord()
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const { sections } = useVisibleDownloads()
-  const hidden = useHiddenKeys()
   const host = access.data?.host === true
   const asked = phone ? 'phone' : params.get('on')
   const chosen = asked === 'phone' || asked === 'pc' ? asked : null
-  const phoneCount =
-    here.saved.filter((e) => !hidden.has(`saved:${e.key}`)).length +
-    here.jobs.filter((j) => !hidden.has(`saved:${savedKey(j.animeId, j.episode)}`)).length
+  const phoneCount = here.saved.length + here.jobs.length
   const [settled, setSettled] = useState<Side | null>(null)
   const ready = !!(access.data || access.isError) && (host || !!chosen || here.loaded)
   if (ready && !host && !chosen && settled === null) {
@@ -454,32 +471,52 @@ function SideSwitch({
 }
 
 function Columns({ list, top, rest }: { list: ReactNode; top: ReactNode; rest: ReactNode }) {
+  const wide = useMediaQuery('(min-width: 64rem)')
   return (
     <div className="flex flex-col gap-4 lg:grid lg:grid-cols-[minmax(0,1fr)_20rem] lg:items-start lg:gap-8">
-      <div className="order-2 min-w-0 lg:order-none">{list}</div>
-      <div className="contents lg:sticky lg:top-22 lg:block lg:max-h-[calc(100dvh-6.5rem)] lg:space-y-4 lg:overflow-y-auto scrollbar-thin">
-        <div className="order-1 empty:hidden lg:order-none">{top}</div>
-        <div className="order-3 space-y-4 empty:hidden lg:order-none">{rest}</div>
+      {!wide && <div className="empty:hidden">{top}</div>}
+      <div className="min-w-0">{list}</div>
+      <div className={wide ? 'sticky top-22 max-h-[calc(100dvh-6.5rem)] space-y-4 overflow-y-auto scrollbar-thin' : undefined}>
+        {wide && <div className="empty:hidden">{top}</div>}
+        <div className="space-y-4 empty:hidden">{rest}</div>
       </div>
     </div>
   )
 }
 
+type Reach = 'away' | 'back' | 'unpaired' | 'refused'
+
+async function askPc(): Promise<Reach> {
+  const res = await fetchAuthed('/api/access', { cache: 'no-store', signal: AbortSignal.timeout(4000) }).catch(() => null)
+  if (res?.ok) return 'back'
+  if (res?.status === 401) return 'unpaired'
+  if (res?.status !== 403) return 'away'
+  const body = (await res.json().catch(() => null)) as { approval?: string } | null
+  return body?.approval ? 'unpaired' : 'refused'
+}
+
+const REACH: Record<Reach, string> = {
+  away: "Can't reach the PC. Saved episodes still play.",
+  back: 'Back online',
+  unpaired: 'This device lost its access to Yoru. Saved episodes still play.',
+  refused: "The PC answers, but doesn't let this device in. Saved episodes still play.",
+}
+
 function useReachable() {
-  const [back, setBack] = useState(false)
+  const [state, setState] = useState<Reach>('away')
   const [checking, setChecking] = useState(false)
+  const back = state === 'back'
   const check = async () => {
-    setChecking(true)
-    const ok = await fetchAuthed('/api/access', { cache: 'no-store', signal: AbortSignal.timeout(4000) }).then(
-      (r) => r.ok,
-      () => false,
-    )
-    setChecking(false)
-    setBack(ok)
-    if (ok) void sendWatched()
+    const next = await askPc()
+    setState(next)
+    if (next === 'back') void sendWatched()
   }
   useEffect(() => {
-    if (back) return
+    if (back) {
+      const again = () => void (document.visibilityState === 'visible' && check())
+      document.addEventListener('visibilitychange', again)
+      return () => document.removeEventListener('visibilitychange', again)
+    }
     const first = window.setTimeout(() => void check(), 0)
     const id = window.setInterval(() => void check(), 15_000)
     return () => {
@@ -487,55 +524,71 @@ function useReachable() {
       window.clearInterval(id)
     }
   }, [back])
-  return { back, checking, check: () => void check() }
+  const retry = () => {
+    setChecking(true)
+    void check().finally(() => setChecking(false))
+  }
+  return { state, back, checking, retry }
 }
 
 function OfflineDownloads() {
   const [side, setSide] = useState<Side>('phone')
-  const here = useSaved()
+  const here = useVisibleSaves()
   const watched = useWatched()
   const word = useDeviceWord()
   const reach = useReachable()
   const unsent = Object.values(watched).filter((w) => w.dirty).length
+  const asked = useSearchParams()[0].get('to') ?? ''
+  const wanted = /^\/[\w-]/.test(asked) ? asked : '/'
+  const action =
+    reach.back || reach.state === 'unpaired' ? (
+      <Button variant="primary" onClick={() => window.location.assign(wanted)}>
+        {reach.back ? 'Open Yoru' : 'Ask for access'}
+      </Button>
+    ) : (
+      <Button onClick={reach.retry} disabled={reach.checking}>
+        {reach.checking ? 'Trying…' : 'Try again'}
+      </Button>
+    )
 
   return (
     <div className="mx-auto w-full max-w-[1120px] space-y-4 px-4 pt-[max(1.5rem,env(safe-area-inset-top))] pb-16 sm:px-6">
       <PageHeader title="Downloads" />
-      <div
-        role="status"
-        className="surface flex min-h-10 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2 pr-2 pl-4"
-      >
-        <div className="min-w-0 text-sm">
-          <p className="text-base-100">{reach.back ? 'Back online' : "Can't reach the PC. Saved episodes still play."}</p>
+      <div className="surface flex min-h-10 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2 pr-2 pl-4">
+        <div role="status" className="min-w-0 text-sm">
+          <p className="text-base-100">{REACH[reach.state]}</p>
           {(reach.back || unsent > 0) && (
             <p className="text-[13px] text-base-400">
-              {reach.back ? 'Everything else is back.' : 'What you watch is sent to Yoru once it answers.'}
+              {reach.back
+                ? 'Everything else is back.'
+                : reach.state === 'away'
+                  ? 'What you watch is sent to Yoru once it answers.'
+                  : 'What you watch is sent to Yoru once this device has access.'}
             </p>
           )}
         </div>
-        {reach.back ? (
-          <Button variant="primary" onClick={() => window.location.assign('/')}>
-            Open Yoru
-          </Button>
-        ) : (
-          <Button onClick={reach.check} disabled={reach.checking}>
-            {reach.checking ? 'Trying…' : 'Retry'}
-          </Button>
-        )}
+        {action}
       </div>
       <SideSwitch side={side} onChange={setSide} word={word} phoneCount={here.saved.length + here.jobs.length} />
       {side === 'pc' ? (
         <section className="surface flex flex-col items-center gap-4 px-6 py-8 text-center">
           <p className="max-w-sm text-[15px] text-balance text-base-300">
-            The PC is off or out of reach. Its list comes back when it's on.
+            {reach.back
+              ? 'The PC is back. Open Yoru to see its list.'
+              : reach.state === 'away'
+                ? "The PC is off or out of reach. Its list comes back when it's on."
+                : 'Its list comes back once this device has access.'}
           </p>
-          <Button onClick={reach.check} disabled={reach.checking}>
-            {reach.checking ? 'Trying…' : 'Retry'}
-          </Button>
+          {!reach.back && reach.state === 'away' && (
+            <p className="max-w-sm text-[13px] text-balance text-base-400">
+              If Yoru's address changed, scan the code again under Settings › Devices on the PC.
+            </p>
+          )}
+          {action}
         </section>
       ) : (
         <Columns
-          list={<DeviceList offline />}
+          list={<DeviceList offline back={reach.back} />}
           top={<DeviceStorage />}
           rest={
             <>
@@ -585,8 +638,8 @@ function PcActions() {
 
 function tidyRule(mode: string) {
   if (mode === 'now') return 'Deleted right after watching'
-  if (mode === 'keep2') return 'Deleted once two more are watched, or when space runs low'
-  return 'Cleared when space runs low'
+  if (mode === 'keep2') return 'Deleted once two more are watched, or when the budget is full'
+  return 'Cleared when the budget is full'
 }
 
 function PcList({ host }: { host: boolean }) {
@@ -600,8 +653,10 @@ function PcList({ host }: { host: boolean }) {
       if (!next.delete(key)) next.add(key)
       return next
     })
-  const [folded, setFolded] = useState<ReadonlySet<string>>(new Set())
+  const [folds, setFolds] = useState<ReadonlyMap<string, boolean>>(new Map())
+  const [drawn, setDrawn] = useState<Record<string, number>>({})
   const [sort, setSort] = useSort()
+  const [text, setText] = useState('')
   const [selecting, setSelecting] = useState(false)
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set())
   const [confirmPicked, setConfirmPicked] = useState(false)
@@ -609,7 +664,7 @@ function PcList({ host }: { host: boolean }) {
   const { downloads, queue, items: visible, sections } = useVisibleDownloads()
   const { data, isPending, isError, error, refetch } = downloads
   const access = useAccess()
-  const here = useSaved()
+  const here = useSavedLists()
   const elsewhere = !!access.data && !access.data.host
   const onDevice = new Set(here.saved.map((e) => e.key))
   const savingHere = new Set(here.jobs.map((j) => savedKey(j.animeId, j.episode)))
@@ -622,21 +677,19 @@ function PcList({ host }: { host: boolean }) {
         ...(holds.data?.items ?? []).map((h) => `${h.animeId}-${h.episode}`),
       ]),
     ]
-      .sort()
+      .toSorted()
       .join(),
   )
   const isRevealed = useRevealed()
-  const better = useBetterCopies()
+  const offers = useOffers()
   const removeLater = useRemoveLater()
   const takeNow = useMutation({
     mutationFn: (h: ReleaseHold) => api.post(`/api/releases/waiting/${h.animeId}/${h.episode}`),
-    onSettled: () => {
-      void qc.invalidateQueries({ queryKey: ['release-holds'] })
-      refreshDownloads(qc)
-    },
+    onSettled: () => refreshDownloads(qc),
   })
   const prefs = usePrefs()
   const setPref = useSetPref()
+  const clock = useNow()
   const atOnce = Math.max(1, Number(prefs.data?.effective['downloads.parallel'] ?? '1') || 1)
   const mode = prefs.data?.effective['cache.autodelete'] ?? 'off'
   const keptGo = mode !== 'off' && prefs.data?.effective['cache.autodelete_downloads'] === 'true'
@@ -650,21 +703,50 @@ function PcList({ host }: { host: boolean }) {
   )
 
   const dequeue = useMutation({
-    mutationFn: (q: Queued) =>
+    mutationFn: ({ q }: { q: Queued; next?: Queued }) =>
       api.del(`/api/download/all/${q.animeId}?episode=${encodeURIComponent(q.epKey)}`),
-    onSuccess: (_, q) => {
+    onSuccess: (_, { q, next }) => {
       done()
       if (q.torrent) return
       toast(`Removed ${q.title ?? 'it'} episode ${q.episode} from the queue`, 'info', {
         label: 'Undo',
-        run: () => requeue.mutate(q),
+        run: () => void putBack(q, next).catch(() => {}),
       })
     },
+    onSettled: (_data, _err, { q }) =>
+      void qc.invalidateQueries({ queryKey: ['download-queue'] }).finally(() => leaving.current.delete(lineId(q))),
   })
+  const leaving = useRef(new Set<string>())
+  const leaveLine = (q: Queued) => {
+    if (leaving.current.has(lineId(q))) return
+    leaving.current.add(lineId(q))
+    dequeue.mutate({ q, next: nextInLine(q) })
+  }
+  const putBack = async (q: Queued, next?: Queued) => {
+    await (q.infoHash
+      ? changeRelease.mutateAsync({
+          animeId: q.animeId,
+          episode: q.episode,
+          infoHash: q.infoHash,
+          title: q.release ?? '',
+          inLine: q.state !== 'active',
+        })
+      : requeue.mutateAsync(q))
+    if (next) {
+      const target = { animeId: next.animeId, epKey: next.epKey }
+      await arrange.mutateAsync({ animeId: q.animeId, epKey: q.epKey, action: 'before', target })
+    }
+    if (q.state === 'paused') await arrange.mutateAsync({ animeId: q.animeId, epKey: q.epKey, action: 'pause' })
+  }
+  const nextInLine = (q: Queued) => {
+    const places = sections.line.flatMap((x) => (x.q ? [x.q] : []))
+    const at = places.findIndex((x) => lineId(x) === lineId(q))
+    return at < 0 ? undefined : places[at + 1]
+  }
 
   const [picking, setPicking] = useState<{ animeId: number; episode: number; current?: string } | null>(null)
   const changeRelease = useMutation({
-    mutationFn: (pick: { animeId: number; episode: number; infoHash: string; title: string }) =>
+    mutationFn: (pick: { animeId: number; episode: number; infoHash: string; title: string; inLine?: boolean }) =>
       api.post('/api/download/release', pick),
     onSuccess: done,
   })
@@ -673,6 +755,17 @@ function PcList({ host }: { host: boolean }) {
     mutationFn: (q: Queued) =>
       api.post('/api/download', { animeId: q.animeId, episode: q.episode }),
     onSuccess: done,
+  })
+  const retryAll = useMutation({
+    mutationFn: async (qs: Queued[]) => {
+      for (const animeId of new Set(qs.map((q) => q.animeId))) {
+        await api.post('/api/download/episodes', {
+          animeId,
+          episodes: qs.filter((q) => q.animeId === animeId).map((q) => q.episode),
+        })
+      }
+    },
+    onSettled: done,
   })
 
   const now = useMutation({
@@ -694,8 +787,8 @@ function PcList({ host }: { host: boolean }) {
     },
   })
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+    useSensor(PointerSensor, POINTER_DRAG),
+    useSensor(KeyboardSensor, KEY_DRAG),
   )
 
   const queuePaused = queue.data?.paused ?? false
@@ -711,23 +804,14 @@ function PcList({ host }: { host: boolean }) {
   const remove = useMutation({
     meta: { inline: true },
     mutationFn: async (rows: EpisodeRow[]) => {
-      const failed: { row: EpisodeRow; err: unknown }[] = []
-      for (const row of rows) {
-        try {
-          await removeOne(row)
-        } catch (err) {
-          if (!(err instanceof ApiError && err.status === 404)) failed.push({ row, err })
-        }
-      }
+      const failed = await removeEach(rows)
       if (failed.length === 0) return
-      const first = failed[0].err
-      throw Object.assign(new Error(first instanceof Error ? first.message : String(first)), {
-        rows: failed.map((f) => f.row),
-      })
+      const left = failed.map((f) => f.d)
+      throw Object.assign(new Error(leftWords(left, failed[0].err)), { rows: left })
     },
     onError: (err, rows) => {
       const left = (err as { rows?: EpisodeRow[] }).rows ?? rows
-      toast(`Couldn't delete: ${(err as Error).message}`, 'error', {
+      toast(`Couldn't delete: ${err.message}`, 'error', {
         label: 'Try again',
         run: () => remove.mutate(left),
       })
@@ -738,27 +822,29 @@ function PcList({ host }: { host: boolean }) {
     },
   })
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null)
+  const removeRun = useMutation({
+    mutationFn: async ({ animeId, rows }: { animeId: number; rows: LineRow[] }) => {
+      const keys = rowQueued(rows).map((q) => `episode=${encodeURIComponent(q.epKey)}`)
+      if (keys.length > 0) await api.del(`/api/download/all/${animeId}?${keys.join('&')}`)
+    },
+    onSuccess: (_, { rows }) => {
+      const started = rowDownloads(rows)
+      if (started.length > 0) remove.mutate(started)
+    },
+    onSettled: done,
+  })
 
   const pauseResume = useMutation({
     mutationFn: async ({ d, paused }: { d: EpisodeRow; paused: boolean }) => {
       const verb = paused ? 'pause' : 'resume'
-      if (!d.part || !d.whole) return api.post(`/api/downloads/${d.infoHash}/${verb}`)
-      await api.post(`/api/downloads/${d.infoHash}/files/${d.part.fileIndex}/${verb}`)
-      if (!paused && d.whole.paused) {
-        const parts = (d.whole as Download & { parts?: DownloadPart[] }).parts ?? []
-        for (const p of parts) {
-          if (p.fileIndex !== d.part.fileIndex && !p.complete && !p.paused) {
-            await api.post(`/api/downloads/${d.infoHash}/files/${p.fileIndex}/pause`)
-          }
-        }
-        await api.post(`/api/downloads/${d.infoHash}/resume`)
-      }
+      if (!d.part) return api.post(`/api/downloads/${d.infoHash}/${verb}`)
+      return api.post(`/api/downloads/${d.infoHash}/files/${d.part.fileIndex}/${verb}`)
     },
     onSettled: done,
   })
   const keep = useMutation({
     meta: { inline: true },
-    mutationFn: (ds: EpisodeRow[]) =>
+    mutationFn: ({ ds }: { ds: EpisodeRow[]; quiet?: boolean }) =>
       Promise.all(
         ds.map((d) =>
           api.post<{ infoHash: string; kept: boolean; fileIndex?: number }>(
@@ -768,83 +854,134 @@ function PcList({ host }: { host: boolean }) {
           ),
         ),
       ),
-    onMutate: async (ds: EpisodeRow[]) => {
+    onMutate: async ({ ds }) => {
       await qc.cancelQueries({ queryKey: ['downloads'] })
       for (const d of ds) setKept(qc, d.infoHash, !d.kept, d.part?.fileIndex)
     },
-    onError: (err, ds) => {
+    onError: (err, { ds, quiet }) => {
       for (const d of ds) setKept(qc, d.infoHash, d.kept, d.part?.fileIndex)
-      toast(`Couldn't change what is kept: ${(err as Error).message}`, 'error', {
+      toast(`Couldn't change what is kept: ${err.message}`, 'error', {
         label: 'Try again',
-        run: () => keep.mutate(ds),
+        run: () => keep.mutate({ ds, quiet }),
       })
     },
-    onSuccess: (res) => res.forEach((r) => setKept(qc, r.infoHash, r.kept, r.fileIndex)),
+    onSuccess: (res, { ds, quiet }) => {
+      res.forEach((r) => setKept(qc, r.infoHash, r.kept, r.fileIndex))
+      if (!quiet) sayKept(ds)
+    },
     onSettled: done,
   })
-  const keepNow = (ds: EpisodeRow[]) => {
-    if (ds.length === 0) return
+  const sayKept = (ds: EpisodeRow[]) => {
     const one = ds.length === 1 ? ds[0] : null
     const what = one ? downloadLabel(one) : episodeCount(episodesIn(ds))
-    const said = () => {
-      if (ds.some((d) => d.kept)) {
-        toast(`Stopped keeping ${what}. Auto tidy can delete ${one ? 'it' : 'them'} once watched.`, 'info', {
-          label: 'Undo',
-          run: () => keep.mutate(ds.map((d) => ({ ...d, kept: false }))),
-        })
-        return
-      }
-      toast(
-        one ? `Kept ${what}. It stays until you remove it.` : `Kept ${what}. They stay until you remove them.`,
-        'info',
-        { label: 'Undo', run: () => keep.mutate(ds.map((d) => ({ ...d, kept: true }))) },
-      )
+    const was = ds.some((d) => d.kept)
+    const undo = {
+      label: 'Undo',
+      run: () => keep.mutate({ ds: ds.map((d) => ({ ...d, kept: !was })), quiet: true }),
     }
-    keep.mutate(ds, { onSuccess: said })
+    if (was) {
+      toast(`Stopped keeping ${what}. ${one ? 'It' : 'They'} can be deleted again to free space.`, 'info', undo)
+      return
+    }
+    const stays = one ? 'It stays until you remove it.' : 'They stay until you remove them.'
+    const goes = one ? 'It is still deleted once watched.' : 'They are still deleted once watched.'
+    toast(`Kept ${what}. ${keptGo ? goes : stays}`, 'info', undo)
+  }
+  const keepNow = (ds: EpisodeRow[]) => {
+    if (ds.length > 0) keep.mutate({ ds })
   }
 
-  if (isError && !data) return <ErrorState error={error} retry={() => refetch()} />
+  const reload = () => {
+    void refetch()
+    void queue.refetch()
+  }
 
   const queued = queue.data?.items ?? []
   const holdItems = holds.data?.items ?? []
-  const offers = better.data?.items ?? []
 
-  const { active, ahead, finished, searching, failed } = sections
+  const { active, ahead, loose, finished, searching, failed } = sections
   const line = dropped ? inDroppedOrder(sections.line, dropped) : sections.line
+  const words = text.trim().toLowerCase()
+  const shows = new Set(
+    [...active, ...ahead, ...finished, ...searching, ...failed, ...line.map((x) => x.d ?? x.q)].map((x) => x.animeId),
+  )
   const waiting = line.length
+  const nextUp = line.find((x) => x.q?.state === 'pending' && (x.q.retryAt ?? 0) <= clock)?.q
   const lineIds = line.flatMap((x) => (x.q ? [lineId(x.q)] : []))
   const waitingRows = inRuns(
     line.map((x, i): LineRow => (x.d ? { d: x.d, entry: x.q, position: i + 1 } : { q: x.q, position: i + 1 })),
     'waiting',
-  )
+  ).filter((r) => !words || rowMatches(r, words))
   const failedRows = inRuns(
     failed.map((q) => ({ q })),
     'failed',
   )
-  const isFolded = (r: Run) => r.rows.every((x) => folded.has(foldKey(r.section, x)))
+  const isFolded = (r: Run) => {
+    const own = r.rows.map((x) => folds.get(foldKey(r.section, x)))
+    return own.every((shut) => shut) || (own.length > LONG_RUN && !own.includes(false))
+  }
   const toggleRun = (r: Run) => {
     const shut = isFolded(r)
-    const here = [...waitingRows, ...failedRows].flatMap((x) => ('run' in x ? x.rows.map((y) => foldKey(x.section, y)) : []))
-    const next = new Set(here.filter((key) => folded.has(key)))
-    for (const x of r.rows) {
-      if (shut) next.delete(foldKey(r.section, x))
-      else next.add(foldKey(r.section, x))
-    }
-    setFolded(next)
+    const here = new Set([...waitingRows, ...failedRows].flatMap((x) => ('run' in x ? x.rows.map((y) => foldKey(x.section, y)) : [])))
+    const next = new Map([...folds].filter(([key]) => here.has(key)))
+    for (const x of r.rows) next.set(foldKey(r.section, x), !shut)
+    setFolds(next)
   }
+  const drawnRows = (r: Run) => r.rows.slice(0, drawn[r.run] ?? RUN_STEP)
   const dropRuns = new Map<string, string[]>()
   const dropIds = waitingRows.flatMap((r) => {
-    const ids = rowLineIds('run' in r ? r.rows : [r])
+    const ids = rowLineIds('run' in r ? (isFolded(r) ? r.rows : drawnRows(r)) : [r])
     if (!('run' in r) || !isFolded(r) || ids.length === 0) return ids
     dropRuns.set(r.run, ids)
     return [r.run]
   })
+  const dropKey = dropIds.join('\n')
+  const dropOrder = useMemo(() => (dropKey ? dropKey.split('\n') : []), [dropKey])
+  const landing = (dragged: string, over: string) => {
+    const onto = dropRuns.get(over) ?? [over]
+    const after = lineIds.indexOf(onto[0]) > lineIds.indexOf(dragged)
+    return { after, target: after ? onto[onto.length - 1] : onto[0] }
+  }
+  const said = (id: string, over = id) => {
+    const { target } = landing(id, over)
+    const q = line.find((x) => x.q && lineId(x.q) === id)?.q
+    const place = line.findIndex((x) => x.q && lineId(x.q) === target) + 1
+    return { name: q ? `${q.title ?? 'The show'} episode ${q.episode}` : 'The episode', place: `${ordinal(place)} in line` }
+  }
+  const announcements: Announcements = {
+    onDragStart: ({ active: a }) => {
+      const { name, place } = said(String(a.id))
+      return `Picked up ${name}, ${place}.`
+    },
+    onDragOver: ({ active: a, over }) => {
+      if (!over) return undefined
+      const { name, place } = said(String(a.id), String(over.id))
+      return `${name}, now ${place}.`
+    },
+    onDragEnd: ({ active: a, over }) => {
+      const { name, place } = said(String(a.id), over ? String(over.id) : undefined)
+      return `${name} put down, ${place}.`
+    },
+    onDragCancel: ({ active: a }) => {
+      const { name, place } = said(String(a.id))
+      return `${name} not moved, ${place}.`
+    },
+  }
+  const moveInLine = (animeId: number, epKey: string, action: string) => {
+    const fromAt = lineIds.indexOf(lineId({ animeId, epKey }))
+    const toAt = { up: fromAt - 1, down: fromAt + 1, bottom: lineIds.length - 1 }[action]
+    if (fromAt < 0 || toAt === undefined || toAt < 0 || toAt >= lineIds.length) {
+      arrange.mutate({ animeId, epKey, action })
+      return
+    }
+    const drop = ++drops.current
+    setDropped(arrayMove(lineIds, fromAt, toAt))
+    arrange.mutate({ animeId, epKey, action, drop })
+  }
   const onDragEnd = ({ active: dragged, over }: DragEndEvent) => {
     if (!over || dragged.id === over.id) return
     const fromAt = lineIds.indexOf(String(dragged.id))
-    const onto = dropRuns.get(String(over.id)) ?? [String(over.id)]
-    const after = lineIds.indexOf(onto[0]) > fromAt
-    const target = after ? onto[onto.length - 1] : onto[0]
+    const { after, target } = landing(String(dragged.id), String(over.id))
     const toAt = lineIds.indexOf(target)
     const from = line.find((x) => x.q && lineId(x.q) === dragged.id)?.q
     const to = line.find((x) => x.q && lineId(x.q) === target)?.q
@@ -874,7 +1011,7 @@ function PcList({ host }: { host: boolean }) {
 
   const running = active.filter((d) => d.queued?.state === 'active').length + searching.length
   const busy = active.length + searching.length > 0
-  const rows: Row[] = [
+  const all: Row[] = [
     ...(busy
       ? [{ group: 'Downloading', meta: running > atOnce ? `plus ${running - atOnce} alongside` : undefined, pace: true as const }]
       : []),
@@ -888,8 +1025,18 @@ function PcList({ host }: { host: boolean }) {
       ? [{ group: 'Loaded ahead', meta: String(ahead.length), note: 'Next episodes with their start loaded, so they play at once.' }]
       : []),
     ...ahead.map((d) => ({ d })),
-    ...(failed.length > 0 ? [{ group: 'Failed' }] : []),
+    ...(failed.length > 0 ? [{ group: 'Failed', ...(failed.length > 1 && { retry: true as const }) }] : []),
     ...failedRows,
+    ...(loose.length > 0
+      ? [
+          {
+            group: 'Half downloads',
+            meta: bytes(sizeOf(loose)),
+            note: "They belong to no episode, so they can't be played. Remove them to free the space.",
+          },
+        ]
+      : []),
+    ...loose.map((d) => ({ d })),
     ...(offers.length > 0 ? [{ group: 'Better copies', meta: "SeaDex's best for what you kept" }] : []),
     ...offers.map((offer) => ({ offer })),
     ...(finished.length > 0 ? [{ tools: true as const }] : []),
@@ -915,9 +1062,12 @@ function PcList({ host }: { host: boolean }) {
       : []),
     ...shelf(passing, 'passing'),
   ]
+  const rows = words ? searchRows(all, words) : all
 
   const choosable = finished.filter((d) => !d.pinned)
   const chosen = choosable.filter((d) => picked.has(d.key))
+  const inView = words ? new Set(rows.flatMap((r) => ('d' in r ? [r.d.key] : 'show' in r ? r.show.items.map((d) => d.key) : []))) : null
+  const outOfView = inView ? episodesIn(chosen.filter((d) => !inView.has(d.key))) : 0
   const toggle = (ds: EpisodeRow[], on: boolean) =>
     setPicked((was) => {
       const next = new Set(was)
@@ -937,80 +1087,104 @@ function PcList({ host }: { host: boolean }) {
     const wholeShow = shows.some(
       (s) => s.items.some((d) => picked.has(d.key)) && s.items.every((d) => d.pinned || picked.has(d.key)),
     )
-    if (!confirmPicked && (episodesIn(chosen) > 5 || wholeShow)) return setConfirmPicked(true)
+    if (!confirmPicked && (episodesIn(chosen) > 5 || wholeShow || outOfView > 0)) return setConfirmPicked(true)
     removeLater(chosen)
     stopSelecting()
   }
 
-  const actions: RowActions = {
-    host,
-    word,
+  const verbs = useSteady<RowVerbs>({
     arrange: (animeId, epKey, action) =>
-      action === 'now' ? now.mutate({ animeId, epKey }) : arrange.mutate({ animeId, epKey, action }),
-    lineLength: line.reduce((n, x, i) => (x.q || x.d?.queued ? i + 1 : n), 0),
-    look: (animeId, epKey) => {
-      if (!animeId || !epKey) return undefined
-      const show = facts.data?.shows[animeId]
-      const e = show?.episodes[epKey]
-      const number = e?.number ?? Number(epKey)
-      const title = e?.titleEn || e?.titleJa
-      const spoiler = !!e?.spoiler && !!(title || e.still)
-      const hidden = spoiler && !isRevealed(animeId, number)
-      return {
-        number,
-        loading: facts.isPending || (facts.isPlaceholderData && !show),
-        stills: !!show?.stills,
-        still: e?.still,
-        title: hidden ? undefined : title,
-        hidden,
-        spoiler,
-        watched: !!e?.watched,
-        percent: e?.position && e.duration && !e.watched ? (e.position / e.duration) * 100 : 0,
-      }
-    },
-    selecting: selecting ? { picked, toggle } : undefined,
-    queueHeld: (d) => d.episodes.length > 0 && d.episodes.every((e) => waitingKeys.has(`${d.animeId}-${e}`)),
+      action === 'now' ? now.mutate({ animeId, epKey }) : moveInLine(animeId, epKey, action),
     changeRelease: (animeId, episode, current) => setPicking({ animeId, episode, current }),
-    chosenFor: (d) =>
-      queued.find(
-        (q) =>
-          q.animeId === d.animeId &&
-          d.episodes.includes(q.epKey) &&
-          !!q.release &&
-          q.infoHash?.toLowerCase() !== d.infoHash.toLowerCase(),
-      ),
-    confirming: confirmRemove,
+    retry: (q) => requeue.mutate(q),
+    leaveLine,
     confirm: setConfirmRemove,
-    removing: remove.isPending,
-    toggling: (d) => pauseResume.isPending && pauseResume.variables?.d.key === d.key,
     keep: keepNow,
     remove: (rows) => remove.mutate(rows),
     removeLater,
     pauseResume: (d, paused = !d.paused) => pauseResume.mutate({ d, paused }),
-    toDevice: elsewhere
-      ? {
-          state: (d) => {
-            const keys = d.episodes.map((e) => savedKey(d.animeId ?? 0, Number(e)))
-            if (keys.every((k) => onDevice.has(k))) return 'saved'
-            return keys.some((k) => savingHere.has(k)) ? 'saving' : 'none'
-          },
-          save: (ds) => {
-            if (cannotSave()) navigate('/saved')
-            else
-              saveEpisodes(
-                ds.flatMap((d) => d.episodes.map((e) => ({ animeId: d.animeId!, episode: Number(e) }))).filter((e) => e.episode > 0),
-              )
-          },
-        }
-      : undefined,
+    toggle,
+    toggleShow,
+    openBothParts: (animeId) => setOpenShows((open) => new Set([...open, `kept-${animeId}`, `passing-${animeId}`])),
+    save: (ds) => {
+      if (cannotSave()) navigate('/saved')
+      else
+        saveEpisodes(
+          ds.flatMap((d) => d.episodes.map((e) => ({ animeId: d.animeId!, episode: Number(e) }))).filter((e) => e.episode > 0),
+        )
+    },
+  })
+  const actions: RowActions = {
+    ...verbs,
+    host,
+    keptGo,
+    word,
+    lineLength: line.reduce((n, x, i) => (x.q || x.d?.queued ? i + 1 : n), 0),
+    narrowed: !!words,
+    picked: selecting ? picked : undefined,
+    confirming: confirmRemove,
+    removing: remove.isPending || removeRun.isPending,
+    elsewhere,
   }
-  const notice = cx(card, 'flex items-center justify-between gap-3 px-4 py-3 text-sm text-base-200')
+  const lookOf = (animeId: number | undefined, epKey: string | undefined): EpisodeLook | undefined => {
+    if (!animeId || !epKey) return undefined
+    const show = facts.data?.shows[animeId]
+    const e = show?.episodes[epKey]
+    const number = e?.number ?? Number(epKey)
+    const title = e?.titleEn || e?.titleJa
+    const spoiler = !!e?.spoiler && !!(title || e.still)
+    const hidden = spoiler && !isRevealed(animeId, number)
+    return {
+      number,
+      loading: facts.isPending || (facts.isPlaceholderData && !show),
+      stills: !!show?.stills,
+      still: e?.still,
+      title: hidden ? undefined : title,
+      hidden,
+      spoiler,
+      watched: !!e?.watched,
+      percent: e?.position && e.duration && !e.watched ? (e.position / e.duration) * 100 : 0,
+    }
+  }
+  const stopped = queuePaused || !!queue.data?.short || !!queue.data?.watching
+  const deviceState = (d: Download): RowFacts['onDevice'] => {
+    const keys = d.episodes.map((e) => savedKey(d.animeId ?? 0, Number(e)))
+    if (keys.length > 0 && keys.every((k) => onDevice.has(k))) return 'saved'
+    return keys.some((k) => savingHere.has(k)) ? 'saving' : 'none'
+  }
+  const factsOf = (d: EpisodeRow): RowFacts => ({
+    look: lookOf(d.animeId, d.episodes.length === 1 ? d.episodes[0] : undefined),
+    watched: d.episodes.filter((e) => lookOf(d.animeId, e)?.watched).length,
+    retry: retryNote(d.queued, stopped),
+    held: d.episodes.length > 0 && d.episodes.every((e) => waitingKeys.has(`${d.animeId}-${e}`)),
+    chosen: queued.find(
+      (q) =>
+        q.animeId === d.animeId &&
+        d.episodes.includes(q.epKey) &&
+        !!q.release &&
+        q.state !== 'failed' &&
+        q.infoHash?.toLowerCase() !== d.infoHash.toLowerCase(),
+    )?.release,
+    toggling: pauseResume.isPending && pauseResume.variables?.d.key === d.key,
+    readied: d.paused && d.readiedUntil && !d.queued ? readiedNote(d.readiedUntil, d.bytesOnDisk, clock) : '',
+    onDevice: elsewhere ? deviceState(d) : 'none',
+  })
+  const engine = data?.engine
+  const notice = cx(card, 'flex items-center justify-between gap-3 px-4 py-3 text-sm text-base-200 max-sm:flex-wrap')
 
   const episodeRow = (r: LineRow, nested = false) => {
     if ('d' in r) {
       const { d, entry, position } = r
       const row = (sortable?: Sortable) => (
-        <DownloadRow d={d} position={position} actions={actions} nested={nested} sortable={sortable} />
+        <DownloadRow
+          d={d}
+          facts={factsOf(d)}
+          position={position}
+          next={!!entry && entry === nextUp}
+          actions={actions}
+          nested={nested}
+          sortable={sortable}
+        />
       )
       return entry ? (
         <LineSlot key={d.key} id={lineId(entry)}>
@@ -1025,16 +1199,15 @@ function PcList({ host }: { host: boolean }) {
       <QueueRow
         q={q}
         position={position}
+        next={q === nextUp}
+        look={lookOf(q.animeId, q.epKey)}
+        retry={retryNote(q, stopped)}
         actions={actions}
         nested={nested}
-        onNow={() => now.mutate(q)}
-        onRetry={() => requeue.mutate(q)}
-        onRemove={() => dequeue.mutate(q)}
-        onChangeRelease={() => actions.changeRelease(q.animeId, q.episode, q.infoHash)}
         sortable={sortable}
       />
     )
-    return position != null && lineIds.includes(lineId(q)) ? (
+    return position != null ? (
       <LineSlot key={lineId(q)} id={lineId(q)}>
         {row}
       </LineSlot>
@@ -1043,11 +1216,23 @@ function PcList({ host }: { host: boolean }) {
     )
   }
 
+  if (isError && !data) return <ErrorState error={error} retry={reload} />
+
   return (
     <div className="space-y-4">
-      {isError && data && <RefreshFailed retry={() => refetch()} />}
+      {((isError && data) || (queue.isError && (queue.data || rows.length > 0))) && <RefreshFailed retry={reload} />}
 
-      {!queuePaused && queue.data?.short && (
+      {engine && (
+        <div role="status" className={notice}>
+          <p className="min-w-0">{engineWords(engine, queuePaused)}</p>
+          {engine.adapter && host && (
+            <LinkButton to={NETWORK_SETTING} size="sm" className="shrink-0">
+              Network setting
+            </LinkButton>
+          )}
+        </div>
+      )}
+      {!queuePaused && !engine && queue.data?.short && (
         <p role="status" className={notice}>
           {`Downloads wait for room: ${host ? queue.data.short.drive : 'the PC'} has ${bytes(queue.data.short.freeBytes)} free, and they need ${bytes(queue.data.short.needBytes)}. They carry on once there's space.`}
           <Link to="/downloads?on=pc&free=1" className="tap relative shrink-0 text-[13px] font-medium text-accent-300 hover:underline">
@@ -1059,13 +1244,13 @@ function PcList({ host }: { host: boolean }) {
         <p role="status" className={notice}>
           Downloads are paused. Nothing starts until you resume.
           <Button size="sm" variant="primary" onClick={() => pauseAll.mutate(false)} disabled={pauseAll.isPending}>
-            Resume
+            Resume downloads
           </Button>
         </p>
       )}
-      {!queuePaused && queue.data?.watching && sections.waitingQueue.length > 0 && (
+      {!queuePaused && !engine && queue.data?.watching && sections.line.some((x) => x.q?.state === 'pending') && (
         <p role="status" className={notice}>
-          Waiting until the episode you're watching has downloaded, so it gets the whole connection.
+          Waiting until the episode being watched has downloaded, so it gets the whole connection.
           <span className="flex shrink-0 items-center gap-1">
             <LinkButton to={`/settings?q=${encodeURIComponent('download queue')}`} size="sm" variant="ghost">
               Change
@@ -1077,8 +1262,22 @@ function PcList({ host }: { host: boolean }) {
         </p>
       )}
 
-      {isPending ? (
+      {(text !== '' || shows.size > 6) && (
+        <SearchInput
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onClear={() => setText('')}
+          placeholder="Search downloads"
+          aria-label="Search downloads"
+        />
+      )}
+
+      {isPending || queue.isPending ? (
         <Skeleton className="h-64 w-full" />
+      ) : all.length === 0 && queue.isError && !queue.data ? (
+        <ErrorState error={queue.error} retry={reload} />
+      ) : words && rows.length === 0 ? (
+        <Empty card title="No match in your downloads" action={<Button onClick={() => setText('')}>Show all</Button>} />
       ) : rows.length === 0 ? (
         <Empty
           card
@@ -1103,9 +1302,9 @@ function PcList({ host }: { host: boolean }) {
           sensors={sensors}
           collisionDetection={closestCenter}
           onDragEnd={onDragEnd}
-          accessibility={{ container: document.body }}
+          accessibility={{ container: document.body, announcements, screenReaderInstructions: DRAG_HELP }}
         >
-        <SortableContext items={dropIds} strategy={verticalListSortingStrategy}>
+        <SortableContext items={dropOrder} strategy={verticalListSortingStrategy}>
         <ul className="space-y-2">
           {rows.map((r) => {
             if ('tools' in r)
@@ -1128,13 +1327,19 @@ function PcList({ host }: { host: boolean }) {
                   note={r.note}
                   change={r.change}
                   control={
-                    r.pace && (
+                    r.pace ? (
                       <ValueMenu
                         aria-label="Downloads at once"
                         value={String(atOnce)}
                         onChange={(v) => setPref.mutate({ key: 'downloads.parallel', value: v })}
                         options={PACES}
                       />
+                    ) : (
+                      r.retry && (
+                        <Button size="sm" onClick={() => retryAll.mutate(failed)} disabled={retryAll.isPending}>
+                          {retryAll.isPending ? 'Trying…' : 'Try all again'}
+                        </Button>
+                      )
                     )
                   }
                 />
@@ -1151,7 +1356,7 @@ function PcList({ host }: { host: boolean }) {
                 <HoldRow
                   key={`hold-${r.hold.animeId}-${r.hold.episode}`}
                   hold={r.hold}
-                  actions={actions}
+                  look={lookOf(r.hold.animeId, String(r.hold.episode))}
                   pending={takeNow.isPending && takeNow.variables?.animeId === r.hold.animeId && takeNow.variables?.episode === r.hold.episode}
                   onNow={() => takeNow.mutate(r.hold)}
                 />
@@ -1161,8 +1366,25 @@ function PcList({ host }: { host: boolean }) {
               return (
                 <LineSlot key={r.run} id={r.run} still={open || !dropRuns.has(r.run)}>
                   {(sortable) => (
-                    <RunCard run={r} open={open} onToggle={() => toggleRun(r)} sortable={sortable}>
-                      {r.rows.map((x) => episodeRow(x, true))}
+                    <RunCard
+                      run={r}
+                      open={open}
+                      onToggle={() => toggleRun(r)}
+                      onRemove={(rows) => removeRun.mutate({ animeId: r.animeId, rows })}
+                      actions={actions}
+                      sortable={sortable}
+                    >
+                      {open && drawnRows(r).map((x) => episodeRow(x, true))}
+                      {r.rows.length > drawnRows(r).length && (
+                        <li className="border-t border-line p-3 text-center">
+                          <Button
+                            size="sm"
+                            onClick={() => setDrawn((was) => ({ ...was, [r.run]: drawnRows(r).length + RUN_STEP }))}
+                          >
+                            Show more
+                          </Button>
+                        </li>
+                      )}
                     </RunCard>
                   )}
                 </LineSlot>
@@ -1173,10 +1395,10 @@ function PcList({ host }: { host: boolean }) {
               return (
                 <ShowRows
                   key={key}
+                  id={key}
                   show={r.show}
-                  confirmKey={`show-${key}`}
+                  facts={r.show.items.map(factsOf)}
                   open={openShows.has(key)}
-                  onToggle={() => toggleShow(key)}
                   actions={actions}
                 />
               )
@@ -1191,7 +1413,9 @@ function PcList({ host }: { host: boolean }) {
       {selecting && (
         <SelectBar
           count={episodesIn(chosen)}
+          notShown={outOfView}
           size={sizeOf(chosen)}
+          from="the PC"
           confirming={confirmPicked}
           onRemove={removeChosen}
           onConfirm={() => {
@@ -1224,12 +1448,15 @@ type LineRow = { d: EpisodeRow; entry?: Queued; position?: number } | { q: Queue
 
 type Row =
   | { tools: true }
-  | { group: string; meta?: string; note?: string; change?: string; pace?: true }
+  | { group: string; meta?: string; note?: string; change?: string; pace?: true; retry?: true }
   | LineRow
   | Run
   | { show: Show; section: string }
   | { hold: ReleaseHold }
   | { offer: BetterCopy }
+
+const LONG_RUN = 30
+const RUN_STEP = 50
 
 interface Run {
   run: string
@@ -1242,11 +1469,45 @@ interface Run {
 
 const rowShow = (r: LineRow) => ('d' in r ? r.d : r.q)
 
-const rowLineIds = (rows: LineRow[]) =>
+const rowQueued = (rows: LineRow[]) =>
   rows.flatMap((r) => {
     const q = 'q' in r ? r.q : r.entry
-    return q ? [lineId(q)] : []
+    return q ? [q] : []
   })
+
+const rowDownloads = (rows: LineRow[]) =>
+  rows.flatMap((r) => {
+    const d = 'd' in r ? r.d : (r.q.torrent as EpisodeRow | undefined)
+    return d ? [d] : []
+  })
+
+const rowLineIds = (rows: LineRow[]) => rowQueued(rows).map(lineId)
+
+function rowNames(r: Row): (string | undefined)[] {
+  if ('run' in r) return [r.title, ...r.rows.flatMap(rowNames)]
+  if ('show' in r) return [r.show.title, ...r.show.items.map((d) => d.name)]
+  if ('hold' in r) return [r.hold.title]
+  if ('offer' in r) return [r.offer.title]
+  if ('d' in r) return [r.d.title, r.d.name]
+  if ('q' in r) return [r.q.title, r.q.release]
+  return []
+}
+
+const rowMatches = (r: Row, words: string) => rowNames(r).some((name) => name?.toLowerCase().includes(words))
+
+function searchRows(rows: Row[], words: string): Row[] {
+  let above: Row[] = []
+  return rows.flatMap((r): Row[] => {
+    if ('tools' in r) above = [r]
+    else if ('group' in r) above = [...above.filter((x) => 'tools' in x), { group: r.group }]
+    else if (rowMatches(r, words)) {
+      const found = [...above, r]
+      above = []
+      return found
+    }
+    return []
+  })
+}
 
 const foldKey = (section: Run['section'], r: LineRow) =>
   'q' in r ? `${section}:${r.q.animeId}-${r.q.epKey}` : `${section}:${r.d.animeId}-${r.d.episodes[0] ?? r.d.key}`
@@ -1270,25 +1531,32 @@ function inRuns(rows: LineRow[], section: Run['section']): (LineRow | Run)[] {
 }
 
 function RunCard({
-  run: { section, animeId, title, cover, rows },
+  run: { run, section, animeId, title, cover, rows },
   open,
   onToggle,
+  onRemove,
+  actions,
   sortable,
   children,
 }: {
   run: Run
   open: boolean
   onToggle: () => void
+  onRemove: (rows: LineRow[]) => void
+  actions: RowActions
   sortable?: Sortable
   children: ReactNode
 }) {
   const name = title ?? `Anime ${animeId}`
+  const removable = rows.filter((r) => !('d' in r && r.d.pinned))
+  const got = sizeOf(rowDownloads(removable))
+  const confirming = actions.confirming === run
   const from = rows[0].position
   const to = rows[rows.length - 1].position
   const place = !open && from != null && to != null ? ` · ${from} to ${to} in line` : ''
   return (
     <li ref={sortable?.ref} style={sortable?.style} className={card}>
-      <div className="flex items-center gap-3 p-3">
+      <div className={cx('flex items-center gap-3 p-3', confirming && 'max-sm:flex-wrap')}>
         <Link to={`/anime/${animeId}`} aria-label={name} className="shrink-0">
           <Poster src={cover} />
         </Link>
@@ -1299,6 +1567,34 @@ function RunCard({
             {place}
           </span>
         </button>
+        {removable.length > 0 && (
+          <div className={confirming ? cx(rail, 'max-sm:order-1') : inlineRail}>
+            {confirming ? (
+              <ConfirmDelete
+                label={`Remove ${episodeCount(removable.length)}${got > 0 ? ` · ${bytes(got)}` : ''}`}
+                actions={actions}
+                onDelete={() => {
+                  actions.confirm(null)
+                  onRemove(removable)
+                }}
+              />
+            ) : (
+              <MoreMenu
+                label={`More for the ${section} episodes of ${name}`}
+                title={name}
+                detail={episodeCount(rows.length)}
+                className={menuClass}
+                items={[
+                  {
+                    label: `Remove ${episodeCount(removable.length)} from queue`,
+                    danger: true,
+                    run: () => actions.confirm(run),
+                  },
+                ]}
+              />
+            )}
+          </div>
+        )}
         <button
           type="button"
           onClick={onToggle}
@@ -1402,18 +1698,18 @@ function spoilerItem(animeId: number | undefined, look: EpisodeLook | undefined)
 
 function HoldRow({
   hold,
-  actions,
+  look,
   pending,
   onNow,
 }: {
   hold: ReleaseHold
-  actions: RowActions
+  look?: EpisodeLook
   pending: boolean
   onNow: () => void
 }) {
   const now = useNow()
-  const look = actions.look(hold.animeId, String(hold.episode))
   const title = hold.title || `Anime ${hold.animeId}`
+  const spoiler = spoilerItem(hold.animeId, look)
   return (
     <li className={cx(card, 'p-3')}>
       <div className="flex items-center gap-3 max-sm:flex-wrap">
@@ -1433,15 +1729,23 @@ function HoldRow({
           </p>
         </div>
         <div className={rail}>
-          <button
+          <Button
+            size="sm"
             onClick={onNow}
             disabled={pending}
-            aria-label={`Download episode ${hold.episode} now`}
-            title="Download now: take the best release there is"
-            className={iconButton}
+            aria-label={`Download now: ${title} episode ${hold.episode}`}
+            title="Take the best release there is"
           >
-            <FrontGlyph />
-          </button>
+            Download now
+          </Button>
+          {spoiler && (
+            <MoreMenu
+              label={`More for ${title} episode ${hold.episode}`}
+              title={`Episode ${hold.episode} · ${title}`}
+              className={menuClass}
+              items={[spoiler]}
+            />
+          )}
         </div>
       </div>
     </li>
@@ -1471,25 +1775,43 @@ function byShow(finished: EpisodeRow[]): (EpisodeRow | Show)[] {
   })
 }
 
-interface RowActions {
-  host: boolean
-  word: 'phone' | 'device'
-  selecting?: { picked: ReadonlySet<string>; toggle: (ds: EpisodeRow[], on: boolean) => void }
-  queueHeld: (d: Download) => boolean
+type RowVerbs = {
   changeRelease: (animeId: number, episode: number, current?: string) => void
-  chosenFor: (d: Download) => Queued | undefined
-  confirming: string | null
+  retry: (q: Queued) => void
+  leaveLine: (q: Queued) => void
   confirm: (key: string | null) => void
-  removing: boolean
-  toggling: (d: EpisodeRow) => boolean
   keep: (ds: EpisodeRow[]) => void
   remove: (rows: EpisodeRow[]) => void
   removeLater: (ds: EpisodeRow[]) => void
   pauseResume: (d: EpisodeRow, paused?: boolean) => void
   arrange: (animeId: number, epKey: string, action: 'now' | 'up' | 'down' | 'bottom' | 'pause' | 'resume') => void
+  toggle: (ds: EpisodeRow[], on: boolean) => void
+  toggleShow: (key: string) => void
+  openBothParts: (animeId: number) => void
+  save: (ds: Download[]) => void
+}
+
+interface RowActions extends RowVerbs {
+  host: boolean
+  keptGo: boolean
+  word: 'phone' | 'device'
+  picked?: ReadonlySet<string>
+  confirming: string | null
+  removing: boolean
   lineLength: number
-  look: (animeId: number | undefined, epKey: string | undefined) => EpisodeLook | undefined
-  toDevice?: { state: (d: Download) => 'none' | 'saving' | 'saved'; save: (ds: Download[]) => void }
+  narrowed: boolean
+  elsewhere: boolean
+}
+
+interface RowFacts {
+  look?: EpisodeLook
+  watched: number
+  retry: string
+  held: boolean
+  chosen?: string
+  toggling: boolean
+  readied: string
+  onDevice: 'none' | 'saving' | 'saved'
 }
 
 function lineItems(animeId: number, epKey: string, position: number | undefined, actions: RowActions, withNow = false): MoreItem[] {
@@ -1497,9 +1819,18 @@ function lineItems(animeId: number, epKey: string, position: number | undefined,
   const last = position >= actions.lineLength
   return [
     ...(withNow ? [{ label: 'Download now', divider: true, run: () => actions.arrange(animeId, epKey, 'now') }] : []),
-    { label: 'Move up', disabled: position <= 1, divider: !withNow, run: () => actions.arrange(animeId, epKey, 'up') },
-    { label: 'Move down', disabled: last, run: () => actions.arrange(animeId, epKey, 'down') },
-    { label: 'Move to bottom', disabled: last, run: () => actions.arrange(animeId, epKey, 'bottom') },
+    ...(actions.narrowed
+      ? []
+      : [
+          { label: 'Move up', disabled: position <= 1, divider: !withNow, run: () => actions.arrange(animeId, epKey, 'up') },
+          { label: 'Move down', disabled: last, run: () => actions.arrange(animeId, epKey, 'down') },
+        ]),
+    {
+      label: 'Move to bottom',
+      disabled: last,
+      divider: actions.narrowed && !withNow,
+      run: () => actions.arrange(animeId, epKey, 'bottom'),
+    },
   ]
 }
 
@@ -1531,42 +1862,53 @@ const card = 'surface'
 
 const menuClass = iconButton
 
-function deviceItem(ds: Download[], actions: RowActions): MoreItem | null {
-  const to = actions.toDevice
-  const ready = ds.filter((d) => d.percent >= 100 && !!d.animeId && d.episodes.some((e) => Number(e) > 0))
-  if (!to || ready.length === 0) return null
-  const states = ready.map((d) => to.state(d))
-  if (states.every((s) => s === 'saved')) return { label: `On this ${actions.word}`, to: '/saved' }
-  if (states.some((s) => s === 'saving')) return { label: `Saving to this ${actions.word}`, to: '/saved' }
-  const all = episodesIn(ready) > 1 ? ` all ${episodesIn(ready)}` : ''
-  return { label: `Save${all} to this ${actions.word}`, run: () => to.save(ready.filter((d) => to.state(d) === 'none')) }
+function deviceItem(ds: Download[], on: RowFacts['onDevice'][], actions: RowActions): MoreItem | null {
+  const canGo = (d: Download) => d.percent >= 100 && !!d.animeId && d.episodes.some((e) => Number(e) > 0)
+  const ready = ds.filter(canGo)
+  if (!actions.elsewhere || ready.length === 0) return null
+  const states = on.filter((_, i) => canGo(ds[i]))
+  const left = ready.filter((_, i) => states[i] === 'none')
+  if (left.length === 0) return { label: `${states.includes('saving') ? 'Saving to' : 'On'} this ${actions.word}`, to: '/saved' }
+  const count = episodesIn(left)
+  const words = left.length === ready.length ? (count > 1 ? ` all ${count}` : '') : ` the other ${count > 1 ? episodeCount(count) : 'episode'}`
+  return { label: `Save${words} to this ${actions.word}`, run: () => actions.save(left) }
 }
 
-function ShowRows({
+const ShowRows = memo(function ShowRows({
+  id,
   show,
-  confirmKey,
+  facts,
   open,
-  onToggle,
   actions,
 }: {
+  id: string
   show: Show
-  confirmKey: string
+  facts: RowFacts[]
   open: boolean
-  onToggle: () => void
   actions: RowActions
 }) {
+  const confirmKey = `show-${id}`
+  const onToggle = () => actions.toggleShow(id)
   const name = show.title ?? `Anime ${show.animeId}`
   const episodes = episodesIn(show.items)
   const size = sizeOf(show.items)
   const allKept = show.items.every((d) => d.kept)
   const removable = show.items.filter((d) => !d.pinned)
-  const select = actions.selecting
-  const savedHere = actions.toDevice && show.items.every((d) => actions.toDevice!.state(d) === 'saved')
+  const picked = actions.picked
+  const savedHere = facts.every((f) => f.onDevice === 'saved')
+  const keepAll = () => {
+    if (open) actions.openBothParts(show.animeId)
+    actions.keep(show.items.filter((d) => d.kept === allKept))
+  }
   const items = [
-    deviceItem(show.items, actions),
+    deviceItem(
+      show.items,
+      facts.map((f) => f.onDevice),
+      actions,
+    ),
     {
       label: allKept ? 'Stop keeping all' : 'Keep all',
-      run: () => actions.keep(show.items.filter((d) => d.kept === allKept)),
+      run: keepAll,
     },
     removable.length > 0 && {
       label: `Remove ${episodeCount(episodesIn(removable))}`,
@@ -1577,19 +1919,17 @@ function ShowRows({
   ].filter((item): item is MoreItem => !!item)
 
   const playing = show.items.some((d) => d.pinned)
-  const roomy = playing || !!savedHere || actions.confirming === confirmKey
-  const watched = show.items.reduce(
-    (n, d) => n + d.episodes.filter((e) => actions.look(show.animeId, e)?.watched).length,
-    0,
-  )
+  const roomy = playing || savedHere || actions.confirming === confirmKey
+  const watched = facts.reduce((n, f) => n + f.watched, 0)
 
   return (
     <li className={cx(card, 'overflow-hidden')}>
       <div className={cx('flex items-center gap-3 p-3', roomy && 'max-sm:flex-wrap')}>
-        {select ? (
+        {picked ? (
           <CheckBox
-            checked={removable.length > 0 && removable.every((d) => select.picked.has(d.key))}
-            onChange={(on) => select.toggle(removable, on)}
+            checked={removable.length > 0 && removable.every((d) => picked.has(d.key))}
+            mixed={removable.some((d) => picked.has(d.key))}
+            onChange={(on) => actions.toggle(removable, on)}
             disabled={removable.length === 0}
             label={`Select every download of ${name}`}
           />
@@ -1604,15 +1944,15 @@ function ShowRows({
             {watched > 0 && ` · ${watched} watched`}
           </span>
         </button>
-        {!select && (
+        {!picked && (
           <div className={roomy ? cx(rail, 'max-sm:order-1') : inlineRail}>
             {playing && <Badge tone="accent">Playing</Badge>}
             {savedHere && <Badge tone="success">On this {actions.word}</Badge>}
             <button
-              onClick={() => actions.keep(show.items.filter((d) => d.kept === allKept))}
+              onClick={keepAll}
               aria-pressed={allKept}
               aria-label="Keep all"
-              title={allKept ? 'All kept. Click to stop keeping them' : 'Keep every episode until you remove it'}
+              title={allKept ? 'All kept. Click to stop keeping them' : `Keep every episode until ${actions.keptGo ? 'watched' : 'you remove it'}`}
               className={cx(keepButton(allKept), 'max-sm:hidden')}
             >
               <KeepGlyph filled={allKept} />
@@ -1621,7 +1961,10 @@ function ShowRows({
               <ConfirmDelete
                 label={`Remove ${episodeCount(episodesIn(removable))} · ${bytes(sizeOf(removable))}`}
                 actions={actions}
-                onDelete={() => actions.remove(removable)}
+                onDelete={() => {
+                  actions.confirm(null)
+                  actions.removeLater(removable)
+                }}
               />
             ) : (
               <MoreMenu label={`More for ${name}`} title={name} detail={`${episodeCount(episodes)} · ${bytes(size)}`} className={menuClass} items={items} />
@@ -1639,14 +1982,14 @@ function ShowRows({
       </div>
       {open && (
         <ul>
-          {show.items.map((d) => (
-            <DownloadRow key={d.key} d={d} actions={actions} nested groupKept={allKept} />
+          {show.items.map((d, i) => (
+            <DownloadRow key={d.key} d={d} facts={facts[i]} actions={actions} nested groupKept={allKept} />
           ))}
         </ul>
       )}
     </li>
   )
-}
+}, unchanged)
 
 const DISK_FULL_BELOW = 512 * 1024 * 1024
 
@@ -1668,16 +2011,15 @@ function DiskProblem({ d, host }: { d: Download; host: boolean }) {
   )
 }
 
-function progressWords(d: EpisodeRow, held: boolean, mbps: number | undefined, position?: number): string {
-  const pct = `${Math.round(d.percent)}%`
+function progressWords(d: EpisodeRow, held: boolean, mbps: number | undefined, next: boolean, readied: string): string {
+  const pct = `${wholePercent(d.percent)}%`
+  if (waitsForEngine(d)) return `Waiting · ${pct}`
   if (d.checking) return `Checking the file · ${pct}`
-  if (d.paused && d.readiedUntil) {
-    const note = readiedNote(d.readiedUntil)
-    return note.charAt(0).toUpperCase() + note.slice(1)
-  }
-  if (d.paused && held) return `${position === 1 ? 'Next up' : 'Waiting its turn'} · ${pct}`
+  if (readied) return readied.charAt(0).toUpperCase() + readied.slice(1)
+  if (d.paused && held) return `${next ? 'Next up' : 'Waiting its turn'} · ${pct}`
   if (d.paused) return `Paused · ${pct}`
   if (d.after) return `Next in this pack, after episode ${d.after} · ${pct}`
+  if (unanswered(d)) return `Looking for people sharing this release · ${pct}`
   const left = mbps ? aboutLeft((d.totalBytes - d.bytesOnDisk) / ((mbps * 1_000_000) / 8)) : ''
   return ['Downloading', pct, left].filter(Boolean).join(' · ')
 }
@@ -1694,31 +2036,37 @@ function releaseFacts(d: EpisodeRow): string[] {
   return [d.resolution, d.group, codecLabel(d)].filter((f): f is string => !!f)
 }
 
-function DownloadRow({
+const DownloadRow = memo(function DownloadRow({
   d,
+  facts: { look, retry, held, chosen, toggling, readied, onDevice },
   position,
+  next = false,
   actions,
   nested = false,
   groupKept = false,
   sortable,
 }: {
   d: EpisodeRow
+  facts: RowFacts
   position?: number
+  next?: boolean
   actions: RowActions
   nested?: boolean
   groupKept?: boolean
   sortable?: Sortable
 }) {
   const facts = releaseFacts(d)
+  const factsId = useId()
   const unfinished = d.percent < 100
-  const chosen = actions.chosenFor(d)
-  const retry = retryNote(d.queued)
   const unit = useSpeedUnit()
   const numbers = d.episodes.length > 0 && `${d.episodes.length > 1 ? 's' : ''} ${d.episode}`
-  const held = actions.queueHeld(d)
   const waiting = !!d.paused && held
+  const loose = unfinished && !!d.paused && !d.pinned && !d.animeId && d.episodes.length === 0
   const wide = useMediaQuery('(min-width: 40rem)')
-  const inLine = d.queued && d.animeId && position != null ? { animeId: d.animeId, epKey: d.queued.epKey } : undefined
+  const waits = waitsForEngine(d)
+  const interrupted = waits && d.queued?.state === 'active'
+  const inLine =
+    d.queued && d.animeId && position != null && !interrupted ? { animeId: d.animeId, epKey: d.queued.epKey } : undefined
   const pauseTitle = waiting
     ? 'Pause this one. It keeps its place in line.'
     : !d.paused
@@ -1726,13 +2074,11 @@ function DownloadRow({
       : d.queued?.state === 'paused'
         ? 'Resume this one. It goes back in line, in its place.'
         : 'Resume this one'
-  const select = !unfinished && !d.pinned ? actions.selecting : undefined
   const first = Number(d.episodes[0])
   const name = `${d.title ?? d.name}${numbers ? ` episode${numbers}` : ''}`
-  const onPhone = !unfinished && actions.toDevice?.state(d) === 'saved'
+  const onPhone = !unfinished && onDevice === 'saved'
   const onHost = useAccess().data?.host === true
   const one = d.episodes.length === 1 ? d.episodes[0] : undefined
-  const look = actions.look(d.animeId, one)
   const play = d.animeId && first > 0 ? `/watch/${d.animeId}/${first}` : undefined
   const items = [
     !!play && { label: 'Play', to: play },
@@ -1747,7 +2093,7 @@ function DownloadRow({
       label: 'Change release',
       run: () => actions.changeRelease(d.animeId!, first, d.infoHash),
     },
-    deviceItem([d], actions),
+    deviceItem([d], [onDevice], actions),
     spoilerItem(d.animeId, look),
     ...(inLine ? lineItems(inLine.animeId, inLine.epKey, position, actions, !wide) : []),
     { label: d.kept ? 'Stop keeping' : 'Keep', run: () => actions.keep([d]), divider: !!d.queued && position != null },
@@ -1760,7 +2106,7 @@ function DownloadRow({
   ].filter((item): item is MoreItem => !!item)
 
   const roomy = unfinished || d.pinned || onPhone
-  const choosing = !!actions.selecting && !unfinished
+  const choosing = !!actions.picked && !unfinished
   const art = (to?: string) =>
     nested && !one ? null : (
       <RowArt animeId={d.animeId} epKey={one} look={look} cover={d.cover} nested={nested} big={unfinished} play={to} name={name} />
@@ -1769,7 +2115,7 @@ function DownloadRow({
   const progress = unfinished && (
     <>
       <p className="mt-1 text-[13px] font-medium text-base-100 tabular-nums">
-        {progressWords(d, held, d.paused ? undefined : d.mbps, position)}
+        {progressWords(d, held, d.paused ? undefined : d.mbps, next, readied)}
       </p>
       <p className="text-[13px] text-base-400 tabular-nums">
         {[
@@ -1791,10 +2137,12 @@ function DownloadRow({
       ) : (
         nested && <p className="line-clamp-2 text-sm text-base-100">{d.name}</p>
       )}
-      {facts.length === 0 && d.title && (numbers || !nested) && <p className="truncate text-xs text-base-500">{d.name}</p>}
+      {facts.length === 0 && d.title && !look?.hidden && (numbers || !nested) && (
+        <p className="line-clamp-3 text-xs [overflow-wrap:anywhere] text-base-500">{d.name}</p>
+      )}
       {chosen && (
-        <p className="truncate text-[13px] text-accent-300" title={chosen.release}>
-          Changing to: {chosen.release}
+        <p className="line-clamp-3 text-[13px] [overflow-wrap:anywhere] text-accent-300" title={chosen}>
+          Changing to: {chosen}
         </p>
       )}
       {retry && (
@@ -1806,7 +2154,7 @@ function DownloadRow({
       {unfinished ? (
         <div className="max-sm:hidden">{progress}</div>
       ) : (
-        <p className="mt-0.5 text-[13px] text-base-400 tabular-nums">
+        <p id={factsId} className="mt-0.5 text-[13px] text-base-400 tabular-nums">
           {seen && <span className={look?.watched ? 'text-emerald-300' : 'text-accent-300'}>{seen} · </span>}
           {[...facts, bytes(d.bytesOnDisk)].join(' · ')}
         </p>
@@ -1828,9 +2176,9 @@ function DownloadRow({
         {choosing ? (
           <span className="self-center">
             <CheckBox
-              checked={!!select && select.picked.has(d.key)}
-              onChange={(on) => select?.toggle([d], on)}
-              disabled={!select}
+              checked={!d.pinned && !!actions.picked?.has(d.key)}
+              onChange={(on) => actions.toggle([d], on)}
+              disabled={d.pinned}
               label={d.pinned ? `${name} is playing` : `Select ${name}`}
             />
           </span>
@@ -1841,6 +2189,7 @@ function DownloadRow({
           <Link
             to={play}
             aria-label={`Play ${name}`}
+            aria-describedby={factsId}
             className="flex min-w-0 flex-1 items-center gap-3 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-accent-400"
           >
             {one && look && <EpisodeArt number={one} look={look} nested playable />}
@@ -1861,7 +2210,7 @@ function DownloadRow({
             {wide && inLine && unfinished && (
               <button
                 onClick={() => actions.arrange(inLine.animeId, inLine.epKey, 'now')}
-                aria-label="Download now"
+                aria-label={`Download now: ${name}`}
                 title="Download now, alongside whatever is already downloading"
                 className={iconButton}
               >
@@ -1872,27 +2221,33 @@ function DownloadRow({
             {unfinished && !d.checking && (
               <button
                 onClick={() => actions.pauseResume(d, !d.paused || waiting)}
-                disabled={actions.toggling(d)}
-                aria-label={d.paused && !waiting ? 'Resume download' : 'Pause download'}
-                title={pauseTitle}
-                className={iconButton}
+                disabled={!!d.waiting || toggling}
+                aria-label={`${d.paused && !waiting && !waits ? 'Resume download' : 'Pause download'}: ${name}`}
+                title={d.waiting ? 'Works again once downloads carry on' : pauseTitle}
+                className={cx(iconButton, d.waiting && 'opacity-40')}
               >
-                {d.paused && !waiting ? <PlayGlyph /> : <PauseGlyph />}
+                {d.paused && !waiting && !waits ? <PlayGlyph /> : <PauseGlyph />}
               </button>
             )}
 
-            {!(nested && groupKept) && (
+            {loose && (
+              <Button size="sm" onClick={() => actions.removeLater([d])} aria-label={`Remove ${name}`}>
+                Remove
+              </Button>
+            )}
+
+            {!loose && !(nested && groupKept) && (
               <button
                 onClick={() => actions.keep([d])}
                 aria-pressed={d.kept}
-                aria-label={`Keep ${d.title ?? d.name}`}
+                aria-label={`Keep ${name}`}
                 title={
                   d.kept
-                    ? `Kept until you remove ${d.episodes.length > 1 ? 'them' : 'it'}. Click to stop keeping ${
+                    ? `Kept ${actions.keptGo ? 'until watched' : `until you remove ${d.episodes.length > 1 ? 'them' : 'it'}`}. Click to stop keeping ${
                         d.episodes.length > 1 ? `all ${d.episodes.length} episodes` : 'it'
                       }.`
-                    : `Keep${d.episodes.length > 1 ? ` all ${d.episodes.length} episodes` : ''} until you remove ${
-                        d.episodes.length > 1 ? 'them' : 'it'
+                    : `Keep${d.episodes.length > 1 ? ` all ${d.episodes.length} episodes` : ''} until ${
+                        actions.keptGo ? 'watched' : `you remove ${d.episodes.length > 1 ? 'them' : 'it'}`
                       }.`
                 }
                 className={keepButton(d.kept)}
@@ -1901,15 +2256,20 @@ function DownloadRow({
               </button>
             )}
 
-            <MoreMenu label={`More for ${name}`} title={numbers ? `${d.title ?? d.name} · Episode${numbers}` : d.title ?? d.name} detail={d.name} className={menuClass} items={items} />
+            <MoreMenu
+              label={`More for ${name}`}
+              title={numbers ? `Episode${numbers} · ${d.title ?? d.name}` : d.title ?? d.name}
+              detail={look?.hidden ? facts.join(' · ') || undefined : d.name}
+              className={menuClass}
+              items={items}
+            />
           </div>
         )}
       </div>
       {unfinished && <ProgressBar value={d.percent} className="mt-2" label="Downloaded" />}
-      {d.episodes.length > 1 && <PackEpisodes hash={d.infoHash} />}
     </li>
   )
-}
+}, unchanged)
 
 function Group({
   label,
@@ -1949,38 +2309,45 @@ function Group({
   )
 }
 
-function QueueRow({
+const QueueRow = memo(function QueueRow({
   q,
+  look,
+  retry,
   position,
+  next = false,
   actions,
   nested = false,
-  onNow,
-  onRetry,
-  onRemove,
-  onChangeRelease,
   sortable,
 }: {
   q: Queued
+  look?: EpisodeLook
+  retry: string
   position?: number
+  next?: boolean
   actions: RowActions
   nested?: boolean
-  onNow: () => void
-  onRetry: () => void
-  onRemove: () => void
-  onChangeRelease: () => void
   sortable?: Sortable
 }) {
   const key = `q-${q.animeId}-${q.epKey}`
   const got = q.torrent
   const wide = useMediaQuery('(min-width: 40rem)')
-  const look = actions.look(q.animeId, q.epKey)
   const title = q.title ?? `Anime ${q.animeId}`
   const name = `${title} episode ${q.episode}`
   const failed = q.state === 'failed'
-  const retry = retryNote(q)
+  const picked = got
+    ? look?.hidden
+      ? releaseFacts(got as EpisodeRow).join(' · ')
+      : got.name
+    : q.release
+      ? `Chosen: ${q.release}`
+      : look?.hidden
+        ? ''
+        : q.found
   const confirming = !!got && actions.confirming === key
   const inLine = position != null && (q.state === 'pending' || q.state === 'paused')
-  const askRemove = got ? () => actions.confirm(key) : onRemove
+  const onNow = () => actions.arrange(q.animeId, q.epKey, 'now')
+  const onChangeRelease = () => actions.changeRelease(q.animeId, q.episode, q.infoHash)
+  const askRemove = () => (got ? actions.confirm(key) : actions.leaveLine(q))
   const items = [
     ...(wide
       ? []
@@ -2019,24 +2386,23 @@ function QueueRow({
               {retry} · {q.error}
             </p>
           )}
-          {got ? (
-            <p className="truncate text-xs text-base-500" title={got.name}>
-              {got.name}
-            </p>
-          ) : q.release ? (
-            <p className="truncate text-xs text-base-500" title={q.release}>
-              Chosen: {q.release}
-            </p>
-          ) : q.state === 'active' ? (
-            <p className="text-[13px] text-base-400">Finding a release…</p>
-          ) : q.state === 'paused' ? (
+          {q.state === 'paused' ? (
             <p className="text-[13px] text-base-400">Paused</p>
+          ) : q.found ? (
+            <p className="text-[13px] text-base-400">Found a release. Waiting for people sharing it.</p>
+          ) : q.state === 'active' && !q.release ? (
+            <p className="text-[13px] text-base-400">Finding a release…</p>
           ) : (
-            inLine && position === 1 && <p className="text-[13px] font-medium text-base-200">Next up</p>
+            inLine && next && <p className="text-[13px] font-medium text-base-200">Next up</p>
+          )}
+          {picked && (
+            <p className="line-clamp-3 text-xs [overflow-wrap:anywhere] text-base-500" title={picked}>
+              {picked}
+            </p>
           )}
           {got && (
             <p className="mt-0.5 text-[13px] text-base-400 tabular-nums">
-              <span className="font-medium text-base-100">{Math.round(got.percent)}% · </span>
+              <span className="font-medium text-base-100">{wholePercent(got.percent)}% · </span>
               {bytes(got.bytesOnDisk)} of {bytes(got.totalBytes)}
             </p>
           )}
@@ -2054,7 +2420,7 @@ function QueueRow({
             </button>
           )}
           {failed ? (
-            <button onClick={onRetry} aria-label="Try again" title="Try again" className={iconButton}>
+            <button onClick={() => actions.retry(q)} aria-label={`Try again: ${name}`} title="Try again" className={iconButton}>
               <RetryGlyph />
             </button>
           ) : (
@@ -2062,7 +2428,7 @@ function QueueRow({
             q.state !== 'active' && (
               <button
                 onClick={onNow}
-                aria-label="Download now"
+                aria-label={`Download now: ${name}`}
                 title="Download now, alongside whatever is already downloading"
                 className={iconButton}
               >
@@ -2075,7 +2441,7 @@ function QueueRow({
               label={`Delete ${bytes(got.bytesOnDisk)}`}
               actions={actions}
               onDelete={() => {
-                onRemove()
+                actions.leaveLine(q)
                 actions.remove([got as EpisodeRow])
               }}
             />
@@ -2083,7 +2449,7 @@ function QueueRow({
             wide && (
               <button
                 onClick={askRemove}
-                aria-label="Remove from queue"
+                aria-label={`Remove from queue: ${name}`}
                 title={got ? 'Remove from the queue and delete what it got' : 'Remove from the queue'}
                 className={deleteButton}
               >
@@ -2092,51 +2458,49 @@ function QueueRow({
             )
           )}
           {items.length > 0 && (
-            <MoreMenu label={`More for ${name}`} title={`${title} · Episode ${q.episode}`} className={menuClass} items={items} />
+            <MoreMenu label={`More for ${name}`} title={`Episode ${q.episode} · ${title}`} className={menuClass} items={items} />
           )}
         </div>
       </div>
       {got && <ProgressBar value={got.percent} className="mt-2" label="Downloaded" />}
     </li>
   )
-}
+}, unchanged)
 
 function PcStorage({ host }: { host: boolean }) {
   const room = useDriveRoom()
-  const { queue, items, sections } = useVisibleDownloads()
-  const [params, setParams] = useSearchParams()
-  const [freeing, setFreeingState] = useState(params.get('free') === '1')
-  const setFreeing = (on: boolean) => {
-    setFreeingState(on)
-    if (!on && params.has('free')) {
-      const next = new URLSearchParams(params)
-      next.delete('free')
-      setParams(next, { replace: true })
-    }
-  }
-  const info = room.data as CacheRoom | undefined
+  const { downloads, queue, items, sections } = useVisibleDownloads()
+  const [freeing, setFreeing] = useFreeSheet()
+  const info = room.data
   const used = sizeOf(items)
-  const free = info?.freeBytes ?? null
+  const free = info?.away ? null : (info?.freeBytes ?? null)
   const total = info?.totalBytes ?? null
   const where = host && info?.drive ? `on ${info.drive}` : 'on the PC'
   const low = !!queue.data?.short || (free != null && (total ? free / total < LOW_SHARE : free < LOW_BYTES))
   const clearable = sizeOf(sections.finished.filter((d) => !d.kept && !d.pinned))
-  const yoru = used > 0 ? `Yoru ${bytes(used)}` : 'Nothing from Yoru yet'
-  const line =
+  const onDisk = downloads.data ? sizeOf(downloads.data.items) : null
+  if (onDisk == null && free == null && !info?.away) return null
+  const yoru = onDisk == null ? '' : used > 0 ? `Yoru ${bytes(used)}` : 'Nothing from Yoru yet'
+  const space =
     free == null
       ? `${yoru} ${where}`
       : low
-        ? `Space is running low: ${bytes(free)} free ${where}.${clearable > 0 ? ` Clear watched episodes to free ${bytes(clearable)}.` : ''}`
-        : `${yoru} · ${bytes(free)} free ${where}`
+        ? `Space is running low: ${bytes(free)} free ${where}.${clearable > 0 ? ` Clear episodes you didn't keep to free ${bytes(clearable)}.` : ''}`
+        : `${yoru ? `${yoru} · ` : ''}${bytes(free)} free ${where}`
+  const line = info?.away
+    ? host
+      ? "The episodes drive isn't connected. Connect it to play and download again."
+      : "The episodes drive isn't connected to the PC."
+    : space
   return (
     <>
       <StorageCard
         used={used}
-        other={total && free != null ? Math.max(0, total - used - free) : 0}
+        other={total && free != null && onDisk != null ? Math.max(0, total - onDisk - free) : 0}
         free={free}
         total={total}
         line={line}
-        low={low}
+        low={low || !!info?.away}
         onFree={sections.finished.length > 0 ? () => setFreeing(true) : undefined}
       />
       {freeing && (
@@ -2164,7 +2528,17 @@ function PcFreeUpList({ onDone }: { onDone?: () => void }) {
   const removeLater = useRemoveLater()
   const [confirm, setConfirm] = useState<string | null>(null)
   const clearAll = useMutation({
-    mutationFn: () => api.post('/api/downloads/clear?scope=all'),
+    mutationFn: () => api.post<{ removed: number; freedBytes: number; failed?: number }>('/api/downloads/clear?scope=all'),
+    onSuccess: ({ removed, freedBytes, failed = 0 }) => {
+      if (failed === 0) {
+        toast(removed === 0 ? 'Nothing was removed. What is left is kept or in use.' : `Freed ${bytes(freedBytes)}`, 'info')
+        return
+      }
+      toast(`${failed} ${failed === 1 ? "download couldn't" : "downloads couldn't"} be removed. The rest are gone.`, 'error', {
+        label: 'Try again',
+        run: () => clearAll.mutate(),
+      })
+    },
     onSettled: () => {
       setConfirm(null)
       refreshDownloads(qc)
@@ -2172,7 +2546,11 @@ function PcFreeUpList({ onDone }: { onDone?: () => void }) {
     },
   })
   const passing = sections.finished.filter((d) => !d.kept && !d.pinned)
-  const unfinished = [...sections.active, ...sections.held].filter((d) => !d.kept && !d.pinned)
+  const failed = sections.failed.flatMap((q) => (q.torrent ? [q.torrent as EpisodeRow] : []))
+  const started = [...sections.active, ...sections.held, ...sections.ahead, ...sections.loose, ...failed]
+  const staying = new Set([...started, ...sections.finished].filter((d) => d.kept || d.pinned).map((d) => d.infoHash))
+  const unfinished = started.filter((d) => !staying.has(d.infoHash))
+  const whole = [...unfinished, ...passing.filter((d) => !staying.has(d.infoHash))]
   const shows = new Map<string, { title: string; items: EpisodeRow[] }>()
   for (const d of sections.finished) {
     const key = d.animeId ? `a${d.animeId}` : d.infoHash
@@ -2180,7 +2558,14 @@ function PcFreeUpList({ onDone }: { onDone?: () => void }) {
     show.items.push(d)
     shows.set(key, show)
   }
-  const biggest = [...shows.entries()].sort((a, b) => sizeOf(b[1].items) - sizeOf(a[1].items))
+  const biggest = [...shows.entries()].toSorted((a, b) => sizeOf(b[1].items) - sizeOf(a[1].items))
+
+  const nothingPassing =
+    sections.finished.length === 0
+      ? 'Nothing finished to clear'
+      : sections.finished.some((d) => !d.kept)
+        ? 'Nothing to clear while it plays'
+        : 'Nothing to clear: the rest are kept'
 
   const clearNotKept = () => {
     removeLater(passing)
@@ -2191,7 +2576,7 @@ function PcFreeUpList({ onDone }: { onDone?: () => void }) {
     <ul className="divide-y divide-line px-3">
       <FreeRow
         title="Not kept"
-        detail={passing.length > 0 ? `${episodeCount(episodesIn(passing))} · ${bytes(sizeOf(passing))}` : 'Nothing to clear: the rest are kept'}
+        detail={passing.length > 0 ? `${episodeCount(episodesIn(passing))} · ${bytes(sizeOf(passing))}` : nothingPassing}
         action={
           confirm === 'passing' ? (
             <ConfirmInline
@@ -2213,7 +2598,7 @@ function PcFreeUpList({ onDone }: { onDone?: () => void }) {
       {unfinished.length > 0 && (
         <FreeRow
           title="Not kept, unfinished too"
-          detail={`${episodeCount(episodesIn(unfinished) + episodesIn(passing))} · ${bytes(sizeOf(unfinished) + sizeOf(passing))} so far`}
+          detail={`${episodeCount(episodesIn(whole))} · ${bytes(sizeOf(whole))} so far`}
           action={
             confirm === 'all' ? (
               <ConfirmInline
@@ -2267,7 +2652,7 @@ function PcFreeUpList({ onDone }: { onDone?: () => void }) {
   )
 }
 
-const BUDGETS = [5, 10, 20, 40, 80].map((gb) => String(gb * 1024 ** 3))
+const BUDGETS = [5, 10, 20, 40, 80].map((gb) => ({ value: String(gb * 1024 ** 3), label: bytes(gb * 1024 ** 3) }))
 
 function PcSettings() {
   const prefs = usePrefs()
@@ -2276,38 +2661,59 @@ function PcSettings() {
   const effective = prefs.data?.effective
   const mode = effective?.['cache.autodelete'] || 'off'
   const budget = effective?.['cache.budget_bytes'] ?? ''
-  const passing = sizeOf(sections.finished.filter((d) => !d.kept))
-  const budgets = budget && !BUDGETS.includes(budget) ? [...BUDGETS, budget].sort((a, b) => Number(a) - Number(b)) : BUDGETS
+  const room = useDriveRoom()
+  const passing = room.data?.bytes ?? sizeOf(sections.finished.filter((d) => !d.kept))
   const set = (key: string, value: string) => setPref.mutate({ key, value })
+  const budgetChoice = useBudgetChoice(budget, (v) => set('cache.budget_bytes', v))
+  const custom = useCustomValue({
+    value: budget,
+    presets: BUDGETS,
+    label: (v) => bytes(Number(v)),
+    unit: 'GB',
+    scale: 1024 ** 3,
+    range: prefs.data?.ranges?.['cache.budget_bytes'],
+    onChange: (v) => void budgetChoice.choose(v),
+  })
   const deleteChoice = useAutoDeleteChoice(mode, (v) => set('cache.autodelete', v))
+  const deleteSpot = useFocusBack(!!deleteChoice.asking)
+  if (!prefs.data) {
+    return (
+      <PanelCard title="Auto tidy on the PC">
+        {prefs.isError ? (
+          <div className="flex flex-wrap items-center gap-2 text-[13px] text-base-400">
+            <span>Couldn't load these settings.</span>
+            <Button size="sm" onClick={() => void prefs.refetch()} disabled={prefs.isFetching}>
+              {prefs.isFetching ? 'Trying…' : 'Try again'}
+            </Button>
+          </div>
+        ) : (
+          <Skeleton className="h-20 w-full" />
+        )}
+      </PanelCard>
+    )
+  }
   return (
     <PanelCard title="Auto tidy on the PC">
-      <div className="flex items-center justify-between gap-3">
-        <span className="text-[13px] text-base-400">Auto-delete watched</span>
-        {!deleteChoice.asking && (
+      <div ref={deleteSpot}>
+        {deleteChoice.asking ? (
+          <p className="text-sm text-base-100">Auto-delete watched</p>
+        ) : (
           <ValueMenu
+            row
             aria-label="Auto-delete watched"
             value={mode}
             onChange={(v) => void deleteChoice.choose(v)}
-            options={[
-              { value: 'off', label: 'Off' },
-              { value: 'now', label: 'Right away' },
-              { value: 'keep2', label: 'After two more', note: 'Once two more are watched' },
-            ]}
+            options={AUTO_DELETE_OPTIONS}
           />
         )}
       </div>
       <AutoDeleteAsk choice={deleteChoice} />
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between gap-3">
-          <span className="text-[13px] text-base-400">Budget</span>
-          <ValueMenu
-            aria-label="Budget"
-            value={budget}
-            onChange={(v) => set('cache.budget_bytes', v)}
-            options={budgets.map((b) => ({ value: b, label: bytes(Number(b)) }))}
-          />
+      <div data-row className="space-y-2">
+        <div data-control>
+          <ValueMenu row aria-label="Budget" value={budget} onChange={custom.pick} options={custom.options} />
         </div>
+        {budgetChoice.asking ? <BudgetAsk choice={budgetChoice} /> : custom.below}
+        {Number(budget) > 0 && <ProgressBar value={(passing / Number(budget)) * 100} label="Budget in use" />}
         <span className={cx('block text-[13px] tabular-nums', budget && passing > Number(budget) ? 'text-amber-300' : 'text-base-400')}>
           {budget ? `${bytes(passing)} in use of ${bytes(Number(budget))}` : `${bytes(passing)} in use`}
         </span>
@@ -2331,6 +2737,15 @@ interface LocalFile {
   confidence: number
   missing?: boolean
   showTitle?: string
+  outranked?: boolean
+}
+
+interface FolderFiles {
+  folder: string
+  files: number
+  first: number
+  last: number
+  left: number
 }
 
 interface SearchHit {
@@ -2342,15 +2757,22 @@ interface SearchHit {
   episodes?: number
 }
 
+const longEnough = (text: string) => new TextEncoder().encode(text.trim()).length >= 2
+
 function AssignFile({ file, onDone }: { file: LocalFile; onDone: () => void }) {
   const qc = useQueryClient()
   const [term, setTerm] = useState(file.parsedTitle ?? '')
   const q = useDebounced(term, 300)
-  const [picked, setPicked] = useState<SearchHit | null>(null)
-  const [episode, setEpisode] = useState(String(file.episode || 1))
+  const known = !!file.animeId
+  const [picked, setPicked] = useState<SearchHit | null>(
+    file.animeId ? { id: file.animeId, title: { romaji: file.showTitle, english: file.showTitle } } : null,
+  )
+  const [episode, setEpisode] = useState(file.episode ? String(file.episode) : known ? '' : '1')
+  const romaji = usePrefs().data?.effective['display.titles'] === 'romaji'
+  const searchable = longEnough(q)
 
   const results = useQuery({
-    enabled: q.trim().length >= 3 && !picked,
+    enabled: searchable && !picked,
     queryKey: ['search', q],
     queryFn: ({ signal }) =>
       api.get<{ results: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=8`, signal),
@@ -2359,15 +2781,35 @@ function AssignFile({ file, onDone }: { file: LocalFile; onDone: () => void }) {
 
   const assign = useMutation({
     meta: { inline: true },
-    mutationFn: () =>
-      api.post('/api/local/assign', { id: file.id, animeId: picked!.id, episode: Number(episode) }),
+    mutationFn: (to: { animeId: number; episode: number }) => api.post('/api/local/assign', { id: file.id, ...to }),
     onSuccess: () => {
-      for (const key of ['localFiles', 'local', 'episodes', 'anime']) void qc.invalidateQueries({ queryKey: [key] })
+      refreshLocalFiles(qc)
       onDone()
     },
   })
 
-  const name = (h: SearchHit) => h.title.english || h.title.romaji || `Anime ${h.id}`
+  const number = useDebounced(episode, 300)
+  const folder = useQuery({
+    enabled: !!picked && Number(number) >= 1 && !file.missing,
+    queryKey: ['localFolder', file.id, picked?.id, number],
+    queryFn: ({ signal }) =>
+      api.get<FolderFiles>(`/api/local/${file.id}/folder?anime=${picked!.id}&episode=${Number(number)}`, signal),
+    placeholderData: keepPreviousData,
+    staleTime: 0,
+  })
+  const assignFolder = useMutation({
+    meta: { inline: true },
+    mutationFn: (to: { animeId: number; episode: number }) => api.post<FolderFiles>(`/api/local/${file.id}/folder`, to),
+    onSuccess: (done) => {
+      if (picked) toast(`Matched ${done.files} files to ${name(picked)}`, 'info')
+      refreshLocalFiles(qc)
+      onDone()
+    },
+  })
+  const saving = assign.isPending || assignFolder.isPending
+
+  const name = ({ id, title }: SearchHit) =>
+    (romaji ? title.romaji || title.english : title.english || title.romaji) || `Anime ${id}`
 
   return (
     <div className="mt-2 space-y-2 rounded-lg border border-base-850 bg-base-950/40 p-3">
@@ -2377,7 +2819,7 @@ function AssignFile({ file, onDone }: { file: LocalFile; onDone: () => void }) {
             <img src={picked.coverImage.medium} alt="" className="h-12 w-8 rounded object-cover" />
           )}
           <p className="min-w-0 flex-1 truncate text-sm text-base-100">{name(picked)}</p>
-          <button onClick={() => setPicked(null)} className="tap rounded px-1.5 text-xs text-base-400 hover:text-white pointer-coarse:min-h-11">
+          <button onClick={() => setPicked(null)} className="tap relative rounded px-1.5 text-xs text-base-400 hover:text-white pointer-coarse:min-h-11">
             Change
           </button>
         </div>
@@ -2391,7 +2833,16 @@ function AssignFile({ file, onDone }: { file: LocalFile; onDone: () => void }) {
             autoFocus
             className="w-full"
           />
-          {results.isPending && q.trim().length >= 3 && <Skeleton className="h-10 w-full" />}
+          {term.trim() !== '' && !longEnough(term) && <p className="text-xs text-base-500">Type at least 2 letters.</p>}
+          {results.isPending && searchable && <Skeleton className="h-10 w-full" />}
+          {results.isError && !results.data && (
+            <p className="flex flex-wrap items-center gap-2 text-xs text-red-300">
+              Couldn't search.
+              <Button size="sm" onClick={() => void results.refetch()} disabled={results.isFetching}>
+                {results.isFetching ? 'Trying…' : 'Try again'}
+              </Button>
+            </p>
+          )}
           {results.data && results.data.results.length === 0 && (
             <p className="text-xs text-base-500">Nothing matched.</p>
           )}
@@ -2422,7 +2873,7 @@ function AssignFile({ file, onDone }: { file: LocalFile; onDone: () => void }) {
         </>
       )}
 
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <label className="flex items-center gap-1.5 text-xs text-base-400">
           Episode
           <TextInput
@@ -2430,40 +2881,71 @@ function AssignFile({ file, onDone }: { file: LocalFile; onDone: () => void }) {
             min={1}
             value={episode}
             onChange={(e) => setEpisode(e.target.value)}
+            autoFocus={known}
             aria-label="Episode number"
             className="w-20"
           />
         </label>
         <button
-          onClick={() => assign.mutate()}
-          disabled={!picked || Number(episode) < 1 || assign.isPending}
+          onClick={() => picked && assign.mutate({ animeId: picked.id, episode: Number(episode) })}
+          disabled={!picked || Number(episode) < 1 || saving}
           className={buttonClass('primary', 'sm')}
         >
           {assign.isPending ? 'Saving…' : 'Save'}
         </button>
-        {assign.isError && <span className="text-xs text-red-300">{(assign.error as Error).message}</span>}
+        {!!file.animeId && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => assign.mutate({ animeId: 0, episode: 0 })}
+            disabled={saving}
+          >
+            Not this show
+          </Button>
+        )}
+        {assign.isError && <span className="text-xs text-red-300">{assign.error.message}</span>}
       </div>
+      {picked && folder.data && folder.data.files > 1 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
+          <p className="min-w-0 flex-1 basis-56 text-xs [overflow-wrap:anywhere] text-base-400">
+            {folder.data.folder} has {folder.data.files} files like this one,{' '}
+            {folder.data.first === folder.data.last
+              ? `all episode ${folder.data.first}`
+              : `episodes ${folder.data.first} to ${folder.data.last}`}
+            .{folder.data.left > 0 && ` ${folder.data.left} more ${folder.data.left === 1 ? 'stays' : 'stay'} as before.`}
+          </p>
+          <Button
+            size="sm"
+            onClick={() => assignFolder.mutate({ animeId: picked.id, episode: Number(episode) })}
+            disabled={saving || number !== episode || folder.isPlaceholderData}
+          >
+            {assignFolder.isPending ? 'Matching…' : 'Match the whole folder'}
+          </Button>
+          {assignFolder.isError && <span className="text-xs text-red-300">{assignFolder.error.message}</span>}
+        </div>
+      )}
     </div>
   )
 }
 
 export function LocalFiles() {
-  const [unmatchedOnly, setUnmatchedOnly] = useState(false)
-  const [missingOnly, setMissingOnly] = useState(false)
-  const [page, setPage] = useState(1)
-  const setUnmatched = (v: boolean) => {
-    setUnmatchedOnly(v)
-    if (v) setMissingOnly(false)
-    setPage(1)
+  const [params, setParams] = useSearchParams()
+  const unmatchedOnly = params.get('unmatched') === '1'
+  const missingOnly = !unmatchedOnly && params.get('missing') === '1'
+  const page = Math.max(1, Math.floor(Number(params.get('page'))) || 1)
+  const setPage = (next: number, replace = false) => {
+    const to = new URLSearchParams(params)
+    if (next > 1) to.set('page', String(next))
+    else to.delete('page')
+    setParams(to, { replace })
   }
-  const setMissing = (v: boolean) => {
-    setMissingOnly(v)
-    if (v) setUnmatchedOnly(false)
-    setPage(1)
-  }
+  const setUnmatched = (v: boolean) => setParams(v ? { unmatched: '1' } : {}, { replace: true })
+  const setMissing = (v: boolean) => setParams(v ? { missing: '1' } : {}, { replace: true })
   const qc = useQueryClient()
-  const { data, isPending, isError, error, refetch } = useQuery({
+  const { data, isPending, isError, isPlaceholderData, error, refetch } = useQuery({
     queryKey: ['localFiles', unmatchedOnly, missingOnly, page],
+    placeholderData: (before: Page<LocalFile> | undefined, from) =>
+      from?.queryKey[1] === unmatchedOnly && from.queryKey[2] === missingOnly ? before : undefined,
     queryFn: () =>
       api.get<Page<LocalFile>>(
         `/api/local/files?perPage=100&page=${page}${unmatchedOnly ? '&unmatched=true' : ''}${missingOnly ? '&missing=true' : ''}`,
@@ -2471,19 +2953,30 @@ export function LocalFiles() {
   })
   const stats = useQuery({
     queryKey: ['local'],
-    queryFn: () => api.get<{ stats: { missing: number } }>('/api/local'),
+    queryFn: () => api.get<{ stats: { files: number; missing: number }; scanning?: boolean }>('/api/local'),
+    refetchInterval: (q) => (q.state.data?.scanning ? 2000 : false),
   })
+  const access = useAccess()
+  const elsewhere = !!access.data && !access.data.host
   const missing = stats.data?.stats.missing ?? 0
+  const scanning = !!stats.data?.scanning
+  const wasScanning = useRef(scanning)
+  useEffect(() => {
+    if (wasScanning.current && !scanning) void qc.invalidateQueries({ queryKey: ['localFiles'] })
+    wasScanning.current = scanning
+  }, [scanning, qc])
+  const nothing = (!unmatchedOnly && !missingOnly) || (!!stats.data && stats.data.stats.files + missing === 0)
   const forget = useMutation({
     mutationFn: () => api.post<{ forgotten: number }>('/api/local/forget'),
     onSuccess: () => {
+      setMissing(false)
       void qc.invalidateQueries({ queryKey: ['local'] })
       void qc.invalidateQueries({ queryKey: ['localFiles'] })
     },
   })
   const [assigning, setAssigning] = useState<number | null>(null)
   const [forgetting, setForgetting] = useState(false)
-  useClampPage(data?.items.length === 0, page, data?.total, 100, setPage)
+  useClampPage(!isPlaceholderData && data?.items.length === 0, page, data?.total, 100, (to) => setPage(to, true))
 
   if (isError && !data) return <ErrorState error={error} retry={() => refetch()} />
 
@@ -2491,25 +2984,20 @@ export function LocalFiles() {
     <div className="space-y-4">
       <PageHeader
         title="Local files"
-        meta={data && data.items.length > 0 ? `${data.total} files` : undefined}
+        meta={data && data.items.length > 0 ? `${data.total} ${data.total === 1 ? 'file' : 'files'}` : undefined}
         actions={
           <>
             {missing > 0 &&
               (forgetting ? (
                 <ConfirmInline
                   label={`Forget ${missing}`}
-                  note="Missing only lists them"
+                  note="Takes them off this list, with any matches you set. No files are deleted."
                   onConfirm={() => forget.mutate(undefined, { onSettled: () => setForgetting(false) })}
                   onCancel={() => setForgetting(false)}
                   pending={forget.isPending}
                 />
               ) : (
-                <Button
-                  onClick={() => setForgetting(true)}
-                  title="Files a scan no longer found. Forgetting drops their records; unplug a drive and they stay."
-                >
-                  Forget {missing} missing
-                </Button>
+                <Button onClick={() => setForgetting(true)}>Forget {missing} missing</Button>
               ))}
             <FilterToggle on={unmatchedOnly} onChange={setUnmatched}>
               Unmatched only
@@ -2524,41 +3012,59 @@ export function LocalFiles() {
         }
       />
 
-      {isPending ? (
+      {isError && data && <RefreshFailed retry={() => refetch()} />}
+
+      {isPending || (data.items.length === 0 && (page > 1 || isPlaceholderData)) ? (
         <Skeleton className="h-64 w-full" />
       ) : data.items.length === 0 ? (
-        <Empty
-          title={unmatchedOnly ? 'Every file is matched' : 'No files scanned'}
-          hint={
-            unmatchedOnly
-              ? 'Nothing needs assigning by hand.'
-              : 'Add a folder in settings and run a scan to play anime you already have.'
-          }
-          icon={<FolderIcon />}
-          action={
-            unmatchedOnly ? undefined : (
-              <LinkButton to="/settings?tab=Library" variant="primary">
-                Add a folder
-              </LinkButton>
-            )
-          }
-        />
+        nothing ? (
+          <Empty
+            title={scanning ? 'Scanning your folders' : 'No files scanned'}
+            hint={
+              scanning
+                ? 'Files show up here once the scan is done.'
+                : elsewhere
+                  ? 'Folders are added on the computer Yoru runs on.'
+                  : 'Add a folder in settings and run a scan to play anime you already have.'
+            }
+            icon={<FolderIcon />}
+            action={
+              scanning || elsewhere ? undefined : (
+                <LinkButton to="/settings?tab=Library" variant="primary">
+                  Add a folder
+                </LinkButton>
+              )
+            }
+          />
+        ) : (
+          <Empty
+            title={unmatchedOnly ? 'Every file is matched' : 'No missing files'}
+            hint={unmatchedOnly ? 'Nothing needs assigning by hand.' : 'The last scan found every file.'}
+            icon={<FolderIcon />}
+            action={<Button onClick={() => (unmatchedOnly ? setUnmatched(false) : setMissing(false))}>Show all files</Button>}
+          />
+        )
       ) : (
         <>
           <ul className="surface divide-y divide-line overflow-hidden">
-            {data.items.map((f) => (
+            {data.items.map((f) => {
+              const file = f.path.split(/[\\/]/).pop()
+              const show = f.showTitle ?? `Anime ${f.animeId}`
+              const open = assigning === f.id
+              const change = open ? 'Cancel' : !f.animeId ? 'Assign' : f.episode ? 'Reassign' : 'Set the episode'
+              return (
               <li key={f.id} className="p-2.5">
                 <div className="flex items-center gap-3">
                   <div className="min-w-0 flex-1">
-                    <p className="flex items-center gap-2 text-sm text-base-100">
-                      <span className="truncate">{f.path.split(/[\\/]/).pop()}</span>
+                    <p className="flex items-start gap-2 text-sm text-base-100">
+                      <span className="line-clamp-3 [overflow-wrap:anywhere]">{file}</span>
                       {f.missing && <Badge tone="recap">Missing</Badge>}
                     </p>
                     <p className="mt-0.5 truncate text-xs text-base-500">
                       {f.showTitle && (
                         <span className="text-base-300">
                           {f.showTitle}
-                          {f.episode ? ` · Episode ${f.episode}` : ''}
+                          {f.episode ? ` · Episode ${f.episode}` : ' · no episode number'}
                           {' · '}
                         </span>
                       )}
@@ -2566,31 +3072,46 @@ export function LocalFiles() {
                       {f.resolution && ` · ${f.resolution}`}
                       {f.releaseGroup && ` · ${f.releaseGroup}`}
                     </p>
+                    {f.outranked && (
+                      <p className="mt-0.5 text-xs text-base-400">Play opens your other copy of this episode.</p>
+                    )}
                   </div>
-                  {f.animeId ? (
+                  {f.animeId && !f.episode ? null : f.animeId ? (
                     <Link
-                      to={`/watch/${f.animeId}/${f.episode ?? 1}`}
+                      to={`/watch/${f.animeId}/${f.episode}`}
+                      aria-label={
+                        f.missing ? `Find online: ${show} episode ${f.episode}` : `${playLabel(f.episode!, false)} of ${show}`
+                      }
+                      title={f.missing ? 'The file is gone, so this plays a release found online' : undefined}
                       className="inline-flex shrink-0 items-center rounded-md bg-base-800 px-2.5 py-1 text-xs text-base-100 hover:bg-base-700 pointer-coarse:min-h-11"
                     >
-                      {playLabel(f.episode ?? '?', false)}
+                      {f.missing ? 'Find online' : playLabel(f.episode!, false)}
                     </Link>
                   ) : (
                     <Badge tone="filler">Unmatched</Badge>
                   )}
                   <button
-                    onClick={() => setAssigning(assigning === f.id ? null : f.id)}
-                    className="shrink-0 rounded-md px-2.5 py-1 text-xs text-base-300 transition-colors hover:bg-base-800 hover:text-white pointer-coarse:min-h-11"
+                    onClick={() => setAssigning(open ? null : f.id)}
+                    aria-expanded={open}
+                    aria-label={`${change}: ${file}`}
+                    className={cx(
+                      'shrink-0 rounded-md px-2.5 py-1 text-xs transition-colors hover:bg-base-800 pointer-coarse:min-h-11',
+                      f.animeId && !f.episode && !open
+                        ? 'text-amber-300 hover:text-amber-200'
+                        : 'text-base-300 hover:text-white',
+                    )}
                   >
-                    {assigning === f.id ? 'Cancel' : f.animeId ? 'Reassign' : 'Assign'}
+                    {change}
                   </button>
                 </div>
-                {assigning === f.id && (
+                {open && (
                   <AssignFile file={f} onDone={() => setAssigning(null)} />
                 )}
               </li>
-            ))}
+              )
+            })}
           </ul>
-          <Pager page={page} hasMore={data.hasMore} onPage={setPage} />
+          <Pager page={page} hasMore={data.hasMore} last={Math.max(page, Math.ceil(data.total / 100))} onPage={setPage} />
         </>
       )}
     </div>

@@ -18,10 +18,11 @@ var (
 )
 
 const statusScript = `$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $nets = @(Get-NetConnectionProfile | ForEach-Object {
   [pscustomobject]@{ name = $_.Name; interface = $_.InterfaceAlias; category = $_.NetworkCategory.ToString() } })
 function Shape($r) { $pf = $r | Get-NetFirewallPortFilter; [pscustomobject]@{ name = $r.DisplayName; action = $r.Action.ToString(); profiles = $r.Profile.ToString(); enabled = ($r.Enabled.ToString() -eq 'True'); localPort = (@($pf.LocalPort) -join ','); protocol = [string]$pf.Protocol } }
-$port = @(Get-NetFirewallRule -DisplayName %s | ForEach-Object { Shape $_ })
+$port = @(Get-NetFirewallRule -DisplayName %s | ForEach-Object { $one = Shape $_; $one | Add-Member program ([string]($_ | Get-NetFirewallApplicationFilter).Program); $one })
 $prog = @(%s | Get-NetFirewallRule | Where-Object { $_.Direction.ToString() -eq 'Inbound' } | ForEach-Object { Shape $_ })
 $profiles = @(Get-NetFirewallProfile | ForEach-Object {
   [pscustomobject]@{ name = $_.Name; enabled = ($_.Enabled.ToString() -eq 'True'); inbound = $_.DefaultInboundAction.ToString() } })
@@ -63,6 +64,9 @@ func check(ctx context.Context, port int, rules []string, exe string) (Status, e
 	}
 	st := Status{Supported: true, Port: port, Networks: raw.Networks, Program: raw.Program, Profiles: raw.Profiles}
 	for i := range raw.Port {
+		if !raw.Port[i].isFor(exe) {
+			continue
+		}
 		if st.PortRule == nil || (raw.Port[i].Enabled && !st.PortRule.Enabled) {
 			st.PortRule = &raw.Port[i]
 		}
@@ -111,7 +115,7 @@ func elevated(ctx context.Context, script string) error {
 		return ErrCancelled
 	}
 	if err != nil {
-		return fmt.Errorf("add firewall rule: %w", err)
+		return fmt.Errorf("%w (%w)", ErrRefused, err)
 	}
 	return nil
 }

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"yoru/internal/mal"
 	"yoru/internal/store"
 )
 
@@ -135,20 +136,26 @@ func looksLikeXML(b []byte) bool {
 	return bytes.HasPrefix(bytes.TrimLeft(b, "\xef\xbb\xbf \t\r\n"), []byte("<"))
 }
 
+var errMALFile = errors.New("This file is damaged or isn't a MyAnimeList export. Export your list on MyAnimeList again and choose that file.")
+
 func (s *Server) malEntries(ctx context.Context, raw []byte) ([]store.ExportEntry, int, error) {
+	unreadable := func(err error) ([]store.ExportEntry, int, error) {
+		s.log.Warn("read a MyAnimeList export", "err", err)
+		return nil, 0, errMALFile
+	}
 	if isGzip(raw) {
 		zr, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
-			return nil, 0, err
+			return unreadable(err)
 		}
 		if raw, err = io.ReadAll(io.LimitReader(zr, 64<<20)); err != nil {
-			return nil, 0, err
+			return unreadable(err)
 		}
 	}
 
 	var export malExport
 	if err := xml.Unmarshal(raw, &export); err != nil {
-		return nil, 0, fmt.Errorf("not a MyAnimeList export: %w", err)
+		return unreadable(err)
 	}
 
 	var entries []store.ExportEntry
@@ -162,14 +169,22 @@ func (s *Server) malEntries(ctx context.Context, raw []byte) ([]store.ExportEntr
 			unmatched++
 			continue
 		}
-		mal := a.ID
+		held, err := s.store.ListEntry(ctx, id)
+		if err != nil {
+			return nil, 0, err
+		}
+		score := a.Score * 10
+		if mal.MALScore(held.Score) == a.Score {
+			score = held.Score
+		}
+		malID := a.ID
 		entries = append(entries, store.ExportEntry{
 			AnimeID:     id,
-			MalID:       &mal,
+			MalID:       &malID,
 			Title:       a.Title,
 			Status:      malStatuses[normaliseStatus(a.Status)],
 			Progress:    a.Watched,
-			Score:       a.Score * 10,
+			Score:       score,
 			Repeat:      a.Rewatched,
 			StartedAt:   malDate(a.Start),
 			CompletedAt: malDate(a.Finish),

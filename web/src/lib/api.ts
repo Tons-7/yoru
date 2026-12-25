@@ -1,6 +1,10 @@
-import { markRefreshing } from './freshness'
+import { catalogueAnswered, markRefreshing, markSaved } from './freshness'
+import { reach } from './reach'
 
 export const TOKEN_KEY = 'yoru.token'
+
+export const offlineApp =
+  window.location.pathname.startsWith('/saved') && new URLSearchParams(window.location.search).has('offline')
 
 let tokenFromLink = ''
 
@@ -52,10 +56,11 @@ function noteSource(res: Response) {
   if (next === savedAt) return
   savedAt = next
   savedListeners.forEach((l) => l())
+  if (next === null) catalogueAnswered()
 }
 
 export const catalogueSource = {
-  subscribe(listener: () => void) {
+  subscribe: (listener: () => void) => {
     savedListeners.add(listener)
     return () => savedListeners.delete(listener)
   },
@@ -75,7 +80,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     res = await fetchAuthed(path, { ...init, headers })
   } catch (e) {
-    if (e instanceof TypeError) throw new OfflineError()
+    if (e instanceof TypeError) {
+      void reach.check()
+      throw new OfflineError()
+    }
     throw e
   }
   noteSource(res)
@@ -88,14 +96,27 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       body = await res.json()
       const err = (body as { error?: string })?.error
       if (err) message = err
-      if (res.status === 403 && (body as { approval?: string })?.approval) window.location.reload()
+      const watchingSaved = offlineApp || window.location.pathname.startsWith('/saved/')
+      if (res.status === 403 && (body as { approval?: string })?.approval && !watchingSaved) window.location.reload()
     } catch {}
+    if ([502, 503, 504].includes(res.status)) void reach.check()
     throw new ApiError(res.status, message, body)
   }
 
   if (res.status === 204) return undefined as T
-  const data = (await res.json()) as T
+  let data: T
+  try {
+    data = (await res.json()) as T
+  } catch (e) {
+    if (e instanceof TypeError) {
+      void reach.check()
+      throw new OfflineError()
+    }
+    if (e instanceof SyntaxError) throw new Error("Yoru's answer was cut off. Try again.", { cause: e })
+    throw e
+  }
   if (res.headers.has('X-Yoru-Refreshing')) markRefreshing(data)
+  if (res.headers.has('X-Yoru-Saved')) markSaved(data)
   return data
 }
 
@@ -120,6 +141,7 @@ let unloading = false
 export function unloadingPage() {
   unloading = true
 }
+export const leavingPage = () => unloading || document.visibilityState === 'hidden'
 window.addEventListener('pageshow', () => {
   unloading = false
 })
@@ -132,7 +154,7 @@ export async function fetchAuthed(path: string, init?: RequestInit): Promise<Res
   const size = typeof body === 'string' ? new Blob([body]).size : 0
   const leaving =
     init?.keepalive === undefined &&
-    (unloading || document.visibilityState === 'hidden') &&
+    leavingPage() &&
     !!init?.method &&
     init.method !== 'GET' &&
     (body == null || typeof body === 'string') &&
@@ -200,6 +222,7 @@ export interface UpNextItem {
   duration?: number
   spoiler?: boolean
   downloaded?: boolean
+  film?: boolean
 }
 
 export interface LibraryItem {
@@ -273,6 +296,7 @@ export interface ScheduleItem {
   watched: boolean
   out?: boolean
   watch?: boolean
+  noSites?: boolean
   checkedAt?: number
   position?: number
   duration?: number
@@ -288,6 +312,7 @@ export interface AlertShow {
   status?: string
   nextEpisode?: number
   nextAiringAt?: number
+  startDate?: string
   because: 'followed' | 'watching' | 'auto'
 }
 
@@ -296,6 +321,7 @@ export interface ScheduleDay {
   weekday: string
   today: boolean
   items: ScheduleItem[]
+  missing?: boolean
 }
 
 export interface Episode {
@@ -312,6 +338,8 @@ export interface Episode {
   runtime?: number
   planned?: boolean
   found?: boolean
+  missing?: boolean
+  checkedAt?: number
   filler?: string
   recap: boolean
   watched: boolean
@@ -335,12 +363,11 @@ export interface PlaySession {
   title: string
   source: 'local' | 'torrent'
   infoHash?: string
-  torrentId?: number
   fileIndex: number
   streamUrl: string
-  localPath?: string
   startAt: number
   player: string
+  picked?: boolean
   size?: number
 }
 
@@ -383,13 +410,14 @@ export interface ReleaseCandidate {
 
 export interface FollowState {
   on: boolean
-  because?: 'followed' | 'watching' | 'auto'
+  because?: 'followed' | 'watching' | 'auto' | 'dropped' | 'completed'
   wanted?: number
+  tracked?: boolean
+  instead?: number
 }
 
 export interface Bookmark {
   favourite: boolean
-  pinned: boolean
   hidden: boolean
   note: string
 }
@@ -400,6 +428,7 @@ export interface SubtitleTrack {
   language?: string
   url: string
   default?: boolean
+  forced?: boolean
   pictures?: boolean
   whole?: boolean
 }
@@ -413,13 +442,6 @@ export interface AudioTrack {
   default?: boolean
 }
 
-export interface DownloadFile {
-  fileIndex: number
-  epKey: string
-  kept: boolean
-  complete: boolean
-}
-
 export interface StreamHealth {
   mbps: number
   needed: number
@@ -428,6 +450,7 @@ export interface StreamHealth {
   slow: boolean
   speed?: number
   percent?: number
+  plan?: StreamInfo['plan']
 }
 
 export type VoiceLevel = 'off' | 'medium' | 'high'
@@ -455,6 +478,7 @@ export function sameSound(a: SoundOptions, b: SoundOptions): boolean {
 
 export interface StreamInfo {
   id: string
+  key?: string
   playlist: string
   duration: number
   plan?: {
@@ -489,8 +513,10 @@ export interface StreamInfo {
   fonts: string[]
   fontsUrl?: string
   imageSubtitles?: boolean
+  unshownSubtitles?: string[]
   airplay?: string
   saved?: boolean
+  own?: { name: string; url: string }
   complete?: boolean
 }
 
@@ -510,11 +536,11 @@ export interface SkipMarkResult {
 
 export const LIST_STATUSES = [
   { value: 'CURRENT', label: 'Watching' },
-  { value: 'COMPLETED', label: 'Completed' },
-  { value: 'PAUSED', label: 'On hold' },
-  { value: 'DROPPED', label: 'Dropped' },
   { value: 'PLANNING', label: 'Plan to watch' },
   { value: 'REPEATING', label: 'Rewatching' },
+  { value: 'PAUSED', label: 'On hold' },
+  { value: 'COMPLETED', label: 'Completed' },
+  { value: 'DROPPED', label: 'Dropped' },
 ] as const
 
 export type ListStatus = (typeof LIST_STATUSES)[number]['value']
@@ -531,6 +557,7 @@ export interface Tracker {
   redirect: string
   register: string
   secretRequired: boolean
+  ownKeys?: boolean
   tokenUrl?: string
   scoreFormat?: string
 }

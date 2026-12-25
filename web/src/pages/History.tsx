@@ -1,19 +1,20 @@
-import { useState, type ReactNode } from 'react'
+import { useState, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Navigate, useLocation, useSearchParams } from 'react-router-dom'
-import { api, beacon } from '../lib/api'
-import { cx, groupByDay } from '../lib/format'
-import { Empty, ErrorState, LinkButton, Pager, RefreshFailed, Skeleton } from '../components/ui'
+import { api } from '../lib/api'
+import { cx, dayDate, groupByDay } from '../lib/format'
+import { Button, Empty, ErrorState, LinkButton, Pager, RefreshFailed, Skeleton } from '../components/ui'
 import { SwitchHeader } from '../components/ViewSwitch'
 import { MoreMenu } from '../components/MoreMenu'
 import { PlayIcon } from '../components/PosterCard'
 import { useClampPage, useDismiss, useModalFocus } from '../lib/hooks'
 import { historyUpNext, outDay, timeLeft, type UpNext } from '../lib/libraryText'
+import { useMarkWatched } from '../lib/library'
 import { refreshListState, useNow } from '../lib/queries'
 import { episodeCount } from '../lib/shelf'
-import { toast, TOAST_MS } from '../lib/toast'
-import { buttonClass, focusRing } from '../lib/ui'
+import { buttonClass, confirmPanel, confirmTitle, focusRing } from '../lib/ui'
+import { removeWithUndo, useHiddenKeys } from '../lib/undo'
 
 interface HistoryEntry {
   animeId: number
@@ -46,19 +47,13 @@ interface HistoryPage {
 }
 
 const PER_PAGE = 40
-const FORGET_REFRESHES = ['history', 'continue', 'watch-stats', 'episodes', 'anime', 'upnext']
+const FORGET_REFRESHES = [
+  'history', 'continue', 'watch-stats', 'stats', 'episodes', 'anime', 'upnext', 'upnext-after', 'library', 'schedule', 'aired',
+  'download-episodes',
+]
 
-const pendingForgets = new Map<string, { timer: number; body: { animeId: number; epKey?: string } }>()
-window.addEventListener('pagehide', () => {
-  for (const [key, { timer, body }] of [...pendingForgets]) {
-    window.clearTimeout(timer)
-    pendingForgets.delete(key)
-    beacon('/api/history/forget', body)
-  }
-})
-
-const entryKey = (e: HistoryEntry) => `${e.animeId}-${e.epKey}`
-const showKey = (animeId: number) => `${animeId}-*`
+const entryKey = (e: HistoryEntry) => `history:${e.animeId}-${e.epKey}`
+const showKey = (animeId: number) => `history:${animeId}-*`
 
 export function History() {
   const { search } = useLocation()
@@ -71,6 +66,7 @@ export function HistoryView({ switcher }: { switcher: ReactNode }) {
   const [params, setParams] = useSearchParams()
   const page = Math.max(1, Math.floor(Number(params.get('page') ?? 1)) || 1)
   const qc = useQueryClient()
+  const now = useNow()
   const [confirmClear, setConfirmClear] = useState(false)
 
   const { data, isPending, isError, error, refetch } = useQuery({
@@ -78,45 +74,19 @@ export function HistoryView({ switcher }: { switcher: ReactNode }) {
     queryFn: () => api.get<HistoryPage>(`/api/history?page=${page}&perPage=${PER_PAGE}`),
   })
 
-  const refresh = () => {
-    for (const key of FORGET_REFRESHES) void qc.invalidateQueries({ queryKey: [key] })
-  }
+  const refresh = () => Promise.all(FORGET_REFRESHES.map((key) => qc.invalidateQueries({ queryKey: [key] })))
 
-  const [hidden, setHidden] = useState<Set<string>>(() => new Set(pendingForgets.keys()))
-  const forgetSoon = (key: string, body: { animeId: number; epKey?: string }, what: string) => {
-    const unhide = () =>
-      setHidden((h) => {
-        const next = new Set(h)
-        next.delete(key)
-        return next
-      })
-    const send = () => {
-      pendingForgets.delete(key)
-      api.post('/api/history/forget', body).then(
-        () => {
-          refresh()
-          void qc.refetchQueries({ queryKey: ['history'] }).then(unhide)
-        },
-        () => {
-          unhide()
-          toast(`Couldn't remove ${what} from history`)
-        },
-      )
-    }
-    setHidden((h) => new Set(h).add(key))
-    pendingForgets.set(key, { timer: window.setTimeout(send, TOAST_MS), body })
-    toast(`Removed ${what}`, 'info', {
-      label: 'Undo',
-      run: () => {
-        window.clearTimeout(pendingForgets.get(key)?.timer)
-        pendingForgets.delete(key)
-        unhide()
-      },
+  const hidden = useHiddenKeys()
+  const forget = (key: string, body: { animeId: number; epKey?: string }, what: string) =>
+    removeWithUndo({
+      keys: [key],
+      message: `Removed ${what} from history`,
+      failed: `Couldn't remove ${what} from history`,
+      run: () => api.post('/api/history/forget', body).then(refresh),
     })
-  }
   const forgetEpisode = (e: HistoryEntry) =>
-    forgetSoon(entryKey(e), { animeId: e.animeId, epKey: e.epKey }, `episode ${e.episode} of ${e.title}`)
-  const forgetShow = (e: HistoryEntry) => forgetSoon(showKey(e.animeId), { animeId: e.animeId }, `${e.title} from history`)
+    forget(entryKey(e), { animeId: e.animeId, epKey: e.epKey }, `episode ${e.episode} of ${e.title}`)
+  const forgetShow = (e: HistoryEntry) => forget(showKey(e.animeId), { animeId: e.animeId }, e.title)
 
   const items = (data?.items ?? []).filter((e) => !hidden.has(entryKey(e)) && !hidden.has(showKey(e.animeId)))
   const goTo = (n: number, replace = false) => {
@@ -126,7 +96,7 @@ export function HistoryView({ switcher }: { switcher: ReactNode }) {
   }
   useClampPage(data?.items.length === 0, page, data?.total, PER_PAGE, (n) => goTo(n, true))
 
-  const days = groupByDay(items, (e) => e.lastPlayed)
+  const days = groupByDay(items, (e) => e.lastPlayed, now)
   const byAnime = new Map<number, HistoryEntry[]>()
   for (const e of items) byAnime.set(e.animeId, [...(byAnime.get(e.animeId) ?? []), e])
   const led = new Set<number>()
@@ -157,7 +127,7 @@ export function HistoryView({ switcher }: { switcher: ReactNode }) {
       />
 
       <div className="space-y-5 xl:grid xl:grid-cols-[minmax(0,1fr)_22rem] xl:items-start xl:gap-6 xl:space-y-0">
-        <div className="xl:sticky xl:top-20 xl:order-2">
+        <div className="xl:sticky xl:top-[calc(var(--bar,4rem)+1rem)] xl:order-2">
           <Stats />
         </div>
 
@@ -171,7 +141,7 @@ export function HistoryView({ switcher }: { switcher: ReactNode }) {
                 <Skeleton key={i} className="h-28 w-full" />
               ))}
             </div>
-          ) : items.length === 0 ? (
+          ) : data.items.length === 0 ? (
             <Empty
               title="Nothing watched yet"
               hint="Episodes you play show up here, with where you left off."
@@ -179,6 +149,7 @@ export function HistoryView({ switcher }: { switcher: ReactNode }) {
             />
           ) : (
             <>
+              {items.length === 0 && <p className="px-1 text-sm text-base-400">Everything on this page was removed.</p>}
               <div className="space-y-6">
                 {days.map(([label, group]) => (
                   <section key={label}>
@@ -192,7 +163,7 @@ export function HistoryView({ switcher }: { switcher: ReactNode }) {
                           <ShowGroup
                             key={id}
                             entries={entries}
-                            upNext={lead ? historyUpNext(byAnime.get(id) ?? entries) : null}
+                            upNext={lead ? historyUpNext(byAnime.get(id) ?? entries, now / 1000) : null}
                             onForget={forgetEpisode}
                             onForgetShow={forgetShow}
                           />
@@ -203,7 +174,12 @@ export function HistoryView({ switcher }: { switcher: ReactNode }) {
                 ))}
               </div>
 
-              <Pager page={page} hasMore={!!data?.hasMore} onPage={goTo} />
+              <Pager
+                page={page}
+                hasMore={data.hasMore}
+                last={Math.max(page, Math.ceil(data.total / PER_PAGE))}
+                onPage={goTo}
+              />
             </>
           )}
         </div>
@@ -215,11 +191,7 @@ export function HistoryView({ switcher }: { switcher: ReactNode }) {
           onClose={() => setConfirmClear(false)}
           onCleared={() => {
             setConfirmClear(false)
-            for (const pending of pendingForgets.values()) window.clearTimeout(pending.timer)
-            pendingForgets.clear()
-            setHidden(new Set())
             refreshListState(qc)
-            refresh()
           }}
         />
       )}
@@ -236,17 +208,17 @@ function ClearDialog({ episodes, onClose, onCleared }: { episodes: number; onClo
     onSuccess: onCleared,
   })
   return createPortal(
-    <div className="fixed inset-0 z-60 flex items-end justify-center p-4 sm:items-center">
-      <div aria-hidden className="absolute inset-0 animate-fade-in bg-black/70" />
+    <div className="fixed inset-0 z-60 flex items-center justify-center p-4">
+      <div aria-hidden className="absolute inset-0 animate-fade-in bg-black/70 backdrop-blur-sm" />
       <div
         ref={panel}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="clear-history-title"
         aria-describedby="clear-history-what"
-        className="relative w-full max-w-sm animate-rise rounded-card bg-base-750 p-5 shadow-panel"
+        className={confirmPanel}
       >
-        <h2 id="clear-history-title" className="text-lg font-semibold text-white">
+        <h2 id="clear-history-title" className={confirmTitle}>
           Clear all watch history?
         </h2>
         <div id="clear-history-what" className="mt-2 space-y-2 text-sm text-base-300">
@@ -256,12 +228,13 @@ function ClearDialog({ episodes, onClose, onCleared }: { episodes: number; onClo
           <p className="text-base-400">
             Your list progress here, on AniList and on MyAnimeList stays, and so does your watch time.
           </p>
+          <p className="text-base-400">Finished episodes, genres, studios and seasons in Statistics start over.</p>
         </div>
         {clear.isError && (
-          <p className="mt-3 text-[13px] text-red-300">Couldn't clear it: {(clear.error as Error).message}</p>
+          <p className="mt-3 text-[13px] text-red-300">Couldn't clear it: {clear.error.message}</p>
         )}
         <div className="mt-5 flex flex-wrap justify-end gap-2">
-          <button type="button" autoFocus onClick={onClose} className={buttonClass('secondary')}>
+          <button type="button" onClick={onClose} className={buttonClass('secondary')}>
             Keep history
           </button>
           <button
@@ -296,14 +269,40 @@ function hours(seconds: number) {
 function Stats() {
   const [open, setOpen] = useState(false)
   const [picked, setPicked] = useState<string | null>(null)
-  const { data } = useQuery({
+  const now = useNow()
+  const { data, isError, isFetching, refetch } = useQuery({
     queryKey: ['watch-stats'],
     queryFn: () => api.get<WatchStats>('/api/history/stats'),
     staleTime: 60_000,
+    refetchInterval: 5 * 60_000,
   })
+  if (isError && !data) {
+    return (
+      <p className="surface flex flex-wrap items-center gap-2 p-4 text-sm text-base-400">
+        Couldn't load your watch time.
+        <Button size="sm" onClick={() => void refetch()} disabled={isFetching}>
+          {isFetching ? 'Trying…' : 'Try again'}
+        </Button>
+      </p>
+    )
+  }
   if (!data || data.totalSeconds === 0) return null
   const peak = Math.max(1, ...data.days.map((d) => d.seconds))
-  const shownDay = data.days.find((d) => d.day === picked)
+  const today = data.days.length - 1
+  const lastDay = dayDate(data.days[today].day)
+  const here = new Date(now).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  const at = data.days.findIndex((d) => d.day === picked)
+  const shownDay = data.days[at]
+  const stop = at < 0 ? today : at
+  const walk = (e: KeyboardEvent<HTMLElement>) => {
+    const moves: Record<string, number | undefined> = { ArrowLeft: stop - 1, ArrowRight: stop + 1, Home: 0, End: today }
+    const to = moves[e.key]
+    if (to === undefined) return
+    e.preventDefault()
+    const next = Math.min(today, Math.max(0, to))
+    setPicked(data.days[next].day)
+    e.currentTarget.querySelectorAll('button')[next]?.focus()
+  }
 
   return (
     <div className="space-y-2">
@@ -315,7 +314,7 @@ function Stats() {
         className="surface flex min-h-14 w-full items-center gap-3 px-4 text-left text-sm font-medium text-base-100 transition-colors hover:bg-base-800 sm:hidden"
       >
         <span className="min-w-0 flex-1 tabular-nums">
-          {hours(data.weekSeconds)} this week · {episodeCount(data.episodes)} finished
+          Last 7 days: {hours(data.weekSeconds)} · {episodeCount(data.episodes)} finished
         </span>
         <svg
           viewBox="0 0 24 24"
@@ -327,38 +326,44 @@ function Stats() {
       </button>
       <section id="watch-stats" className={cx('surface p-4', !open && 'max-sm:hidden')} aria-label="Watch stats">
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-5 xl:grid-cols-2">
-          <Stat label="This week" value={hours(data.weekSeconds)} />
-          <Stat label="This month" value={hours(data.monthSeconds)} />
+          <Stat label="Last 7 days" value={hours(data.weekSeconds)} />
+          <Stat label="Last 30 days" value={hours(data.monthSeconds)} />
           <Stat label="All time" value={hours(data.totalSeconds)} />
           <Stat label="Episodes finished" value={String(data.episodes)} />
           <Stat label="Shows completed" value={String(data.completed)} />
         </div>
-        <div role="group" aria-label="Watch time, last 30 days" className="mt-4 flex h-10 items-end gap-0.5">
+        <div role="group" aria-label="Watch time, last 30 days" onKeyDown={walk} className="mt-4 flex h-11">
           {data.days.map((d, i) => (
             <button
               key={d.day}
               type="button"
-              title={`${d.day}: ${hours(d.seconds)}`}
-              aria-label={`${d.day}: ${hours(d.seconds)}`}
+              title={`${dayDate(d.day)}: ${hours(d.seconds)}`}
+              aria-label={`${dayDate(d.day)}: ${hours(d.seconds)}`}
               aria-pressed={picked === d.day}
+              tabIndex={i === stop ? 0 : -1}
               onClick={() => setPicked(picked === d.day ? null : d.day)}
-              className={cx(
-                'flex-1 rounded-sm',
-                d.seconds === 0 ? 'bg-base-800' : i === data.days.length - 1 ? 'bg-accent-400' : 'bg-accent-500/70',
-                picked === d.day && 'ring-2 ring-white',
-              )}
-              style={{ height: `${Math.max(8, (d.seconds / peak) * 100)}%` }}
-            />
+              className={cx('flex h-full min-w-0 flex-1 items-end rounded-sm px-px', focusRing)}
+            >
+              <span
+                aria-hidden
+                className={cx(
+                  'block w-full rounded-sm',
+                  d.seconds === 0 ? 'bg-base-800' : i === today ? 'bg-accent-400' : 'bg-accent-500/70',
+                  picked === d.day && 'ring-2 ring-white',
+                )}
+                style={{ height: `${Math.max(8, (d.seconds / peak) * 100)}%` }}
+              />
+            </button>
           ))}
         </div>
         <div className="mt-1 flex justify-between text-xs text-base-500">
           <span>30 days ago</span>
           {shownDay && (
             <span className="text-base-200 tabular-nums">
-              {shownDay.day}: {hours(shownDay.seconds)}
+              {dayDate(shownDay.day)}: {hours(shownDay.seconds)}
             </span>
           )}
-          <span>Today</span>
+          <span>{lastDay === here ? 'Today' : lastDay}</span>
         </div>
         <Link
           to="/stats"
@@ -402,7 +407,8 @@ function ShowGroup({
   onForgetShow: (entry: HistoryEntry) => void
 }) {
   const latest = entries[0]
-  const art = latest.cover ?? latest.thumb
+  const art = latest.thumb ?? latest.cover
+  const sharp = latest.thumb && latest.cover ? `${latest.thumb} 2x, ${latest.cover} 3x` : undefined
   const episodes = entries.toSorted((a, b) => b.episode - a.episode)
   const show = `/anime/${latest.animeId}`
 
@@ -411,7 +417,7 @@ function ShowGroup({
       <div className="flex items-center gap-3 p-3">
         <Link to={show} tabIndex={-1} aria-hidden className="shrink-0">
           {art ? (
-            <img src={art} alt="" loading="lazy" className="aspect-2/3 w-12 rounded-md object-cover" />
+            <img src={art} srcSet={sharp} alt="" loading="lazy" className="aspect-2/3 w-12 rounded-md object-cover" />
           ) : (
             <div className="aspect-2/3 w-12 rounded-md bg-base-850" />
           )}
@@ -439,9 +445,9 @@ function ShowGroup({
 }
 
 function UpNextLine({ upNext, total }: { upNext: UpNext; total?: number }) {
-  const now = useNow(600_000) / 1000
+  const now = useNow(60_000) / 1000
   if (upNext.kind === 'done') {
-    return <p className="mt-0.5 text-[13px] text-emerald-400">Done{total ? ` · ${total} eps` : ''}</p>
+    return <p className="mt-0.5 text-[13px] text-emerald-400">Done{total && total > 1 ? ` · ${total} eps` : ''}</p>
   }
   if (upNext.kind === 'waiting') {
     return (
@@ -494,25 +500,23 @@ function EpisodeRow({
   onForget: () => void
   onForgetShow: () => void
 }) {
-  const qc = useQueryClient()
-  const done = entry.finished || (entry.position === 0 && entry.playCount > 0)
   const ticked = entry.progress >= entry.episode
-  const mark = useMutation({
-    meta: { inline: true },
-    mutationFn: () => api.post('/api/watched', { animeId: entry.animeId, episode: entry.episode, watched: true }),
-    onSuccess: () => {
-      refreshListState(qc)
-      toast(`Marked episode ${entry.episode} of ${entry.title} watched`, 'info')
-    },
-    onError: (e: Error) => toast(`Couldn't mark episode ${entry.episode} of ${entry.title} watched: ${e.message}`),
-  })
+  const done =
+    entry.finished || (entry.position === 0 && entry.playCount > 0 && (ticked || entry.listStatus === 'REPEATING'))
+  const left = !done && entry.position === 0 ? 'Not marked watched' : timeLeft(entry.position, entry.duration)
+  const mark = useMarkWatched()
   const time = new Date(entry.lastPlayed * 1000).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+  const said = [
+    `${done || entry.position === 0 ? 'Play' : 'Resume'} episode ${entry.episode} of ${entry.title}`,
+    done ? (entry.playCount > 1 ? `watched ${entry.playCount} times` : 'watched') : left.toLowerCase(),
+    `last played at ${time}`,
+  ].join(', ')
 
   return (
     <li className="flex items-center border-t border-base-800/60">
       <Link
         to={`/watch/${entry.animeId}/${entry.episode}`}
-        aria-label={`${done ? 'Play' : 'Resume'} episode ${entry.episode} of ${entry.title}`}
+        aria-label={said}
         className="group/row flex min-h-14 min-w-0 flex-1 flex-col justify-center gap-1.5 py-2 pr-1 pl-3 transition-colors hover:bg-base-850"
       >
         <span className="flex items-baseline gap-3">
@@ -536,7 +540,7 @@ function EpisodeRow({
               Watched{entry.playCount > 1 && ` · ${entry.playCount}×`}
             </span>
           ) : (
-            <span className="shrink-0 text-base-300">{timeLeft(entry.position, entry.duration)}</span>
+            <span className="shrink-0 text-base-300">{left}</span>
           )}
         </span>
       </Link>
@@ -550,7 +554,7 @@ function EpisodeRow({
             label: 'Mark watched',
             disabled: ticked || mark.isPending,
             note: ticked ? 'Already counted on your list' : undefined,
-            run: () => mark.mutate(),
+            run: () => mark.mutate({ animeId: entry.animeId, episode: entry.episode, title: entry.title }),
           },
           { label: 'Go to show', to: `/anime/${entry.animeId}` },
           { label: 'Remove from history', danger: true, run: onForget, divider: true },

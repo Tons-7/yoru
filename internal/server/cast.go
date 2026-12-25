@@ -20,7 +20,10 @@ import (
 	"yoru/internal/transcode"
 )
 
-const castPrefix = "cast:"
+const (
+	castPrefix = "cast:"
+	tvCaps     = "flac,opus"
+)
 
 func (s *Server) castLink(w http.ResponseWriter, r *http.Request) {
 	session, ok := s.stream(w, r)
@@ -29,42 +32,47 @@ func (s *Server) castLink(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.rebind != nil && !s.bound() {
 		send(w, http.StatusConflict, map[string]any{
-			"error": "the TV can't reach Yoru. Turn on access from other devices under Settings, Devices.",
+			"error": "the TV can't reach Yoru. Turn on access from other devices under Settings › Devices.",
 		})
 		return
 	}
 	target, note := session, ""
 	animeID, _, _ := parseSessionID(session.ID)
-	want := s.streamWant(r.Context(), animeID, "")
+	quality := ""
+	if awayFromHome(clientAddr(r)) {
+		quality = session.Step()
+	}
+	want := s.streamWant(r.Context(), animeID, quality)
+	delay := cueDelay(r)
 	if raw := r.URL.Query().Get("burn"); raw != "" {
 		track, err := strconv.Atoi(raw)
 		if err != nil || track < 0 {
 			send(w, http.StatusBadRequest, map[string]any{"error": "invalid subtitle track"})
 			return
 		}
-		delay, _ := strconv.ParseFloat(r.URL.Query().Get("delay"), 64)
-		if math.IsNaN(delay) || math.IsInf(delay, 0) {
-			delay = 0
-		}
 		burned, err := s.burnedSession(r.Context(), session, track, delay, want)
 		switch {
 		case errors.Is(err, errStillArriving):
 			note = "Subtitles go as text this time: drawing them in needs the whole episode downloaded."
+		case errors.Is(err, errCannotDraw):
+			note = "Subtitles go as text: the ffmpeg on Yoru's computer can't draw them in."
 		case err != nil:
 			s.log.Warn("cast with subtitles drawn in", "session", session.ID, "err", err)
-			note = "Subtitles go as text: drawing them in failed."
+			note = notDrawn(session.Info.SubtitleCodec(track))
 		default:
 			s.tvHold(burned, true)
+			burned.SetAudioTrack(session.AudioTrack())
+			burned.SetSound(session.Sound())
 			target = burned
 		}
 	}
-	if plan := session.CurrentPlan(); target == session && (plan.ForDevice || plan.MaxRate > 0) {
+	if plan := session.CurrentPlan(); target == session && (plan.ForDevice || plan.MaxRate > 0 || !everyTVShows(session)) {
 		id := transcode.BaseID(session.ID) + "-cast"
-		if base, ok := s.streams.Get(transcode.BaseID(session.ID)); ok && want == (transcode.Want{}) &&
+		if base, ok := s.streams.Get(transcode.BaseID(session.ID)); ok && want == (transcode.Want{}) && everyTVShows(base) &&
 			base.Source == session.Source && base.AudioTrack() == session.AudioTrack() && base.Sound() == session.Sound() {
 			id = base.ID
 		}
-		tv, err := s.streams.OpenFor(r.Context(), id, session.Source, s.readable(r.Context(), session), nil, want)
+		tv, err := s.streams.OpenFor(r.Context(), id, session.Source, s.readable(r.Context(), session), transcode.ParseCaps(tvCaps), want)
 		if err != nil {
 			s.fail(w, "open stream for the TV", err)
 			return
@@ -80,16 +88,16 @@ func (s *Server) castLink(w http.ResponseWriter, r *http.Request) {
 	}
 
 	base := s.tvBase(r)
-	expires := time.Now().Add(externalFor)
-	root := base + "/c/" + s.signGrant(grant{Source: castPrefix + target.ID, Expires: expires.Unix()}) + "/"
+	held := s.newGrant(r, castPrefix+target.ID, time.Now().Add(externalFor))
+	root := base + "/c/" + s.signGrant(held) + "/"
 
 	tracks := []castTrack{}
-	for _, sub := range session.Info.Subtitles {
-		if target != session || !transcode.TextSubtitle(sub.Codec) {
-			continue
+	for _, sub := range textTracks(session) {
+		if target != session {
+			break
 		}
 		tracks = append(tracks, castTrack{Index: sub.Index, Language: sub.Language, Title: sub.Title,
-			URL: root + "sub-" + strconv.Itoa(sub.Index) + ".vtt"})
+			URL: root + "sub-" + strconv.Itoa(sub.Index) + ".vtt" + delayQuery(delay)})
 	}
 	if note == "" && len(tracks) > 0 && !s.sourceComplete(r.Context(), session) {
 		note = "TV subtitles cover only what's downloaded so far. Cast again once it finishes."
@@ -97,12 +105,24 @@ func (s *Server) castLink(w http.ResponseWriter, r *http.Request) {
 	_, episode, _ := parseSessionID(session.ID)
 	send(w, http.StatusOK, map[string]any{
 		"url": root + "playlist.m3u8", "subtitles": tracks, "burned": target != session, "note": note,
-		"queue": s.castQueue(r.Context(), animeID, episode, base, expires, r.URL.Query().Get("sub")),
+		"queue": s.castQueue(r.Context(), animeID, episode, base, held, r.URL.Query().Get("sub"), quality),
 	})
 }
 
+func everyTVShows(session *transcode.Session) bool {
+	v := session.Info.Video
+	return !session.CurrentPlan().VideoCopy || v == nil || transcode.ParseCaps(tvCaps).Decodes(v.Codec, v.BitDepth)
+}
+
+func notDrawn(codec string) string {
+	if transcode.PictureSubtitle(codec) {
+		return "The TV can't show these subtitles: drawing them in failed. Pick a text track or another release."
+	}
+	return "Subtitles go as text: drawing them in failed."
+}
+
 func (s *Server) tvBase(r *http.Request) string {
-	if names := s.httpsNames(); len(names) > 0 && r.TLS == nil {
+	if names := s.httpsNames(); len(names) > 0 && r.TLS == nil && !s.certs.HomeBlocked() {
 		return fmt.Sprintf("https://%s:%s", names[0], s.port())
 	}
 	if lan := lanAddrs(); loopbackHost(r.Host) && len(lan) > 0 {
@@ -111,7 +131,10 @@ func (s *Server) tvBase(r *http.Request) string {
 	return requestOrigin(r)
 }
 
-var errStillArriving = errors.New("the episode is still downloading")
+var (
+	errStillArriving = errors.New("the episode is still downloading")
+	errCannotDraw    = errors.New("this ffmpeg has no subtitles filter")
+)
 
 func (s *Server) tvHold(sess *transcode.Session, opened bool) {
 	s.tvMu.Lock()
@@ -136,6 +159,24 @@ func (s *Server) tvHold(sess *transcode.Session, opened bool) {
 	s.tvHolds[sess] = true
 }
 
+func (s *Server) tvWaits(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		On bool `json:"on"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	id := r.PathValue("id")
+	if s.streams != nil && body.On {
+		if session, ok := s.streams.Peek(id); ok {
+			session.WaitLonger(true)
+		}
+	} else if s.streams != nil {
+		s.streams.TVLeft(id)
+	}
+	send(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) burnedSession(ctx context.Context, session *transcode.Session, track int, delay float64, want transcode.Want) (*transcode.Session, error) {
 	id := fmt.Sprintf("%s-burn%d-%d", transcode.BaseID(session.ID), track, int(math.Round(delay*10)))
 	if want.Soften {
@@ -147,6 +188,9 @@ func (s *Server) burnedSession(ctx context.Context, session *transcode.Session, 
 	if s.subtitles == nil {
 		return nil, errors.New("subtitles unavailable")
 	}
+	if !s.canDrawSubtitles() {
+		return nil, errCannotDraw
+	}
 	if !s.sourceComplete(ctx, session) {
 		return nil, errStillArriving
 	}
@@ -154,13 +198,14 @@ func (s *Server) burnedSession(ctx context.Context, session *transcode.Session, 
 	req.SetPathValue("id", session.ID)
 	req.SetPathValue("track", strconv.Itoa(track))
 	rec := httptest.NewRecorder()
-	s.streamSubtitle(rec, req)
+	s.sendSubtitle(rec, req, false)
 	if rec.Code != http.StatusOK {
 		return nil, fmt.Errorf("subtitle track %d: HTTP %d", track, rec.Code)
 	}
 	file := filepath.Join(session.Dir(), fmt.Sprintf("cast-%d-%d.ass", track, int(math.Round(delay*1000))))
-	cmd := proc.Hide(exec.CommandContext(ctx, s.cfg.Tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
-		"-itsoffset", fmt.Sprintf("%.3f", delay), "-i", "pipe:0", "-c:s", "ass", file))
+	args := append([]string{"-hide_banner", "-loglevel", "error", "-y",
+		"-itsoffset", fmt.Sprintf("%.3f", delay)}, transcode.Input("pipe:0")...)
+	cmd := proc.Hide(exec.CommandContext(ctx, s.cfg.Tool("ffmpeg"), append(args, "-c:s", "ass", file)...))
 	cmd.Stdin = bytes.NewReader(rec.Body.Bytes())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("subtitles: %v: %s", err, bytes.TrimSpace(out))
@@ -186,7 +231,7 @@ func (s *Server) waitFonts(ctx context.Context, session *transcode.Session) bool
 		case !running && started:
 			return false
 		case !running:
-			s.extractFontsAsync(session, "/api/stream/"+session.ID)
+			s.extractFontsAsync(session)
 			started = true
 			continue
 		}
@@ -212,11 +257,12 @@ func (s *Server) castFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this cast link has expired; cast again from Yoru", http.StatusForbidden)
 		return
 	}
-	defer s.serving()()
+	w, done := s.serving(w)
+	defer done()
 	id := strings.TrimPrefix(g.Source, castPrefix)
 	if isQueued {
 		var err error
-		if id, err = s.queuedSession(r.Context(), queued, episode); err != nil {
+		if id, err = s.queuedSession(r.Context(), queued, episode, lang, g.Quality); err != nil {
 			s.log.Warn("cast queue", "anime", queued, "episode", episode, "err", err)
 			http.Error(w, "this episode couldn't be opened for the TV", http.StatusBadGateway)
 			return
@@ -235,8 +281,8 @@ func (s *Server) castFile(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		track, found := autoTrack(session, lang)
-		if !found {
+		track, found := s.tvTrack(r.Context(), session, textTracks(session), queued, lang)
+		if !found || session.Burned() {
 			w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
 			w.Write([]byte("WEBVTT\n"))
 			return
@@ -258,6 +304,9 @@ func (s *Server) castFile(w http.ResponseWriter, r *http.Request) {
 			}
 			body = airplaySubtitles(session, track)
 		}
+		if late := delayQuery(cueDelay(r)); late != "" {
+			body = strings.NewReplacer(`.m3u8"`, ".m3u8"+late+`"`, ".vtt\n", ".vtt"+late+"\n").Replace(body)
+		}
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Write([]byte(body))
@@ -276,7 +325,11 @@ func (s *Server) castFile(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(file, ".mp4"):
 		r.SetPathValue("segment", file)
 		if session, live := s.streams.Get(id); live {
+			q := r.URL.Query()
+			q.Set("g", strconv.Itoa(session.Generation()))
+			r.URL.RawQuery = q.Encode()
 			if n, err := strconv.Atoi(strings.TrimSuffix(file, ".mp4")); err == nil {
+				session.WaitLonger(n < session.Segments-1)
 				s.noteTV(session, n)
 			}
 		}
@@ -287,8 +340,11 @@ func (s *Server) castFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) castSubtitle(w http.ResponseWriter, r *http.Request, piece int) {
+	if session, ok := s.streams.Get(r.PathValue("id")); ok && piece >= 0 {
+		s.awaitPiece(r, session, piece)
+	}
 	rec := httptest.NewRecorder()
-	s.streamSubtitle(rec, r)
+	s.sendSubtitle(rec, r, false)
 	if rec.Code != http.StatusOK {
 		http.Error(w, "subtitles unavailable", rec.Code)
 		return
@@ -299,6 +355,9 @@ func (s *Server) castSubtitle(w http.ResponseWriter, r *http.Request, piece int)
 		http.Error(w, "subtitles could not be converted", http.StatusInternalServerError)
 		return
 	}
+	if delay := cueDelay(r); delay != 0 {
+		vtt = delayCues(vtt, delay)
+	}
 	if piece >= 0 {
 		vtt = airplayCues(vtt, piece)
 	}
@@ -308,6 +367,7 @@ func (s *Server) castSubtitle(w http.ResponseWriter, r *http.Request, piece int)
 }
 
 func (s *Server) castVTT(ctx context.Context, source []byte) ([]byte, error) {
+	source = castText(source)
 	sum := sha256.Sum256(source)
 	key := hex.EncodeToString(sum[:])
 	s.castSubsMu.Lock()
@@ -318,13 +378,14 @@ func (s *Server) castVTT(ctx context.Context, source []byte) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	cmd := proc.Hide(exec.CommandContext(ctx, s.cfg.Tool("ffmpeg"), "-hide_banner", "-loglevel", "error",
-		"-i", "pipe:0", "-f", "webvtt", "pipe:1"))
+	args := append([]string{"-hide_banner", "-loglevel", "error"}, transcode.Input("pipe:0")...)
+	cmd := proc.Hide(exec.CommandContext(ctx, s.cfg.Tool("ffmpeg"), append(args, "-f", "webvtt", "pipe:1")...))
 	cmd.Stdin = bytes.NewReader(source)
 	vtt, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
+	vtt = joinCues(vtt)
 	s.castSubsMu.Lock()
 	if s.castSubs == nil || len(s.castSubs) >= 8 {
 		s.castSubs = map[string][]byte{}

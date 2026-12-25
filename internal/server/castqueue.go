@@ -44,7 +44,7 @@ type queuedCast struct {
 	Subtitles []castTrack `json:"subtitles"`
 }
 
-func (s *Server) castQueue(ctx context.Context, animeID, episode int, base string, expires time.Time, subLang string) []queuedCast {
+func (s *Server) castQueue(ctx context.Context, animeID, episode int, base string, held grant, subLang, quality string) []queuedCast {
 	out := []queuedCast{}
 	prefs, err := s.store.Prefs(ctx, animeID)
 	if err != nil || !prefs.Bool("playback.autonext") {
@@ -66,14 +66,18 @@ func (s *Server) castQueue(ctx context.Context, animeID, episode int, base strin
 			show = [2]string{s.store.ShownTitle(ctx, p.AnimeID), s.store.BannerOf(ctx, p.AnimeID)}
 			shows[p.AnimeID] = show
 		}
-		source := fmt.Sprintf("%s%s:%s", castEpisodePrefix, sessionID(p.AnimeID, p.Episode), subLang)
-		root := base + "/c/" + s.signGrant(grant{Source: source, Expires: expires.Unix()}) + "/"
+		held.Source, held.Quality = fmt.Sprintf("%s%s:%s", castEpisodePrefix, sessionID(p.AnimeID, p.Episode), subLang), quality
+		root := base + "/c/" + s.signGrant(held) + "/"
 		item := queuedCast{
 			Key: sessionID(p.AnimeID, p.Episode), URL: root + "playlist.m3u8", Title: show[0],
 			Subtitle: "Episode " + strconv.Itoa(p.Episode), Artwork: show[1], Subtitles: []castTrack{},
 		}
 		if subLang != "" {
-			item.Subtitles = append(item.Subtitles, castTrack{Language: subLang, URL: root + "sub-auto.vtt"})
+			track := castTrack{Language: subLang, URL: root + "sub-auto.vtt"}
+			if subLang == languageAsSet || subLang == unnamedLanguage {
+				track.Language = ""
+			}
+			item.Subtitles = append(item.Subtitles, track)
 		}
 		out = append(out, item)
 	}
@@ -96,8 +100,12 @@ type tvOpen struct {
 	err  error
 }
 
-func (s *Server) queuedSession(ctx context.Context, animeID, episode int) (string, error) {
-	key := sessionID(animeID, episode)
+func tvKey(animeID, episode int, lang, quality string) string {
+	return fmt.Sprintf("%s:%s:%s", sessionID(animeID, episode), lang, quality)
+}
+
+func (s *Server) queuedSession(ctx context.Context, animeID, episode int, lang, quality string) (string, error) {
+	key := tvKey(animeID, episode, lang, quality)
 	s.tvMu.Lock()
 	o := s.tvOpens[key]
 	if o != nil && s.spent(o) {
@@ -107,7 +115,7 @@ func (s *Server) queuedSession(ctx context.Context, animeID, episode int) (strin
 		maps.DeleteFunc(s.tvOpens, func(_ string, old *tvOpen) bool { return s.spent(old) })
 		o = &tvOpen{done: make(chan struct{})}
 		s.tvOpens[key] = o
-		go s.openForTV(o, animeID, episode)
+		go s.openForTV(o, animeID, episode, lang, quality)
 	}
 	s.tvMu.Unlock()
 	select {
@@ -128,7 +136,7 @@ func (s *Server) spent(o *tvOpen) bool {
 	}
 }
 
-func (s *Server) openForTV(o *tvOpen, animeID, episode int) {
+func (s *Server) openForTV(o *tvOpen, animeID, episode int, lang, quality string) {
 	defer close(o.done)
 	ctx, cancel := detached(5 * time.Minute)
 	defer cancel()
@@ -144,7 +152,12 @@ func (s *Server) openForTV(o *tvOpen, animeID, episode int) {
 		return
 	}
 	q := url.Values{"id": {strconv.Itoa(animeID)}, "episode": {strconv.Itoa(episode)}, "source": {started.StreamURL},
-		"audio": {s.preferences(ctx, animeID).Audio}}
+		"audio": {s.preferences(ctx, animeID).Audio}, "quality": {quality}, "caps": {tvCaps}}
+	if prefs, err := s.store.Prefs(ctx, animeID); err == nil {
+		for _, name := range []string{"voice", "night", "headphones", "mono", "boost"} {
+			q.Set(name, prefs.String("playback."+name))
+		}
+	}
 	var opened struct {
 		ID string `json:"id"`
 	}
@@ -153,9 +166,40 @@ func (s *Server) openForTV(o *tvOpen, animeID, episode int) {
 	}
 	o.id = opened.ID
 	if session, ok := s.streams.Get(o.id); ok {
-		s.tvHold(session, true)
+		if drawn := s.drawnForTV(ctx, session, animeID, lang, quality); drawn != nil {
+			if s.holdWhileWatching(ctx, drawn) {
+				s.downloader.Hold(drawn.ID)
+			}
+			s.letGo(session.ID)
+			o.id = drawn.ID
+		} else {
+			s.tvHold(session, true)
+		}
 	}
 	s.log.Info("cast queue opened the next episode for the TV", "anime", animeID, "episode", episode, "session", o.id)
+}
+
+func (s *Server) drawnForTV(ctx context.Context, session *transcode.Session, animeID int, lang, quality string) *transcode.Session {
+	if lang == "" {
+		return nil
+	}
+	track, found := s.tvTrack(ctx, session, textTracks(session), animeID, lang)
+	if found {
+		if prefs, err := s.store.Prefs(ctx, animeID); err != nil || !prefs.Bool("cast.burn_subtitles") {
+			return nil
+		}
+	} else if track, found = s.tvTrack(ctx, session, pictureTracks(session), animeID, lang); !found {
+		return nil
+	}
+	drawn, err := s.burnedSession(ctx, session, track, 0, s.streamWant(ctx, animeID, quality))
+	if err != nil {
+		s.log.Info("the TV's next episode goes without subtitles drawn in", "session", session.ID, "err", err)
+		return nil
+	}
+	s.tvHold(drawn, true)
+	drawn.SetAudioTrack(session.AudioTrack())
+	drawn.SetSound(session.Sound())
+	return drawn
 }
 
 func within(ctx context.Context, h http.HandlerFunc, method, target string, body, out any) error {
@@ -181,15 +225,6 @@ func within(ctx context.Context, h http.HandlerFunc, method, target string, body
 	return json.Unmarshal(rec.Body.Bytes(), out)
 }
 
-func autoTrack(session *transcode.Session, lang string) (int, bool) {
-	for _, sub := range session.Info.Subtitles {
-		if transcode.TextSubtitle(sub.Codec) && sameLanguage(sub.Language, lang) {
-			return sub.Index, true
-		}
-	}
-	return 0, false
-}
-
 func sameLanguage(a, b string) bool {
 	if a == "" || b == "" || strings.EqualFold(a, b) {
 		return a != "" && b != ""
@@ -210,10 +245,11 @@ func (s *Server) tvEstimate(key string, at float64, now time.Time) (played float
 	w := s.tvSeen[key]
 	if w == nil {
 		maps.DeleteFunc(s.tvSeen, func(_ string, old *tvWatch) bool { return now.Sub(old.savedAt) > 6*time.Hour })
-		s.tvSeen[key] = &tvWatch{at: at, savedAt: now}
+		s.tvSeen[key] = &tvWatch{at: at, savedAt: now, from: at, began: now}
 		return 0, false
 	}
 	if at < w.at {
+		w.from, w.began, w.ended = at, now, false
 		w.at, w.savedAt = at, now
 		return 0, false
 	}
@@ -228,6 +264,22 @@ func (s *Server) tvEstimate(key string, at float64, now time.Time) (played float
 type tvWatch struct {
 	at      float64
 	savedAt time.Time
+
+	from  float64
+	began time.Time
+	ended bool
+}
+
+func (s *Server) tvEnds(key string, duration float64, now time.Time) (played float64, save bool) {
+	s.tvMu.Lock()
+	defer s.tvMu.Unlock()
+	w := s.tvSeen[key]
+	if w == nil || w.ended || now.Sub(w.began).Seconds() < (duration-w.from)/2 || now.Sub(s.pageReported[key]) < pageWins {
+		return 0, false
+	}
+	played = min(max(0, duration-w.at), now.Sub(w.savedAt).Seconds())
+	w.at, w.savedAt, w.ended = duration, now, true
+	return played, true
 }
 
 func (s *Server) noteTV(session *transcode.Session, n int) {
@@ -236,7 +288,13 @@ func (s *Server) noteTV(session *transcode.Session, n int) {
 		return
 	}
 	at := max(0, session.SegmentStart(n)-tvAhead)
-	played, save := s.tvEstimate(sessionID(animeID, episode), at, time.Now())
+	key, now := sessionID(animeID, episode), time.Now()
+	played, save := s.tvEstimate(key, at, now)
+	if n == session.Segments-1 {
+		if last, ends := s.tvEnds(key, session.Info.Duration, now); ends {
+			at, played, save = session.Info.Duration, played+last, true
+		}
+	}
 	if !save {
 		return
 	}

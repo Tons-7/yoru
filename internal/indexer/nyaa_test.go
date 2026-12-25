@@ -2,11 +2,15 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -32,6 +36,63 @@ func TestNyaaWaitsAfterBeingToldToSlowDown(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("asked the site %d times while it said to wait", calls)
+	}
+}
+
+func TestNyaaDropsSearchesInLineOnceToldToSlowDown(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+	n := NewNyaa(srv.URL, WithNyaaDelay(300*time.Millisecond))
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { n.Search(context.Background(), Query{Text: "frieren"}) })
+	}
+	wg.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Errorf("the site was asked %d times; the ones in line should have been dropped", got)
+	}
+}
+
+func TestNyaaPauseIsNeverShortened(t *testing.T) {
+	n := NewNyaa("http://nyaa.invalid")
+	n.backOff(&http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"600"}}})
+	n.backOff(&http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{}})
+	if left := time.Until(time.Unix(0, n.blocked.Load())); left < 9*time.Minute {
+		t.Errorf("a second refusal cut the 10 minute pause to %s", left)
+	}
+}
+
+func TestAPausedSiteKeepsSayingWhy(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		n := NewNyaa("http://nyaa.invalid")
+		n.backOff(&http.Response{StatusCode: status, Header: http.Header{}})
+		if err := n.backedOff(); err == nil || !strings.HasPrefix(err.Error(), fmt.Sprintf("HTTP %d", status)) {
+			t.Errorf("after HTTP %d the next search says %v", status, err)
+		}
+	}
+}
+
+func TestASiteThatNeverFinishesConnectingIsGivenUpEarly(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	started := time.Now()
+	_, err = newHTTPClient(100 * time.Millisecond).Get("https://" + ln.Addr().String())
+	if err == nil {
+		t.Fatal("a silent site answered")
+	}
+	if took := time.Since(started); took > 5*time.Second {
+		t.Errorf("gave up after %s", took)
+	}
+	if n := NewNyaa("http://nyaa.invalid"); n.http.Transport.(*http.Transport).TLSHandshakeTimeout != connectTimeout {
+		t.Error("the site search does not use the short connect time")
 	}
 }
 
@@ -129,6 +190,9 @@ func TestMagnetKeepsTheReleasesOwnTrackers(t *testing.T) {
 	}
 	if got := trackersOf("magnet:?xt=urn:btih:abc&dn=100%+Ep&tr=" + url.QueryEscape(own)); len(got) != 1 || got[0] != own {
 		t.Errorf("trackers %v beside a bad name; want %s", got, own)
+	}
+	if got := trackersOf("magnet:?xt=urn:btih:abc" + strings.Repeat("&tr="+url.QueryEscape(own), 500)); len(got) != maxOwnTrackers {
+		t.Errorf("%d of a release's 500 trackers kept, want %d", len(got), maxOwnTrackers)
 	}
 }
 

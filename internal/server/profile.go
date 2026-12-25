@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -91,9 +92,10 @@ func (s *Server) trackerAvatarURL(ctx context.Context) (source, link string) {
 				s.store.SetSetting(ctx, "anilist.avatar", link)
 			}
 		} else if link != "" && s.avatars.due("anilist", avatarRecheck) {
-			go s.recheckAvatar("anilist.avatar", link, func(ctx context.Context) (string, error) {
+			go s.recheckAccount("anilist.token", func(ctx context.Context) (map[string]string, error) {
 				viewer, err := s.anilist.Viewer(anilist.Background(ctx))
-				return viewer.Avatar.Medium, err
+				return map[string]string{"anilist.avatar": viewer.Avatar.Medium, "anilist.user_name": viewer.Name,
+					"anilist.score_fmt": viewer.MediaListOptions.ScoreFormat}, err
 			})
 		}
 		if avatarHost(link) {
@@ -108,9 +110,9 @@ func (s *Server) trackerAvatarURL(ctx context.Context) (source, link string) {
 				s.store.SetSetting(ctx, "mal.avatar", link)
 			}
 		} else if link != "" && s.avatars.due("mal", avatarRecheck) {
-			go s.recheckAvatar("mal.avatar", link, func(ctx context.Context) (string, error) {
+			go s.recheckAccount("mal.user_name", func(ctx context.Context) (map[string]string, error) {
 				viewer, err := s.mal.Viewer(ctx)
-				return viewer.Picture, err
+				return map[string]string{"mal.avatar": viewer.Picture, "mal.user_name": viewer.Name}, err
 			})
 		}
 		if avatarHost(link) {
@@ -120,15 +122,20 @@ func (s *Server) trackerAvatarURL(ctx context.Context) (source, link string) {
 	return "", ""
 }
 
-func (s *Server) recheckAvatar(setting, was string, ask func(context.Context) (string, error)) {
+func (s *Server) recheckAccount(account string, ask func(context.Context) (map[string]string, error)) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	was, _ := s.store.Setting(ctx, account)
 	now, err := ask(ctx)
-	if err != nil || now == "" || now == was {
+	if err != nil {
 		return
 	}
-	if still, _ := s.store.Setting(ctx, setting); still == was {
-		s.store.SetSetting(ctx, setting, now)
+	maps.DeleteFunc(now, func(_, value string) bool { return value == "" })
+	if still, _ := s.store.Setting(ctx, account); still != was || len(now) == 0 {
+		return
+	}
+	if err := s.store.SetSettings(ctx, now); err != nil {
+		s.log.Warn("save the account's name and picture", "err", err)
 	}
 }
 
@@ -152,15 +159,22 @@ func (a *trackerAvatars) fetch(ctx context.Context, link string) (string, []byte
 		a.mu.Unlock()
 		return kind, body, nil
 	}
+	held := a.url == link && len(a.body) > 0
 	if a.failed == link && time.Since(a.failAt) < avatarFailed {
-		a.mu.Unlock()
+		defer a.mu.Unlock()
+		if held {
+			return a.kind, a.body, nil
+		}
 		return "", nil, fmt.Errorf("avatar: failed moments ago")
 	}
 	a.mu.Unlock()
-	kind, body, err := a.load(ctx, link)
+	kind, body, err := a.load(context.WithoutCancel(ctx), link)
 	a.mu.Lock()
 	if err != nil {
 		a.failed, a.failAt = link, time.Now()
+		if a.url == link && len(a.body) > 0 {
+			kind, body, err = a.kind, a.body, nil
+		}
 	} else {
 		a.url, a.kind, a.body, a.loaded = link, kind, body, time.Now()
 	}
@@ -237,9 +251,10 @@ func (s *Server) setProfileName(w http.ResponseWriter, r *http.Request) {
 	values := map[string]string{}
 	if body.Name != nil {
 		values[nameSetting] = cleanName(*body.Name, "")
-		values[nameFrom] = ""
 		if values[nameSetting] != "" {
 			values[nameFrom] = "own"
+		} else if from, _ := s.store.Setting(r.Context(), nameFrom); from == "own" {
+			values[nameFrom] = ""
 		}
 	}
 	switch body.From {

@@ -21,13 +21,14 @@ const (
 	tokyoDelay = 1200 * time.Millisecond
 
 	tokyoAnimeCategory = "1"
+	tokyoRawCategory   = "7"
 )
 
 type TokyoTosho struct {
 	http     *http.Client
 	base     string
 	category string
-	limiter  *rate.Limiter
+	pace
 }
 
 type TokyoToshoOption func(*TokyoTosho)
@@ -38,11 +39,11 @@ func WithTokyoToshoDelay(d time.Duration) TokyoToshoOption {
 
 func NewTokyoTosho(base string, opts ...TokyoToshoOption) *TokyoTosho {
 	t := &TokyoTosho{
-		http:     &http.Client{Timeout: 30 * time.Second},
+		http:     newHTTPClient(connectTimeout),
 		base:     strings.TrimRight(base, "/"),
 		category: tokyoAnimeCategory,
-		limiter:  rate.NewLimiter(rate.Every(tokyoDelay), 1),
 	}
+	t.limiter = rate.NewLimiter(rate.Every(tokyoDelay), 1)
 	for _, opt := range opts {
 		opt(t)
 	}
@@ -71,11 +72,14 @@ var (
 )
 
 func (t *TokyoTosho) Search(ctx context.Context, q Query) ([]Torrent, error) {
-	if err := t.limiter.Wait(ctx); err != nil {
+	if err := t.turn(ctx); err != nil {
 		return nil, err
 	}
 
 	params := url.Values{"filter": {t.category}}
+	if q.Category == CategoryRaw {
+		params.Set("filter", tokyoRawCategory)
+	}
 	if q.Text != "" {
 		params.Set("terms", q.Text)
 	}
@@ -95,6 +99,10 @@ func (t *TokyoTosho) Search(ctx context.Context, q Query) ([]Torrent, error) {
 	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusOK {
+		t.backOff(res)
+		if err := t.backedOff(); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("HTTP %d", res.StatusCode)
 	}
 

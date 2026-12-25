@@ -1,9 +1,10 @@
 import {
   useContext,
   useEffect,
+  useId,
   useRef,
   useState,
-  type ButtonHTMLAttributes,
+  type ComponentProps,
   type CSSProperties,
   type InputHTMLAttributes,
   type KeyboardEvent,
@@ -12,8 +13,8 @@ import {
   type Ref,
 } from 'react'
 import { Link } from 'react-router-dom'
-import { cx, motion, scoreText, scoreWord } from '../lib/format'
-import { buttonClass, ControlLabel, type ButtonSize, type ButtonVariant } from '../lib/ui'
+import { cx, motion, scoreText, scoreWord, sentence } from '../lib/format'
+import { buttonClass, ControlHint, ControlLabel, type ButtonSize, type ButtonVariant } from '../lib/ui'
 
 export function Button({
   variant = 'secondary',
@@ -21,7 +22,7 @@ export function Button({
   className,
   type = 'button',
   ...props
-}: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: ButtonVariant; size?: ButtonSize }) {
+}: ComponentProps<'button'> & { variant?: ButtonVariant; size?: ButtonSize }) {
   return <button type={type} className={cx(buttonClass(variant, size), className)} {...props} />
 }
 
@@ -82,15 +83,15 @@ export const inputClass =
 
 export function TextInput({ className, ...props }: InputHTMLAttributes<HTMLInputElement> & { ref?: Ref<HTMLInputElement> }) {
   const rowLabel = useContext(ControlLabel)
-  return <input aria-label={rowLabel} className={cx(inputClass, className)} {...props} />
+  const rowHint = useContext(ControlHint)
+  return <input aria-label={rowLabel} aria-describedby={rowHint} className={cx(inputClass, className)} {...props} />
 }
 
 export function SearchInput({
   className,
-  inputClassName,
   onClear,
   ...props
-}: InputHTMLAttributes<HTMLInputElement> & { inputClassName?: string; onClear?: () => void }) {
+}: InputHTMLAttributes<HTMLInputElement> & { onClear?: () => void }) {
   const box = useRef<HTMLInputElement>(null)
   const filled = onClear && String(props.value ?? '') !== ''
   return (
@@ -109,7 +110,7 @@ export function SearchInput({
         data-lpignore="true"
         data-1p-ignore="true"
         data-form-type="other"
-        className={cx(inputClass, 'w-full py-2 pl-9 [&::-webkit-search-cancel-button]:hidden', onClear && 'pr-9', inputClassName)}
+        className={cx(inputClass, 'w-full py-2 pl-9 [&::-webkit-search-cancel-button]:hidden', onClear && 'pr-9')}
         {...props}
         ref={box}
         onKeyDown={(e) => {
@@ -136,6 +137,21 @@ export function SearchInput({
   )
 }
 
+function aroundOf(el: HTMLElement | null) {
+  const around: HTMLElement[] = []
+  for (let at = el?.parentElement; at && at !== at.ownerDocument.body && at.id !== 'main'; at = at.parentElement) around.push(at)
+  return around
+}
+
+function focusNear(around: HTMLElement[], onlyLost = false) {
+  const near = around.find((el) => el.isConnected)
+  const now = near?.ownerDocument.activeElement
+  if (!near || near.contains(now ?? null) || (onlyLost && now && now !== near.ownerDocument.body)) return
+  near
+    .querySelector<HTMLElement>('button:not([disabled]), a[href], [tabindex="0"]')
+    ?.focus({ preventScroll: near !== around[0] })
+}
+
 export function ConfirmInline({
   label,
   onConfirm,
@@ -153,30 +169,58 @@ export function ConfirmInline({
   pending?: boolean
   note?: ReactNode
 }) {
-  const cancel = (e: { currentTarget: Element }) => {
-    const around = e.currentTarget.closest('span.contents')?.parentElement ?? null
+  const id = useId()
+  const box = useRef<HTMLSpanElement>(null)
+  const confirmed = useRef<HTMLElement[]>([])
+  useEffect(
+    () => () => {
+      const around = confirmed.current
+      if (around.length > 0) requestAnimationFrame(() => focusNear(around, true))
+    },
+    [],
+  )
+  const cancel = () => {
+    const around = aroundOf(box.current)
+    confirmed.current = []
     onCancel()
-    requestAnimationFrame(() => {
-      if (around?.isConnected && !around.contains(document.activeElement)) {
-        around.querySelector<HTMLElement>('button:not([disabled]), a[href], [tabindex="0"]')?.focus()
-      }
-    })
+    requestAnimationFrame(() => focusNear(around))
   }
   return (
     <span
+      ref={box}
       className="contents"
       onKeyDown={(e) => {
         if (e.key !== 'Escape') return
         e.preventDefault()
         e.stopPropagation()
-        cancel(e)
+        if (!pending) cancel()
       }}
     >
-      {note && <span className="text-xs text-base-400 max-sm:basis-full">{note}</span>}
-      <Button variant={tone === 'danger' ? 'danger' : 'primary'} size={size} onClick={onConfirm} disabled={pending}>
+      {note && (
+        <span id={`${id}-note`} data-confirm-note className="text-xs text-base-400 empty:hidden max-sm:basis-full">
+          {note}
+        </span>
+      )}
+      <Button
+        id={`${id}-confirm`}
+        variant={tone === 'danger' ? 'danger' : 'primary'}
+        size={size}
+        onClick={() => {
+          confirmed.current = aroundOf(box.current)
+          onConfirm()
+        }}
+        disabled={pending}
+      >
         {label}
       </Button>
-      <Button variant="ghost" size={size} onClick={cancel} autoFocus>
+      <Button
+        variant="ghost"
+        size={size}
+        onClick={cancel}
+        disabled={pending}
+        aria-describedby={`${id}-note ${id}-confirm`}
+        autoFocus
+      >
         Cancel
       </Button>
     </span>
@@ -195,20 +239,24 @@ export function Pager({
   onPage: (page: number) => void
 }) {
   if (page <= 1 && !hasMore) return null
-  const go = (n: number) => {
+  const go = (n: number, byKey: boolean) => {
     onPage(n)
     window.scrollTo({ top: 0, behavior: motion() })
+    const heading = byKey && document.querySelector<HTMLElement>('#main h1')
+    if (!heading) return
+    heading.tabIndex = -1
+    heading.focus({ preventScroll: true })
   }
   return (
     <nav aria-label="Pages" className="flex items-center justify-center gap-3 pt-2">
-      <Button disabled={page <= 1} onClick={() => go(page - 1)}>
+      <Button disabled={page <= 1} onClick={(e) => go(page - 1, e.detail === 0)}>
         Previous
       </Button>
       <span className="text-sm text-base-400 tabular-nums">
         Page <span className="font-semibold text-white">{page}</span>
         {last !== undefined && ` of ${last.toLocaleString()}`}
       </span>
-      <Button disabled={!hasMore} onClick={() => go(page + 1)}>
+      <Button disabled={!hasMore} onClick={(e) => go(page + 1, e.detail === 0)}>
         Next
       </Button>
     </nav>
@@ -265,7 +313,7 @@ export function Empty({
         </span>
         <p className="font-medium text-base-100">{title}</p>
         {hint && <p className="mt-1 text-sm text-balance text-base-400">{hint}</p>}
-        {action && <div className="mt-4">{action}</div>}
+        {action && <div className="mt-4 flex flex-wrap justify-center gap-2">{action}</div>}
       </div>
     </Centered>
   )
@@ -290,14 +338,14 @@ export function ErrorState({ error, retry }: { error: unknown; retry?: () => voi
   const message = error instanceof Error ? error.message : 'Something went wrong'
   return (
     <Centered>
-      <div className="flex max-w-md flex-col items-center px-4 text-center">
+      <div role="alert" className="flex max-w-md flex-col items-center px-4 text-center">
         <span className="mb-4 grid size-14 place-items-center rounded-2xl bg-recap/10 text-red-300 ring-1 ring-recap/25">
           <svg viewBox="0 0 24 24" className="size-6" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
             <path d="M12 8v5m0 3.5v.01M10.3 3.9 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
         </span>
         <p className="font-medium text-base-100">That didn't load</p>
-        <p className="mt-1 text-sm text-base-400">{message}</p>
+        <p className="mt-1 max-w-full text-sm wrap-anywhere text-base-400">{sentence(message)}</p>
         {retry && (
           <Button className="mt-4" onClick={retry}>
             Try again
@@ -323,12 +371,23 @@ export function SaveHint({ state }: { state: SaveState }) {
     const t = window.setTimeout(() => setFaded(state.submittedAt), 2000)
     return () => window.clearTimeout(t)
   }, [state.isSuccess, state.submittedAt])
-  const shown = state.isSuccess && faded !== state.submittedAt
-  if (state.isPending) return <span className="text-xs text-base-500">Saving…</span>
-  if (state.isError) {
-    return <span className="text-xs text-red-300">{state.error instanceof Error ? state.error.message : 'Not saved'}</span>
-  }
-  return shown ? <span className="text-xs text-emerald-300">Saved</span> : null
+  const text = state.isPending
+    ? 'Saving…'
+    : state.isError
+      ? sentence(state.error instanceof Error ? state.error.message : 'Not saved')
+      : state.isSuccess && faded !== state.submittedAt
+        ? 'Saved'
+        : ''
+  return (
+    <span
+      role="status"
+      className={
+        text ? cx('text-xs', state.isPending ? 'text-base-500' : state.isError ? 'text-red-300' : 'text-emerald-300') : 'sr-only'
+      }
+    >
+      {text}
+    </span>
+  )
 }
 
 export function RefreshFailed({ retry }: { retry: () => void }) {
@@ -380,6 +439,7 @@ export function Segmented<T extends string>({
   label?: string
 }) {
   const rowLabel = useContext(ControlLabel)
+  const rowHint = useContext(ControlHint)
   const name = label ?? rowLabel ?? undefined
   const step = (e: KeyboardEvent<HTMLDivElement>) => {
     const at = options.findIndex((o) => o.value === value)
@@ -403,6 +463,7 @@ export function Segmented<T extends string>({
     <div
       role="radiogroup"
       aria-label={name}
+      aria-describedby={rowHint}
       onKeyDown={step}
       className={cx(
         'max-w-full gap-0.5 overflow-x-auto rounded-xl bg-base-900 p-1 no-scrollbar',
@@ -444,7 +505,7 @@ export function Segmented<T extends string>({
   )
 }
 
-export function ProgressBar({ value, className, label }: { value: number; className?: string; label?: string }) {
+export function ProgressBar({ value, className, label }: { value: number; className?: string; label: string }) {
   return (
     <div
       role="progressbar"
@@ -477,9 +538,9 @@ export function Badge({
     success: 'bg-emerald-500/15 text-emerald-300',
     warning: 'bg-amber-500/15 text-amber-300',
     sky: 'bg-sky-400/15 text-sky-300',
-    overlay: 'bg-base-950/85 text-base-100 backdrop-blur-sm',
-    'overlay-success': 'bg-base-950/85 text-emerald-300 backdrop-blur-sm',
-    'overlay-neutral': 'bg-base-950/85 text-base-200 backdrop-blur-sm',
+    overlay: 'bg-base-950/85 text-base-100',
+    'overlay-success': 'bg-base-950/85 text-emerald-300',
+    'overlay-neutral': 'bg-base-950/85 text-base-200',
   }
   return (
     <span
@@ -558,24 +619,29 @@ export function Switch({
   on,
   onChange,
   disabled,
+  busy = false,
   'aria-label': label,
 }: {
   on: boolean
   onChange: (on: boolean) => void
   disabled?: boolean
+  busy?: boolean
   'aria-label'?: string
 }) {
   const rowLabel = useContext(ControlLabel)
+  const rowHint = useContext(ControlHint)
   return (
     <button
       type="button"
       role="switch"
       aria-checked={on}
       aria-label={label ?? rowLabel}
+      aria-describedby={label ? undefined : rowHint}
       disabled={disabled}
-      onClick={() => onChange(!on)}
+      aria-disabled={busy || undefined}
+      onClick={() => !busy && onChange(!on)}
       className={cx(
-        'tap relative h-6 w-11 shrink-0 rounded-full transition-colors duration-120 disabled:opacity-60 pointer-coarse:h-8 pointer-coarse:w-[3.25rem]',
+        'tap relative h-6 w-11 shrink-0 rounded-full transition-colors duration-120 disabled:opacity-60 aria-disabled:opacity-60 pointer-coarse:h-8 pointer-coarse:w-[3.25rem]',
         'focus:outline-hidden focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-base-950',
         on ? 'bg-accent-500' : 'bg-base-700',
       )}
@@ -629,7 +695,6 @@ export function StarRating({
   size = 'md',
   disabled = false,
   centered = false,
-  onTouch,
 }: {
   value: number
   onChange: (score: number) => void
@@ -639,7 +704,6 @@ export function StarRating({
   size?: 'md' | 'lg' | 'xl'
   disabled?: boolean
   centered?: boolean
-  onTouch?: () => void
 }) {
   const [shown, setShown] = useState<number | null>(null)
   const strip = useRef<HTMLDivElement>(null)
@@ -733,7 +797,6 @@ export function StarRating({
         )}
         onPointerDown={(e) => {
           if (disabled || e.button !== 0) return
-          onTouch?.()
           dragging.current = e.pointerId
           e.currentTarget.setPointerCapture(e.pointerId)
           slideTo(e, fromX(e.clientX))
@@ -764,7 +827,6 @@ export function StarRating({
           const next = step !== undefined ? Math.min(100, Math.max(0, at + step)) : e.key === 'Home' ? 0 : e.key === 'End' ? 100 : null
           if (next === null) return
           e.preventDefault()
-          onTouch?.()
           setShown(next)
           if (waiting.current) window.clearTimeout(waiting.current.timer)
           waiting.current = { score: next, timer: window.setTimeout(() => commit(next), 800) }
@@ -805,7 +867,11 @@ export function StarRating({
         {value > 0 && !disabled && (
           <button
             type="button"
-            onClick={() => commit(0)}
+            aria-label="Remove your score"
+            onClick={() => {
+              commit(0)
+              strip.current?.focus()
+            }}
             className="tap relative shrink-0 rounded px-1 text-base-400 hover:text-white focus-visible:outline-2 focus-visible:outline-accent-400"
           >
             Remove

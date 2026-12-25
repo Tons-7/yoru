@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -35,7 +36,6 @@ import (
 	"github.com/anacrolix/missinggo/v2"
 	"github.com/anacrolix/missinggo/v2/bitmap"
 	"github.com/anacrolix/missinggo/v2/panicif"
-	"github.com/anacrolix/missinggo/v2/pubsub"
 	"github.com/anacrolix/multiless"
 	"golang.org/x/sync/errgroup"
 	"yoru/internal/bt/dht"
@@ -92,10 +92,11 @@ type Torrent struct {
 	pieces []Piece
 
 	pieceRequestOrder []int
-	pieceStateChanges pubsub.PubSub[PieceStateChange]
 	chunkSize         pp.Integer
 	chunkPool         sync.Pool
 	_length           Option[int64]
+	_end              int64
+	_numPieces        pieceIndex
 
 	storageOpener *storage.Client
 	storage       *storage.Torrent
@@ -115,6 +116,7 @@ type Torrent struct {
 	conns               map[*PeerConn]struct{}
 	maxEstablishedConns int
 	halfOpen            map[string]map[outgoingConnAttemptKey]*PeerInfo
+	redials             map[string]redial
 
 	peers                       prioritizedPeers
 	trackerAnnouncers           map[torrentTrackerAnnouncerKey]torrentTrackerAnnouncer
@@ -236,32 +238,6 @@ func (t *Torrent) Closed() events.Done {
 	return t.closed.Done()
 }
 
-func (t *Torrent) KnownSwarm() (ks []PeerInfo) {
-	t.cl.rLock()
-	defer t.cl.rUnlock()
-
-	t.peers.Each(func(peer PeerInfo) {
-		ks = append(ks, peer)
-	})
-
-	for _, attempts := range t.halfOpen {
-		for _, peer := range attempts {
-			ks = append(ks, *peer)
-		}
-	}
-
-	for conn := range t.conns {
-		ks = append(ks, PeerInfo{
-			Id:                 conn.PeerID,
-			Addr:               conn.RemoteAddr,
-			Source:             conn.Discovery,
-			SupportsEncryption: conn.headerEncrypted,
-		})
-	}
-
-	return
-}
-
 func (t *Torrent) setChunkSize(size pp.Integer) {
 	t.chunkSize = size
 	t.chunkPool = sync.Pool{
@@ -349,7 +325,7 @@ func (t *Torrent) saveMetadataPiece(index int, data []byte) {
 }
 
 func (t *Torrent) metadataPieceCount() int {
-	return (len(t.metadataBytes) + (1 << 14) - 1) / (1 << 14)
+	return metadataPieceCount(len(t.metadataBytes))
 }
 
 func (t *Torrent) haveMetadataPiece(piece int) bool {
@@ -437,34 +413,27 @@ files:
 	return
 }
 
-func (t *Torrent) AddPieceLayers(layers map[string]string) (errs []error) {
-	t.cl.lock()
-	defer t.cl.unlock()
-	return t.addPieceLayersLocked(layers)
-}
-
 func pieceFirstFileIndex(pieceOffset int64, files []*File) int {
-	for i, f := range files {
-		if f.offset+f.length > pieceOffset {
-			return i
-		}
+	i := sort.Search(len(files), func(i int) bool {
+		return files[i].offset+files[i].length > pieceOffset
+	})
+	if i == len(files) {
+		return 0
 	}
-	return 0
+	return i
 }
 
 func pieceEndFileIndex(pieceEndOffset int64, files []*File) int {
-	for i, f := range files {
-		if f.offset >= pieceEndOffset {
-			return i
-		}
-	}
-	return len(files)
+	return sort.Search(len(files), func(i int) bool {
+		return files[i].offset >= pieceEndOffset
+	})
 }
 
 func (t *Torrent) cacheLength() {
 	var l int64
 	for _, f := range t.info.UpvertedFiles() {
 		l += f.Length
+		t._end = f.TorrentOffset + f.Length
 	}
 	t._length = Some(l)
 }
@@ -481,19 +450,18 @@ func (t *Torrent) setInfo(info *metainfo.Info) error {
 			return fmt.Errorf("error opening torrent storage: %w", err)
 		}
 	}
-	func() {
-		t.nameMu.Lock()
-		defer t.nameMu.Unlock()
-		t.info = info
-		panicif.True(t.fileSegmentsIndex.Set(info.FileSegmentsIndex()).Ok)
-		t.getInfoCtxCancel(errors.New("got info"))
-	}()
+	t.nameMu.Lock()
+	defer t.nameMu.Unlock()
+	t.info = info
+	t._numPieces = info.NumPieces()
+	panicif.True(t.fileSegmentsIndex.Set(info.FileSegmentsIndex()).Ok)
 	t._chunksPerRegularPiece = chunkIndexType(intCeilDiv(pp.Integer(t.usualPieceSize()), t.chunkSize))
 	t.deferUpdateComplete()
 	t.displayName = ""
 	t.initFiles()
 	t.cacheLength()
 	t.makePieces()
+	t.getInfoCtxCancel(errors.New("got info"))
 	return nil
 }
 
@@ -647,20 +615,27 @@ func (t *Torrent) setMetadataSize(size int) (err error) {
 	if len(t.metadataBytes) == size {
 		return
 	}
-	old, done := t.metadataBytes, t.metadataCompletedChunks
-	t.metadataBytes = make([]byte, size)
-	t.metadataCompletedChunks = make([]bool, (size+(1<<14)-1)/(1<<14))
-	for i, ok := range done {
-		if end := (i + 1) << 14; ok && end <= len(old) && end <= size {
-			copy(t.metadataBytes[i<<14:end], old[i<<14:end])
-			t.metadataCompletedChunks[i] = true
-		}
+	if len(t.metadataBytes) != 0 {
+		t.askPeersForOwnMetadata()
+		return
 	}
+	t.metadataBytes = make([]byte, size)
+	t.metadataCompletedChunks = make([]bool, metadataPieceCount(size))
 	t.metadataChanged.Broadcast()
 	for c := range t.conns {
 		c.requestPendingMetadata()
 	}
 	return
+}
+
+func (t *Torrent) askPeersForOwnMetadata() {
+	if t.metadataApart {
+		return
+	}
+	t.metadataApart = true
+	for c := range t.conns {
+		c.requestPendingMetadata()
+	}
 }
 
 func (t *Torrent) bestName() (_ g.Option[string]) {
@@ -877,10 +852,10 @@ func (t *Torrent) writeStatus(w io.Writer) {
 				var luns, runs url.URL = *lu, *ru
 				luns.Scheme = ""
 				runs.Scheme = ""
-				var ml multiless.Computation
-				ml = multiless.EagerOrdered(ml, luns.String(), runs.String())
-				ml = multiless.EagerOrdered(ml, lu.String(), ru.String())
-				return ml.OrderingInt()
+				return cmp.Or(
+					cmp.Compare(luns.String(), runs.String()),
+					cmp.Compare(lu.String(), ru.String()),
+				)
 			},
 		)
 		for _, ta := range sortedTrackerAnnouncers {
@@ -908,7 +883,7 @@ func (t *Torrent) writeStatus(w io.Writer) {
 		lpp := g.ResultFromTuple(l.peerPriority()).ToOption()
 		rpp := g.ResultFromTuple(r.peerPriority()).ToOption()
 		ml = ml.Bool(lpp.Ok, rpp.Ok)
-		ml = ml.Uint32(rpp.Value, lpp.Value)
+		ml = ml.Then(cmp.Compare(rpp.Value, lpp.Value))
 		return ml.OrderingInt()
 	})
 
@@ -1010,7 +985,7 @@ func (t *Torrent) usualPieceSize() int {
 }
 
 func (t *Torrent) numPieces() pieceIndex {
-	return t.info.NumPieces()
+	return t._numPieces
 }
 
 func (t *Torrent) numPiecesCompleted() (num pieceIndex) {
@@ -1050,7 +1025,6 @@ func (t *Torrent) close(wg *sync.WaitGroup) {
 	t.assertAllPiecesRelativeAvailabilityZero()
 	t.pex.Reset()
 	t.cl.event.Broadcast()
-	t.pieceStateChanges.Close()
 	t.updateWantPeersEvent()
 	g.MustDelete(t.cl.torrents, t)
 	if false {
@@ -1084,11 +1058,11 @@ func (t *Torrent) requestIndexEnd(r RequestIndex) int64 {
 }
 
 func (t *Torrent) requestOffset(r Request) int64 {
-	return torrentRequestOffset(t.length(), int64(t.usualPieceSize()), r)
+	return torrentRequestOffset(t._end, int64(t.usualPieceSize()), r)
 }
 
 func (t *Torrent) offsetRequest(off int64) (req Request, ok bool) {
-	return torrentOffsetRequest(t.length(), t.info.PieceLength, int64(t.chunkSize), off)
+	return torrentOffsetRequest(t._end, t.info.PieceLength, int64(t.chunkSize), off)
 }
 
 func (t *Torrent) writeChunk(piece int, begin int64, data []byte) (err error) {
@@ -1167,18 +1141,8 @@ func (t *Torrent) hashPiece(piece pieceIndex) (
 ) {
 	p := t.piece(piece)
 	p.waitNoPendingWrites()
-	storagePiece := p.Storage()
 
 	if p.hash != nil {
-		if i, ok := storagePiece.PieceImpl.(storage.SelfHashing); ok {
-			var sum metainfo.Hash
-			sum, err = i.SelfHash()
-			if err == nil {
-				t.countBytesHashed(int64(p.length()))
-			}
-			correct = sum == *p.hash
-			return
-		}
 		h := pieceHash.New()
 		differingPeers, err = t.hashPieceWithSpecificHash(piece, h)
 		if t.info.FilesArePieceAligned() {
@@ -1357,16 +1321,6 @@ func (t *Torrent) worstBadConn(opts worseConnLensOpts) (ret *PeerConn) {
 	return
 }
 
-type PieceStateChange struct {
-	Index int
-	PieceState
-}
-
-func (t *Torrent) deferPublishPieceStateChange(piece pieceIndex) {
-	p := t.piece(piece)
-	t.cl.unlockHandlers.changedPieceStates[p] = struct{}{}
-}
-
 func (t *Torrent) pieceNumPendingChunks(piece pieceIndex) pp.Integer {
 	if t.pieceComplete(piece) {
 		return 0
@@ -1425,9 +1379,8 @@ func (t *Torrent) updatePeerRequestsForPiece(piece pieceIndex, reason updateRequ
 	}
 }
 
-func (t *Torrent) onPiecePendingTriggers(piece pieceIndex) {
+func (t *Torrent) onPiecePendingTriggers() {
 	t.maybeNewConns()
-	t.deferPublishPieceStateChange(piece)
 	t.deferUpdateRegularTrackerAnnouncing()
 }
 
@@ -1443,11 +1396,11 @@ func (t *Torrent) updatePendingPieces(piece pieceIndex) bool {
 
 func (t *Torrent) updatePiecePriorityNoRequests(piece pieceIndex) (updateRequests bool) {
 	if !t.closed.IsSet() {
-		updateRequests = t.updatePieceRequestOrderPiece(piece) && t.hasStorageCap()
+		t.updatePieceRequestOrderPiece(piece)
 	}
 	if t.updatePendingPieces(piece) {
 		if !t.disableTriggers {
-			t.onPiecePendingTriggers(piece)
+			t.onPiecePendingTriggers()
 		}
 		updateRequests = true
 	}
@@ -1496,7 +1449,7 @@ func (t *Torrent) logPieceRequestOrder() {
 }
 
 func (t *Torrent) byteRegionPieces(off, size int64) (begin, end pieceIndex) {
-	if off >= t.length() {
+	if off >= t._end {
 		return
 	}
 	if off < 0 {
@@ -1507,7 +1460,7 @@ func (t *Torrent) byteRegionPieces(off, size int64) (begin, end pieceIndex) {
 		return
 	}
 	begin = pieceIndex(off / t.info.PieceLength)
-	end = min(pieceIndex((off+size+t.info.PieceLength-1)/t.info.PieceLength), t.info.NumPieces())
+	end = min(pieceIndex((off+size+t.info.PieceLength-1)/t.info.PieceLength), t.numPieces())
 	return
 }
 
@@ -1579,6 +1532,23 @@ func (t *Torrent) maxHalfOpen() int {
 	))
 }
 
+func (t *Torrent) dialsFirst() bool {
+	return len(t.readers) > 0 || !t.haveInfo()
+}
+
+func (t *Torrent) halfOpenFull() bool {
+	if len(t.readers) > 0 {
+		return false
+	}
+	lookup, open := !t.haveInfo(), 0
+	for other := range t.cl.torrents {
+		if len(other.readers) == 0 && !other.haveInfo() == lookup {
+			open += len(other.halfOpen)
+		}
+	}
+	return open >= t.cl.config.TotalHalfOpenConns
+}
+
 func (t *Torrent) openNewConns() (initiated int) {
 	if len(t.cl.dialers) == 0 {
 		return
@@ -1591,7 +1561,7 @@ func (t *Torrent) openNewConns() (initiated int) {
 		if len(t.halfOpen) >= t.maxHalfOpen() {
 			return
 		}
-		if t.cl.numHalfOpen >= t.cl.config.TotalHalfOpenConns {
+		if t.halfOpenFull() {
 			return
 		}
 		p := t.peers.PopMax()
@@ -1602,7 +1572,6 @@ func (t *Torrent) openNewConns() (initiated int) {
 		opts := outgoingConnOpts{
 			peerInfo:                 p,
 			t:                        t,
-			requireRendezvous:        false,
 			skipHolepunchRendezvous:  false,
 			receivedHolepunchConnect: false,
 			HeaderObfuscationPolicy:  t.cl.config.HeaderObfuscationPolicy,
@@ -1710,10 +1679,7 @@ func (t *Torrent) maybeCompleteMetadata() error {
 	err := t.setInfoBytesLocked(t.metadataBytes)
 	if err != nil {
 		t.invalidateMetadata()
-		t.metadataApart = true
-		for c := range t.conns {
-			c.requestPendingMetadata()
-		}
+		t.askPeersForOwnMetadata()
 		return fmt.Errorf("error setting info bytes: %w", err)
 	}
 	if t.cl.config.Debug {
@@ -1766,14 +1732,23 @@ func appendMissingTrackerTiers(existing [][]string, minNumTiers int) (ret [][]st
 	return
 }
 
+const maxTrackersPerTorrent = 50
+
 func (t *Torrent) addTrackers(announceList [][]string) {
 	if t.isDropped() {
 		return
 	}
-	fullAnnounceList := &t.announceList
-	t.announceList = appendMissingTrackerTiers(*fullAnnounceList, len(announceList))
+	room := maxTrackersPerTorrent
+	for _, tier := range t.announceList {
+		room -= len(tier)
+	}
+	t.announceList = appendMissingTrackerTiers(t.announceList, len(announceList))
 	for tierIndex, trackerURLs := range announceList {
-		(*fullAnnounceList)[tierIndex] = appendMissingStrings((*fullAnnounceList)[tierIndex], trackerURLs)
+		had := len(t.announceList[tierIndex])
+		merged := appendMissingStrings(t.announceList[tierIndex], trackerURLs)
+		merged = merged[:min(len(merged), had+room)]
+		room -= len(merged) - had
+		t.announceList[tierIndex] = merged
 	}
 	t.startMissingTrackerScrapers()
 	t.updateWantPeersEvent()
@@ -1837,8 +1812,13 @@ func (t *Torrent) assertPendingRequests() {
 	}
 }
 
+func (t *Torrent) alone() bool {
+	return len(t.conns) == 0 && len(t.halfOpen) == 0 && t.peers.Len() == 0
+}
+
 func (t *Torrent) dropConnection(c *PeerConn) {
 	t.cl.event.Broadcast()
+	lost := c.lost || !c.closed.IsSet()
 	c.close()
 
 	for _, cb := range c.callbacks.StatusUpdated {
@@ -1850,8 +1830,57 @@ func (t *Torrent) dropConnection(c *PeerConn) {
 	t.logger.WithDefaultLevel(log.Debug).Printf("dropping connection to %+q, sent peerconn update", c.PeerID)
 
 	if t.deletePeerConn(c) {
+		if lost && c.dialable() && c._stats.BytesReadUsefulData.Int64() > 0 {
+			t.redialLater(PeerInfo{Addr: c.dialAddr(), Source: c.Discovery, Trusted: c.trusted}, true)
+		}
+		if t.alone() {
+			t.deferUpdateRegularTrackerAnnouncing()
+		}
 		t.openNewConns()
 	}
+}
+
+type redial struct {
+	tries int
+	last  time.Time
+}
+
+var redialAfter = time.Minute
+
+const (
+	maxRedialTries  = 5
+	maxRedials      = 200
+	forgetRedialsIn = 30 * time.Minute
+)
+
+func (t *Torrent) redialLater(p PeerInfo, gaveData bool) {
+	if !t.needData() || !gaveData && !t.thinSwarm() {
+		return
+	}
+	now := time.Now()
+	maps.DeleteFunc(t.redials, func(_ string, r redial) bool { return now.Sub(r.last) > forgetRedialsIn })
+	addr := p.Addr.String()
+	r, known := t.redials[addr]
+	if r.tries >= maxRedialTries || !known && len(t.redials) >= maxRedials {
+		return
+	}
+	wait := min(redialAfter<<r.tries, 10*redialAfter)
+	g.MakeMapIfNil(&t.redials)
+	t.redials[addr] = redial{tries: r.tries + 1, last: now}
+	time.AfterFunc(wait, func() {
+		t.cl.lock()
+		defer t.cl.unlock()
+		if t.closed.IsSet() || !t.needData() || !t.wantAnyConns() || !gaveData && !t.thinSwarm() {
+			return
+		}
+		if !t.hasPeerConnForAddr(p.Addr) && !t.connectingToPeerAddr(addr) {
+			t.addPeer(p)
+		}
+	})
+}
+
+func (t *Torrent) thinSwarm() bool {
+	return t.peers.Len() == 0 && len(t.conns) < t.maxEstablishedConns/2
 }
 
 func (t *Torrent) wantPeers() bool {
@@ -1859,6 +1888,13 @@ func (t *Torrent) wantPeers() bool {
 		return false
 	}
 	return t.peers.Len() <= t.cl.config.TorrentPeersLowWater
+}
+
+func (t *Torrent) usesPeers() bool {
+	if t.haveInfo() && t.dataDownloadDisallowed.IsSet() {
+		return t.seeding()
+	}
+	return t.needData() || t.seeding()
 }
 
 func (t *Torrent) updateWantPeersEvent() {
@@ -1888,9 +1924,6 @@ func (t *Torrent) seeding() bool {
 		return false
 	}
 	if cl.config.StopSeedingWhenComplete && !t.needData() {
-		return false
-	}
-	if cl.config.DisableAggressiveUpload && t.needData() {
 		return false
 	}
 	return true
@@ -1990,7 +2023,9 @@ func (t *Torrent) startScrapingTrackerWithInfohash(u *url.URL, urlStr trackerAnn
 func (t *Torrent) initRegularTrackerAnnounceState(key torrentTrackerAnnouncerKey) {
 	g.MakeMapIfNil(&t.regularTrackerAnnounceState)
 	t.cl.regularTrackerAnnounceDispatcher.addKey(key)
-	t.regularTrackerAnnounceState[key] = t.cl.regularTrackerAnnounceDispatcher.announceStates[key]
+	if state := t.cl.regularTrackerAnnounceDispatcher.announceStates[key]; state != nil {
+		t.regularTrackerAnnounceState[key] = state
+	}
 	t.deferUpdateRegularTrackerAnnouncing()
 }
 
@@ -2018,7 +2053,7 @@ func (t *Torrent) announceRequest(
 				return 0
 			}
 		}(),
-		Port:     uint16(t.cl.incomingPeerPort()),
+		Port:     uint16(t.cl.LocalPort()),
 		PeerId:   t.cl.peerID,
 		InfoHash: shortInfohash,
 		Key:      t.cl.announceKey(),
@@ -2062,7 +2097,7 @@ func (t *Torrent) AnnounceToDht(s DhtServer) (done <-chan struct{}, stop func(),
 	eg, ctx := errgroup.WithContext(ctx)
 	for _, ih := range ihs {
 		var ann DhtAnnounce
-		ann, err = s.Announce(ih, t.cl.incomingPeerPort(), true)
+		ann, err = s.Announce(ih, t.cl.LocalPort(), true)
 		if err != nil {
 			stop()
 			return
@@ -2101,23 +2136,40 @@ func (t *Torrent) dhtAnnounceConsumer(
 	}
 }
 
-func (t *Torrent) timeboxedAnnounceToDht(s DhtServer) error {
-	_, stop, err := t.AnnounceToDht(s)
+var dhtRetryAfter = 10 * time.Second
+
+func (t *Torrent) timeboxedAnnounceToDht(s DhtServer, retry time.Duration) (foundNobody bool, err error) {
+	done, stop, err := t.AnnounceToDht(s)
 	if err != nil {
-		return err
+		return false, err
+	}
+	defer stop()
+	again := time.After(15 * time.Minute)
+	select {
+	case <-t.closed.Done():
+		return
+	case <-again:
+		return
+	case <-done:
+	}
+	t.cl.rLock()
+	foundNobody = !t.haveInfo() && t.alone()
+	t.cl.rUnlock()
+	if foundNobody {
+		again = time.After(retry)
 	}
 	select {
 	case <-t.closed.Done():
-	case <-time.After(15 * time.Minute):
+	case <-again:
 	}
-	stop()
-	return nil
+	return
 }
 
 func (t *Torrent) dhtAnnouncer(s DhtServer) {
 	cl := t.cl
 	cl.lock()
 	defer cl.unlock()
+	retry := dhtRetryAfter
 	for {
 		for {
 			if t.closed.IsSet() {
@@ -2137,13 +2189,18 @@ func (t *Torrent) dhtAnnouncer(s DhtServer) {
 			t.numDHTAnnounces++
 			cl.unlock()
 			defer cl.lock()
-			err := t.timeboxedAnnounceToDht(s)
+			foundNobody, err := t.timeboxedAnnounceToDht(s, retry)
 			if err != nil {
 				t.logger.WithDefaultLevel(log.Warning).Printf("error announcing %q to DHT: %s", t, err)
 				select {
-				case <-time.After(5 * time.Minute):
+				case <-time.After(min(retry, 5*time.Minute)):
 				case <-t.closed.Done():
 				}
+			}
+			if err != nil || foundNobody {
+				retry = min(retry*2, 15*time.Minute)
+			} else {
+				retry = dhtRetryAfter
 			}
 		}()
 	}
@@ -2176,7 +2233,7 @@ func (t *Torrent) gauges() (ret TorrentGauges) {
 	ret.ActivePeers = len(t.conns)
 	ret.HalfOpenPeers = len(t.halfOpen)
 	ret.PendingPeers = t.peers.Len()
-	ret.TotalPeers = t.numTotalPeers()
+	ret.TotalPeers = ret.ActivePeers + ret.HalfOpenPeers + ret.PendingPeers
 	ret.ConnectedSeeders = 0
 	for c := range t.conns {
 		if c.closed.IsSet() {
@@ -2195,24 +2252,6 @@ func (t *Torrent) statsLocked() (ret TorrentStats) {
 	ret.TorrentStatCounters = copyCountFields(&t.counters)
 	ret.TorrentGauges = t.gauges()
 	return
-}
-
-func (t *Torrent) numTotalPeers() int {
-	peers := make(map[string]struct{}, len(t.conns)+len(t.halfOpen)+t.peers.Len())
-	for conn := range t.conns {
-		ra := conn.RemoteAddr
-		if ra == nil {
-			continue
-		}
-		peers[ra.String()] = struct{}{}
-	}
-	for addr := range t.halfOpen {
-		peers[addr] = struct{}{}
-	}
-	t.peers.Each(func(peer PeerInfo) {
-		peers[peer.Addr.String()] = struct{}{}
-	})
-	return len(peers)
 }
 
 func (t *Torrent) addPeerConn(c *PeerConn) (err error) {
@@ -2250,6 +2289,9 @@ func (t *Torrent) addPeerConn(c *PeerConn) (err error) {
 		panic(len(t.conns))
 	}
 	t.conns[c] = struct{}{}
+	if len(t.conns) == 1 {
+		t.deferUpdateRegularTrackerAnnouncing()
+	}
 	t.cl.event.Broadcast()
 	if !t.cl.config.DisablePEX && !c.PeerExtensionBytes.SupportsExtended() {
 		t.pex.Add(c)
@@ -2346,11 +2388,7 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed bool, hashIoErr error) {
 	}
 
 	p.marking = true
-	t.deferPublishPieceStateChange(piece)
-	defer func() {
-		p.marking = false
-		t.deferPublishPieceStateChange(piece)
-	}()
+	defer func() { p.marking = false }()
 
 	if passed {
 		t.incrementPiecesDirtiedStats(p, (*ConnStats).incrementPiecesDirtiedGood)
@@ -2502,7 +2540,6 @@ func (t *Torrent) startHash(pi pieceIndex) {
 	p := t.piece(pi)
 	t.piecesQueuedForHash.Remove(pi)
 	p.hashing = true
-	t.deferPublishPieceStateChange(pi)
 	t.updatePiecePriority(pi, "Torrent.startHash")
 	t.storageLock.RLock()
 	t.activePieceHashes++
@@ -2529,28 +2566,6 @@ func (t *Torrent) getPieceToHash() (ret g.Option[pieceIndex]) {
 	return
 }
 
-func (t *Torrent) dropBannedPeers() {
-	t.iterPeers(func(p *Peer) {
-		remoteIp := p.remoteIp()
-		if remoteIp == nil {
-			if p.bannableAddr.Ok {
-				t.logger.WithDefaultLevel(log.Debug).Printf("can't get remote ip for peer %v", p)
-			}
-			return
-		}
-		netipAddr := netip.MustParseAddr(remoteIp.String())
-		if Some(netipAddr) != p.bannableAddr {
-			t.logger.WithDefaultLevel(log.Debug).Printf(
-				"peer remote ip does not match its bannable addr [peer=%v, remote ip=%v, bannable addr=%v]",
-				p, remoteIp, p.bannableAddr)
-		}
-		if _, ok := t.cl.badPeerIPs[netipAddr.Unmap()]; ok {
-			p.drop()
-			t.logger.WithDefaultLevel(log.Debug).Printf("dropped %v for banned remote IP %v", p, netipAddr)
-		}
-	})
-}
-
 func (t *Torrent) finishHash(index pieceIndex) {
 	p := t.piece(index)
 	correct, failedPeers, copyErr := t.hashPiece(index)
@@ -2568,12 +2583,9 @@ func (t *Torrent) finishHash(index pieceIndex) {
 		"failedPeers", failedPeers,
 		"err", copyErr)
 	if correct {
-		if len(failedPeers) > 0 {
-			for peer := range failedPeers {
-				t.cl.banPeerIP(peer.AsSlice())
-				t.slogger().Info("smart banned peer", "peer", peer, "piece", index)
-			}
-			t.dropBannedPeers()
+		for peer := range failedPeers {
+			t.cl.banPeerIP(peer.AsSlice())
+			t.slogger().Info("smart banned peer", "peer", peer, "piece", index)
 		}
 		t.smartBanCache.ForgetBlockSeq(iterRange(t.pieceRequestIndexBegin(index), t.pieceRequestIndexBegin(index+1)))
 	}
@@ -2624,7 +2636,6 @@ func (t *Torrent) queuePieceCheck(pieceIndex pieceIndex) (targetVerifies pieceVe
 	}
 	t.piecesQueuedForHash.Add(pieceIndex)
 	t.deferUpdateComplete()
-	t.deferPublishPieceStateChange(pieceIndex)
 	t.updatePiecePriority(pieceIndex, "Torrent.queuePieceCheck")
 	err = t.startPieceHashers()
 	return
@@ -2789,6 +2800,7 @@ func (t *Torrent) DisallowDataDownload() {
 
 func (t *Torrent) disallowDataDownloadLocked() {
 	t.dataDownloadDisallowed.Set()
+	t.deferUpdateRegularTrackerAnnouncing()
 	t.iterPeers(func(p *Peer) {
 		p.onNeedUpdateRequests("disallow data download")
 		p.cancelAllRequests()
@@ -2801,6 +2813,7 @@ func (t *Torrent) AllowDataDownload() {
 	if !t.dataDownloadDisallowed.Clear() {
 		return
 	}
+	t.deferUpdateRegularTrackerAnnouncing()
 	t.updateAllPiecePriorities("data download allowed")
 	t.iterPeers(func(p *Peer) {
 		p.onNeedUpdateRequests("allow data download")
@@ -2814,6 +2827,7 @@ func (t *Torrent) AllowDataUpload() {
 		return
 	}
 	t.dataUploadDisallowed = false
+	t.deferUpdateRegularTrackerAnnouncing()
 	t.iterPeers(func(p *Peer) {
 		p.onNeedUpdateRequests("allow data upload")
 	})
@@ -2823,6 +2837,7 @@ func (t *Torrent) DisallowDataUpload() {
 	t.cl.lock()
 	defer t.cl.unlock()
 	t.dataUploadDisallowed = true
+	t.deferUpdateRegularTrackerAnnouncing()
 	for c := range t.conns {
 		c.onNeedUpdateRequests("disallow data upload")
 	}
@@ -2847,17 +2862,7 @@ func (t *Torrent) callbacks() *Callbacks {
 	return &t.cl.config.Callbacks
 }
 
-type AddWebSeedsOpt func(*webseed.Client)
-
-func (t *Torrent) AddWebSeeds(urls []string, opts ...AddWebSeedsOpt) {
-	t.cl.lock()
-	defer t.cl.unlock()
-	for _, u := range urls {
-		t.addWebSeed(u, opts...)
-	}
-}
-
-func (t *Torrent) addWebSeed(url string, opts ...AddWebSeedsOpt) bool {
+func (t *Torrent) addWebSeed(url string) bool {
 	if t.cl.config.DisableWebseeds {
 		return false
 	}
@@ -2885,9 +2890,6 @@ func (t *Torrent) addWebSeed(url string, opts ...AddWebSeedsOpt) bool {
 		url:     urlKey,
 	}
 	ws.peer.initClosedCtx()
-	for _, opt := range opts {
-		opt(&ws.client)
-	}
 	setDefaultDownloadRateLimiterBurstIfZero(ws.client.ResponseBodyRateLimiter)
 	ws.client.ResponseBodyWrapper = func(r io.Reader, interrupt func()) io.Reader {
 		r = newIdleTimeoutReader(r, 30*time.Second, interrupt)
@@ -2895,9 +2897,6 @@ func (t *Torrent) addWebSeed(url string, opts ...AddWebSeedsOpt) bool {
 	}
 	g.MakeMapWithCap(&ws.activeRequests, ws.client.MaxRequests)
 	ws.locker = t.cl.locker()
-	for _, f := range t.callbacks().NewPeer {
-		f(&ws.peer)
-	}
 	ws.peer.logger = t.logger.WithContextValue(&ws).WithNames("webseed")
 	ws.peer.slogger = t.slogger().With("webseed", url)
 	ws.client.Logger = ws.peer.slogger
@@ -3002,15 +3001,6 @@ func (t *Torrent) deleteConnWithAllPieces(p *Peer) bool {
 
 func (t *Torrent) numActivePeers() int {
 	return len(t.conns) + len(t.webSeeds)
-}
-
-func (t *Torrent) hasStorageCap() bool {
-	f := t.storage.Capacity
-	if f == nil {
-		return false
-	}
-	_, ok := (*f)()
-	return ok
 }
 
 func (t *Torrent) pieceIndexOfRequestIndex(ri RequestIndex) pieceIndex {
@@ -3154,7 +3144,7 @@ func (t *Torrent) handleReceivedUtHolepunchMsg(msg utHolepunch.Msg, sender *Peer
 	case utHolepunch.Connect:
 		holepunchAddr := msg.AddrPort
 		t.logger.Printf("got holepunch connect request for %v from %p", holepunchAddr, sender)
-		if !holepunchAddr.IsValid() || t.cl.numHalfOpen >= t.cl.config.TotalHalfOpenConns ||
+		if !holepunchAddr.IsValid() || t.halfOpenFull() ||
 			len(t.halfOpen) >= t.cl.config.HalfOpenConnsPerTorrent {
 			return nil
 		}
@@ -3164,12 +3154,6 @@ func (t *Torrent) handleReceivedUtHolepunchMsg(msg utHolepunch.Msg, sender *Peer
 		}
 		if !sender.allowHolepunchConnect() {
 			return nil
-		}
-		if g.MapContains(t.cl.undialableWithoutHolepunch, holepunchAddr) {
-			setAdd(&t.cl.undialableWithoutHolepunchDialedAfterHolepunchConnect, holepunchAddr)
-			if g.MapContains(t.cl.accepted, holepunchAddr) {
-				setAdd(&t.cl.probablyOnlyConnectedDueToHolepunch, holepunchAddr)
-			}
 		}
 		opts := outgoingConnOpts{
 			peerInfo: PeerInfo{
@@ -3379,7 +3363,7 @@ func (t *Torrent) considerStartingHashers() bool {
 	if t.activePieceHashes >= t.cl.config.PieceHashersPerTorrent {
 		return false
 	}
-	if !t.cl.canStartPieceHashers() {
+	if !t.cl.canStartPieceHashers() && (len(t.readers) == 0 || t.activePieceHashes != 0) {
 		return false
 	}
 	if t.piecesQueuedForHash.IsEmpty() {
@@ -3464,7 +3448,7 @@ func (t *Torrent) incrementPiecesDirtiedStats(p *Piece, inc func(stats *ConnStat
 }
 
 func (t *Torrent) maxEndRequest() RequestIndex {
-	return RequestIndex(intCeilDiv(uint64(t.length()), t.chunkSize.Uint64()))
+	return RequestIndex(intCeilDiv(uint64(t._end), t.chunkSize.Uint64()))
 }
 
 func (p *Torrent) chunkIndexSpec(piece pieceIndex, chunk chunkIndexType) ChunkSpec {

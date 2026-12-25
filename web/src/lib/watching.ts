@@ -1,13 +1,32 @@
-import { useSyncExternalStore } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 
 
 export type Unattended = { animeId: number; episode: number }
 
 let unattended: Unattended[] = []
 
+let inputAt = -Infinity
+
 export function noteInput() {
+  inputAt = performance.now()
   if (unattended.length) unattended = []
 }
+
+export function useNoteInput() {
+  useEffect(() => {
+    const seen = (e: Event) => {
+      if (e instanceof PointerEvent && e.type === 'pointermove' && e.pointerType !== 'mouse') return
+      noteInput()
+    }
+    const events = ['keydown', 'pointerdown', 'pointermove', 'wheel'] as const
+    for (const name of events) window.addEventListener(name, seen, { passive: true })
+    return () => {
+      for (const name of events) window.removeEventListener(name, seen)
+    }
+  }, [])
+}
+
+export const justAsked = () => performance.now() - inputAt < 300
 
 export function noteAutoStart(e: Unattended) {
   unattended = [...unattended, e]
@@ -17,7 +36,7 @@ export function unattendedRun(): Unattended[] {
   return unattended
 }
 
-export type Sleep = { kind: 'off' } | { kind: 'at'; at: number } | { kind: 'episode' } | { kind: 'fired' }
+export type Sleep = { kind: 'off' } | { kind: 'at'; at: number; minutes: number } | { kind: 'episode' } | { kind: 'fired' }
 
 let sleep: Sleep = { kind: 'off' }
 let timer = 0

@@ -1,4 +1,4 @@
-const { bytes, episodeSpan, relativeTime, speed, speedLimit } = await import(new URL('../src/lib/format.ts', import.meta.url))
+const { bytes, episodeSpan, relativeTime, scoreText, speed, speedLimit } = await import(new URL('../src/lib/format.ts', import.meta.url))
 
 let failures = 0
 const check = (got, want, label) => {
@@ -29,6 +29,10 @@ check(speed(8.19, 'mbs'), '1.0 MB/s', 'never "1000 KB/s"')
 check(speedLimit(1_250_000), '10 Mbps', 'a limit in megabits')
 check(speedLimit(1_250_000, 'mbs'), '1.2 MB/s', 'the same limit in megabytes')
 check(speedLimit(2 * 1024 ** 2, 'mbs'), '2 MB/s', 'a round limit has no decimals')
+
+check(scoreText(73), '7.3', 'a score is shown as it was given')
+check(scoreText(98), '9.8', 'and never rounded up to 10')
+check(scoreText(80), '8', 'whole scores have no decimals')
 
 console.log(failures ? `\n${failures} FAILED` : '\nall passed')
 process.exit(failures ? 1 : 0)

@@ -70,18 +70,32 @@ func (s *Store) AnimeIDByMAL(ctx context.Context, malID int) (int, bool, error) 
 	return id, true, nil
 }
 
-const malPick = `
+var malPick = pickForMal("?1")
+
+func pickForMal(malID string) string {
+	return `
 	SELECT id FROM (
 	    SELECT a.id, 0 AS src,
 	           EXISTS (SELECT 1 FROM list_entry e WHERE e.anime_id = a.id) AS listed,
 	           coalesce((SELECT local_updated_at FROM list_entry e WHERE e.anime_id = a.id), 0) AS touched
-	    FROM anime a WHERE a.mal_id = ?1
+	    FROM anime a WHERE a.mal_id = ` + malID + `
 	    UNION ALL
-	    SELECT anime_id, 1, 0, 0 FROM corpus_anime WHERE mal_id = ?1
-	) ORDER BY listed DESC, touched DESC, id > 0 DESC, src, id
+	    SELECT anime_id, 1, 0, 0 FROM corpus_anime WHERE mal_id = ` + malID + `
+	) ORDER BY listed DESC, touched DESC, id IN (SELECT anime_id FROM dead_anime), id > 0 DESC, src, id
 	LIMIT 1`
+}
+
+const keepsRewatch = `(list_entry.status = 'REPEATING' AND excluded.repeat_count <= list_entry.repeat_count
+	    AND coalesce(excluded.status, '') <> 'REPEATING')`
+
+const olderRewatch = `(list_entry.status <> 'REPEATING' AND excluded.status = 'REPEATING'
+	    AND excluded.repeat_count < list_entry.repeat_count)`
+
+const setAside = `(list_entry.status IN ('DROPPED', 'PAUSED') AND excluded.status = 'CURRENT'
+	    AND excluded.progress <= list_entry.progress)`
 
 const importedStatus = `CASE
+	    WHEN ` + keepsRewatch + ` OR ` + olderRewatch + ` OR ` + setAside + ` THEN list_entry.status
 	    WHEN list_entry.status = 'COMPLETED' AND coalesce(excluded.status, '') <> 'REPEATING' THEN list_entry.status
 	    WHEN excluded.status = 'PLANNING' AND list_entry.status IS NOT NULL THEN list_entry.status
 	    ELSE coalesce(excluded.status, list_entry.status) END`
@@ -117,28 +131,31 @@ func (s *Store) ImportEntries(ctx context.Context, entries []ExportEntry) (Impor
 		listed := e.Status != "" || e.Progress > 0 || e.Score > 0 || e.Repeat > 0
 		if listed {
 			var previous sql.NullString
-			if err := tx.QueryRowContext(ctx, `SELECT status FROM list_entry WHERE anime_id = ?`, e.AnimeID).
-				Scan(&previous); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			var rewatched int
+			if err := tx.QueryRowContext(ctx, `SELECT status, repeat_count FROM list_entry WHERE anime_id = ?`, e.AnimeID).
+				Scan(&previous, &rewatched); err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return rep, err
 			}
-			rewatch := e.Status == StatusRepeating && previous.Valid && previous.String != StatusRepeating
+			rewatch := e.Status == StatusRepeating && previous.Valid && previous.String != StatusRepeating &&
+				e.Repeat >= rewatched
 			if _, err := tx.ExecContext(ctx, `
 			INSERT INTO list_entry (id, anime_id, status, progress, score, repeat_count,
 			                        started_at, completed_at,
 			                        remote_updated_at, local_updated_at, dirty)
 			VALUES ((SELECT min(coalesce(min(id), 0), 0) - 1 FROM list_entry),
-			        ?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, 1)
+			        ?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 1, 1)
 			ON CONFLICT(anime_id) DO UPDATE SET
-			    progress = CASE WHEN ?9 THEN excluded.progress ELSE max(list_entry.progress, excluded.progress) END,
+			    progress = CASE WHEN ?9 THEN excluded.progress WHEN `+keepsRewatch+` THEN list_entry.progress ELSE max(list_entry.progress, excluded.progress) END,
 			    status = `+importedStatus+`,
 			    score = CASE WHEN excluded.score > 0 THEN excluded.score ELSE list_entry.score END,
 			    repeat_count = max(list_entry.repeat_count, excluded.repeat_count),
+			    repeat_undone = CASE WHEN excluded.repeat_count > list_entry.repeat_count THEN 0 ELSE list_entry.repeat_undone END,
 			    started_at = coalesce(list_entry.started_at, excluded.started_at),
 			    completed_at = coalesce(list_entry.completed_at, excluded.completed_at),
-			    local_updated_at = max(excluded.local_updated_at, list_entry.local_updated_at + 1),
+			    local_updated_at = max(?8, list_entry.local_updated_at + 1),
 			    dirty = 1
 			WHERE ?9
-			   OR excluded.progress > list_entry.progress
+			   OR (excluded.progress > list_entry.progress AND NOT `+keepsRewatch+`)
 			   OR (`+importedStatus+`) IS NOT list_entry.status
 			   OR (excluded.score > 0 AND excluded.score <> list_entry.score)
 			   OR excluded.repeat_count > list_entry.repeat_count
@@ -167,7 +184,7 @@ func (s *Store) ImportEntries(ctx context.Context, entries []ExportEntry) (Impor
 			VALUES (?, ?, ?, ?, 0, ?)
 			ON CONFLICT(anime_id) DO UPDATE SET
 			    favourite = max(user_anime.favourite, excluded.favourite),
-			    note = coalesce(excluded.note, user_anime.note),
+			    note = coalesce(nullif(user_anime.note, ''), excluded.note),
 			    updated_at = excluded.updated_at,
 			    favourite_dirty = CASE
 			        WHEN max(user_anime.favourite, excluded.favourite) <> user_anime.favourite_synced

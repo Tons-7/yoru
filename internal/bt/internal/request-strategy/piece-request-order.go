@@ -62,17 +62,6 @@ func (me *PieceRequestOrder) Add(
 	return
 }
 
-func (me *PieceRequestOrder) Update(
-	key PieceRequestOrderKey,
-	state PieceRequestOrderState,
-) (changed bool) {
-	old := me.Add(key, state)
-	if !old.Ok {
-		panic("Key should have been added already")
-	}
-	return old.Value != state
-}
-
 func (me *PieceRequestOrder) Delete(key PieceRequestOrderKey) (deleted bool) {
 	state, ok := me.keys[key]
 	if !ok {

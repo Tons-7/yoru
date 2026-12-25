@@ -65,7 +65,7 @@ func itoa(n int) string {
 func newPlayer(t *testing.T, mpv string) *MPV {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	p := New(mpv, socketName(t.Name()), log)
+	p := New(at(mpv), socketName(t.Name()), log)
 	t.Cleanup(p.Stop)
 	return p
 }

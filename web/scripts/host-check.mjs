@@ -130,6 +130,27 @@ if (await until(() => all.isVisible(), 30_000)) {
 }
 await page.unroute('**/api/cache')
 
+await page.route('**/api/cache', (route) => route.fulfill({ json: { bytes: 0, budget: 5 * GB, freeBytes: 900 * GB, drive: 'D:' } }))
+const many = Array.from({ length: 30 }, (_, i) => ({
+  animeId: Number(ANIME), epKey: String(i + 1), number: i + 1, display: i + 1,
+  airDate: Math.floor(Date.now() / 1000) - (31 - i) * 86_400, recap: false, watched: false, onDisk: false,
+}))
+await page.route(/\/api\/episodes\?/, (route) => route.fulfill({ json: { items: many, count: many.length } }))
+await page.goto(`${BASE}/anime/${ANIME}`, { waitUntil: 'domcontentloaded' })
+if (await until(() => all.isVisible(), 30_000)) {
+  await all.click()
+  const sure = page.getByRole('button', { name: 'Download 30', exact: true })
+  check(await until(() => sure.isVisible()) && posted.length === 0, 'a long show asks once, even with room')
+  check(await page.getByText(/^These 30 need about .+, and D: has 900\.0 GB free\.$/).isVisible(), 'saying the size')
+  await page.screenshot({ path: `${SHOTS}/host-download-many.png` })
+  await sure.click()
+  check(await until(async () => posted.length === 1) && JSON.parse(posted[0]).episodes.length === 30, 'one yes queues them all')
+} else {
+  check(false, 'a long show offers Download all', 'no button (AniList unreachable?)')
+}
+await page.unroute(/\/api\/episodes\?/)
+await page.unroute('**/api/cache')
+
 await page.goto(`${BASE}/settings`, { waitUntil: 'domcontentloaded' })
 await page.evaluate(async () => {
   await navigator.serviceWorker.register('/sw.js')

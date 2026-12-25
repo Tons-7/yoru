@@ -9,13 +9,7 @@ import (
 )
 
 func (t *Torrent) storageReader() storageReader {
-	if t.storage.NewReader == nil {
-		return &storagePieceReader{t: t}
-	}
-	return torrentStorageImplReader{
-		implReader: t.storage.NewReader(),
-		t:          t,
-	}
+	return &storagePieceReader{t: t}
 }
 
 type storagePieceReader struct {
@@ -69,18 +63,4 @@ func (me *storagePieceReader) ReadAt(b []byte, off int64) (n int, err error) {
 type storageReader interface {
 	io.ReaderAt
 	io.Closer
-}
-
-type torrentStorageImplReader struct {
-	implReader storage.TorrentReader
-	t          *Torrent
-}
-
-func (me torrentStorageImplReader) ReadAt(p []byte, off int64) (n int, err error) {
-	me.t.pieceForOffset(off).waitNoPendingWrites()
-	return me.implReader.ReadAt(p, off)
-}
-
-func (me torrentStorageImplReader) Close() error {
-	return me.implReader.Close()
 }

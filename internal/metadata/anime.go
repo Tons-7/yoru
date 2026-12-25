@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -12,14 +16,17 @@ const requestWait = 4 * time.Second
 
 var errNoRecord = errors.New("metadata: no such record")
 
-func (c *Client) record(ctx context.Context, name, pattern string, malID int, found func([]byte) bool) error {
+func (c *Client) record(ctx context.Context, name, pattern string, malID int, out any, found func() bool) error {
 	rctx, cancel := context.WithTimeout(ctx, requestWait)
 	defer cancel()
 	body, err := c.get(rctx, c.url(name, fmt.Sprintf(pattern, malID)))
 	if err != nil {
 		return err
 	}
-	if !found(body) {
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("metadata: %s sent an answer that can't be read: %w", name, err)
+	}
+	if !found() {
 		return errNoRecord
 	}
 	return nil
@@ -34,12 +41,12 @@ type AnimeDetail struct {
 	Native      string   `json:"native"`
 	Synonyms    []string `json:"synonyms"`
 	Format      string   `json:"format"`
-	Status      string   `json:"status"`
+	Status      string   `json:"status,omitempty"`
 	Episodes    int      `json:"episodes"`
-	Duration    string   `json:"duration"`
-	Season      string   `json:"season"`
-	Year        int      `json:"year"`
-	Score       float64  `json:"score"`
+	Duration    int      `json:"duration,omitempty"`
+	Season      string   `json:"season,omitempty"`
+	Year        int      `json:"seasonYear,omitempty"`
+	Score       int      `json:"averageScore,omitempty"`
 	Members     int      `json:"members"`
 	Favourites  int      `json:"favourites"`
 	Description string   `json:"description"`
@@ -90,6 +97,33 @@ type malAnime struct {
 	} `json:"data"`
 }
 
+var malStatus = map[string]string{
+	"Currently Airing": "RELEASING",
+	"Finished Airing":  "FINISHED",
+	"Not yet aired":    "NOT_YET_RELEASED",
+}
+
+var malLength = regexp.MustCompile(`(\d+)\s*(hr|min)`)
+
+func malMinutes(length string) int {
+	total := 0
+	for _, part := range malLength.FindAllStringSubmatch(length, -1) {
+		n, _ := strconv.Atoi(part[1])
+		if part[2] == "hr" {
+			n *= 60
+		}
+		total += n
+	}
+	return total
+}
+
+func malFormat(kind string) string {
+	if kind == "TV Special" {
+		return "SPECIAL"
+	}
+	return strings.ToUpper(kind)
+}
+
 func (c *Client) Anime(ctx context.Context, malID int) (AnimeDetail, error) {
 	if malID <= 0 {
 		return AnimeDetail{}, fmt.Errorf("metadata: invalid mal id %d", malID)
@@ -105,10 +139,8 @@ func (c *Client) Anime(ctx context.Context, malID int) (AnimeDetail, error) {
 			case <-time.After(time.Duration(attempt) * c.retryWait):
 			}
 		}
-		err = c.record(ctx, "tenrai-anime", TenraiAnimeURL, malID, func(body []byte) bool {
-			res = malAnime{}
-			return json.Unmarshal(body, &res) == nil && res.Data.MalID != 0
-		})
+		res = malAnime{}
+		err = c.record(ctx, "tenrai-anime", TenraiAnimeURL, malID, &res, func() bool { return res.Data.MalID != 0 })
 		if err == nil || errors.Is(err, errNoRecord) {
 			break
 		}
@@ -127,13 +159,13 @@ func (c *Client) Anime(ctx context.Context, malID int) (AnimeDetail, error) {
 		English:     d.TitleEnglish,
 		Native:      d.TitleJapanese,
 		Synonyms:    d.TitleSynonyms,
-		Format:      d.Type,
-		Status:      d.Status,
+		Format:      malFormat(d.Type),
+		Status:      malStatus[d.Status],
 		Episodes:    d.Episodes,
-		Duration:    d.Duration,
-		Season:      d.Season,
+		Duration:    malMinutes(d.Duration),
+		Season:      strings.ToUpper(d.Season),
 		Year:        d.Year,
-		Score:       d.Score,
+		Score:       int(math.Round(d.Score * 10)),
 		Members:     d.Members,
 		Favourites:  d.Favorites,
 		Description: d.Synopsis,

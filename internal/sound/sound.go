@@ -57,6 +57,7 @@ const (
 	night      = "acompressor=threshold=0.0631:ratio=3:attack=20:release=250:makeup=2"
 	headphones = "crossfeed=strength=0.3:range=0.5"
 	mono       = "pan=stereo|FL=0.5*FL+0.5*FR|FR=0.5*FL+0.5*FR"
+	bothSides  = "aformat=channel_layouts=stereo,volume=3.01dB"
 	limiter    = "alimiter=limit=0.98:level=0:latency=1"
 )
 
@@ -79,10 +80,10 @@ func Chain(o Options, channels int) string {
 	var parts []string
 	switch {
 	case channels == 1:
-		if o.Voice != "" {
-			parts = append(parts, presence)
+		if gain, ok := voiceLevels[o.Voice]; ok {
+			parts = append(parts, presence, fmt.Sprintf("volume=%gdB", gain))
 		}
-		parts = append(parts, "aformat=channel_layouts=stereo")
+		parts = append(parts, bothSides)
 	case channels == 2:
 		if gain, ok := voiceLevels[o.Voice]; ok {
 			lift := math.Pow(10, gain/20)

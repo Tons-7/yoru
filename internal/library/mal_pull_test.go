@@ -215,3 +215,22 @@ func malRow(t *testing.T, s *store.Store, animeID int) store.DirtyEntry {
 	}
 	return e
 }
+
+func TestAVeryLowScoreSentAsNoneIsKept(t *testing.T) {
+	up := &malServer{list: malList(malEntry(101, 4, 0, "watching", time.Now()))}
+	sync, st := newMALSync(t, up)
+	addAnime(t, st, 1, 101, 24)
+	pull(t, sync)
+	e := malRow(t, st, 1)
+	if err := st.SetScore(t.Context(), 1, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkPushed(t.Context(), malTracker, 1, e.Progress, e.Status, 3, 0); err != nil {
+		t.Fatal(err)
+	}
+	up.setList(malList(malEntry(101, 5, 0, "watching", time.Now())))
+	pull(t, sync)
+	if got := malRow(t, st, 1); got.Score != 3 || got.Progress != 5 {
+		t.Fatalf("entry = %+v, want the site's 5 and the score of 3 kept", got)
+	}
+}

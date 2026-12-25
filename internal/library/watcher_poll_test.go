@@ -46,7 +46,7 @@ func notifications(t *testing.T, st *store.Store) []store.Notification {
 
 func watcherWith(st *store.Store, releases ...indexer.Torrent) *Watcher {
 	idx := fixedIndexer{results: releases}
-	return NewWatcher(st, NewFinder(st, idx, discard()), idx, discard())
+	return NewWatcher(st, NewFinder(st, idx, discard()), discard())
 }
 
 func episodeOf(n store.Notification) int {
@@ -267,7 +267,7 @@ func TestAutoDownloadWaitsForThePreferredGroup(t *testing.T) {
 	st.SetAnimePref(ctx, 1, "autodownload.wait_hours", "6")
 	st.SetSetting(ctx, "release.prefer_groups", `["Best"]`)
 	idx := &fixedIndexer{results: []indexer.Torrent{release(deadHash, "[Other] Show - 04 [1080p].mkv", 900)}}
-	w := NewWatcher(st, NewFinder(st, idx, discard()), idx, discard()).WithDownloader(NewDownloader(st, nil, nil, discard()))
+	w := NewWatcher(st, NewFinder(st, idx, discard()), discard()).WithDownloader(NewDownloader(st, nil, nil, discard()))
 
 	w.Poll(ctx)
 	if queued, _ := st.QueuedDownloads(ctx); len(queued) != 0 {
@@ -280,8 +280,8 @@ func TestAutoDownloadWaitsForThePreferredGroup(t *testing.T) {
 	idx.results = append(idx.results, release(goodHash, "[Best] Show - 04 [1080p].mkv", 40))
 	w.Poll(ctx)
 	queued, _ := st.QueuedDownloads(ctx)
-	if len(queued) != 1 || queued[0].InfoHash != goodHash {
-		t.Fatalf("queued %+v, want the preferred group's release", queued)
+	if len(queued) != 1 || queued[0].Episode != 4 || queued[0].InfoHash != "" {
+		t.Fatalf("queued %+v, want episode 4 without a release pinned by hand", queued)
 	}
 	if waits, _ := st.Waits(ctx, 0); len(waits) != 0 {
 		t.Errorf("the wait outlived its episode: %+v", waits)
@@ -335,14 +335,8 @@ func TestADroppedDateIsADelayAndAFinaleIsNot(t *testing.T) {
 	w.Poll(ctx)
 	airsNext(t, st, 5, &later)
 	w.Poll(ctx)
-	var bodies []string
-	for _, n := range notifications(t, st) {
-		if n.Kind == store.NotifyDelay {
-			bodies = append(bodies, n.Body)
-		}
-	}
-	if len(bodies) != 2 || !slices.Contains(bodies, "No new date yet") {
-		t.Fatalf("delay notifications %q, want no date then the new one", bodies)
+	if got := delayAlerts(t, st); len(got) != 2 {
+		t.Fatalf("delay notifications %+v, want no date then the new one", got)
 	}
 
 	fin := prefetchStore(t)
@@ -354,6 +348,40 @@ func TestADroppedDateIsADelayAndAFinaleIsNot(t *testing.T) {
 	}
 }
 
+func delayAlerts(t *testing.T, st *store.Store) []store.Notification {
+	t.Helper()
+	return slices.DeleteFunc(notifications(t, st), func(n store.Notification) bool { return n.Kind != store.NotifyDelay })
+}
+
+func TestEarlierDelayAlertsSayWhatTheNewestSays(t *testing.T) {
+	st := prefetchStore(t)
+	ctx := context.Background()
+	soon := time.Now().Add(time.Hour)
+	later, latest := soon.Add(7*24*time.Hour), soon.Add(14*24*time.Hour)
+	airsNext(t, st, 5, &soon)
+	w := watcherWith(st)
+	for told, date := range []*time.Time{nil, &later, &latest, nil} {
+		airsNext(t, st, 5, date)
+		w.Poll(ctx)
+		alerts := delayAlerts(t, st)
+		if len(alerts) != told+1 {
+			t.Fatalf("%d delay alerts, want %d", len(alerts), told+1)
+		}
+		for i, a := range alerts {
+			body, at := "No new date yet", any(nil)
+			if date != nil {
+				body, at = "A new date is set", float64(date.Unix())
+			}
+			if a.Body != body || a.Payload["nowAt"] != at || a.Payload["wasAt"] == nil {
+				t.Errorf("after change %d alert %d says %q %v, want %q %v", told+1, i, a.Body, a.Payload, body, at)
+			}
+			if a.Read != (i > 0) {
+				t.Errorf("after change %d alert %d read = %v; want only the newest new", told+1, i, a.Read)
+			}
+		}
+	}
+}
+
 func TestAWantedEpisodeDownloadsWhenOut(t *testing.T) {
 	st := prefetchStore(t)
 	ctx := context.Background()
@@ -362,7 +390,7 @@ func TestAWantedEpisodeDownloadsWhenOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	idx := &fixedIndexer{}
-	w := NewWatcher(st, NewFinder(st, idx, discard()), idx, discard()).WithDownloader(NewDownloader(st, nil, nil, discard()))
+	w := NewWatcher(st, NewFinder(st, idx, discard()), discard()).WithDownloader(NewDownloader(st, nil, nil, discard()))
 	w.Poll(ctx)
 	if queued, _ := st.QueuedDownloads(ctx); len(queued) != 0 {
 		t.Fatalf("queued %+v before it aired", queued)
@@ -409,7 +437,7 @@ func TestAWantedEpisodeIsTheOneTakenWhenLaterOnesAired(t *testing.T) {
 		release(goodHash, "[Best] Show - 04 [1080p].mkv", 500),
 		release(deadHash, "[Best] Show - 06 [1080p].mkv", 500),
 	}}
-	w := NewWatcher(st, NewFinder(st, idx, discard()), idx, discard()).WithDownloader(NewDownloader(st, nil, nil, discard()))
+	w := NewWatcher(st, NewFinder(st, idx, discard()), discard()).WithDownloader(NewDownloader(st, nil, nil, discard()))
 	w.Poll(ctx)
 	if queued, _ := st.QueuedDownloads(ctx); len(queued) != 1 || queued[0].Episode != 4 {
 		t.Fatalf("queued %+v, want episode 4 alone", queued)
@@ -456,7 +484,7 @@ func TestAHoldEndsWhenAutoDownloadIsTurnedOff(t *testing.T) {
 	st.SetAnimePref(ctx, 1, "autodownload.wait_hours", "6")
 	st.SetSetting(ctx, "release.prefer_groups", `["Best"]`)
 	idx := &fixedIndexer{results: []indexer.Torrent{release(deadHash, "[Other] Show - 04 [1080p].mkv", 900)}}
-	w := NewWatcher(st, NewFinder(st, idx, discard()), idx, discard()).WithDownloader(NewDownloader(st, nil, nil, discard()))
+	w := NewWatcher(st, NewFinder(st, idx, discard()), discard()).WithDownloader(NewDownloader(st, nil, nil, discard()))
 	w.Poll(ctx)
 	if waits, _ := st.Waits(ctx, 0); len(waits) != 1 {
 		t.Fatalf("waits = %+v, want episode 4 held", waits)

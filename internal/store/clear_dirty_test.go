@@ -147,7 +147,7 @@ func TestRefusedPushesGoToTheBackOfTheLine(t *testing.T) {
 	if got := order("mal"); got[len(got)-1] != 2 {
 		t.Fatalf("mal order = %v, want the refused row last", got)
 	}
-	s.MarkPushed(ctx, "mal", 2, 2, "CURRENT", 0)
+	s.MarkPushed(ctx, "mal", 2, 2, "CURRENT", 0, 0)
 	s.r.QueryRow(`SELECT mal_failed_at FROM list_entry WHERE anime_id = 2`).Scan(&failed)
 	if failed != 0 {
 		t.Fatal("a successful MAL push must forget the refusal")

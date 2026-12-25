@@ -153,12 +153,12 @@ func TestPlayWaitsForAFetchToAddItsTorrent(t *testing.T) {
 		t.Fatal("could not begin a fetch")
 	}
 	rec := store.TorrentRecord{InfoHash: ep2Hash, AnimeID: 1, EpKey: "2", Name: "[Best] Sousou no Frieren - 02 [1080p].mkv"}
+	began := time.Now()
 	go func() {
 		time.Sleep(300 * time.Millisecond)
 		pref.setTorrent(flight, rec)
 	}()
 
-	began := time.Now()
 	pref.AwaitPrepare(ctx, 1, 2)
 	if waited := time.Since(began); waited < 250*time.Millisecond || waited > 5*time.Second {
 		t.Fatalf("waited %v, want until the torrent was added", waited)
@@ -180,16 +180,24 @@ func TestPlayWaitsForAFetchToAddItsTorrent(t *testing.T) {
 
 func TestTwoFetchesOfOneEpisodeAddOneTorrent(t *testing.T) {
 	engine := newFakeEngine()
-	engine.slow[ep2Hash] = 500 * time.Millisecond
+	adding, goOn := make(chan struct{}), make(chan struct{})
+	engine.onAdd = func(string) {
+		close(adding)
+		<-goOn
+	}
 	_, pref, idx := pipeline(t, engine, frieren(ep2Hash, 2))
 
 	first := fetchInBackground(pref, false)
-	eventually(t, "the first fetch to add its torrent", func() bool { _, ok := pref.Fetching(1, 2); return ok })
+	select {
+	case <-adding:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first fetch never added its torrent")
+	}
 	searched := idx.searches()
-	second := fetchInBackground(pref, false)
+	_, startedB, errB := pref.fetch(context.Background(), 1, 2, 1, score.DefaultPreferences(), false)
+	close(goOn)
 
 	_, startedA, errA := first()
-	_, startedB, errB := second()
 	if !(startedA && errA == nil && !startedB && errors.Is(errB, errOvertaken)) {
 		t.Fatalf("first: started=%v err=%v; second: started=%v err=%v", startedA, errA, startedB, errB)
 	}
@@ -331,5 +339,51 @@ func TestAFailedTakeoverHandsTheTorrentBack(t *testing.T) {
 	}
 	if _, started, err := outcome(); err != nil || !started {
 		t.Fatalf("the fetch did not finish after play handed it back: started=%v err=%v", started, err)
+	}
+}
+
+func stuckFetch(t *testing.T) (*fakeEngine, *Playback, *Prefetcher, store.TorrentRecord, func() (int, bool, error)) {
+	t.Helper()
+	was := prefetchWarmCap
+	prefetchWarmCap = 1500 * time.Millisecond
+	t.Cleanup(func() { prefetchWarmCap = was })
+	engine := newFakeEngine()
+	engine.stuck[ep2Hash] = true
+	play, pref, _ := pipeline(t, engine, frieren(ep2Hash, 2))
+	outcome := fetchInBackground(pref, false)
+	var rec store.TorrentRecord
+	eventually(t, "the fetch to add its torrent", func() (ok bool) { rec, ok = pref.peekFetching(1, 2); return ok })
+	return engine, play, pref, rec, outcome
+}
+
+func TestAFetchHandedBackDealsWithItsOwnFailure(t *testing.T) {
+	engine, play, _, rec, outcome := stuckFetch(t)
+	prefs := score.DefaultPreferences()
+	prefs.Audio = "dub"
+	if session, err := play.Start(context.Background(), PlayRequest{AnimeID: 1, Episode: 2, Season: 1, Prefs: prefs, AudioChosen: true}); err == nil {
+		t.Fatalf("play started %+v; its own audio choice rules the release out", session)
+	}
+	if _, started, err := outcome(); started || err == nil || errors.Is(err, errOvertaken) {
+		t.Fatalf("fetch: started=%v err=%v; play let it go, so the failure is the fetch's own", started, err)
+	}
+	if !engine.isPaused(rec.EngineID) {
+		t.Error("the torrent that never started was left running")
+	}
+}
+
+func TestPlayRemovesATorrentWhoseFetchFailedMeanwhile(t *testing.T) {
+	engine, play, pref, _, outcome := stuckFetch(t)
+	if _, ok := pref.Fetching(1, 2); !ok {
+		t.Fatal("play could not take the fetch over")
+	}
+	if _, started, err := outcome(); started || !errors.Is(err, errOvertaken) {
+		t.Fatalf("fetch: started=%v err=%v; want it left to play", started, err)
+	}
+	if engine.wasDeleted(ep2Hash) {
+		t.Fatal("the torrent went while play still held it")
+	}
+	play.handBack(context.Background(), PlayRequest{AnimeID: 1, Episode: 2}, ep2Hash)
+	if !engine.wasDeleted(ep2Hash) {
+		t.Error("nobody uses the torrent any more, yet it stays in the engine")
 	}
 }

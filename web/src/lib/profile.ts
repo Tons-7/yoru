@@ -48,6 +48,11 @@ export function renderAvatar(picture: CanvasImageSource & { width: number; heigh
   ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(picture, x, y, side, side, 0, 0, AVATAR_PX, AVATAR_PX)
   for (const [type, quality] of [['image/webp', 0.86], ['image/jpeg', 0.82], ['image/jpeg', 0.6]] as const) {
+    if (type === 'image/jpeg') {
+      ctx.globalCompositeOperation = 'destination-over'
+      ctx.fillStyle = '#323745'
+      ctx.fillRect(0, 0, AVATAR_PX, AVATAR_PX)
+    }
     const url = canvas.toDataURL(type, quality)
     if (url.startsWith(`data:${type}`) && url.length * 0.75 < AVATAR_BYTES) return url
   }
@@ -73,7 +78,6 @@ export function useAvatarEdit() {
 function useRename() {
   const qc = useQueryClient()
   return useMutation({
-    meta: { inline: true },
     scope: { id: 'profile-name' },
     mutationFn: (name: string) => api.put<Profile>('/api/profile/name', { name }),
     onSuccess: (next) => qc.setQueryData(['profile'], next),

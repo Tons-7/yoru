@@ -8,5 +8,3 @@ type (
 	Dialer        = dialer.T
 	NetworkDialer = dialer.WithNetwork
 )
-
-var DefaultNetDialer = &dialer.Default

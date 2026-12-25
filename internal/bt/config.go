@@ -29,7 +29,7 @@ type ClientTrackerConfig struct {
 
 type ClientDhtConfig struct {
 	NoDHT                             bool `long:"disable-dht"`
-	DhtStartingNodes                  func(network string) dht.StartingNodesGetter
+	DhtStartingNodes                  dht.StartingNodesGetter
 	DhtNodesFile                      string
 	PeriodicallyAnnounceTorrentsToDht bool
 }
@@ -49,7 +49,6 @@ type ClientConfig struct {
 	DisablePEX              bool `long:"disable-pex"`
 
 	NoUpload                bool `long:"no-upload"`
-	DisableAggressiveUpload bool `long:"disable-aggressive-upload"`
 	Seed                    bool `long:"seed"`
 	StopSeedingWhenComplete bool
 	UploadRateLimiter       *rate.Limiter
@@ -151,9 +150,7 @@ func NewDefaultClientConfig() *ClientConfig {
 		DialRateLimiter:        rate.NewLimiter(10, 10),
 		PieceHashersPerTorrent: 2,
 	}
-	cc.DhtStartingNodes = func(network string) dht.StartingNodesGetter {
-		return func() ([]dht.Addr, error) { return dht.GlobalBootstrapAddrs(network) }
-	}
+	cc.DhtStartingNodes = dht.GlobalBootstrapAddrs
 	cc.PeriodicallyAnnounceTorrentsToDht = true
 	cc.MetainfoSourcesMerger = func(t *Torrent, info *metainfo.MetaInfo) error {
 		spec, err := TorrentSpecFromMetaInfoErr(info)

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"strconv"
 	"sync"
@@ -45,16 +46,20 @@ func (s *Server) random(w http.ResponseWriter, r *http.Request) {
 	}
 
 	m, err := s.anilist.Random(r.Context(), format, genres, year)
-	if err != nil {
+	if err != nil && !errors.Is(err, anilist.ErrNoMatch) {
 		s.fail(w, "random", err)
 		return
 	}
-	if body, ok, _ := s.animeCard(r, m.ID); ok {
-		send(w, http.StatusOK, body)
-		return
+	if err == nil {
+		if body, ok, _ := s.animeCard(r, m.ID); ok {
+			send(w, http.StatusOK, body)
+			return
+		}
 	}
-	send(w, http.StatusNotFound, map[string]any{"error": "no anime matched"})
+	send(w, http.StatusNotFound, map[string]any{"error": "No popular show matches these filters. Remove one and try again."})
 }
+
+const creditsWait = 15 * time.Second
 
 func (s *Server) characters(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
@@ -67,10 +72,12 @@ func (s *Server) characters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cast, err := s.enricher.Characters(r.Context(), id)
+	ctx, cancel := context.WithTimeout(r.Context(), creditsWait)
+	defer cancel()
+	cast, err := s.enricher.Characters(ctx, id)
 	if err != nil {
 		s.log.Warn("characters", "anime", id, "err", err)
-		send(w, http.StatusOK, map[string]any{"items": []any{}})
+		send(w, http.StatusBadGateway, map[string]any{"error": "The cast couldn't be loaded. Try again."})
 		return
 	}
 	send(w, http.StatusOK, map[string]any{"items": cast, "count": len(cast)})
@@ -87,10 +94,12 @@ func (s *Server) extra(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out, err := s.enricher.Extra(r.Context(), id)
+	ctx, cancel := context.WithTimeout(r.Context(), creditsWait)
+	defer cancel()
+	out, err := s.enricher.Extra(ctx, id)
 	if err != nil {
 		s.log.Warn("anime extra", "anime", id, "err", err)
-		send(w, http.StatusOK, metadata.Extra{})
+		send(w, http.StatusBadGateway, map[string]any{"error": "Music and staff couldn't be loaded. Try again."})
 		return
 	}
 	send(w, http.StatusOK, out)
@@ -142,11 +151,11 @@ const malWait = 8 * time.Second
 func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, down bool) {
 	titles := s.store.TitleMode(r.Context(), 0)
 
-	onList, err := s.store.ListProgress(r.Context())
+	entry, err := s.store.ListEntry(r.Context(), id)
 	if err != nil {
 		s.log.Warn("list progress", "err", err)
 	}
-	progress, listed := onList[id]
+	progress, listed := entry.Progress, entry.AnimeID != 0
 
 	if malID := store.MALIDOf(id); malID > 0 {
 		wait, cancel := context.WithTimeout(r.Context(), malWait)
@@ -156,6 +165,9 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 			var english *string
 			if detail.English != "" {
 				english = &detail.English
+				if err := s.store.KeepEnglishTitle(r.Context(), id, detail.English); err != nil {
+					s.log.Debug("keep the english title", "anime", id, "err", err)
+				}
 			}
 			return withShowFacts(map[string]any{
 				"id":       id,
@@ -175,17 +187,7 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 		if recErr != nil || rec.AnimeID == 0 {
 			return nil, false, true
 		}
-		return withShowFacts(map[string]any{
-			"id":       id,
-			"malId":    malID,
-			"source":   "corpus",
-			"anime":    rec,
-			"title":    rec.Primary,
-			"partial":  true,
-			"onList":   listed,
-			"progress": progress,
-			"sync":     syncable(false, true),
-		}, rec.Episodes, "", ""), true, false
+		return corpusCard(rec, listed, progress), true, false
 	}
 
 	m, kept := anilist.Media{}, false
@@ -200,7 +202,7 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 	}
 	if !kept {
 		media, err := s.anilist.MediaByIDs(r.Context(), []int{id})
-		failed := err != nil && !errors.Is(err, anilist.ErrIncomplete)
+		failed := err != nil && (len(media) == 0 || !errors.Is(err, anilist.ErrIncomplete))
 		if failed {
 			if m, ok := s.savedAnime(r.Context(), id); ok {
 				s.log.Warn("anilist unreachable, showing the saved record", "anime", id, "err", err)
@@ -209,6 +211,11 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 		}
 		if failed || len(media) == 0 {
 			s.log.Warn("anime lookup failed", "anime", id, "returned", len(media), "err", err)
+			if failed && s.onDisk(r.Context(), id) {
+				if rec, err := s.store.CorpusRecord(r.Context(), id); err == nil && rec.AnimeID != 0 {
+					return corpusCard(rec, listed, progress), true, false
+				}
+			}
 			return nil, false, failed
 		}
 		m = media[0]
@@ -243,6 +250,28 @@ func (s *Server) animeCard(r *http.Request, id int) (body map[string]any, ok, do
 		body["airingDue"] = true
 	}
 	return body, true, false
+}
+
+func corpusCard(rec store.CorpusRecord, listed bool, progress int) map[string]any {
+	body := map[string]any{
+		"id":       rec.AnimeID,
+		"source":   "corpus",
+		"anime":    rec,
+		"title":    rec.Primary,
+		"partial":  true,
+		"onList":   listed,
+		"progress": progress,
+		"sync":     syncable(rec.AnimeID > 0, rec.MalID > 0 || rec.AnimeID < 0),
+	}
+	if malID := max(rec.MalID, store.MALIDOf(rec.AnimeID)); malID > 0 {
+		body["malId"] = malID
+	}
+	return withShowFacts(body, rec.Episodes, "", "")
+}
+
+func (s *Server) onDisk(ctx context.Context, id int) bool {
+	files, err := s.store.LocalFiles(ctx, id, false, store.Paging{Page: 1, PerPage: 1})
+	return err == nil && len(files.Items) > 0
 }
 
 func withShowFacts(body map[string]any, episodes int, status, cover string) map[string]any {
@@ -308,6 +337,12 @@ func (r *showRefreshes) miss(id int, failed bool) {
 	r.missed[id] = missedRefresh{time.Now(), failed}
 }
 
+func (r *showRefreshes) forgetFailed() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	maps.DeleteFunc(r.missed, func(_ int, m missedRefresh) bool { return m.failed })
+}
+
 func (s *Server) refreshShow(ctx context.Context, id int, at time.Time) {
 	if s.anilist.Down() {
 		anilist.NoteSaved(ctx, at)
@@ -331,7 +366,7 @@ func (s *Server) refreshShow(ctx context.Context, id int, at time.Time) {
 		if err != nil {
 			s.log.Debug("refresh a saved show", "anime", id, "err", err)
 		}
-		if _, _, fresh, _ := s.importer.Kept(behind, id); !fresh && !s.anilist.Down() {
+		if _, _, fresh, _ := s.importer.Kept(behind, id); (!fresh || s.store.AiringDue(behind, id)) && !s.anilist.Down() {
 			s.showRefresh.miss(id, err != nil)
 		}
 		return nil, nil

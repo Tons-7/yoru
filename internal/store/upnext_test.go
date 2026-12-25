@@ -82,6 +82,52 @@ func TestUpNextGroupsByShow(t *testing.T) {
 	}
 }
 
+func TestUpNextKnowsAFilm(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	one, three, film := 1, 3, "MOVIE"
+	shows := []Anime{
+		{ID: 1, Romaji: "Film", Episodes: &one, Format: &film, Synonyms: "[]", Genres: "[]"},
+		{ID: 2, Romaji: "Films in parts", Episodes: &three, Format: &film, Synonyms: "[]", Genres: "[]"},
+		{ID: 3, Romaji: "Series", Episodes: &one, Synonyms: "[]", Genres: "[]"},
+	}
+	if _, err := s.ImportList(ctx, shows, nil, ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	for id := 1; id <= 3; id++ {
+		s.AddUpNext(ctx, id, 1)
+	}
+	items, err := s.UpNext(ctx)
+	if err != nil || len(items) != 3 {
+		t.Fatalf("got %d items, err %v", len(items), err)
+	}
+	for i, want := range []bool{true, false, false} {
+		if items[i].Film != want {
+			t.Errorf("%s: film %v, want %v", items[i].Title, items[i].Film, want)
+		}
+	}
+}
+
+func TestUpNextNamesAnEpisodeWithoutAnEnglishTitle(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	upNextShows(t, s)
+	s.AddUpNext(ctx, 1, 2)
+	for _, english := range []string{"NULL", "''"} {
+		if _, err := s.w.ExecContext(ctx, `INSERT OR REPLACE INTO episode (anime_id, ep_key, number, title_en, title_ja)
+			VALUES (1, '2', 2, `+english+`, '日の出')`); err != nil {
+			t.Fatal(err)
+		}
+		items, err := s.UpNext(ctx)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("up next = %v (%v)", items, err)
+		}
+		if items[0].EpisodeTitle != "日の出" {
+			t.Errorf("with the English title %s the episode is named %q, want the Japanese one", english, items[0].EpisodeTitle)
+		}
+	}
+}
+
 func TestUpNextWatchedEpisodesLeave(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

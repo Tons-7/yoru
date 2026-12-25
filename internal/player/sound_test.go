@@ -15,11 +15,11 @@ func TestMPVAndVLCCarryTheSoundOptions(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	opts := Options{URL: "http://127.0.0.1:1/s", Sound: sound.Options{Voice: "medium", Mono: true}}
 
-	vlc := strings.Join(NewVLC("", log).args(opts, control{port: 1, password: "pw"}), " ")
+	vlc := strings.Join(NewVLC(at(""), log).args(opts, control{port: 1, password: "pw"}), " ")
 	if !strings.Contains(vlc, "--audio-filter=equalizer") || !strings.Contains(vlc, "--stereo-mode=7") {
 		t.Errorf("vlc args = %s", vlc)
 	}
-	if plain := strings.Join(NewVLC("", log).args(Options{URL: "x"}, control{}), " "); strings.Contains(plain, "--audio-filter") || strings.Contains(plain, "stereo-mode") {
+	if plain := strings.Join(NewVLC(at(""), log).args(Options{URL: "x"}, control{}), " "); strings.Contains(plain, "--audio-filter") || strings.Contains(plain, "stereo-mode") {
 		t.Errorf("nothing asked for, yet %s", plain)
 	}
 }

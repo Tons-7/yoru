@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from './api'
+import { onMac } from './install'
 import { useAccess, usePrefs, useSetPref, useSetup, useTrackers, type SetupComponent, type SetupProgress } from './queries'
 import { useProfile } from './profile'
 import { readKey, writeKey } from './storage'
@@ -40,11 +41,11 @@ export const PARTS: Record<string, { title: string; short: string; text: string 
 }
 
 const PART_ORDER = ['ffmpeg', 'flyhigh', 'cloudflared', 'mpv', 'anime4k']
-export const FIRST_PICKS = ['ffmpeg', 'flyhigh', 'cloudflared']
+const FIRST_PICKS = 'ffmpeg,flyhigh,cloudflared'
 
 export const AUDIO = [
   { value: 'sub', title: 'Japanese, English subtitles', text: 'The original voices', short: 'Japanese' },
-  { value: 'dub', title: 'English dub', text: 'Japanese when a show has no dub', short: 'English dub' },
+  { value: 'dub', title: 'English dub', text: 'Yoru tells you when there is no dub', short: 'English dub' },
   { value: 'either', title: 'Either', text: 'Whichever release is best', short: 'Either sound' },
 ] as const
 
@@ -60,10 +61,34 @@ export const TITLES = [
 ] as const
 
 export const AFTER = [
-  { value: 'off', title: 'Keep it until space is needed', short: 'Kept until space is needed' },
+  { value: 'off', title: 'Leave it until space is needed', short: 'Stays until space is needed' },
   { value: 'keep2', title: 'Delete it once two more are watched', short: 'Deleted two episodes later' },
-  { value: 'now', title: 'Delete it right away', short: 'Deleted once watched' },
+  { value: 'now', title: 'Delete it right after watching', short: 'Deleted once watched' },
 ] as const
+
+export interface AppStartup {
+  on: boolean
+  tray: boolean
+  awakeProblem?: string
+  other?: string
+  startMenu?: { on: boolean; other: string }
+}
+
+export const startMenuHint = ({ on, other }: { on: boolean; other: string }) =>
+  on
+    ? 'Open the Start menu and type Yoru.'
+    : other
+      ? `Another copy of Yoru is there: ${other}. Turn this on to show this one instead.`
+      : 'Typing Yoru there finds nothing yet.'
+
+export const closeHint =(keeps: boolean, tray: boolean) =>
+  keeps
+    ? tray
+      ? 'Downloads and your other devices keep going. The tray icon, maybe behind the ^ arrow by the clock, opens or exits Yoru.'
+      : 'Downloads and your other devices keep going. Open Yoru again to get back to it, or exit it in the profile menu.'
+    : onMac
+      ? 'Downloads and your other devices stop when you quit the window with ⌘Q. Its red button leaves Yoru running.'
+      : 'Downloads and your other devices stop with it.'
 
 export const BUDGETS_GB = [5, 10, 20, 40, 80]
 const GB = 1024 ** 3
@@ -78,6 +103,8 @@ export interface StepNote {
 
 const PASSED_KEY = 'yoru.setup.passed'
 const readPassed = () => (readKey(PASSED_KEY) ?? '').split(',').filter(Boolean)
+const PICKED_KEY = 'yoru.setup.picked'
+const readPicked = () => new Set((readKey(PICKED_KEY) ?? FIRST_PICKS).split(',').filter(Boolean))
 
 const moving = (p?: SetupProgress) => !!p && p.stage !== 'done' && p.stage !== 'failed'
 const pick = <T extends { value: string }>(list: readonly T[], value: string) => list.find((o) => o.value === value) ?? list[0]
@@ -95,10 +122,17 @@ export function useGuide() {
   const profile = useProfile().data
   const startup = useQuery({
     queryKey: ['app-startup'],
-    queryFn: () => api.get<{ on: boolean; tray: boolean }>('/api/app/startup'),
+    queryFn: () => api.get<AppStartup>('/api/app/startup'),
     enabled: host,
   })
   const [passed, setPassed] = useState(readPassed)
+  const [picked, setPicked] = useState<ReadonlySet<string>>(readPicked)
+  const togglePart = (name: string) => {
+    const now = new Set(picked)
+    if (!now.delete(name)) now.add(name)
+    writeKey(PICKED_KEY, [...now].join(','))
+    setPicked(now)
+  }
   const [chosen, setChosen] = useState<Record<string, string>>({})
 
   const values = { ...prefs.data?.effective, ...chosen }
@@ -129,10 +163,10 @@ export function useGuide() {
   const audio = pick(AUDIO, value('audio.prefer'))
   const picture = pick(PICTURE, value('quality.prefer') || 'best')
   const after = pick(AFTER, value('cache.autodelete') || 'off')
-  const gb = Math.round((Number(value('cache.budget_bytes')) || 0) / GB)
+  const gb = Number(((Number(value('cache.budget_bytes')) || 0) / GB).toFixed(2))
   const atSignIn = startup.data?.on ?? false
   const extras = [
-    value('window.on_close') === 'tray' && 'stays in the tray',
+    value('window.on_close') === 'tray' && (startup.data?.tray === false ? 'keeps running' : 'stays in the tray'),
     on('notify.enabled') && 'alerts',
     on('update.auto') && 'updates itself',
   ].filter(Boolean) as string[]
@@ -184,11 +218,26 @@ export function useGuide() {
     },
   }
 
+  const player = value('playback.player')
+  const outside = player === 'mpv' ? parts.some((c) => c.name === 'mpv' && c.present) : player === 'vlc' && !!setup.data?.vlc
+  const fetching = !engine && !outside && moving(progress('ffmpeg'))
+  const ending: 'ready' | 'loading' | 'missing' =
+    sites === 0 || (!engine && !outside && !fetching) ? 'missing' : fetching ? 'loading' : 'ready'
+
   return {
+    ending,
     pending: setup.isPending || access.isPending || prefs.isPending,
-    error: setup.isError && !setup.data ? setup.error : prefs.isError && !prefs.data ? prefs.error : null,
+    error:
+      setup.isError && !setup.data
+        ? setup.error
+        : access.isError && !access.data
+          ? access.error
+          : prefs.isError && !prefs.data
+            ? prefs.error
+            : null,
     retry: () => {
       void setup.refetch()
+      void access.refetch()
       void prefs.refetch()
     },
     host,
@@ -215,6 +264,8 @@ export function useGuide() {
     },
     notes,
     pass,
+    picked,
+    togglePart,
   }
 }
 

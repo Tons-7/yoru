@@ -51,6 +51,14 @@ func TestHTTPAnnounce(t *testing.T) {
 	assert.ErrorContains(t, err, "over")
 }
 
+func TestHTTPAnnounceSaysHowManyPeersItWants(t *testing.T) {
+	for want, sent := range map[int32]string{200: "200", 0: ""} {
+		u := &url.URL{}
+		setAnnounceParams(u, &AnnounceRequest{NumWant: want}, AnnounceOpt{})
+		assert.Equal(t, sent, u.Query().Get("numwant"))
+	}
+}
+
 func TestLocalTrackerNeedsAnnouncePath(t *testing.T) {
 	called := false
 	_, err := announceTo(t, "/api/library/export", func(w http.ResponseWriter, r *http.Request) {

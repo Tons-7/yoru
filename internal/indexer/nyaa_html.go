@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"cmp"
 	"context"
 	"encoding/base32"
 	"encoding/hex"
@@ -17,15 +18,12 @@ import (
 )
 
 func (n *Nyaa) searchHTML(ctx context.Context, q Query) ([]Torrent, error) {
-	if err := n.backedOff(); err != nil {
-		return nil, err
-	}
-	if err := n.limiter.Wait(ctx); err != nil {
+	if err := n.turn(ctx); err != nil {
 		return nil, err
 	}
 
 	params := url.Values{
-		"c": {orDefault(q.Category, n.defaultCategory())},
+		"c": {cmp.Or(q.Category, n.defaultCategory())},
 		"f": {strconv.Itoa(int(q.Filter))},
 		"s": {"seeders"},
 		"o": {"desc"},
@@ -51,6 +49,9 @@ func (n *Nyaa) searchHTML(ctx context.Context, q Query) ([]Torrent, error) {
 
 	if res.StatusCode != http.StatusOK {
 		n.backOff(res)
+		if err := n.backedOff(); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("HTTP %d", res.StatusCode)
 	}
 

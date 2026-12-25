@@ -7,10 +7,44 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"yoru/internal/config"
 	"yoru/internal/jimaku"
 )
+
+func TestAnEmptyJimakuListIsAskedForAgainSoon(t *testing.T) {
+	asked := 0
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		io.WriteString(w, "[]")
+	}))
+	defer site.Close()
+	h := newHarness(t, config.Config{}, nil)
+	h.server.jimaku = jimaku.NewAt(site.URL, site.Client())
+	if err := h.server.store.SetSetting(t.Context(), jimakuKey, "good-key"); err != nil {
+		t.Fatal(err)
+	}
+	full := []jimaku.File{{Name: "a.ass"}}
+	for _, c := range []struct {
+		name string
+		kept jimakuListing
+		asks int
+	}{
+		{"an empty list from just now", jimakuListing{at: time.Now()}, 0},
+		{"an empty list from 2 minutes ago", jimakuListing{at: time.Now().Add(-2 * time.Minute)}, 1},
+		{"a list with files from 2 minutes ago", jimakuListing{files: full, at: time.Now().Add(-2 * time.Minute)}, 0},
+	} {
+		asked = 0
+		h.server.jimakuFiles["1-1"] = c.kept
+		if _, err := h.server.jimakuListFor(t.Context(), 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		if asked != c.asks {
+			t.Errorf("%s: asked Jimaku %d times, want %d", c.name, asked, c.asks)
+		}
+	}
+}
 
 func TestJimakuKeyIsKeptSecret(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

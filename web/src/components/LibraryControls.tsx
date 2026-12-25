@@ -1,9 +1,11 @@
 import { useState, type ReactNode } from 'react'
 import { statusLabel } from '../lib/api'
+import { arrowFocus } from '../lib/arrowFocus'
 import { cx } from '../lib/format'
 import {
   countFor,
   DEFAULT_SORT,
+  moreFilterCount,
   moreFiltersOn,
   sortLabel,
   SORTS,
@@ -14,6 +16,7 @@ import {
 } from '../lib/library'
 import { useFilters } from '../lib/queries'
 import { BottomSheet } from './BottomSheet'
+import { CheckGlyph } from './DownloadsBits'
 import { FilterMenu } from './FilterMenu'
 import { FilterToggle, SearchInput, Select, Switch } from './ui'
 
@@ -136,7 +139,8 @@ function choiceLabel(status: string) {
 
 export function DesktopControls(props: ControlProps) {
   const { status, fav, sort, layout, counts, text, onText, onStatus, onFav, onSort, onLayout, more, onMore, onClearMore } = props
-  const vocab = useFilters().data as { genres?: string[]; years?: number[] } | undefined
+  const filters = useFilters()
+  const vocab = filters.data as { genres?: string[]; years?: number[] } | undefined
   const years = (vocab?.years?.length ? vocab.years : FALLBACK_YEARS).map(String)
   const sorts = sortsWith(sort)
   const one = (key: 'format' | 'season' | 'year' | 'genre') => ({
@@ -152,14 +156,19 @@ export function DesktopControls(props: ControlProps) {
           value={text}
           onChange={(e) => onText(e.target.value)}
           onClear={() => onText('')}
-          placeholder="Filter your list…"
+          placeholder="Search your library"
           aria-label="Filter library"
           className="w-64 max-w-full"
         />
         <FilterMenu label="Format" options={FORMATS.map((f) => f.value)} labels={labelsOf(FORMATS)} {...one('format')} />
         <FilterMenu label="Season" options={SEASONS.map((s) => s.value)} labels={labelsOf(SEASONS)} {...one('season')} />
         <FilterMenu label="Year" options={years} {...one('year')} />
-        <FilterMenu label="Genre" options={vocab?.genres ?? []} {...one('genre')} />
+        <FilterMenu
+          label="Genre"
+          options={vocab?.genres ?? []}
+          list={{ loading: filters.isFetching, retry: () => void filters.refetch() }}
+          {...one('genre')}
+        />
         <FilterToggle on={more.airing} onChange={(v) => onMore('airing', v)}>
           Airing now
         </FilterToggle>
@@ -169,7 +178,7 @@ export function DesktopControls(props: ControlProps) {
         <FilterToggle on={fav} onChange={onFav}>
           Favourites
         </FilterToggle>
-        {moreFiltersOn(more) && (
+        {(fav || moreFiltersOn(more)) && (
           <button
             type="button"
             onClick={onClearMore}
@@ -179,12 +188,16 @@ export function DesktopControls(props: ControlProps) {
           </button>
         )}
         <div className="ml-auto flex shrink-0 items-center gap-2">
-          <span className="text-[13px] font-medium text-base-500">Sort</span>
+          <span id="library-sort" className="text-[13px] font-medium text-base-500">
+            Sort
+          </span>
           <FilterMenu
+            describedBy="library-sort"
             label={sortLabel(DEFAULT_SORT)}
+            base={sortLabel(DEFAULT_SORT)}
             multiple={false}
             values={sort === DEFAULT_SORT ? [] : [sort]}
-            options={sorts.map((s) => s.value)}
+            options={sorts.map((s) => s.value).filter((s) => s !== DEFAULT_SORT)}
             labels={labelsOf(sorts)}
             onChange={(v) => onSort(v[0] ?? DEFAULT_SORT)}
           />
@@ -225,7 +238,7 @@ function StatusTabs({
       role="radiogroup"
       aria-label="Library status"
       onKeyDown={step}
-      className="no-scrollbar flex overflow-x-auto border-b border-white/8"
+      className="flex flex-wrap border-b border-white/8"
     >
       {STATUS_CHOICES.map((s) => {
         const on = s === status
@@ -245,7 +258,7 @@ function StatusTabs({
           >
             {choiceLabel(s)}
             {n !== undefined && (
-              <span className={cx('text-[13px] tabular-nums', on ? 'text-accent-300' : n === 0 ? 'text-base-600' : 'text-base-500')}>{n}</span>
+              <span className={cx('text-[13px] tabular-nums', on ? 'text-accent-300' : n === 0 ? 'text-base-500' : 'text-base-400')}>{n}</span>
             )}
             {on && <span aria-hidden className="absolute inset-x-2 bottom-0 h-0.5 rounded-full bg-accent-400" />}
           </button>
@@ -260,8 +273,9 @@ export function PhoneControls(props: ControlProps) {
   const [sheet, setSheet] = useState<'status' | 'sort' | null>(null)
   const close = () => setSheet(null)
   const count = countFor(counts, status, fav)
+  const filters = moreFilterCount(props.more)
   return (
-    <div className="flex items-center gap-1.5">
+    <div className="flex flex-wrap items-center gap-1.5">
       <button
         type="button"
         aria-haspopup="dialog"
@@ -272,7 +286,7 @@ export function PhoneControls(props: ControlProps) {
         {fav && <HeartGlyph />}
         <span className="truncate">
           {choiceLabel(status)}
-          {count !== undefined && ` · ${count}`}
+          {filters > 0 ? ` · ${filters} ${filters === 1 ? 'filter' : 'filters'}` : count !== undefined && ` · ${count}`}
         </span>
         <ChevronGlyph />
       </button>
@@ -288,10 +302,19 @@ export function PhoneControls(props: ControlProps) {
         <span className="truncate">{sortLabel(sort)}</span>
       </button>
       <LayoutToggle layout={layout} onLayout={onLayout} narrow />
+      {(fav || filters > 0) && (
+        <button
+          type="button"
+          onClick={props.onClearMore}
+          className="min-h-11 basis-full px-1 text-left text-sm font-medium text-accent-300 hover:text-accent-200"
+        >
+          Clear filters
+        </button>
+      )}
 
       {sheet === 'status' && (
-        <BottomSheet title="Status" onClose={close}>
-          <div role="radiogroup" aria-label="Status">
+        <BottomSheet title="Status and filters" onClose={close}>
+          <div role="radiogroup" aria-label="Status" onKeyDown={arrowFocus} className="space-y-1">
             {STATUS_CHOICES.map((s) => {
               const n = countFor(counts, s, fav)
               return (
@@ -324,8 +347,8 @@ export function PhoneControls(props: ControlProps) {
         </BottomSheet>
       )}
       {sheet === 'sort' && (
-        <BottomSheet title="Sort by" onClose={close}>
-          <div role="radiogroup" aria-label="Sort by">
+        <BottomSheet title="Sort" onClose={close}>
+          <div role="radiogroup" aria-label="Sort" onKeyDown={arrowFocus} className="space-y-1">
             {sortsWith(sort).map((s) => (
               <Radio
                 key={s.value}
@@ -365,20 +388,12 @@ function Radio({
       aria-checked={checked}
       onClick={onPick}
       className={cx(
-        'flex min-h-[52px] w-full items-center gap-3 rounded-lg px-3 text-left text-[15px] transition-colors hover:bg-base-700',
-        dim && !checked ? 'text-base-500' : 'text-base-100',
+        'flex min-h-12 w-full items-center gap-3 rounded-xl px-3 text-left text-[15px] transition-colors',
+        checked ? 'bg-accent-500/20 font-medium text-accent-300' : cx('hover:bg-base-700', dim ? 'text-base-500' : 'text-base-100'),
       )}
     >
-      <span
-        aria-hidden
-        className={cx(
-          'grid size-5 shrink-0 place-items-center rounded-full border-2',
-          checked ? 'border-accent-400' : 'border-base-600',
-        )}
-      >
-        {checked && <span className="size-2.5 rounded-full bg-accent-400" />}
-      </span>
       <span className="min-w-0 flex-1 truncate">{children}</span>
+      {checked && <CheckGlyph />}
       {aside}
     </button>
   )

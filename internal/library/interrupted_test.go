@@ -32,7 +32,15 @@ func TestInterruptedDownloadIsStillTheEpisodes(t *testing.T) {
 	p := NewPrefetcher(st, finder, torrent.NewClient(srv.URL), discard())
 
 	stop, cancel := context.WithCancel(ctx)
-	go func() { time.Sleep(400 * time.Millisecond); cancel() }()
+	defer cancel()
+	go func() {
+		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if _, ok := p.peekFetching(1, 1); ok {
+				break
+			}
+		}
+		cancel()
+	}()
 	err := p.Download(stop, 1, 1, 1, score.DefaultPreferences(), time.Minute)
 	if err == nil {
 		t.Fatal("a download whose first bytes never came finished")

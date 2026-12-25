@@ -19,8 +19,8 @@ func openRoom(t *testing.T, h *harness) (*togetherRoom, *togetherMember) {
 	room := &togetherRoom{code: "abc123", secret: "key", created: time.Now(), wait: true,
 		state: togetherState{AnimeID: 7, Episode: 1, InfoHash: "hash", At: nowMillis()}}
 	host := &togetherMember{ID: "host", Name: "Tons", Host: true, Admitted: true, Connected: true, token: "ht",
-		events: make(chan []byte, 256)}
-	room.members = []*togetherMember{host}
+		feeds: []chan []byte{make(chan []byte, 256)}}
+	room.members, room.owner = []*togetherMember{host}, host.ID
 	h.server.rooms[room.code] = room
 	return room, host
 }
@@ -173,6 +173,47 @@ func TestWatchTogetherPicksAndAudio(t *testing.T) {
 	}
 }
 
+func TestAnEpisodeOpensWhereThePickerLeftIt(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	room, _ := openRoom(t, h)
+	if code, _ := act(t, h, "host", "ht", `"type":"episode","animeId":7,"episode":2,"infoHash":"two","position":640`); code != http.StatusOK {
+		t.Fatalf("the change answered %d", code)
+	}
+	if room.state.Position != 640 {
+		t.Errorf("the room opened episode 2 at %v, want 640", room.state.Position)
+	}
+	act(t, h, "host", "ht", `"type":"episode","animeId":7,"episode":3,"infoHash":"three","position":-5`)
+	if room.state.Position != 0 {
+		t.Errorf("a place before the start gave %v, want 0", room.state.Position)
+	}
+}
+
+func TestAnotherReleaseReachesTheRoom(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	room, host := openRoom(t, h)
+	if code, _ := h.call(t, "POST", "/api/together/abc123/join?k=key", `{"name":"Alex"}`); code != http.StatusOK {
+		t.Fatalf("join answered %d", code)
+	}
+	alex := room.members[1]
+	act(t, h, "host", "ht", `"type":"pause","position":90`)
+	host.Ready = true
+
+	better := `"type":"release","animeId":7,"episode":1,"infoHash":"BETTER"`
+	if code, _ := act(t, h, alex.ID, alex.token, better); code != http.StatusForbidden || room.state.InfoHash != "hash" {
+		t.Fatalf("a friend changed the room's release: %d, state %+v", code, room.state)
+	}
+	if code, _ := act(t, h, "host", "ht", better); code != http.StatusOK {
+		t.Fatalf("the host's release answered %d", code)
+	}
+	if room.state.InfoHash != "better" || room.state.Position != 90 || !host.Ready {
+		t.Errorf("state = %+v, ready %v, want the new release at the same place", room.state, host.Ready)
+	}
+	act(t, h, "host", "ht", `"type":"release","animeId":7,"episode":2,"infoHash":"other"`)
+	if room.state.InfoHash != "better" {
+		t.Errorf("a release of another episode took over: %+v", room.state)
+	}
+}
+
 func TestSomeoneBrowsingDoesNotHoldTheRoom(t *testing.T) {
 	h := newHarness(t, config.Config{}, nil)
 	room, _ := openRoom(t, h)
@@ -215,7 +256,7 @@ func TestAWatchTogetherRoom(t *testing.T) {
 	if code != http.StatusOK || joined["admitted"] != false {
 		t.Fatalf("join with asking on: %d %v", code, joined)
 	}
-	if knock := <-host.events; !strings.Contains(string(knock), `"knock"`) || !strings.Contains(string(knock), "Alex") {
+	if knock := <-host.feeds[0]; !strings.Contains(string(knock), `"knock"`) || !strings.Contains(string(knock), "Alex") {
 		t.Errorf("the host wasn't asked: %s", knock)
 	}
 	alex := room.members[1]
@@ -247,11 +288,11 @@ func TestAWatchTogetherRoom(t *testing.T) {
 		t.Errorf("state = %+v, want paused at 42", room.state)
 	}
 
-	for len(host.events) > 0 {
-		<-host.events
+	for len(host.feeds[0]) > 0 {
+		<-host.feeds[0]
 	}
 	act(t, h, alex.ID, alex.token, `"type":"chat","text":"this opening"`)
-	if msg := <-host.events; !strings.Contains(string(msg), "this opening") || !strings.Contains(string(msg), "Alex") {
+	if msg := <-host.feeds[0]; !strings.Contains(string(msg), "this opening") || !strings.Contains(string(msg), "Alex") {
 		t.Errorf("chat reached the host as %s", msg)
 	}
 	if code, _ := act(t, h, alex.ID, alex.token, `"type":"react","text":"🍕"`); code != http.StatusBadRequest {
@@ -262,14 +303,42 @@ func TestAWatchTogetherRoom(t *testing.T) {
 			t.Errorf("the %s reaction answered %d", r, code)
 		}
 	}
-	for len(host.events) > 0 {
-		<-host.events
+	for len(host.feeds[0]) > 0 {
+		<-host.feeds[0]
 	}
 	if code, _ := act(t, h, alex.ID, alex.token, `"type":"settings","wait":false`); code != http.StatusForbidden {
 		t.Errorf("a guest changed the room's settings: %d", code)
 	}
 	if code, _ := act(t, h, alex.ID, "stolen", `"type":"pause"`); code != http.StatusForbidden {
 		t.Errorf("a wrong token acted: %d", code)
+	}
+}
+
+func TestTheHostCanGoOnWithoutTheOneLoading(t *testing.T) {
+	h := newHarness(t, config.Config{}, nil)
+	room, host := openRoom(t, h)
+	alex := &togetherMember{ID: "alex", Name: "Alex", Admitted: true, Connected: true, token: "at", feeds: []chan []byte{make(chan []byte, 256)}}
+	room.members = append(room.members, alex)
+	act(t, h, host.ID, host.token, `"type":"ready","ready":true`)
+
+	act(t, h, host.ID, host.token, `"type":"play"`)
+	if !room.state.Waiting || room.state.Playing {
+		t.Fatalf("state = %+v, want the play held for Alex", room.state)
+	}
+	if code, _ := act(t, h, alex.ID, alex.token, `"type":"start"`); code != http.StatusForbidden || room.state.Playing {
+		t.Errorf("a guest started it anyway: %d %+v", code, room.state)
+	}
+	if code, _ := act(t, h, host.ID, host.token, `"type":"start"`); code >= 300 || !room.state.Playing || room.state.Waiting {
+		t.Fatalf("start anyway: %d %+v", code, room.state)
+	}
+
+	if code, _ := act(t, h, host.ID, host.token, `"type":"settings","wait":false`); code >= 300 {
+		t.Fatalf("settings: %d", code)
+	}
+	act(t, h, alex.ID, alex.token, `"type":"ready","ready":true`)
+	act(t, h, alex.ID, alex.token, `"type":"ready","ready":false`)
+	if !room.state.Playing || room.state.Waiting {
+		t.Errorf("state = %+v, want the room playing on with waiting turned off", room.state)
 	}
 }
 
@@ -312,9 +381,9 @@ func TestAWatchTogetherRoomFills(t *testing.T) {
 func lastView(t *testing.T, m *togetherMember) map[string]bool {
 	t.Helper()
 	var view map[string]any
-	for len(m.events) > 0 {
+	for len(m.feeds[0]) > 0 {
 		var event map[string]any
-		if err := json.Unmarshal(<-m.events, &event); err == nil && event["type"] == "room" {
+		if err := json.Unmarshal(<-m.feeds[0], &event); err == nil && event["type"] == "room" {
 			view = event
 		}
 	}
@@ -355,8 +424,8 @@ func TestEveryStatusChangeReachesTheRoom(t *testing.T) {
 	}
 	act(t, h, "host", "ht", `"type":"pause","position":40`)
 	act(t, h, "host", "ht", `"type":"play"`)
-	for len(host.events) > 0 {
-		if raw := <-host.events; strings.Contains(string(raw), `"type":"room"`) {
+	for len(host.feeds[0]) > 0 {
+		if raw := <-host.feeds[0]; strings.Contains(string(raw), `"type":"room"`) {
 			t.Fatalf("a pause and a play with nobody's status changed resent the whole member list: %s", raw)
 		}
 	}
@@ -382,7 +451,7 @@ func TestASilentSocketIsMarkedAway(t *testing.T) {
 	t.Cleanup(func() { roomTick, roomSilence = tick, silence })
 	h := newHarness(t, config.Config{}, nil)
 	room, host := openRoom(t, h)
-	host.Connected = false
+	host.Connected, host.feeds = false, nil
 	srv := httptest.NewServer(h.handler)
 	t.Cleanup(srv.Close)
 	dial := func() *websocket.Conn {
@@ -421,13 +490,13 @@ func TestASilentSocketIsMarkedAway(t *testing.T) {
 	}
 
 	ws := dial()
+	if !settle(true, 5*time.Second) {
+		t.Fatal("the second socket never counted as connected")
+	}
 	if err := websocket.Message.Send(ws, "1"); err != nil {
 		t.Fatal(err)
 	}
-	if !settle(true, time.Second) {
-		t.Fatal("the second socket never counted as connected")
-	}
-	if !settle(false, 10*roomSilence) {
+	if !settle(false, 5*time.Second) {
 		t.Fatal("a socket that answered once and then went silent still counts as connected")
 	}
 }
@@ -468,15 +537,15 @@ func TestReactingToAChatMessage(t *testing.T) {
 	alex := room.members[1]
 	alex.Connected = true
 	drain := func() {
-		for len(host.events) > 0 {
-			<-host.events
+		for len(host.feeds[0]) > 0 {
+			<-host.feeds[0]
 		}
 	}
 	next := func(kind string) map[string]any {
 		t.Helper()
 		for {
 			select {
-			case raw := <-host.events:
+			case raw := <-host.feeds[0]:
 				var ev map[string]any
 				_ = json.Unmarshal(raw, &ev)
 				if ev["type"] == kind {

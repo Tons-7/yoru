@@ -1,7 +1,6 @@
 import { chromium } from 'playwright'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { prepareLocalEpisode } from './harness-lib.mjs'
@@ -27,7 +26,7 @@ check(await prepareLocalEpisode({ base: BASE, lib: process.env.YORU_LIB, anime: 
 
 let EP = 1
 if (REAL) {
-  const dir = join(tmpdir(), 'yoru-e2e-real-clip')
+  const dir = join(process.env.YORU_LIB, '..', 'real')
   mkdirSync(dir, { recursive: true })
   const out = join(dir, 'Yoru Real Show - 02.mkv')
   const ffmpeg = join(repo, 'bin', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg')
@@ -167,7 +166,12 @@ const brightness = async (page) => {
 }
 const lit = { smooth: -1, both: -1, plain: -1 }
 
-const delayMs = (page) => page.evaluate(() => Math.round((window.__delays?.at(-1)?.delayTime.value ?? 0) * 1000))
+const delayMs = (page) =>
+  page.evaluate(() => {
+    const line = window.__delays?.at(-1)
+    const held = line?.delayTime.value ?? 0
+    return held ? Math.round((held + (line.context.outputLatency || 0)) * 1000) : 0
+  })
 const level = (page) =>
   page.evaluate(async () => {
     const a = window.__analyser
@@ -300,7 +304,9 @@ if (gpu && status.ready) {
   const f = await frames(s.page, 4000)
   check(f.canvas > f.video * 1.4, 'smooth motion alone: more pictures than the video has', rate(f))
   check(f.canvas <= 126, 'Auto stays at or under 120 frames a second', rate(f))
-  check((await preciseOf(s.page)) === '0', 'a 720p picture leaves precise motion off', await preciseOf(s.page))
+  const large = Math.max(...String(s.size).split('x').map(Number)) > 1280
+  check((await preciseOf(s.page)) === (large ? '1' : '0'),
+    large ? 'a picture bigger than 720p gets precise motion' : 'a 720p picture leaves precise motion off', `${s.size}, ${await preciseOf(s.page)}`)
   {
     const box = await s.page.locator('video').boundingBox()
     if (box) await s.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
@@ -308,7 +314,9 @@ if (gpu && status.ready) {
     await s.page.getByRole('menuitem', { name: /Smooth motion/ }).click()
     const dialog = s.page.getByRole('dialog', { name: 'Smooth motion' })
     const before = await delayMs(s.page)
-    await dialog.getByRole('radiogroup', { name: 'Frame rate' }).getByRole('radio').nth(1).click()
+    const lowest = dialog.getByRole('radiogroup', { name: 'Frame rate' }).getByRole('radio').nth(1)
+    const picked = Number((await lowest.innerText()).trim())
+    await lowest.click()
     await sleep(800)
     const kept = await shown(s.page, 2)
     const soundKept = await delayMs(s.page)
@@ -321,6 +329,15 @@ if (gpu && status.ready) {
       'a frame rate picked while playing applies at once, without a restart',
       `kept ${kept}, sound ${before}→${soundKept} ms, ${target} wanted, ${rate(after)}`,
     )
+    check(Math.abs(target - picked) <= 1, 'and it is the rate on the button', `${picked} picked, ${target} wanted`)
+    if (box) await s.page.mouse.move(box.x + box.width / 2 + 5, box.y + box.height / 2)
+    await s.page.getByRole('button', { name: /^Player settings/ }).click()
+    await s.page.getByRole('menuitem', { name: /Smooth motion/ }).click()
+    await dialog.getByRole('radiogroup', { name: 'Frame rate' }).getByRole('radio', { name: /^Auto/ }).click()
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await sleep(2500)
+    const auto = Number(await s.page.evaluate(() => document.querySelector('video')?.previousElementSibling?.dataset?.target ?? 0))
+    check(auto >= target, 'back on Auto, it aims at least as high for the steps that follow', `${auto} on Auto, ${target} picked`)
     await s.page.evaluate(() => document.querySelector('video')?.play())
   }
   const info = await (async () => {
@@ -549,6 +566,8 @@ if (gpu && status.ready) {
   await cadence.context.close()
   await post('/api/prefs', { key: 'playback.smooth_held', value: 'false' })
 
+  const targets = {}
+  let screen = 0
   for (const [pick, name] of [['low', 'Lowest'], ['mid', 'Middle'], ['high', 'Highest']]) {
     await post('/api/prefs', { key: 'playback.smooth_rate', value: pick })
     const r = await watch({ 'yoru.smooth': 'on', 'yoru.anime4k': 'off' })
@@ -557,8 +576,12 @@ if (gpu && status.ready) {
     const target = Number(await r.page.evaluate(() => document.querySelector('video')?.previousElementSibling?.dataset?.target ?? 0))
     check(target >= 48 && target <= 120 && Math.abs(fr.canvas - target) <= target * 0.12, `frame rate ${name}: what was picked`, `${target} wanted, ${rate(fr)}`)
     check(r.errors.length === 0, `frame rate ${name}: no errors`, r.errors.join(' | '))
+    targets[pick] = target
+    screen = Math.max(screen, fr.display)
     await r.context.close()
   }
+  check(targets.low <= targets.mid && targets.mid <= targets.high && (screen < 100 || targets.low < targets.high),
+    'the three frame rates go up from Lowest to Highest', `${targets.low}, ${targets.mid}, ${targets.high} on ${screen.toFixed(0)} Hz`)
   await post('/api/prefs', { key: 'playback.smooth_rate', value: 'auto' })
 
   await post('/api/prefs', { key: 'playback.smooth', value: 'true' })

@@ -13,7 +13,7 @@ func TestParseSingleEpisodes(t *testing.T) {
 			in:   "[SubsPlease] Sousou no Frieren - 10 (1080p) [7D35515E].mkv",
 			want: Release{
 				Title: "Sousou no Frieren", Group: "SubsPlease", Episode: 10,
-				Resolution: "1080p", CRC32: "7D35515E", Extension: "mkv",
+				Resolution: "1080p", Extension: "mkv",
 			},
 		},
 		{
@@ -21,7 +21,7 @@ func TestParseSingleEpisodes(t *testing.T) {
 			in:   "[SubsPlease] Sousou no Frieren S2 - 07 (1080p) [ABCD1234].mkv",
 			want: Release{
 				Title: "Sousou no Frieren", Group: "SubsPlease", Season: 2, Episode: 7,
-				Resolution: "1080p", CRC32: "ABCD1234", Extension: "mkv",
+				Resolution: "1080p", Extension: "mkv",
 			},
 		},
 		{
@@ -30,7 +30,6 @@ func TestParseSingleEpisodes(t *testing.T) {
 			want: Release{
 				Title: "Some Show", Group: "Erai-raws", Episode: 7,
 				Resolution: "1080p", Source: "WEB", Codec: "H264",
-				Audio: []string{"AAC"}, CRC32: "ABCD1234",
 			},
 		},
 		{
@@ -39,7 +38,7 @@ func TestParseSingleEpisodes(t *testing.T) {
 			want: Release{
 				Title: "Some Show", Group: "VARYG", Season: 1, Episode: 4,
 				Resolution: "1080p", Source: "WEB", Codec: "H264",
-				Audio: []string{"AAC"}, DualAudio: true,
+				DualAudio: true,
 			},
 		},
 		{
@@ -48,7 +47,7 @@ func TestParseSingleEpisodes(t *testing.T) {
 			want: Release{
 				Title: "Some Show", Group: "PMR", Season: 1, Episode: 1,
 				Resolution: "1080p", Source: "BDRemux", Codec: "H264",
-				Audio: []string{"FLAC", "AAC"}, DualAudio: true, Extension: "mkv",
+				DualAudio: true, Extension: "mkv",
 			},
 		},
 		{
@@ -56,7 +55,7 @@ func TestParseSingleEpisodes(t *testing.T) {
 			in:   "[ASW] Some Show - 12 [1080p HEVC x265 10Bit][AAC]",
 			want: Release{
 				Title: "Some Show", Group: "ASW", Episode: 12,
-				Resolution: "1080p", Codec: "HEVC", BitDepth: 10, Audio: []string{"AAC"},
+				Resolution: "1080p", Codec: "HEVC", BitDepth: 10,
 			},
 		},
 		{
@@ -64,7 +63,7 @@ func TestParseSingleEpisodes(t *testing.T) {
 			in:   "[Group] Some Show - 05v2 (1080p) [DEADBEEF].mkv",
 			want: Release{
 				Title: "Some Show", Group: "Group", Episode: 5, Version: 2,
-				Resolution: "1080p", CRC32: "DEADBEEF", Extension: "mkv",
+				Resolution: "1080p", Extension: "mkv",
 			},
 		},
 		{
@@ -73,7 +72,7 @@ func TestParseSingleEpisodes(t *testing.T) {
 			want: Release{
 				Title: "Some Show 07", Group: "shincaps",
 				Resolution: "1080p", Source: "TV", Codec: "MPEG2",
-				Audio: []string{"AAC"}, Extension: "ts",
+				Extension: "ts",
 			},
 		},
 		{
@@ -81,7 +80,7 @@ func TestParseSingleEpisodes(t *testing.T) {
 			in:   "[Group] Long Runner - 1100 (1080p) [ABCD1234].mkv",
 			want: Release{
 				Title: "Long Runner", Group: "Group", Episode: 1100,
-				Resolution: "1080p", CRC32: "ABCD1234", Extension: "mkv",
+				Resolution: "1080p", Extension: "mkv",
 			},
 		},
 	}
@@ -133,11 +132,8 @@ func TestParseBatches(t *testing.T) {
 	}
 }
 
-func TestResolutionIsNotReadAsChecksum(t *testing.T) {
+func TestResolutionIsReadBesideAChecksum(t *testing.T) {
 	got := Parse("[Group] Some Show - 07 (1920x1080) [AABBCCDD].mkv")
-	if got.CRC32 != "AABBCCDD" {
-		t.Fatalf("crc32 = %q", got.CRC32)
-	}
 	if got.Resolution != "1080p" {
 		t.Fatalf("resolution = %q", got.Resolution)
 	}
@@ -284,22 +280,7 @@ func compare(t *testing.T, got, want Release) {
 	if got.Batch != want.Batch {
 		t.Errorf("Batch = %v, want %v", got.Batch, want.Batch)
 	}
-	if got.CRC32 != want.CRC32 {
-		t.Errorf("CRC32 = %q, want %q", got.CRC32, want.CRC32)
-	}
 	if got.Extension != want.Extension {
 		t.Errorf("Extension = %q, want %q", got.Extension, want.Extension)
-	}
-	if len(want.Audio) > 0 {
-		if len(got.Audio) != len(want.Audio) {
-			t.Errorf("Audio = %v, want %v", got.Audio, want.Audio)
-		} else {
-			for i := range want.Audio {
-				if got.Audio[i] != want.Audio[i] {
-					t.Errorf("Audio = %v, want %v", got.Audio, want.Audio)
-					break
-				}
-			}
-		}
 	}
 }

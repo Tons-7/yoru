@@ -1,4 +1,5 @@
 import { chromium } from 'playwright'
+import { sideways } from './harness-lib.mjs'
 
 const BASE = process.env.YORU_URL ?? 'http://127.0.0.1:4399'
 const SHOTS = process.env.SHOTS ?? '.'
@@ -35,7 +36,8 @@ for (const [width, height, tag] of [
   [1440, 900, 'desktop'],
   [390, 844, 'phone'],
 ]) {
-  const page = await browser.newPage({ viewport: { width, height } })
+  const touch = tag === 'phone'
+  const page = await browser.newPage({ viewport: { width, height }, isMobile: touch, hasTouch: touch })
   const errors = []
   page.on('pageerror', (e) => errors.push(e.message.slice(0, 160)))
   for (const [name, path] of pages) {
@@ -43,8 +45,9 @@ for (const [width, height, tag] of [
     await page.goto(`${BASE}${path}`, { waitUntil: 'domcontentloaded' })
     await page.waitForTimeout(['watch', 'home', 'anime', 'browse', 'browse-filtered'].includes(name) ? 12000 : 5000)
     await page.screenshot({ path: `${SHOTS}/tour-${tag}-${name}.png`, fullPage: name !== 'watch' })
-    const sideways = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
-    check(sideways <= 1, `${tag} ${name}: no sideways scroll`, sideways > 1 ? `${sideways}px too wide` : '')
+    const { over, wide } = await sideways(page)
+    check(over <= 1, `${tag} ${name}: nothing runs off the side`, over > 1 ? `${over}px too wide: ${wide}` : '')
+    check((await page.getByText(/^(This page hit a problem|Yoru was updated)$/).count()) === 0, `${tag} ${name}: the page did not crash`)
     check(errors.length === 0, `${tag} ${name}: no page errors`, errors.join(' | '))
   }
   await page.close()

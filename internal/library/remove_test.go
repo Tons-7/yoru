@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,11 +21,18 @@ type trackers struct {
 	asked     []string
 	alFails   bool
 	malStatus int
+
+	malRefuses bool
 }
 
 func (f *trackers) handler(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.malRefuses && r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusUnauthorized)
+		io.WriteString(w, `{"error":"invalid_token"}`)
+		return
+	}
 	if r.Method == http.MethodDelete {
 		f.asked = append(f.asked, "mal "+r.URL.Path)
 		if f.malStatus != 0 {
@@ -113,6 +121,52 @@ func TestRemoveKeepsTheShowWhenAniListFails(t *testing.T) {
 	}
 	if !onList(t, st) {
 		t.Error("the show left the local list though AniList still has it")
+	}
+}
+
+func TestRemoveStopsBeforeAniListWhenMALRefusesTheLogin(t *testing.T) {
+	f := &trackers{malRefuses: true}
+	s, st := removeSetup(t, f)
+
+	if err := s.Remove(context.Background(), 1); !errors.Is(err, ErrMALReconnect) {
+		t.Fatalf("err = %v, want the reconnect notice", err)
+	}
+	if got := f.calls(); len(got) != 0 {
+		t.Errorf("trackers were asked to delete %q though the removal could not finish", got)
+	}
+	if !onList(t, st) {
+		t.Error("the show left the local list")
+	}
+	if v, _ := st.Setting(context.Background(), MALAuthErrorSetting); v == "" {
+		t.Error("the refusal was not recorded")
+	}
+}
+
+func TestRemoveLeavesAMALEntryAnotherShowUses(t *testing.T) {
+	ctx := context.Background()
+	f := &trackers{}
+	s, st := removeSetup(t, f)
+	malID, status := 77, "CURRENT"
+	if _, err := st.ImportList(ctx, []store.Anime{{ID: 2, MalID: &malID, Romaji: "Part two", Synonyms: "[]", Genres: "[]"}},
+		[]store.Entry{{ID: 556, AnimeID: 2, Status: &status, Progress: 3, UpdatedAt: 900}}, store.ImportMerge); err != nil {
+		t.Fatal(err)
+	}
+	st.MarkPushed(ctx, malTracker, 1, 9, "CURRENT", 0, 0)
+
+	if err := s.Remove(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.calls() {
+		if strings.HasPrefix(c, "mal") {
+			t.Errorf("%q deleted the entry of the show that stays", c)
+		}
+	}
+	if onList(t, st) {
+		t.Error("the show is still on the local list")
+	}
+	next, err := st.PendingMALPush(ctx, malTracker, 2)
+	if err != nil || next.AnimeID != 2 || next.Progress != 3 {
+		t.Errorf("next push = %+v (%v), want the kept show's own progress", next, err)
 	}
 }
 

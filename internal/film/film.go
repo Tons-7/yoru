@@ -25,6 +25,7 @@ type Key struct {
 	extra        bool
 	shared       bool
 	extraSibling bool
+	numeral      bool
 }
 
 type Verdict int
@@ -70,6 +71,13 @@ func New(own Entry, siblings []Entry) Key {
 			break
 		}
 	}
+	if k.Number == 0 {
+		k.Number = numbersApart(own, siblings)
+		k.numeral = k.Number > 0
+	}
+	if k.Number == 0 {
+		k.Number = trailingApart(own, siblings)
+	}
 	for _, s := range siblings {
 		k.others = append(k.others, sets(s))
 		if k.Number > 0 && slices.ContainsFunc(s.Titles, func(t string) bool { return stated(t) == k.Number }) {
@@ -78,6 +86,56 @@ func New(own Entry, siblings []Entry) Key {
 		}
 	}
 	return k
+}
+
+func numbersApart(own Entry, siblings []Entry) int {
+	of := func(e Entry) int {
+		for _, t := range e.Titles {
+			if stated(t) > 0 {
+				return 0
+			}
+			if n := numeral(t); n > 0 {
+				return n
+			}
+		}
+		return 0
+	}
+	n := of(own)
+	others := 0
+	for _, s := range siblings {
+		switch theirs := of(s); theirs {
+		case 0:
+		case n:
+			return 0
+		default:
+			others++
+		}
+	}
+	if others == 0 {
+		return 0
+	}
+	return n
+}
+
+func trailingApart(own Entry, siblings []Entry) int {
+	for _, t := range own.Titles {
+		m := trailing.FindStringSubmatch(t)
+		if m == nil {
+			continue
+		}
+		if n, fractional := Number(m[1]); n > 0 || fractional {
+			continue
+		}
+		for _, s := range siblings {
+			for _, other := range s.Titles {
+				if o := trailing.FindStringSubmatch(other); o != nil && o[2] != m[2] && strings.EqualFold(o[1], m[1]) {
+					n, _ := strconv.Atoi(m[2])
+					return n
+				}
+			}
+		}
+	}
+	return 0
 }
 
 func (k Key) Match(name string) Verdict {
@@ -100,6 +158,9 @@ func (k Key) judge(name string) (Verdict, int) {
 		}
 	}
 	num, fractional, kind := numbered(name)
+	if k.numeral && num == 0 && !fractional {
+		num = numeral(name)
+	}
 	agrees := k.Number > 0 && num == k.Number
 	disagrees := k.Number > 0 && num > 0 && num != k.Number
 
@@ -213,13 +274,38 @@ var (
 	square    = regexp.MustCompile(`\[[^\]]*\]`)
 	round     = regexp.MustCompile(`\(([^)]*)\)`)
 	digits    = regexp.MustCompile(`^\d{1,2}$`)
-	layout    = regexp.MustCompile(`(?i)(?:aac|flac|ac3|e-?ac-?3|dts(?:-?hd)?|opus|ddp?|truehd|l?pcm|ma)[\s._-]*\d\.\d`)
+	layout    = regexp.MustCompile(`(?i)(?:aac|flac|e?-?ac-?3|dts(?:-?hd)?|opus|ddp?|truehd|atmos|l?pcm|ma)[\s._-]*\d\.\d|\b\d{1,2}[\s-]?bits?\b|\be?-?ac-?3\b`)
+	trailing  = regexp.MustCompile(`^(.*\S)\s+(\d{1,2})[!?.]*$`)
 	spanned   = regexp.MustCompile(`(?:^|[\s_])\d{1,2}\s*[-~]\s*\d{1,2}(?:$|[\s_])`)
 	marker    = regexp.MustCompile(`(?i)\b(chapter|movie|film|vol(?:ume)?)\.?\s*(\d{1,2})\b(?:\s*[-~]\s*(\d{1,2})\b)?`)
 	alone     = regexp.MustCompile(`(?:^|[\s_-])(\d{1,2})(?:\.(\d))?(?:v\d)?(?:$|[\s_:-])`)
 	sideStory = regexp.MustCompile(`(?i)\b(?:ova|oad|specials?|sp\d{0,3})\b`)
 	edition   = regexp.MustCompile(`(?i)\bspecial\s+edition\b`)
 )
+
+var (
+	romans = map[string]int{"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8, "IX": 9, "X": 10}
+	roman  = regexp.MustCompile(`(?:^|[\s_\])])(I{1,3}|IV|VI{0,3}|IX|X)(?:$|[\s_.:)\]-])`)
+	romanN = regexp.MustCompile(`\b[IVX]+\s*[-~+&,]\s*[IVX]+\b`)
+	partN  = regexp.MustCompile(`(?i)\bpart[\s._]*(\d)\b(?:\s*[-~+&]\s*(\d)\b)?`)
+)
+
+func numeral(name string) int {
+	if romanN.MatchString(name) {
+		return 0
+	}
+	if m := partN.FindStringSubmatch(name); m != nil {
+		if m[2] != "" {
+			return 0
+		}
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	if m := roman.FindStringSubmatch(name); m != nil {
+		return romans[m[1]]
+	}
+	return 0
+}
 
 func sideNamed(name string) bool {
 	return sideStory.MatchString(edition.ReplaceAllString(name, ""))

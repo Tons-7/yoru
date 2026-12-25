@@ -62,11 +62,11 @@ try {
   check(await mine.getByRole('link', { name: 'Lelouch Lamperouge', exact: true }).isVisible(), 'a part in the viewer\'s show comes first, under its own heading')
   check((await mine.getByRole('link', { name: /^Code Geass/ }).getAttribute('href')) === `/anime/${ANIME}`, 'its show opens in Yoru')
   check(await mine.getByText('Completed').isVisible(), 'with the list status on the card')
-  check(await mine.getByText('· +1').isVisible(), 'and how many more shows the part is in')
+  check(await mine.getByText('+1 more show').isVisible(), 'and how many more shows the part is in')
   const other = page.locator('section', { has: page.getByRole('heading', { name: /^Supporting roles/ }) })
   check((await other.getByRole('link', { name: 'Newer Show' }).getAttribute('href') ?? '').startsWith('/open?url='),
     'a show Yoru hasn\'t met opens through Open, by its MyAnimeList number')
-  check(await page.getByText('Theme song · 2020').isVisible(), 'staff work says the position in plain words and the year')
+  check(await page.getByText('2020 · Theme song').isVisible(), 'staff work says the position in plain words and the year')
   const more = page.getByRole('button', { name: 'Show more' })
   await more.click()
   check(await until(() => page.getByRole('button', { name: 'Show less' }).isVisible()), 'a long bio folds, Show more unfolds it')
@@ -82,7 +82,7 @@ try {
 
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(`${BASE}/person/86`, { waitUntil: 'domcontentloaded' })
-  await until(() => page.getByRole('heading', { name: 'Jun Fukuyama', level: 1 }).isVisible())
+  check(await until(() => page.getByRole('heading', { name: 'Jun Fukuyama', level: 1 }).isVisible()), 'their page opens on a phone')
   check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), 'on a phone nothing runs off the side')
   check(errors.length === 0, 'no page errors', errors.join(' | '))
 } finally {

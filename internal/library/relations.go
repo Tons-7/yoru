@@ -12,13 +12,14 @@ import (
 )
 
 type Relations struct {
-	store *store.Store
-	al    *anilist.Client
-	log   *slog.Logger
+	store  *store.Store
+	al     *anilist.Client
+	log    *slog.Logger
+	lookup chan struct{}
 }
 
 func NewRelations(s *store.Store, al *anilist.Client, log *slog.Logger) *Relations {
-	return &Relations{store: s, al: al, log: log}
+	return &Relations{store: s, al: al, log: log, lookup: make(chan struct{}, 1)}
 }
 
 var seasonEdges = store.SeasonKinds
@@ -31,7 +32,7 @@ var relatedEdges = map[string]bool{
 const relationsMaxAge = 7 * 24 * time.Hour
 
 func (r *Relations) Fetch(ctx context.Context, animeID int) (int, error) {
-	const maxHops = 6
+	const maxHops = 12
 
 	seen := map[int]bool{animeID: true}
 	frontier := []int{animeID}
@@ -65,7 +66,7 @@ func (r *Relations) Fetch(ctx context.Context, animeID int) (int, error) {
 				if d := edge.Node.StartDate.String(); d != "" {
 					dates[edge.Node.ID] = d
 				}
-				if !series(edge.Node.Format) {
+				if !series(edge.Node.Format) && seasonEdges[edge.Type] {
 					walked = append(walked, edge.Node.ID)
 				}
 				if seasonEdges[edge.Type] && !seen[edge.Node.ID] {
@@ -84,12 +85,24 @@ func (r *Relations) Fetch(ctx context.Context, animeID int) (int, error) {
 		r.log.Warn("anilist did not answer for the show; its franchise stays unknown", "anime", animeID)
 		return 0, nil
 	}
-	if err := r.store.MarkRelationsFetched(ctx, walked); err != nil {
-		r.log.Warn("record relation fetch", "anime", animeID, "err", err)
+	fetchedNow := func() {
+		if err := r.store.MarkRelationsFetched(ctx, walked); err != nil {
+			r.log.Warn("record relation fetch", "anime", animeID, "err", err)
+		}
 	}
 
 	if len(saved) == 0 {
-		return 0, r.store.MarkNoRelations(ctx, animeID)
+		if err := r.store.SaveRelations(ctx, fetched, nil); err != nil {
+			return 0, err
+		}
+		if _, err := r.store.RebuildFranchisesFor(ctx, []int{animeID}, dates); err != nil {
+			return 0, err
+		}
+		if err := r.store.MarkNoRelations(ctx, animeID); err != nil {
+			return 0, err
+		}
+		fetchedNow()
+		return 0, nil
 	}
 	if err := r.store.SaveRelations(ctx, fetched, saved); err != nil {
 		return 0, err
@@ -100,6 +113,7 @@ func (r *Relations) Fetch(ctx context.Context, animeID int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	fetchedNow()
 	r.log.Info("franchise resolved", "anime", animeID, "edges", len(saved), "groups", groups)
 	return len(saved), nil
 }
@@ -136,8 +150,11 @@ func (r *Relations) Ensure(ctx context.Context, animeID int) error {
 		return err
 	}
 	if !known || r.store.RelationsStale(ctx, animeID, relationsMaxAge) {
-		_, err = r.Fetch(ctx, animeID)
-		return err
+		if !known || !r.store.RelationsFetched(ctx, animeID) {
+			_, err = r.Fetch(ctx, animeID)
+			return err
+		}
+		r.refreshSeasons(ctx, animeID)
 	}
 
 	franchise, err := r.store.Franchise(ctx, animeID)

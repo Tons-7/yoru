@@ -1,24 +1,28 @@
 import { api } from './api'
-import { DESKTOP_NOTIFY_KEY } from './notifications'
+import { appleTouchDevice, runningInstalled } from './install'
+import { DESKTOP_NOTIFY_KEY, desktopNotifyWanted } from './notifications'
 import { writeKey } from './storage'
 
 export type PushState = 'on' | 'off' | 'denied' | 'insecure' | 'install' | 'unsupported'
 
-const iPhone = () =>
-  /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.userAgent.includes('Mac') && navigator.maxTouchPoints > 1)
-
-const installed = () =>
-  window.matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true
-
 const supported = () => 'serviceWorker' in navigator && 'PushManager' in window
 
 export async function pushState(): Promise<PushState> {
-  if (iPhone() && !installed()) return 'install'
   if (!window.isSecureContext) return 'insecure'
+  if (appleTouchDevice() && !runningInstalled()) return 'install'
   if (!supported() || typeof Notification === 'undefined') return 'unsupported'
   if (Notification.permission === 'denied') return 'denied'
   const sub = await subscription()
   return sub ? 'on' : 'off'
+}
+
+export function watchPermission(changed: () => void): () => void {
+  const watching = new AbortController()
+  void navigator.permissions
+    ?.query({ name: 'notifications' })
+    .then((status) => status.addEventListener('change', changed, { signal: watching.signal }))
+    .catch(() => {})
+  return () => watching.abort()
 }
 
 async function subscription(): Promise<PushSubscription | null> {
@@ -55,9 +59,9 @@ export async function enablePush(): Promise<void> {
 }
 
 export async function resyncPush(): Promise<void> {
-  if ((await pushState()) !== 'on') return
-  const sub = await subscription()
-  if (sub) await api.post('/api/push/subscribe', sub.toJSON())
+  const state = await pushState()
+  const lost = state === 'off' && desktopNotifyWanted() && Notification.permission === 'granted'
+  if (state === 'on' || lost) await enablePush()
 }
 
 export async function disablePush(): Promise<void> {
@@ -73,14 +77,33 @@ export async function testPush(): Promise<void> {
   await api.post('/api/push/test', { endpoint: sub.endpoint })
 }
 
-export async function setDeviceAlerts(next: boolean): Promise<boolean> {
-  if (next && typeof Notification !== 'undefined' && Notification.permission !== 'granted') {
-    if ((await Notification.requestPermission()) !== 'granted') return false
-  }
+export type Refusal = 'insecure' | 'closed' | 'denied'
+
+export const REFUSAL: Record<Refusal, string> = {
+  insecure: "This browser only allows alerts on Yoru's secure (https) address. It's set up on the computer Yoru runs on, in Settings › Devices.",
+  closed: "The browser's question was closed. Try again and choose Allow.",
+  denied: '',
+}
+
+export const alertsNeedHttps = () =>
+  !window.isSecureContext && (typeof Notification === 'undefined' || Notification.permission === 'denied')
+
+export async function askToNotify(): Promise<Refusal | null> {
+  if (alertsNeedHttps()) return 'insecure'
+  if (typeof Notification === 'undefined' || Notification.permission === 'granted') return null
+  const answer = await Notification.requestPermission()
+  if (answer === 'granted') return null
+  if (!window.isSecureContext) return 'insecure'
+  return answer === 'denied' ? 'denied' : 'closed'
+}
+
+export async function setDeviceAlerts(next: boolean): Promise<Refusal | null> {
+  const refused = next ? await askToNotify() : null
+  if (refused) return refused
   writeKey(DESKTOP_NOTIFY_KEY, next ? '1' : '0')
   const state = await pushState()
   const can = state === 'on' || state === 'off'
   if (next && can) await enablePush()
   if (!next && can) await disablePush()
-  return true
+  return null
 }

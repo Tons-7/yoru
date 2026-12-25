@@ -1,17 +1,21 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/pressly/goose/v3"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed migrations/*.sql
@@ -46,6 +50,11 @@ func Open(path string) (*DB, error) {
 		write.Close()
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
+	if runtime.GOOS != "windows" {
+		for _, name := range []string{path, path + "-wal", path + "-shm"} {
+			os.Chmod(name, 0o600)
+		}
+	}
 
 	read, err := sql.Open("sqlite", dsn+"&_pragma=query_only(1)")
 	if err != nil {
@@ -65,9 +74,25 @@ func Open(path string) (*DB, error) {
 	return &DB{W: write, R: read, dsn: dsn, path: path}, nil
 }
 
+func Full(err error) bool {
+	e, ok := errors.AsType[*sqlite.Error](err)
+	return ok && e.Code()&0xff == sqlite3.SQLITE_FULL
+}
+
 func (d *DB) Close() error {
 	d.W.Exec("PRAGMA optimize")
 	return errors.Join(d.R.Close(), d.W.Close())
+}
+
+func (d *DB) SnapshotTo(ctx context.Context, path string) error {
+	own, err := sql.Open("sqlite", d.dsn)
+	if err != nil {
+		return err
+	}
+	defer own.Close()
+	own.SetMaxOpenConns(1)
+	_, err = own.ExecContext(ctx, `VACUUM INTO ?`, path)
+	return err
 }
 
 func (d *DB) Migrate() error {
@@ -93,18 +118,28 @@ func (d *DB) Migrate() error {
 		return err
 	}
 	if from >= last.Version {
-		d.dropSnapshots("")
+		var read float64
+		if err := migrator.QueryRow(`SELECT total(length(value)) FROM setting`).Scan(&read); err != nil {
+			return fmt.Errorf("read the settings: %w", err)
+		}
+		d.dropSnapshotsBelow(last.Version)
 		return nil
 	}
 
 	snapshot := ""
 	if from > 0 && d.path != "" {
 		snapshot = fmt.Sprintf("%s.pre-%d.bak", d.path, from)
-		d.dropSnapshots(snapshot)
-		os.Remove(snapshot)
-		if _, err := migrator.Exec(`VACUUM INTO ?`, snapshot); err != nil {
+		fresh := snapshot + ".new"
+		os.Remove(fresh)
+		_, err := migrator.Exec(`VACUUM INTO ?`, fresh)
+		if err == nil {
+			err = os.Rename(fresh, snapshot)
+		}
+		if err != nil {
+			os.Remove(fresh)
 			return fmt.Errorf("copy the database before updating it: %w", err)
 		}
+		d.dropSnapshots(snapshot)
 	}
 	failed := func(err error) error {
 		if snapshot != "" {
@@ -135,16 +170,47 @@ func (d *DB) migrator() (*sql.DB, error) {
 	return m, nil
 }
 
+func (d *DB) dropSnapshotsBelow(version int64) {
+	if d.path == "" {
+		return
+	}
+	var old []string
+	for _, f := range beside(d.path, ".pre-*.bak") {
+		var from int64
+		if _, err := fmt.Sscanf(strings.TrimPrefix(f, d.path), ".pre-%d.bak", &from); err == nil && from < version {
+			old = append(old, f)
+		}
+	}
+	if len(old) == 0 {
+		return
+	}
+	var state string
+	if err := d.R.QueryRow(`PRAGMA quick_check(1)`).Scan(&state); err != nil || state != "ok" {
+		return
+	}
+	for _, f := range old {
+		os.Remove(f)
+	}
+}
+
 func (d *DB) dropSnapshots(keep string) {
 	if d.path == "" {
 		return
 	}
-	old, _ := filepath.Glob(d.path + ".pre-*.bak")
-	for _, f := range old {
+	for _, f := range beside(d.path, ".pre-*.bak") {
 		if f != keep {
 			os.Remove(f)
 		}
 	}
+}
+
+func beside(path, suffix string) []string {
+	name := filepath.Base(path)
+	found, _ := fs.Glob(os.DirFS(filepath.Dir(path)), name+suffix)
+	for i, f := range found {
+		found[i] = path + strings.TrimPrefix(f, name)
+	}
+	return found
 }
 
 func (d *DB) MigrateTo(version int64) error {

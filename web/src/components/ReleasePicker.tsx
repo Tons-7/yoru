@@ -2,11 +2,35 @@ import { useCallback, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { api, query, type ReleaseCandidate } from '../lib/api'
+import { api, ApiError, query, type ReleaseCandidate } from '../lib/api'
 import { bytes, cx } from '../lib/format'
 import { Badge, Button, CloseButton, Skeleton, TextInput } from './ui'
 import { useDismiss, useModalFocus } from '../lib/hooks'
 import { usePortalHome } from './keys'
+
+interface Found {
+  results: ReleaseCandidate[]
+  queries: string[]
+  problem?: string
+  asked?: { found: number; dropped: number; problem?: string }
+}
+
+function nothingWords(asked: string, answer?: Found): { said: string; problem?: string } {
+  if (!asked) return { said: "No release found under any of the show's titles.", problem: answer?.problem }
+  const typed = answer?.asked
+  if (typed?.problem) return { said: `Couldn't search for “${asked}”.`, problem: typed.problem }
+  if (typed && typed.found > 0) {
+    const what = typed.dropped > 0 ? 'episode' : 'show'
+    return {
+      said:
+        typed.found === 1
+          ? `Found 1 release for “${asked}”, but it doesn't fit this ${what}.`
+          : `Found ${typed.found} releases for “${asked}”, but none fit this ${what}.`,
+      problem: answer?.problem,
+    }
+  }
+  return { said: `Nothing found for “${asked}”.`, problem: answer?.problem }
+}
 
 export function ReleasePicker({
   animeId,
@@ -39,14 +63,27 @@ export function ReleasePicker({
     queryKey: ['sources', animeId, episode, audio, asked],
     queryFn: ({ signal }) => {
       const path = `/api/episode/sources${query({ id: animeId, episode, audio, q: magnet ? undefined : asked || undefined, magnet })}`
-      type Found = { results: ReleaseCandidate[]; queries: string[] }
       return asked ? api.post<Found>(path, undefined, signal) : api.get<Found>(path, signal)
     },
     staleTime: 'static',
+    gcTime: 0,
     retry: false,
   })
 
   const results = sources.data?.results ?? []
+  const nothing = nothingWords(asked, sources.data)
+  const searching = !sources.isFetching
+    ? ''
+    : magnet
+      ? 'Reading the magnet link…'
+      : asked
+        ? 'Searching the sites…'
+        : 'Searching the sites… This can take up to a minute.'
+  const outcome = sources.isError
+    ? sources.error.message
+    : results.length === 0
+      ? nothing.said
+      : `${results.length} ${results.length === 1 ? 'release' : 'releases'} found`
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -56,7 +93,7 @@ export function ReleasePicker({
         role="dialog"
         aria-modal="true"
         aria-label="Choose a release"
-        className="animate-fade-in relative flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-base-800 bg-base-900 shadow-2xl"
+        className="animate-fade-in relative flex max-h-[85dvh] w-full max-w-2xl flex-col rounded-xl border border-base-800 bg-base-900 shadow-2xl"
       >
         <div className="flex items-start justify-between gap-4 border-b border-base-850 p-4">
           <div>
@@ -65,12 +102,17 @@ export function ReleasePicker({
               Episode {episode} · best first.{' '}
               {purpose === 'download'
                 ? 'Picking one downloads it instead of the current release.'
-                : 'Picking one plays it now; the choice is not remembered.'}
+                : 'Picking one plays it now and keeps it for this episode.'}
             </p>
+            {onAuto && (
+              <Button size="sm" onClick={onAuto} className="mt-2 sm:hidden">
+                Back to automatic
+              </Button>
+            )}
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {onAuto && (
-              <Button size="sm" onClick={onAuto}>
+              <Button size="sm" onClick={onAuto} className="max-sm:hidden">
                 Back to automatic
               </Button>
             )}
@@ -82,13 +124,15 @@ export function ReleasePicker({
           className="flex gap-2 border-b border-base-850 px-4 py-2.5"
           onSubmit={(e) => {
             e.preventDefault()
-            setAsked(typed.trim())
+            const next = typed.trim()
+            if (next === asked) void sources.refetch()
+            else setAsked(next)
           }}
         >
           <TextInput
             value={typed}
             onChange={(e) => setTyped(e.target.value)}
-            placeholder="Search the sites for…, or paste a magnet link"
+            placeholder="Search, or paste a magnet"
             aria-label="Search the sites, or paste a magnet link"
             className="min-w-0 flex-1"
           />
@@ -98,6 +142,9 @@ export function ReleasePicker({
         </form>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-2 scrollbar-thin">
+          <p role="status" className={cx('text-sm text-base-400', searching && 'px-2 py-1')}>
+            {searching || <span className="sr-only">{outcome}</span>}
+          </p>
           {sources.isPending || (sources.isError && sources.isFetching) ? (
             <div className="space-y-2 p-2">
               {Array.from({ length: 5 }, (_, i) => (
@@ -106,25 +153,35 @@ export function ReleasePicker({
             </div>
           ) : sources.isError ? (
             <div className="flex flex-wrap items-center gap-3 p-4">
-              <p className="text-sm text-red-300">{(sources.error as Error).message}</p>
-              <Button size="sm" onClick={() => void sources.refetch()}>
-                Try again
-              </Button>
+              <p className="text-sm text-red-300">{sources.error.message}</p>
+              {!(sources.error instanceof ApiError && sources.error.status === 400) && (
+                <Button size="sm" onClick={() => void sources.refetch()}>
+                  Try again
+                </Button>
+              )}
             </div>
           ) : results.length === 0 ? (
             <div className="flex flex-col items-center gap-3 p-6 text-center text-sm text-base-500">
-              <p>{asked ? `Nothing found for “${asked}”.` : "No release found under any of the show's titles."}</p>
-              {asked && (
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setTyped('')
-                    setAsked('')
-                  }}
-                >
-                  Back to the found releases
-                </Button>
+              <p className="max-w-full wrap-break-word">{nothing.said}</p>
+              {nothing.problem && (
+                <p className="max-w-full wrap-break-word text-amber-300">Not every site answered: {nothing.problem}.</p>
               )}
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button size="sm" onClick={() => void sources.refetch()} disabled={sources.isFetching}>
+                  {sources.isFetching ? 'Searching…' : 'Search again'}
+                </Button>
+                {asked && (
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setTyped('')
+                      setAsked('')
+                    }}
+                  >
+                    Back to the found releases
+                  </Button>
+                )}
+              </div>
             </div>
           ) : (
             <ul className="space-y-1">
@@ -134,7 +191,9 @@ export function ReleasePicker({
                   candidate={r}
                   active={r.Torrent.infoHash === current}
                   activeLabel={purpose === 'download' ? 'Current' : 'Playing'}
-                  onPick={() => onPick(r.Torrent.infoHash, r.Torrent.title)}
+                  onPick={() =>
+                    purpose !== 'download' && r.Torrent.infoHash === current ? close() : onPick(r.Torrent.infoHash, r.Torrent.title)
+                  }
                 />
               ))}
             </ul>
@@ -199,7 +258,7 @@ function Row({
             <span key={String(s)}>{s}</span>
           ))}
           <span>{bytes(r.Torrent.size)}</span>
-          {r.Torrent.seedersKnown === false ? (
+          {!r.Torrent.seedersKnown ? (
             <span>peers unknown</span>
           ) : (
             <span className={cx(r.Torrent.seeders === 0 && 'text-red-300')}>
@@ -250,7 +309,7 @@ function CuratorNotes({ notes, compare, long }: { notes?: string; compare: strin
       {notes && <p className={cx('whitespace-pre-line', long && !open && 'line-clamp-2')}>{notes}</p>}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         {long && (
-          <button onClick={() => setOpen((o) => !o)} className="py-1 font-medium text-accent-300 hover:underline">
+          <button aria-expanded={open} onClick={() => setOpen((o) => !o)} className="inline-flex items-center py-1 font-medium text-accent-300 hover:underline pointer-coarse:min-h-11">
             {open ? 'Fewer notes' : 'All notes'}
           </button>
         )}
@@ -260,7 +319,7 @@ function CuratorNotes({ notes, compare, long }: { notes?: string; compare: strin
             href={url}
             target="_blank"
             rel="noopener noreferrer"
-            className="py-1 font-medium text-accent-300 hover:underline"
+            className="inline-flex items-center py-1 font-medium text-accent-300 hover:underline pointer-coarse:min-h-11"
           >
             {compare.length > 1 ? `Comparison ${i + 1}` : 'Comparison'}
           </a>

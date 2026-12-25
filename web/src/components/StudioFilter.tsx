@@ -36,6 +36,37 @@ export function StudioFilter({
       api.get<{ studios: Studio[] }>(`/api/studios${query({ q: search })}`, signal),
     staleTime: 60 * 60_000,
   })
+  const studios = (search.length >= 2 && found.data?.studios) || []
+  const hint =
+    search.length < 2
+      ? 'Type a name, e.g. MAPPA'
+      : found.isPending
+        ? 'Searching…'
+        : found.isError
+          ? "Studio search didn't answer."
+          : studios.length === 0
+            ? 'No studio by that name'
+            : ''
+  const pick = (studio?: Studio) => {
+    onChange(studio)
+    setOpen(false)
+    setTerm('')
+  }
+  const onKey = (e: React.KeyboardEvent<HTMLElement>) => {
+    const typing = e.target instanceof HTMLInputElement
+    if (e.key === 'Enter' && typing) {
+      e.preventDefault()
+      if (search === term.trim() && studios[0]) pick(studios[0])
+      return
+    }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+    const options = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="option"]')]
+    if (options.length === 0) return
+    e.preventDefault()
+    const to = options.indexOf(document.activeElement as HTMLElement) + (e.key === 'ArrowDown' ? 1 : -1)
+    if (to < 0) e.currentTarget.querySelector('input')?.focus()
+    else options[Math.min(to, options.length - 1)].focus()
+  }
 
   return (
     <div className="relative" ref={ref}>
@@ -44,6 +75,7 @@ export function StudioFilter({
         type="button"
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-label={value ? `Studio: ${value.name}` : undefined}
         onClick={() => setOpen((v) => !v)}
         className={cx(
           'flex h-9 items-center gap-1.5 rounded-full px-3.5 text-sm font-medium transition-colors pointer-coarse:min-h-11',
@@ -65,6 +97,7 @@ export function StudioFilter({
           <div
             ref={menuRef}
             data-portal-menu
+            onKeyDown={onKey}
             style={{
               top: Math.min(box.bottom + 6, window.innerHeight - 340),
               left: Math.max(8, Math.min(box.left, window.innerWidth - 264)),
@@ -79,39 +112,42 @@ export function StudioFilter({
               aria-label="Search studios"
               className="w-full"
             />
-            <ul role="listbox" className="mt-1.5 max-h-64 overflow-y-auto scrollbar-thin">
-              {search.length < 2 ? (
-                <li className="px-2 py-1.5 text-xs text-base-500">Type a name, e.g. MAPPA</li>
-              ) : found.isPending ? (
-                <li className="px-2 py-1.5 text-xs text-base-500">Searching…</li>
-              ) : found.isError ? (
-                <li className="flex items-center gap-3 px-2 py-1.5 text-xs text-red-300">
-                  Studio search didn't answer.
-                  <button type="button" onClick={() => found.refetch()} className={buttonClass('secondary', 'sm')}>
-                    Try again
-                  </button>
-                </li>
-              ) : (found.data?.studios ?? []).length === 0 ? (
-                <li className="px-2 py-1.5 text-xs text-base-500">No studio by that name</li>
-              ) : (
-                found.data!.studios.map((s) => (
-                  <li key={s.id}>
+            {value && (
+              <button
+                type="button"
+                onClick={() => pick()}
+                className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-left text-[13px] text-base-400 transition-colors hover:bg-base-700 hover:text-white pointer-coarse:min-h-11"
+              >
+                Clear studio
+              </button>
+            )}
+            <div className="mt-1.5 flex items-center gap-3 px-2 text-xs">
+              <p role="status" className={cx(hint && 'py-1.5', found.isError ? 'text-red-300' : 'text-base-400')}>
+                {hint}
+              </p>
+              {search.length >= 2 && found.isError && (
+                <button type="button" onClick={() => found.refetch()} className={buttonClass('secondary', 'sm')}>
+                  Try again
+                </button>
+              )}
+            </div>
+            {studios.length > 0 && (
+              <ul role="listbox" aria-label="Studios" className="max-h-64 overflow-y-auto scrollbar-thin">
+                {studios.map((s) => (
+                  <li key={s.id} role="presentation">
                     <button
+                      type="button"
                       role="option"
-                      aria-selected={false}
-                      onClick={() => {
-                        onChange(s)
-                        setOpen(false)
-                        setTerm('')
-                      }}
+                      aria-selected={s.id === value?.id}
+                      onClick={() => pick(s)}
                       className="w-full rounded-lg px-2.5 py-1.5 text-left text-sm text-base-200 hover:bg-base-700 pointer-coarse:min-h-11"
                     >
                       {s.name}
                     </button>
                   </li>
-                ))
-              )}
-            </ul>
+                ))}
+              </ul>
+            )}
           </div>,
           document.body,
         )}

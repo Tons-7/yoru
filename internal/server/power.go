@@ -2,6 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net/http"
+	"sync/atomic"
 	"time"
 
 	"yoru/internal/power"
@@ -57,16 +61,54 @@ func (s *Server) awakeReason(ctx context.Context) string {
 	return ""
 }
 
-func (s *Server) serving() func() {
+const readingFor = 5 * time.Minute
+
+type sentWriter struct {
+	http.ResponseWriter
+	at *atomic.Int64
+}
+
+func (w sentWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.at.Store(time.Now().Unix())
+	return n, err
+}
+
+func (w sentWriter) ReadFrom(src io.Reader) (int64, error) {
+	var total int64
+	for {
+		n, err := io.CopyN(w.ResponseWriter, src, 1<<20)
+		total += n
+		if n > 0 {
+			w.at.Store(time.Now().Unix())
+		}
+		if errors.Is(err, io.EOF) {
+			return total, nil
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+}
+
+func (w sentWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (s *Server) serving(w http.ResponseWriter) (http.ResponseWriter, func()) {
 	s.linkReads.Add(1)
-	return func() {
+	s.linkSentAt.Store(time.Now().Unix())
+	return sentWriter{w, &s.linkSentAt}, func() {
 		s.linkReads.Add(-1)
 		s.linkReadAt.Store(time.Now().Unix())
 	}
 }
 
+func (s *Server) linkInUse() bool {
+	return s.linkReads.Load() > 0 && time.Since(time.Unix(s.linkSentAt.Load(), 0)) < readingFor ||
+		time.Since(time.Unix(s.linkReadAt.Load(), 0)) < watchingFor
+}
+
 func (s *Server) othersWatching() bool {
-	if s.linkReads.Load() > 0 || time.Since(time.Unix(s.linkReadAt.Load(), 0)) < watchingFor {
+	if s.linkInUse() {
 		return true
 	}
 	s.watchingMu.Lock()

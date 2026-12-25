@@ -39,12 +39,20 @@ for (const state of ['on', 'off', 'on']) {
 await dialog.getByRole('radio', { name: 'Full' }).scrollIntoViewIfNeeded()
 await dialog.getByRole('radio', { name: 'Full' }).click()
 await sleep(300)
-const visible = await dialog.getByRole('radio', { name: 'Full' }).evaluate((el) => {
+await dialog.getByRole('button', { name: 'Close' }).click()
+await dialog.waitFor({ state: 'hidden' })
+await page.addStyleTag({ content: '[role="dialog"] [role="radiogroup"] { max-width: 120px !important }' })
+await page.getByRole('region', { name: 'Video player' }).getByRole('button', { name: /^More/ }).click()
+await page.getByRole('menuitem', { name: /^Sharper picture/ }).click()
+await dialog.waitFor()
+await sleep(300)
+const placed = await dialog.getByRole('radio', { name: 'Full', checked: true }).evaluate((el) => {
   const tab = el.getBoundingClientRect()
-  const strip = el.parentElement.getBoundingClientRect()
-  return tab.left >= strip.left - 1 && tab.right <= strip.right + 1
+  const strip = el.parentElement
+  const box = strip.getBoundingClientRect()
+  return { scrolls: strip.scrollWidth > strip.clientWidth, inside: tab.left >= box.left - 1 && tab.right <= box.right + 1 }
 })
-check(visible, 'the selected choice is inside its strip')
+check(placed.scrolls && placed.inside, 'opened again in a strip too narrow for it, the selected choice is in view', JSON.stringify(placed))
 
 await browser.close()
 console.log(failures ? `${failures} failed` : 'all passed')

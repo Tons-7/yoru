@@ -51,7 +51,7 @@ await page.screenshot({ path: `${SHOTS}/stats-wide.png`, fullPage: true })
 
 await page.setViewportSize({ width: 390, height: 844 })
 await page.reload({ waitUntil: 'domcontentloaded' })
-await seen(page.getByRole('heading', { name: 'Genres' }))
+check(await seen(page.getByRole('heading', { name: 'Genres' })), 'the page shows on a phone')
 check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), 'no sideways scroll on a phone')
 await page.screenshot({ path: `${SHOTS}/stats-phone.png`, fullPage: true })
 
@@ -67,7 +67,7 @@ const asked = []
 page.on('request', (r) => {
   if (r.url().includes('/api/library?')) asked.push(r.url())
 })
-await page.goto(`${BASE}/library?layout=list`, { waitUntil: 'domcontentloaded' })
+await page.goto(`${BASE}/library`, { waitUntil: 'domcontentloaded' })
 const format = page.getByRole('button', { name: 'Format', exact: true })
 check(await seen(format), 'Library offers a format filter')
 await format.click()
@@ -96,9 +96,9 @@ check((backup.headers.get('content-disposition') ?? '').includes('yoru-backup-')
 const junk = await fetch(`${BASE}/api/backup/full`, { method: 'POST', body: 'not a database' })
 check(junk.status === 400, 'restoring a file that is not a backup is refused', String(junk.status))
 
-const pick = { id: 99001, title: { romaji: 'Pick Show', english: 'Pick Show' }, coverImage: {}, format: 'TV', status: 'FINISHED' }
+const pick = { id: 99001, title: 'Pick Show', romaji: 'Pick Show', english: 'Pick Show', format: 'TV', status: 'FINISHED', onList: false, progress: 0 }
 let hiddenPost = null
-await page.route('**/api/home/for-you', (route) => route.fulfill({ json: { items: [pick] } }))
+await page.route('**/api/home/for-you', (route) => route.fulfill({ json: { items: hiddenPost?.hidden ? [] : [pick] } }))
 await page.route('**/api/bookmarks', (route) => {
   if (route.request().method() !== 'POST') return route.continue()
   hiddenPost = JSON.parse(route.request().postData() ?? '{}')
@@ -106,7 +106,9 @@ await page.route('**/api/bookmarks', (route) => {
 })
 await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
 const card = page.locator('div.group\\/card', { hasText: 'Pick Show' })
-if (await seen(card, 15000)) {
+const offered = await seen(card, 15000)
+check(offered, 'Home shows the For you picks')
+if (offered) {
   await card.getByRole('button', { name: 'Add to list' }).click()
   const not = page.getByRole('menuitem', { name: 'Not interested' })
   check(await seen(not, 5000), 'a For you pick offers Not interested')
@@ -114,8 +116,6 @@ if (await seen(card, 15000)) {
   check(await until(() => hiddenPost?.animeId === pick.id && hiddenPost?.hidden === true), 'it hides the show on the PC')
   check(await until(async () => (await card.count()) === 0), 'the pick leaves the row at once')
   check(await seen(page.getByRole('button', { name: 'Undo' }), 5000), 'with an Undo')
-} else {
-  console.log('SKIP Not interested: For you is folded or hidden on this Home')
 }
 
 check(errors.length === 0, 'no page errors', errors.join(' | '))

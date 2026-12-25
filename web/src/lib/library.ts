@@ -1,19 +1,19 @@
 import { useState } from 'react'
-import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
-import { api, query, statusLabel, type LibraryItem, type ListStatus, type Page } from './api'
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { api, LIST_STATUSES, query, statusLabel, type LibraryItem, type ListStatus, type Page } from './api'
 import { useMediaQuery } from './hooks'
 import { libraryProgress, type LibraryProgress } from './libraryText'
-import { LIST_STATE_KEYS, refreshListState, useNow, type LibraryCounts } from './queries'
+import { libraryHeld, LIST_STATE_KEYS, refreshListState, rememberAlert, useNow, type LibraryCounts, type ListChange } from './queries'
 import { readKey, writeKey } from './storage'
 import { toast } from './toast'
-import { removeWithUndo } from './undo'
+import { hiddenKey, removeWithUndo } from './undo'
 
 export function useProgress(item: LibraryItem): LibraryProgress {
-  const now = useNow(600_000) / 1000
+  const now = useNow(60_000) / 1000
   return libraryProgress(item, now)
 }
 
-export const STATUS_ORDER: ListStatus[] = ['CURRENT', 'PLANNING', 'REPEATING', 'PAUSED', 'COMPLETED', 'DROPPED']
+export const STATUS_ORDER: ListStatus[] = LIST_STATUSES.map((s) => s.value)
 
 export const SORTS = [
   { value: 'watched', label: 'Last watched' },
@@ -81,8 +81,10 @@ export interface MoreFilters {
 
 export const NO_MORE_FILTERS: MoreFilters = { format: '', season: '', year: '', genre: '', airing: false, disk: false }
 
-export const moreFiltersOn = (m: MoreFilters) =>
-  !!(m.format || m.season || m.year || m.genre || m.airing || m.disk)
+export const moreFilterCount = (m: MoreFilters) =>
+  [m.format, m.season, m.year, m.genre, m.airing, m.disk].filter(Boolean).length
+
+export const moreFiltersOn = (m: MoreFilters) => moreFilterCount(m) > 0
 
 export function useLibraryItems(f: ListFilter, page: number, perPage: number, enabled = true) {
   const m = f.more ?? NO_MORE_FILTERS
@@ -107,13 +109,20 @@ export function useLibraryItems(f: ListFilter, page: number, perPage: number, en
         })}`,
         signal,
       ),
+    gcTime: 60 * 60_000,
     refetchInterval: 5 * 60_000,
+    refetchOnWindowFocus: () => !libraryHeld(),
   })
 }
 
-export const hiddenKey = (id: number) => `library:${id}`
+export { hiddenKey }
 
 type PageData = Page<LibraryItem>
+
+export function patchFirst(qc: QueryClient, id: number, patch: Partial<LibraryItem>) {
+  void qc.cancelQueries({ queryKey: ['library', 'view'], predicate: (q) => q.state.data !== undefined })
+  patchItem(qc, id, patch)
+}
 
 export function patchItem(qc: QueryClient, id: number, patch: Partial<LibraryItem>) {
   qc.setQueriesData<PageData>({ queryKey: ['library'] }, (old) =>
@@ -127,7 +136,6 @@ const ELSEWHERE = LIST_STATE_KEYS.filter((key) => key !== 'library')
 
 export function refreshElsewhere(qc: QueryClient) {
   for (const key of ELSEWHERE) void qc.invalidateQueries({ queryKey: [key] })
-  void qc.invalidateQueries({ queryKey: ['library', 'counts'] })
 }
 
 export function progressPatch(item: LibraryItem, target: number): Partial<LibraryItem> {
@@ -144,45 +152,74 @@ export function progressPatch(item: LibraryItem, target: number): Partial<Librar
   return { progress: target, status: item.status === 'COMPLETED' ? 'CURRENT' : item.status }
 }
 
-export function sendProgress(animeId: number, from: number, to: number, undoable = false) {
-  if (to > from) return api.post('/api/watched', { animeId, episode: to, watched: true, ...(undoable && { undoable }) })
+export function sendProgress(animeId: number, from: number, to: number) {
+  if (to > from) return api.post('/api/watched', { animeId, episode: to, watched: true })
   if (to < from) return api.post('/api/watched', { animeId, episode: to + 1, watched: false })
   return Promise.resolve()
 }
 
+interface Marked {
+  undo: { progress: number }
+}
+
+const sendMark = (animeId: number, episode: number) =>
+  api.post<Marked>('/api/watched', { animeId, episode, watched: true, undoable: true })
+
+const undoMark = (qc: QueryClient, v: { animeId: number; episode: number; title: string }, undo: Marked['undo'], what: string) =>
+  void api.post('/api/watched', { animeId: v.animeId, episode: v.episode, undo }).then(
+    () => refreshListState(qc),
+    (e: Error) => {
+      refreshListState(qc)
+      toast(`Couldn't undo ${what} of ${v.title}: ${e.message}`)
+    },
+  )
+
+export function useMarkWatched() {
+  const qc = useQueryClient()
+  return useMutation({
+    meta: { inline: true },
+    mutationFn: (v: { animeId: number; episode: number; title: string }) => sendMark(v.animeId, v.episode),
+    onSuccess: ({ undo }, v) => {
+      refreshListState(qc)
+      const from = undo.progress + 1
+      const what = from < v.episode ? `episodes ${from} to ${v.episode}` : `episode ${v.episode}`
+      toast(`Marked ${what} of ${v.title} watched`, 'info', { label: 'Undo', run: () => undoMark(qc, v, undo, what) })
+    },
+    onError: (e: Error, v) => {
+      refreshListState(qc)
+      toast(`Couldn't mark episode ${v.episode} of ${v.title} watched: ${e.message}`)
+    },
+  })
+}
+
+let adding = 0
+
 export function usePlusOne() {
   const qc = useQueryClient()
+  const patch = (id: number, to: Partial<LibraryItem>) => patchFirst(qc, id, to)
+  const settle = () => {
+    adding--
+    if (adding === 0) refreshListState(qc)
+  }
   const plusOne = (item: LibraryItem) => {
     const episode = item.progress + 1
     const before: Partial<LibraryItem> = { progress: item.progress, status: item.status }
-    const after = progressPatch(item, episode)
-    patchItem(qc, item.id, after)
-    sendProgress(item.id, item.progress, episode, true).then(
-      () => {
-        refreshListState(qc)
+    adding++
+    patch(item.id, progressPatch(item, episode))
+    sendMark(item.id, episode).then(
+      ({ undo }) => {
+        settle()
         toast(`Episode ${episode} of ${item.title} watched`, 'info', {
           label: 'Undo',
           run: () => {
-            patchItem(qc, item.id, before)
-            const unwound = after.status === 'COMPLETED' ? 'CURRENT' : after.status
-            const restore = !!before.status && before.status !== unwound && before.status !== 'REPEATING'
-            sendProgress(item.id, episode, item.progress)
-              .then(() => {
-                if (!before.status) return api.del(`/api/status/${item.id}`)
-                return restore ? api.post('/api/status', { animeId: item.id, status: before.status }) : undefined
-              })
-              .then(
-                () => refreshListState(qc),
-                (e: Error) => {
-                  refreshListState(qc)
-                  toast(`Couldn't undo episode ${episode} of ${item.title}: ${e.message}`)
-                },
-              )
+            patch(item.id, before)
+            undoMark(qc, { animeId: item.id, episode, title: item.title }, undo, `episode ${episode}`)
           },
         })
       },
       (e: Error) => {
-        patchItem(qc, item.id, before)
+        patch(item.id, before)
+        settle()
         toast(`Couldn't mark episode ${episode} of ${item.title} watched: ${e.message}`, 'error', {
           label: 'Try again',
           run: () => plusOne(item),
@@ -199,13 +236,20 @@ export function useRemoveFromLibrary() {
     const listed = !!item.status
     removeWithUndo({
       keys: [hiddenKey(item.id)],
-      message: listed ? `Removed ${item.title} from your library` : `Removed ${item.title} from favourites`,
+      message: !listed
+        ? `Removed ${item.title} from favourites`
+        : item.favourite
+          ? `Removed ${item.title} from your list. It's still a favourite.`
+          : `Removed ${item.title} from your list`,
       failed: listed ? `Couldn't remove ${item.title}` : `Couldn't take ${item.title} out of favourites`,
       run: () =>
         (listed
-          ? api.del(`/api/status/${item.id}`)
+          ? api.del<ListChange>(`/api/status/${item.id}`).then((res) => rememberAlert(qc, item.id, res?.notify))
           : api.post('/api/bookmarks', { animeId: item.id, favourite: false })
-        ).then(() => refreshListState(qc)),
+        ).then(() => {
+          refreshElsewhere(qc)
+          return qc.invalidateQueries({ queryKey: ['library'] })
+        }),
     })
   }
 }

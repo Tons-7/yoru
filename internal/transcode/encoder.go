@@ -145,17 +145,20 @@ func Tuning(ctx context.Context, ffmpeg, codec string) []string {
 
 func ToneMapper(ctx context.Context, ffmpeg string) string {
 	for _, name := range []string{"libplacebo", "zscale"} {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := proc.Hide(exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
-			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24,format=yuv420p10le,"+
-				"setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc",
-			"-frames:v", "12", "-vf", toneMaps[name], "-f", "null", "-")).Run()
-		cancel()
-		if err == nil {
+		if canToneMap(ctx, ffmpeg, name) {
 			return name
 		}
 	}
 	return ""
+}
+
+func canToneMap(ctx context.Context, ffmpeg, name string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return proc.Hide(exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24,format=yuv420p10le,"+
+			"setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc",
+		"-frames:v", "12", "-vf", toneMaps[name], "-f", "null", "-")).Run() == nil
 }
 
 func trialEncode(ctx context.Context, ffmpeg, codec string, tuning ...string) error {
@@ -169,7 +172,7 @@ func trialEncode(ctx context.Context, ffmpeg, codec string, tuning ...string) er
 		"-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24,format=yuv420p10le",
 		"-frames:v", "24",
 	)
-	args = append(args, s.videoArgs()...)
+	args = append(args, s.videoArgs(0)...)
 	args = append(args, "-f", "null", "-")
 
 	out, err := proc.Hide(exec.CommandContext(ctx, ffmpeg, args...)).CombinedOutput()

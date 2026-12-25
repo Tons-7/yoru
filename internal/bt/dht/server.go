@@ -142,7 +142,7 @@ func (s *Server) Addr() net.Addr {
 func NewDefaultServerConfig() *ServerConfig {
 	return &ServerConfig{
 		NoSecurity:    true,
-		StartingNodes: func() ([]Addr, error) { return GlobalBootstrapAddrs("udp") },
+		StartingNodes: GlobalBootstrapAddrs,
 		DefaultWant:   []krpc.Want{krpc.WantNodes, krpc.WantNodes6},
 		SendLimiter:   DefaultSendLimiter,
 	}
@@ -1044,7 +1044,21 @@ func (s *Server) shouldStopRefreshingBucket(bucketIndex int) bool {
 	})
 }
 
+const (
+	enoughGoodNodes    = 50
+	bucketRefreshAfter = 15 * time.Minute
+)
+
+func (s *Server) bucketIsFresh(bucketIndex int) bool {
+	b := &s.table.buckets[bucketIndex]
+	return s.numGoodNodes() >= enoughGoodNodes &&
+		(time.Since(b.lastChanged) < bucketRefreshAfter || time.Since(b.lastRefreshed) < bucketRefreshAfter)
+}
+
 func (s *Server) refreshBucket(bucketIndex int) *traversal.Stats {
+	s.mu.Lock()
+	s.table.buckets[bucketIndex].lastRefreshed = time.Now()
+	s.mu.Unlock()
 	s.mu.RLock()
 	id := s.table.randomIdForBucket(bucketIndex)
 	op := traversal.Start(traversal.OperationInput{
@@ -1133,6 +1147,9 @@ func (s *Server) TableMaintainer() {
 			if s.shouldStopRefreshingBucket(i) {
 				continue
 			}
+			if s.bucketIsFresh(i) {
+				break
+			}
 			logger.Levelf(log.Debug, "refreshing bucket %v", i)
 			s.mu.RUnlock()
 			stats := s.refreshBucket(i)
@@ -1158,9 +1175,11 @@ func (s *Server) questionableNodePing(ctx context.Context, addr Addr, id krpc.ID
 		},
 		NumTries: 3,
 	})
-	if res.Err == nil && res.Reply.R != nil {
+	answered := res.Err == nil && res.Reply.R != nil
+	if answered {
 		s.NodeRespondedToPing(addr, res.Reply.R.ID.Int160())
-	} else {
+	}
+	if !answered || res.Reply.R.ID != id {
 		s.mu.Lock()
 		s.updateNode(addr, &id, false, func(n *node) {
 			n.failedLastQuestionablePing = true

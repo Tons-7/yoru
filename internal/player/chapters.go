@@ -4,9 +4,12 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"strings"
+
+	"yoru/internal/transcode"
 )
 
 type SkipRange struct {
@@ -15,6 +18,24 @@ type SkipRange struct {
 	End    float64 `json:"end"`
 	Source string  `json:"source,omitempty"`
 	ID     string  `json:"id,omitempty"`
+	Length float64 `json:"-"`
+}
+
+const sameLength = 2.0
+
+func ForLength(own []SkipRange, length float64) (marked, found, elsewhere []SkipRange) {
+	for _, r := range own {
+		fits := r.Length <= 0 || length <= 0 || math.Abs(r.Length-length) <= sameLength
+		switch {
+		case r.Source == "marked" && fits:
+			marked = append(marked, r)
+		case r.Source == "marked":
+			elsewhere = append(elsewhere, r)
+		case fits:
+			found = append(found, r)
+		}
+	}
+	return marked, found, elsewhere
 }
 
 func (s SkipRange) Part() string { return strings.TrimPrefix(strings.ToLower(s.Kind), "mixed-") }
@@ -142,9 +163,54 @@ func chapterTitle(kind string) string {
 	}
 }
 
-func WriteChapters(path string, ranges []SkipRange, duration float64) error {
+const sameMark = 1.0
+
+func markedChapters(own []transcode.Chapter, ranges []SkipRange, duration float64) []transcode.Chapter {
+	near := func(list []transcode.Chapter, at float64) int {
+		return slices.IndexFunc(list, func(c transcode.Chapter) bool { return math.Abs(c.Start-at) < sameMark })
+	}
+	out := slices.Clone(own)
+	for _, r := range ranges {
+		if r.Source == "chapters" || r.End <= r.Start {
+			continue
+		}
+		resumes := "Episode"
+		for _, c := range own {
+			if c.Start <= r.End && c.Title != "" {
+				resumes = c.Title
+			}
+		}
+		if i := near(out, r.Start); i >= 0 {
+			out[i].Title = chapterTitle(r.Kind)
+		} else {
+			out = append(out, transcode.Chapter{Title: chapterTitle(r.Kind), Start: r.Start})
+		}
+		if near(out, r.End) < 0 && (duration <= 0 || r.End < duration-sameMark) {
+			out = append(out, transcode.Chapter{Title: resumes, Start: r.End})
+		}
+	}
+	slices.SortFunc(out, func(a, b transcode.Chapter) int { return cmp.Compare(a.Start, b.Start) })
+	for i := range out {
+		if i+1 < len(out) {
+			out[i].End = out[i+1].Start
+		} else {
+			out[i].End = max(duration, out[i].Start+sameMark)
+		}
+	}
+	return out
+}
+
+var metadataText = strings.NewReplacer(`\`, `\\`, "=", `\=`, ";", `\;`, "#", `\#`, "\r", "", "\n", " ")
+
+func WriteChapters(path string, ranges []SkipRange, duration float64, own ...transcode.Chapter) error {
 	var b strings.Builder
 	b.WriteString(";FFMETADATA1\n")
+	if len(own) > 0 {
+		for i, c := range markedChapters(own, ranges, duration) {
+			writeChapter(&b, c.Start, c.End, metadataText.Replace(cmp.Or(c.Title, fmt.Sprintf("Chapter %d", i+1))))
+		}
+		return os.WriteFile(path, []byte(b.String()), 0o644)
+	}
 
 	ranges = slices.Clone(ranges)
 	slices.SortFunc(ranges, func(a, b SkipRange) int { return cmp.Compare(a.Start, b.Start) })

@@ -24,7 +24,7 @@ func TestRemovingAListEntryUnfollowsIt(t *testing.T) {
 	upNextShows(t, s, Entry{ID: 10, AnimeID: 1, Status: &current, Progress: 3, UpdatedAt: 100},
 		Entry{ID: 11, AnimeID: 2, Status: &current, Progress: 1, UpdatedAt: 100})
 	for _, id := range []int{1, 2} {
-		s.MarkPushed(ctx, "mal", id, 3, "CURRENT", 0)
+		s.MarkPushed(ctx, "mal", id, 3, "CURRENT", 0, 0)
 		s.SetFollow(ctx, id, true)
 	}
 	if err := s.RemoveListEntry(ctx, 1); err != nil {
@@ -34,7 +34,7 @@ func TestRemovingAListEntryUnfollowsIt(t *testing.T) {
 		if n := count(t, s, `SELECT count(*) FROM list_entry WHERE anime_id = ?`, id); n != want {
 			t.Errorf("show %d: %d list entries, want %d", id, n, want)
 		}
-		if n := count(t, s, `SELECT count(*) FROM tracker_push WHERE anime_id = ?`, id); n != want {
+		if n := count(t, s, `SELECT count(DISTINCT anime_id) FROM tracker_push WHERE anime_id = ?`, id); n != want {
 			t.Errorf("show %d: %d push records, want %d", id, n, want)
 		}
 		if on, _ := s.FollowsOf(ctx, []int{id}); on[id] != (want == 1) {
@@ -48,7 +48,7 @@ func TestForgetPushedTouchesOneTracker(t *testing.T) {
 	ctx := t.Context()
 	upNextShows(t, s)
 	for _, tracker := range []string{"mal", "anilist"} {
-		s.MarkPushed(ctx, tracker, 1, 3, "CURRENT", 0)
+		s.MarkPushed(ctx, tracker, 1, 3, "CURRENT", 0, 0)
 		s.Pulled(ctx, tracker)
 	}
 	if err := s.ForgetPushed(ctx, "mal"); err != nil {

@@ -220,33 +220,6 @@ func TestPastedTokenForms(t *testing.T) {
 	}
 }
 
-func TestSpreadCoversItsRange(t *testing.T) {
-	if got := spread(5, 4, 8); got != nil {
-		t.Errorf("an empty range gave %v", got)
-	}
-	if got := spread(3, 6, 8); !slices.Equal(got, []int{3, 4, 5, 6}) {
-		t.Errorf("a short range gave %v", got)
-	}
-	if got := spread(100, 180, 8); !slices.Equal(got, []int{110, 120, 130, 140, 150, 160, 170, 180}) {
-		t.Errorf("an even range gave %v", got)
-	}
-	wide := spread(2, 5000, 24)
-	if wide[len(wide)-1] != 5000 || wide[0] > 4 || !slices.IsSorted(wide) {
-		t.Errorf("a wide range gave %v", wide)
-	}
-	if at := slices.IndexFunc(wide, func(k int) bool { return k > 100 }); at < len(wide)/3 {
-		t.Errorf("a wide range leaves %d of %d probes under 100", at, len(wide))
-	}
-	for from := 1; from < 60; from++ {
-		for _, to := range []int{from, from + 1, from + 23, from + 24, from * 4, from*4 + 1, from * 90} {
-			got := spread(from, to, 24)
-			if len(got) == 0 || len(got) > 24 || got[0] < from || got[len(got)-1] > to || len(slices.Compact(slices.Clone(got))) != len(got) {
-				t.Fatalf("spread(%d, %d) = %v", from, to, got)
-			}
-		}
-	}
-}
-
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -273,11 +246,45 @@ func TestRateLimitedTooOftenSaysSo(t *testing.T) {
 		})
 		start := time.Now()
 		err := c.Query(t.Context(), "query { n }", nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "rate limited after 3 attempts") {
-			t.Fatalf("%v", err)
+		if err == nil || !strings.Contains(err.Error(), "rate limited after 3 attempts") || !Down(err) {
+			t.Fatalf("%v (down %v)", err, Down(err))
 		}
 		if took := time.Since(start); calls != 4 || took < time.Minute || took > 70*time.Second {
 			t.Errorf("%d calls over %v", calls, took)
+		}
+	})
+}
+
+func TestDownTellsAnOutageFromARefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ask := func(ctx context.Context, status int, body string, err error) error {
+			return answering(func(*http.Request) (*http.Response, error) {
+				if err != nil {
+					return nil, err
+				}
+				return reply(status, body), nil
+			}).Query(ctx, "query { n }", nil, nil)
+		}
+		for name, err := range map[string]error{
+			"no network":   ask(t.Context(), 0, "", errors.New("no such host")),
+			"a proxy page": ask(t.Context(), 502, "<html>", nil),
+			"switched off": ask(t.Context(), 403, `{"errors":[{"message":"disabled","status":403}]}`, nil),
+		} {
+			if !Down(err) {
+				t.Errorf("%s does not count as down: %v", name, err)
+			}
+		}
+		left, leave := context.WithCancel(t.Context())
+		leave()
+		for name, err := range map[string]error{
+			"nothing wrong":  nil,
+			"not found":      ask(t.Context(), 404, `{"errors":[{"message":"Not Found.","status":404}]}`, nil),
+			"the asker left": ask(left, 0, "", errors.New("no such host")),
+			"no match":       ErrNoMatch,
+		} {
+			if Down(err) {
+				t.Errorf("%s counts as down: %v", name, err)
+			}
 		}
 	})
 }
@@ -422,8 +429,9 @@ func TestARefreshBehindIsGivenUpAfterAWhile(t *testing.T) {
 		calls := 0
 		c := answering(func(r *http.Request) (*http.Response, error) {
 			calls++
-			<-r.Context().Done()
-			return nil, r.Context().Err()
+			res := reply(http.StatusTooManyRequests, "")
+			res.Header.Set("Retry-After", "121")
+			return res, nil
 		})
 		oldAnswer(c, "query { n }", 1)
 		ask := func() {
@@ -446,6 +454,7 @@ func TestARefreshBehindIsGivenUpAfterAWhile(t *testing.T) {
 			t.Error("a refresh given up marked AniList as down")
 		}
 		ask()
+		time.Sleep(time.Second)
 		synctest.Wait()
 		if calls != 2 {
 			t.Errorf("%d refreshes, want another after the first was given up", calls)

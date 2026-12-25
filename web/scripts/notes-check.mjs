@@ -25,6 +25,11 @@ check(
   ],
   'numbered and starred lists stay apart',
 )
+check(
+  parseNotes('- a\n\nAlso new:\n- b'),
+  [{ kind: 'ul', items: ['a'] }, { kind: 'p', text: 'Also new:' }, { kind: 'ul', items: ['b'] }],
+  'a list right under a line stays under it',
+)
 check(parseNotes(''), [], 'empty notes are nothing')
 check(
   spans('Use **Keep all** or `F`, as [the downloads page](https://github.com/Tons-7/yoru/pull/1) says.'),

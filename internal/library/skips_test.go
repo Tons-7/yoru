@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"yoru/internal/db"
 	"yoru/internal/metadata"
@@ -99,12 +100,13 @@ func TestMpvSkipRangesPreferChaptersAndFallBack(t *testing.T) {
 	p := NewPlayback(st, nil, nil, nil, t.TempDir(), slog.New(slog.DiscardHandler)).WithProber(both)
 
 	prefs, _ := st.Prefs(ctx, 7)
-	got, duration := p.skipRanges(ctx, req, "x.mkv", prefs)
+	info, _ := p.probe(ctx, 7, "x.mkv")
+	got, _, _ := p.skipRanges(ctx, req, info, prefs)
 	if len(got) != 2 || got[0].Kind != "op" || got[0].Start != 90 || got[1].Kind != "ed" {
 		t.Fatalf("chapters not used: %+v", got)
 	}
-	if duration <= 0 {
-		t.Errorf("the probed length was lost: %v", duration)
+	if info == nil || info.Duration <= 0 {
+		t.Errorf("the probed length was lost: %+v", info)
 	}
 
 	if err := st.SaveSkips(ctx, 52991, 1, []metadata.SkipTime{
@@ -117,7 +119,7 @@ func TestMpvSkipRangesPreferChaptersAndFallBack(t *testing.T) {
 	}}}
 	p = NewPlayback(st, nil, nil, nil, t.TempDir(), slog.New(slog.DiscardHandler)).WithProber(opOnly)
 
-	got, _ = p.skipRanges(ctx, req, "x.mkv", prefs)
+	got, _, _ = p.skipRanges(ctx, req, opOnly.info, prefs)
 	if len(got) != 2 {
 		t.Fatalf("got %+v, want the chapter opening and the stored ending", got)
 	}
@@ -132,11 +134,86 @@ func TestMpvSkipRangesPreferChaptersAndFallBack(t *testing.T) {
 
 	st.SaveOwnSkip(ctx, 7, 1, player.SkipRange{Kind: "op", Start: 95, End: 185, Source: "marked"})
 	st.SaveOwnSkip(ctx, 7, 1, player.SkipRange{Kind: "ed", Start: 1, End: 2, Source: "found"})
-	got, _ = p.skipRanges(ctx, req, "x.mkv", prefs)
+	got, _, _ = p.skipRanges(ctx, req, opOnly.info, prefs)
 	for _, r := range got {
 		if r.Part() == "op" && r.Source != "marked" || r.Part() == "ed" && r.Source != "aniskip" {
 			t.Errorf("%s came from %s", r.Kind, r.Source)
 		}
+	}
+}
+
+func TestPlayersGetTheRecapAndTimesOfThisFile(t *testing.T) {
+	st := skipStore(t)
+	ctx := context.Background()
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"found":true,"results":[{"interval":{"startTime":5,"endTime":60},"skipType":"recap","skipId":"r"}]}`)
+	}))
+	t.Cleanup(site.Close)
+	meta := metadata.New()
+	meta.SetURL("aniskip", site.URL)
+	if err := st.SetSetting(ctx, "playback.autoskip_recap", "true"); err != nil {
+		t.Fatal(err)
+	}
+	prefs, _ := st.Prefs(ctx, 7)
+	file := fakeProber{info: &transcode.MediaInfo{Duration: 1470, Chapters: []transcode.Chapter{
+		{Title: "Intro", Start: 90, End: 180, Kind: "op"},
+		{Title: "Credits", Start: 1350, End: 1440, Kind: "ed"},
+	}}}
+	p := NewPlayback(st, nil, nil, nil, t.TempDir(), slog.New(slog.DiscardHandler)).WithProber(file)
+	p.enricher = NewEnricher(st, meta, slog.New(slog.DiscardHandler))
+	if got, _, _ := p.skipRanges(ctx, PlayRequest{AnimeID: 7, Episode: 1}, file.info, prefs); !player.HasPart(got, "recap") || len(got) != 3 {
+		t.Errorf("with both songs in the chapters: %+v, want the recap too", got)
+	}
+
+	p.enricher = nil
+	p = p.WithProber(fakeProber{info: &transcode.MediaInfo{Duration: 1470}})
+	st.SaveOwnSkip(ctx, 7, 2, player.SkipRange{Kind: "op", Start: 60, End: 150, Source: "found", Length: 1440})
+	st.SaveOwnSkip(ctx, 7, 2, player.SkipRange{Kind: "ed", Start: 1300, End: 1390, Source: "marked", Length: 1440})
+	got, _, _ := p.skipRanges(ctx, PlayRequest{AnimeID: 7, Episode: 2}, &transcode.MediaInfo{Duration: 1470}, prefs)
+	if len(got) != 1 || got[0].Source != "marked" {
+		t.Errorf("times of a file 30 seconds shorter: %+v, want only the mark", got)
+	}
+}
+
+func TestSkipTimesFollowTheCutThatPlays(t *testing.T) {
+	ctx := context.Background()
+	tv, down := true, false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case down:
+			w.WriteHeader(http.StatusBadGateway)
+		case tv:
+			io.WriteString(w, `{"found":true,"results":[{"skipType":"op","skipId":"a","interval":{"startTime":10,"endTime":100}}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	st, meta := skipStore(t), metadata.New()
+	meta.SetURL("aniskip", srv.URL)
+	e := NewEnricher(st, meta, slog.New(slog.DiscardHandler))
+	stored := func() int {
+		ranges, err := st.SkipRanges(ctx, 7, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ranges)
+	}
+
+	if err := e.Skips(ctx, 7, 1, 1420); err != nil || stored() != 1 {
+		t.Fatalf("the TV cut: %v with %d times, want its opening", err, stored())
+	}
+	tv, down = false, true
+	if err := e.Skips(ctx, 7, 1, 1500); err == nil || stored() != 1 {
+		t.Fatalf("site down: %v with %d times, want the failure and the saved times kept", err, stored())
+	}
+	old := skipsRetryEvery
+	skipsRetryEvery = -time.Second
+	t.Cleanup(func() { skipsRetryEvery = old })
+	e.Skips(ctx, 7, 1, 1501)
+	down = false
+	if err := e.Skips(ctx, 7, 1, 1501); err != nil || stored() != 0 {
+		t.Fatalf("a longer cut: %v with %d times, want it asked again and the TV times gone", err, stored())
 	}
 }
 

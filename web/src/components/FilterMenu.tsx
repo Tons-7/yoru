@@ -1,24 +1,52 @@
 import { useCallback, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { cx } from '../lib/format'
-import { TextInput } from './ui'
-import { useAnchorBox, useDismiss, useModalFocus } from '../lib/hooks'
+import { Button, TextInput } from './ui'
+import { useAnchorBox, useDismiss, useModalFocus, walkOptions } from '../lib/hooks'
+
+export interface ListSource {
+  loading: boolean
+  retry: () => void
+}
+
+export function ListMissing({ list, className }: { list?: ListSource; className?: string }) {
+  return (
+    <div role="status" className={cx('flex flex-wrap items-center gap-2 text-[13px] text-base-400', className)}>
+      {!list || list.loading ? (
+        'Loading…'
+      ) : (
+        <>
+          Couldn't load these.
+          <Button size="sm" onClick={list.retry}>
+            Try again
+          </Button>
+        </>
+      )}
+    </div>
+  )
+}
 
 export function FilterMenu({
   label,
+  base,
   values,
   options,
   labels,
   featured,
   multiple = true,
+  list,
+  describedBy,
   onChange,
 }: {
   label: string
+  base?: string
   values: string[]
   options: string[]
   labels?: Record<string, string>
   featured?: string[]
   multiple?: boolean
+  list?: ListSource
+  describedBy?: string
   onChange: (values: string[]) => void
 }) {
   const [open, setOpen] = useState(false)
@@ -36,6 +64,7 @@ export function FilterMenu({
   const box = useAnchorBox(trigger, open)
 
   const wide = options.length > 12
+  const menuTop = box ? Math.max(8, Math.min(box.bottom + 6, window.innerHeight - 360)) : 0
   const shown = term
     ? options.filter((o) => pretty(o).toLowerCase().includes(term.toLowerCase()))
     : options
@@ -54,15 +83,16 @@ export function FilterMenu({
   const top = !term && featured ? featured.filter((o) => options.includes(o)) : []
   const listed = top.length > 0 ? shown.filter((o) => !top.includes(o)) : shown
 
-  const item = (option: string) => {
-    const on = values.includes(option)
+  const item = (option: string) => row(option, pretty(option), values.includes(option), () => toggle(option))
+
+  const row = (key: string, name: string, on: boolean, pick: () => void) => {
     return (
       <button
-        key={option}
+        key={key}
         type="button"
         role="option"
         aria-selected={on}
-        onClick={() => toggle(option)}
+        onClick={pick}
         className={cx(
           'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm transition-colors pointer-coarse:min-h-11',
           on ? 'bg-accent-500/20 text-accent-300' : 'text-base-200 hover:bg-base-700',
@@ -82,7 +112,7 @@ export function FilterMenu({
             )}
           </span>
         )}
-        <span className="first-letter:uppercase">{pretty(option)}</span>
+        <span className="first-letter:uppercase">{name}</span>
       </button>
     )
   }
@@ -94,6 +124,8 @@ export function FilterMenu({
         type="button"
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-label={base === undefined && !multiple && values.length === 1 ? `${label}: ${pretty(values[0])}` : undefined}
+        aria-describedby={describedBy}
         onClick={() => (open ? close() : setOpen(true))}
         className={cx(
           'flex h-9 items-center gap-1.5 rounded-full px-3.5 text-sm font-medium transition-colors pointer-coarse:min-h-11',
@@ -121,17 +153,22 @@ export function FilterMenu({
         createPortal(
           <div
             ref={menuRef}
-            role="listbox"
             data-portal-menu
+            onKeyDown={(e) => {
+              if (e.key !== 'ArrowDown' || e.defaultPrevented) return
+              e.preventDefault()
+              menuRef.current?.querySelector<HTMLElement>('[role="option"]')?.focus()
+            }}
             style={{
-              top: Math.min(box.bottom + 6, window.innerHeight - 360),
+              top: menuTop,
+              maxHeight: window.innerHeight - menuTop - 8,
               left: Math.max(
                 8,
                 Math.min(box.left, window.innerWidth - (wide ? 460 : 248)),
               ),
             }}
             className={cx(
-              'fixed z-50 max-w-[calc(100vw-16px)] animate-rise rounded-xl bg-base-750 p-1.5 shadow-panel',
+              'fixed z-50 flex max-w-[calc(100vw-16px)] flex-col animate-rise rounded-xl bg-base-750 p-1.5 shadow-panel',
               wide ? 'w-[27rem]' : 'w-60',
             )}
           >
@@ -142,36 +179,47 @@ export function FilterMenu({
                 onChange={(e) => setTerm(e.target.value)}
                 placeholder={`Filter ${label.toLowerCase()}…`}
                 aria-label={`Filter ${label.toLowerCase()}`}
-                className="mb-1.5 w-full"
+                className="mb-1.5 w-full shrink-0"
               />
             )}
 
-            {values.length > 0 && (
+            {values.length > 0 && base === undefined && (
               <button
                 type="button"
                 onClick={() => onChange([])}
-                className="mb-1 w-full rounded-lg px-2.5 py-1.5 text-left text-[13px] text-base-400 transition-colors hover:bg-base-700 hover:text-white pointer-coarse:min-h-11"
+                className="mb-1 w-full shrink-0 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-base-400 transition-colors hover:bg-base-700 hover:text-white pointer-coarse:min-h-11"
               >
                 Clear {label.toLowerCase()}
               </button>
             )}
 
-            <div
-              className={cx(
-                'max-h-80 overflow-y-auto scrollbar-thin',
-                wide && 'grid grid-cols-2 gap-x-1',
-              )}
-            >
-            {top.length > 0 && <GroupHeading>Popular</GroupHeading>}
-            {top.map(item)}
-            {top.length > 0 && <GroupHeading>{`All ${label.toLowerCase()}`}</GroupHeading>}
-            {listed.map(item)}
-            {top.length + listed.length === 0 && (
-              <p className="col-span-2 px-2.5 py-3 text-center text-[13px] text-base-400">
-                Nothing matches “{term}”.
-              </p>
+            {options.length === 0 && base === undefined ? (
+              <ListMissing list={list} className="px-2.5 py-2" />
+            ) : top.length + listed.length === 0 && base === undefined ? (
+              <p className="px-2.5 py-3 text-center text-[13px] text-base-400">Nothing matches “{term}”.</p>
+            ) : (
+              <div
+                role="listbox"
+                aria-label={describedBy ? undefined : label}
+                aria-labelledby={describedBy}
+                aria-multiselectable={multiple || undefined}
+                onKeyDown={walkOptions}
+                className={cx(
+                  'max-h-80 min-h-0 overflow-y-auto scrollbar-thin',
+                  wide && 'grid grid-cols-2 gap-x-1',
+                )}
+              >
+                {base !== undefined &&
+                  row('', base, values.length === 0, () => {
+                    onChange([])
+                    close()
+                  })}
+                {top.length > 0 && <GroupHeading>Popular</GroupHeading>}
+                {top.map(item)}
+                {top.length > 0 && <GroupHeading>{`All ${label.toLowerCase()}`}</GroupHeading>}
+                {listed.map(item)}
+              </div>
             )}
-            </div>
           </div>,
           document.body,
         )}

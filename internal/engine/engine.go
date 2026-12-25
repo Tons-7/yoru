@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -63,6 +65,9 @@ type Engine struct {
 
 	doomed map[string]doomedFile
 
+	removing map[metainfo.Hash]chan struct{}
+	kept     map[metainfo.Hash]bool
+
 	secret string
 	closed bool
 
@@ -71,7 +76,9 @@ type Engine struct {
 	downLimit *rate.Limiter
 
 	bound   bindAddrs
+	noV4    int
 	offline bool
+	away    atomic.Bool
 	keepIDs map[metainfo.Hash]int
 
 	carry       *sessionDoc
@@ -80,6 +87,8 @@ type Engine struct {
 
 	unclean     bool
 	marked      bool
+	restored    bool
+	unmarked    atomic.Bool
 	uncleanOnce sync.Once
 
 	crashChecked map[metainfo.Hash]bool
@@ -94,8 +103,12 @@ type entry struct {
 	t        *bt.Torrent
 	trackers []string
 
+	files    sync.Mutex
 	selected map[int]bool
+	resting  map[int]bool
+	freeing  map[int]bool
 	paused   bool
+	applying sync.Mutex
 	prio     sync.Mutex
 	lead     int
 	first    int
@@ -104,6 +117,7 @@ type entry struct {
 
 	verifying bool
 	err       string
+	refused   bool
 
 	writeErr   string
 	writeErrAt time.Time
@@ -143,6 +157,8 @@ func New(opts Options, log *slog.Logger) (*Engine, error) {
 		byHash:    map[metainfo.Hash]*entry{},
 		nextID:    1,
 		inspected: map[metainfo.Hash]*inspection{},
+		removing:  map[metainfo.Hash]chan struct{}{},
+		kept:      map[metainfo.Hash]bool{},
 		known:     map[metainfo.Hash]map[string]remembered{},
 		peers:     newLedger(),
 		names:     newLayout(opts.CacheDir),
@@ -244,6 +260,12 @@ func (e *Engine) start() error {
 	}
 
 	e.mu.Lock()
+	if e.limits.Adapter != bind.adapter {
+		e.mu.Unlock()
+		cl.Close()
+		pieces.Close()
+		return e.start()
+	}
 	e.keepIDs = make(map[metainfo.Hash]int, len(e.byHash))
 	for hash, en := range e.byHash {
 		e.keepIDs[hash] = en.id
@@ -257,7 +279,15 @@ func (e *Engine) start() error {
 	clear(e.byID)
 	clear(e.byHash)
 	clear(e.inspected)
-	e.cl, e.pieces, e.bound, e.offline = cl, pieces, bind, false
+	bound := bind
+	if bind.v4 == nil || bind.v6 == nil || listensOnV4(cl) {
+		e.noV4 = 0
+	} else if e.noV4 < maxV4Retries {
+		e.noV4++
+		bound.v4 = nil
+		e.log.Info("the chosen network's IPv4 address can't be used yet; trying again", "address", bind.v4.String())
+	}
+	e.cl, e.pieces, e.bound, e.offline = cl, pieces, bound, false
 	limits := e.limits
 	e.mu.Unlock()
 	cl.SetUploads(limits.Upload != torrent.UploadNever, true)
@@ -274,6 +304,7 @@ func (e *Engine) start() error {
 	}
 	e.mu.Lock()
 	e.keepIDs = nil
+	e.restored = true
 	e.mu.Unlock()
 	e.janitorOnce.Do(func() { go e.janitor() })
 	e.log.Info("torrent engine started", "peer_port", cl.LocalPort(), "api", e.Addr(), "network", cmp.Or(bind.String(), "any"))
@@ -310,7 +341,7 @@ func (e *Engine) clientConfig(pieces storage.PieceCompletion, port int) *bt.Clie
 	}
 	cfg.DataDir = e.opts.CacheDir
 	cfg.DhtNodesFile = filepath.Join(e.opts.SessionDir, "dht-nodes")
-	cfg.DefaultStorage = files{base: e.opts.CacheDir, pieces: pieces, names: e.names, vanished: e.vanished}
+	cfg.DefaultStorage = files{base: e.opts.CacheDir, pieces: pieces, names: e.names, vanished: e.vanished, away: &e.away, unmarked: &e.unmarked}
 	cfg.ListenPort = port
 	if e.opts.PeerLimit > 0 {
 		cfg.EstablishedConnsPerTorrent = e.opts.PeerLimit
@@ -336,6 +367,7 @@ func (e *Engine) clientConfig(pieces storage.PieceCompletion, port int) *bt.Clie
 	cfg.NoUpload = e.limits.Upload == torrent.UploadNever
 	e.mu.Unlock()
 	cfg.StopSeedingWhenComplete = true
+	cfg.DisableWebseeds = true
 	cfg.DownloadRateLimiter = e.downLimit
 	cfg.Slogger = slog.New(warnOnly{e.log.Handler()})
 	e.peers.hook(cfg)
@@ -374,7 +406,7 @@ func (e *Engine) Stop() {
 		return
 	}
 	e.closed = true
-	cl, pieces, marked := e.cl, e.pieces, e.marked
+	cl, pieces, marked, checksNoted := e.cl, e.pieces, e.marked, e.restored || !e.unclean
 	e.mu.Unlock()
 
 	shutdown, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -388,7 +420,7 @@ func (e *Engine) Stop() {
 	if pieces != nil {
 		pieces.Close()
 	}
-	if marked && saved {
+	if marked && saved && checksNoted && !e.unmarked.Load() {
 		os.Remove(filepath.Join(e.opts.SessionDir, runningMarker))
 	}
 }
@@ -404,7 +436,7 @@ func (e *Engine) expireInspectedLocked(now time.Time) (looking []*bt.Torrent) {
 			continue
 		}
 		delete(e.inspected, hash)
-		if _, managed := e.byHash[hash]; !managed {
+		if e.entryOfLocked(hash, in.t) == nil {
 			in.t.Drop()
 			delete(e.known, hash)
 			e.names.forget(hash)
@@ -440,8 +472,10 @@ func (e *Engine) janitor() {
 			e.remember(t.InfoHash(), peers, now)
 			e.mu.Unlock()
 		}
+		e.driveBack(entries)
 		for _, en := range entries {
 			e.retryWrites(en, now)
+			e.freeWaiting(en)
 			e.prioritize(en)
 			e.shed(en, now)
 			e.rescue(en, now)
@@ -452,12 +486,20 @@ func (e *Engine) janitor() {
 	}
 }
 
+func (e *Engine) limitDelay() time.Duration {
+	limit, tokens := e.downLimit.Limit(), e.downLimit.Tokens()
+	if limit == rate.Inf || limit <= 0 || tokens >= 0 {
+		return 0
+	}
+	return time.Duration(-tokens / float64(limit) * float64(time.Second))
+}
+
 func (e *Engine) shed(en *entry, now time.Time) {
 	if en.t.Info() == nil || en.t.Stats().ActivePeers < 2 {
 		return
 	}
-	for _, pc := range e.peers.silent(en.t.PeerConns(), now) {
-		e.log.Info("dropped a peer that stopped sending", "name", en.t.Name(), "peer", addrOf(pc), "quietFor", shedAfter)
+	for _, pc := range e.peers.silent(en.t.PeerConns(), now.Add(-e.limitDelay())) {
+		e.log.Info("dropped a peer that stopped sending", "name", en.t.Name(), "peer", tagOf(pc), "quietFor", shedAfter)
 		pc.Close()
 	}
 }
@@ -483,13 +525,13 @@ func (e *Engine) rescue(en *entry, now time.Time) {
 		if t.Piece(s.wait.piece).State().Complete {
 			continue
 		}
-		stale, holders := e.peers.holding(t.PeerConns(), s.wait.piece, rescueAfter, now)
+		stale, holders := e.peers.holding(t.PeerConns(), s.wait.piece, rescueAfter, now.Add(-e.limitDelay()))
 		if t.Stats().ConnectedSeeders < 2 {
 			stale = nil
 		}
 		for _, pc := range stale {
 			e.log.Info("dropped a peer holding the piece a stream waits on", "name", t.Name(), "piece", s.wait.piece,
-				"peer", addrOf(pc), "waited", now.Sub(s.wait.since).Round(time.Second))
+				"peer", tagOf(pc), "waited", now.Sub(s.wait.since).Round(time.Second))
 			pc.Close()
 		}
 		if holders > 0 {
@@ -541,6 +583,8 @@ func (e *Engine) quieten(en *entry) {
 	if en.t.Info() == nil {
 		return
 	}
+	en.prio.Lock()
+	defer en.prio.Unlock()
 	e.mu.Lock()
 	quiet := en.paused || (e.busy && !wantsData(en))
 	changed := quiet != en.quiet
@@ -556,11 +600,17 @@ func (e *Engine) quieten(en *entry) {
 	}
 }
 
-func addrOf(pc *bt.PeerConn) string {
+var peerSeed = maphash.MakeSeed()
+
+func peerTag(addr string) string {
+	return fmt.Sprintf("%08x", uint32(maphash.String(peerSeed, addr)))
+}
+
+func tagOf(pc *bt.PeerConn) string {
 	if pc.RemoteAddr == nil {
 		return ""
 	}
-	return pc.RemoteAddr.String()
+	return peerTag(pc.RemoteAddr.String())
 }
 
 func wantsData(en *entry) bool {

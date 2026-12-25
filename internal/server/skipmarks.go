@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,34 +37,36 @@ func (s *Server) markSkip(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusBadRequest, map[string]any{"error": "an opening or ending runs 5 seconds to 5 minutes"})
 		return
 	}
-	mark := player.SkipRange{Kind: body.Kind, Start: body.Start, End: body.End, Source: "marked"}
+	mark := player.SkipRange{Kind: body.Kind, Start: body.Start, End: body.End, Source: "marked", Length: body.Duration}
 	snapped := s.snapMark(r.Context(), body.AnimeID, body.Episode, &mark)
 	if err := s.store.SaveOwnSkip(r.Context(), body.AnimeID, body.Episode, mark); err != nil {
 		s.fail(w, "mark skip", err)
 		return
 	}
-	go s.afterMark(body.AnimeID, body.Episode, mark, body.Duration)
+	s.findMu.Lock()
+	s.markedAt[sessionID(body.AnimeID, body.Episode)] = time.Now()
+	s.findMu.Unlock()
+	time.AfterFunc(markSettles, func() { s.shareMarks(body.AnimeID, body.Episode) })
+	go s.afterMark(body.AnimeID, body.Episode, mark)
 	send(w, http.StatusOK, map[string]any{"ok": true, "start": mark.Start, "end": mark.End, "snapped": snapped})
 }
 
 func (s *Server) snapMark(ctx context.Context, animeID, episode int, mark *player.SkipRange) string {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	path, ok := s.episodeOnDisk(ctx, animeID, episode)
+	path, live := s.releaseOnDisk(ctx, animeID, episode, mark.Length)
 	var chapters []transcode.Chapter
-	live := false
-	if s.streams != nil {
-		if session, found := s.streams.Episode(sessionID(animeID, episode)); found {
-			live = true
-			if !ok {
+	if live {
+		if session, found := s.streams.EpisodeOf(sessionID(animeID, episode), mark.Length); found {
+			if path == "" {
 				path = session.Source
 			}
 			if session.Info != nil {
 				chapters = session.Info.Chapters
 			}
 		}
-	}
-	if !live && ok {
+	} else if onDisk, ok := s.episodeOnDisk(ctx, animeID, episode); ok {
+		path = onDisk
 		if info, err := transcode.NewProber(s.cfg.Tool("ffprobe")).Probe(ctx, path); err == nil {
 			chapters = info.Chapters
 		}
@@ -124,19 +128,47 @@ func skipSpan(start, end float64) bool {
 	return start >= 0 && span >= 5 && span <= 300
 }
 
-func (s *Server) afterMark(animeID, episode int, mark player.SkipRange, duration float64) {
-	ctx, cancel := detached(2 * time.Minute)
+var markSettles = 5 * time.Minute
+
+func (s *Server) shareMarks(animeID, episode int) {
+	if s.enricher == nil {
+		return
+	}
+	key := sessionID(animeID, episode)
+	s.findMu.Lock()
+	at, held := s.markedAt[key]
+	settled := !held || time.Since(at) >= markSettles
+	if settled {
+		delete(s.markedAt, key)
+	}
+	s.findMu.Unlock()
+	if !settled {
+		return
+	}
+	ctx, cancel := detached(30 * time.Second)
 	defer cancel()
-	if s.enricher != nil {
-		if err := s.enricher.ShareSkip(ctx, animeID, episode, mark, duration); err != nil {
-			s.log.Debug("share marked skip", "anime", animeID, "err", err)
+	own, err := s.store.OwnSkips(ctx, animeID, episode)
+	if err != nil {
+		s.log.Debug("read marked skips", "anime", animeID, "err", err)
+	}
+	for _, r := range own {
+		if r.Source == "marked" {
+			s.shareSkip(animeID, episode, r, r.Length)
 		}
 	}
+}
+
+func (s *Server) afterMark(animeID, episode int, mark player.SkipRange) {
+	ctx, cancel := detached(2 * time.Minute)
+	defer cancel()
 	if !skipfind.Usable(mark.End - mark.Start) {
 		return
 	}
-	path, ok := s.episodeOnDisk(ctx, animeID, episode)
-	if !ok || !s.canFind() {
+	path, playing := s.releaseOnDisk(ctx, animeID, episode, mark.Length)
+	if !playing {
+		path, _ = s.episodeOnDisk(ctx, animeID, episode)
+	}
+	if path == "" || !s.canFind() {
 		return
 	}
 	items, err := skipfind.Fingerprint(ctx, s.cfg.Tool("ffmpeg"), path, mark.Start, mark.End-mark.Start)
@@ -160,18 +192,36 @@ func (s *Server) forgetSkipMarks(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, "forget skip marks", err)
 		return
 	}
+	s.findMu.Lock()
+	delete(s.findTried, sessionID(body.AnimeID, body.Episode))
+	s.findMu.Unlock()
 	send(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) voteSkip(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID string `json:"id"`
-		Up bool   `json:"up"`
+		ID      string `json:"id"`
+		Up      bool   `json:"up"`
+		AnimeID int    `json:"animeId"`
+		Episode int    `json:"episode"`
+		Kind    string `json:"kind"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
-	if s.enricher != nil {
+	var err error
+	switch {
+	case body.Up:
+	case body.ID != "":
+		err = s.store.RejectSkip(r.Context(), body.ID)
+	case body.Kind == "op" || body.Kind == "ed":
+		err = s.store.RejectFound(r.Context(), body.AnimeID, body.Episode, body.Kind)
+	}
+	if err != nil {
+		s.fail(w, "wrong skip", err)
+		return
+	}
+	if s.enricher != nil && body.ID != "" {
 		go func() {
 			ctx, cancel := detached(time.Minute)
 			defer cancel()
@@ -184,34 +234,48 @@ func (s *Server) voteSkip(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) skipFinder(w http.ResponseWriter, _ *http.Request) {
-	send(w, http.StatusOK, map[string]any{"available": s.canFind()})
+	_, err := exec.LookPath(s.cfg.Tool("ffmpeg"))
+	send(w, http.StatusOK, map[string]any{"available": s.canFind(), "missing": err != nil})
 }
 
-var finderCheck struct {
+type toolCheck struct {
 	sync.Mutex
 	tool string
 	ok   bool
 	at   time.Time
 }
 
+var finderCheck, drawCheck toolCheck
+
 func (s *Server) canFind() bool {
-	tool := s.cfg.Tool("ffmpeg")
-	finderCheck.Lock()
-	stale := finderCheck.tool != tool || !finderCheck.ok && time.Since(finderCheck.at) > 10*time.Minute
-	known := finderCheck.ok
+	return finderCheck.has(s.cfg.Tool("ffmpeg"), "-muxers", "chromaprint")
+}
+
+func (s *Server) canDrawSubtitles() bool {
+	return drawCheck.has(s.cfg.Tool("ffmpeg"), "-filters", "subtitles")
+}
+
+func (c *toolCheck) has(tool, list, name string) bool {
+	c.Lock()
+	stale := c.tool != tool || !c.ok && time.Since(c.at) > 10*time.Minute
+	known := c.ok
 	if stale {
-		finderCheck.at = time.Now()
+		c.at = time.Now()
 	}
-	finderCheck.Unlock()
+	c.Unlock()
 	if !stale {
 		return known
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := proc.Hide(exec.CommandContext(ctx, tool, "-hide_banner", "-muxers")).Output()
-	ok := err == nil && strings.Contains(string(out), "chromaprint")
-	finderCheck.Lock()
-	finderCheck.tool, finderCheck.at, finderCheck.ok = tool, time.Now(), ok
-	finderCheck.Unlock()
+	out, err := proc.Hide(exec.CommandContext(ctx, tool, "-hide_banner", list)).Output()
+	ok := err == nil && slices.Contains(strings.Fields(string(out)), name)
+	at := time.Now()
+	if _, ran := errors.AsType[*exec.ExitError](err); err != nil && !ran {
+		at = time.Time{}
+	}
+	c.Lock()
+	c.tool, c.at, c.ok = tool, at, ok
+	c.Unlock()
 	return ok
 }

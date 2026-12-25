@@ -116,6 +116,32 @@ func TestEmptySecretClearsIt(t *testing.T) {
 	}
 }
 
+func TestBlankKeysGoBackToYorusOwnSignIn(t *testing.T) {
+	client := mal.New(slog.New(slog.NewTextHandler(io.Discard, nil)), mal.WithCredentials(mal.YoruClientID, ""))
+	h := newHarness(t, config.Config{Addr: "127.0.0.1:4321"}, nil, func(d *Deps) { d.MAL = client })
+
+	for _, provider := range []string{"anilist", "mal"} {
+		before := trackerByName(t, h, provider)
+		if before["ownKeys"] != false {
+			t.Errorf("%s: ownKeys = %v before any were saved", provider, before["ownKeys"])
+		}
+		h.doJSON(t, "POST", "/api/trackers", map[string]any{"provider": provider, "clientId": "mine", "clientSecret": "shh"})
+		if got := trackerByName(t, h, provider); got["ownKeys"] != true || got["clientId"] != "mine" {
+			t.Errorf("%s with own keys: %v", provider, got)
+		}
+		h.doJSON(t, "POST", "/api/trackers", map[string]any{"provider": provider, "clientId": ""})
+		after := trackerByName(t, h, provider)
+		for _, key := range []string{"ownKeys", "clientId", "configured", "hasSecret"} {
+			if after[key] != before[key] {
+				t.Errorf("%s: %s = %v after a blank save, want %v", provider, key, after[key], before[key])
+			}
+		}
+	}
+	if client.ClientID() != mal.YoruClientID {
+		t.Errorf("MyAnimeList signs in with %q", client.ClientID())
+	}
+}
+
 func TestTrackerSecretIsNeverReturned(t *testing.T) {
 	h := newHarness(t, config.Config{Addr: "127.0.0.1:4321"}, nil)
 
