@@ -15,7 +15,7 @@ export function useCardSize(card: RefObject<HTMLElement | null>): CardSize {
         player = el.offsetParent
         watch.observe(player)
       }
-      const { width, height } = player.getBoundingClientRect()
+      const { clientWidth: width, clientHeight: height } = player
       setSize(
         width >= 1500 && height >= 850 ? '2xl' : width >= 1100 && height >= 600 ? 'xl' : width >= 700 && height >= 400 ? 'lg' : 'md',
       )

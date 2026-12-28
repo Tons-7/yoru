@@ -144,11 +144,11 @@ function aroundOf(el: HTMLElement | null) {
 }
 
 function focusNear(around: HTMLElement[], onlyLost = false) {
-  const near = around.find((el) => el.isConnected)
+  const near = around.find((el) => el.isConnected && !el.closest('[data-gone]'))
   const now = near?.ownerDocument.activeElement
   if (!near || near.contains(now ?? null) || (onlyLost && now && now !== near.ownerDocument.body)) return
   near
-    .querySelector<HTMLElement>('button:not([disabled]), a[href], [tabindex="0"]')
+    .querySelector<HTMLElement>(':is(button:not([disabled]), a[href], [tabindex="0"]):not([data-gone], [data-gone] *)')
     ?.focus({ preventScroll: near !== around[0] })
 }
 

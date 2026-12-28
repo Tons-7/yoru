@@ -483,6 +483,16 @@
   }
 }
 
+[data-gone] {
+  pointer-events: none;
+}
+
+[data-gone],
+[data-gone] * {
+  animation: none !important;
+  transition: none !important;
+}
+
 :fullscreen,
 :fullscreen video,
 :fullscreen canvas {

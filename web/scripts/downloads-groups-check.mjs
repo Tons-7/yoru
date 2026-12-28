@@ -120,7 +120,7 @@ const listed = await inShowOne().allInnerTexts()
 check(listed.join(',') === 'Episode 2,Episode 3', 'an opened group lists its episodes in order', listed.join(','))
 await page.screenshot({ path: `${SHOTS}/downloads-groups.png` })
 await toggle('Show One').click()
-check((await inShowOne().count()) === 0, 'and closes again')
+check(await settled('the closed group', page.waitForFunction(() => !document.querySelector('[data-gone]'), null, { timeout: 1000 })) && (await inShowOne().count()) === 0, 'and closes again')
 
 await rowOf('Show One').getByRole('button', { name: 'Keep all' }).click()
 await settled('the Kept message', page.getByText(/^Kept 2 episodes\./).waitFor({ timeout: 8000 }))
@@ -311,7 +311,7 @@ check(await settled('the whole list', list.getByText('Right Show').first().waitF
 
 calls.length = 0
 await half.getByRole('button', { name: /^Remove / }).click()
-check((await half.count()) === 0 && calls.length === 0, 'a half download has a Remove button, with Undo')
+check(await settled('the removed row', half.waitFor({ state: 'detached', timeout: 1000 })) && calls.length === 0, 'a half download has a Remove button, with Undo')
 for (let i = 0; i < 80 && calls.length < 1; i++) await page.waitForTimeout(200)
 check(calls.join(' | ') === 'DELETE half', 'and is then deleted', calls.join(' | '))
 

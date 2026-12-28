@@ -377,6 +377,7 @@ function ShowRow({
 
   return (
     <li
+      data-grow="row"
       data-show={group.animeId}
       className={cx(
         'flex items-center gap-2 rounded-xl p-2 transition-[background-color,box-shadow]',

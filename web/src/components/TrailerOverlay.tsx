@@ -67,7 +67,7 @@ export function TrailerOverlay({ videoId, otherId, onClose }: { videoId: string;
       role="dialog"
       aria-modal="true"
       aria-label="Trailer"
-      className="fixed inset-0 z-50 flex touch-none items-center outline-hidden justify-center bg-black/85 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex animate-fade-in touch-none items-center outline-hidden justify-center bg-black/85 p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <button

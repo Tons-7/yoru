@@ -223,6 +223,7 @@ export function StatusMenu({
 function Confirming({ children }: { children: ReactNode }) {
   return (
     <div
+      data-grow="row"
       onClick={(e) => e.stopPropagation()}
       className="mt-1 flex flex-wrap items-center gap-2 border-t border-base-700 px-2.5 py-2 **:data-confirm-note:basis-full"
     >

@@ -194,7 +194,7 @@ check(await until(() => unfold(S2).isVisible()), 'the arrow folds the card')
 check(await unfold(S2).evaluate((el) => el === document.activeElement), 'and keeps the focus')
 const folded = list.locator('> li', { has: unfold(S2) })
 check(/3 episodes · 2 to 4 in line/.test(await folded.innerText()), 'folded, it says where it waits', (await folded.innerText()).replace(/\n/g, ' | '))
-check((await folded.locator('li').count()) === 0, 'and lists nothing')
+check(await until(async () => (await folded.locator('li').count()) === 0, 1000), 'and lists nothing')
 check((await folded.getByRole('link').getAttribute('href')) === '/anime/1', 'its poster opens the show')
 await page.screenshot({ path: `${SHOTS}/downloads-look-folded.png` })
 

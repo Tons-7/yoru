@@ -17,8 +17,10 @@ import { playingNow } from './lib/miniplayer'
 import { refreshDownloads, refreshListState } from './lib/queries'
 import { reach, watchReach } from './lib/reach'
 import { restoreTheme } from './lib/theme'
+import { startMotion } from './lib/motion'
 
 restoreTheme()
+startMotion()
 
 const networkMode = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) ? 'always' : 'online'
 

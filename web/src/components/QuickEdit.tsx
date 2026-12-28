@@ -337,7 +337,7 @@ function EditBody({ item, onClose }: { item: LibraryItem; onClose: () => void })
           ))}
         </div>
         {confirmRewatch && (
-          <div className="mt-2 flex flex-wrap items-center gap-2">
+          <div data-grow="row" className="mt-2 flex flex-wrap items-center gap-2">
             <ConfirmInline
               note="Progress and ticks reset"
               label="Rewatch"

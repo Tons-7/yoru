@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { cx } from '../lib/format'
 import { useAccess } from '../lib/queries'
-import { useRoomToasts, type Room, type ToastLine } from '../lib/together'
+import { onlyEmoji, useRoomToasts, type Room, type ToastLine } from '../lib/together'
 import { Button, TextInput } from './ui'
 
 export function RoomAvatar({
@@ -186,20 +186,25 @@ export function RoomToast({ room, line, big = false }: { room: Room; line: Toast
   if (line.kind === 'react' && (line.count ?? 1) > 1) {
     return (
       <span
+        data-grow="row"
         className={cx(
-          'animate-enter rounded-full bg-base-950/85 px-3 py-1 text-xl leading-tight text-white ring-1 ring-white/10 backdrop-blur-sm motion-reduce:animate-none',
-          big && 'lg:px-4 lg:text-3xl',
+          'rounded-full bg-base-950/85 px-3 py-1 text-2xl leading-tight text-white ring-1 ring-white/10 backdrop-blur-sm',
+          big && 'lg:px-4 lg:text-4xl',
         )}
       >
-        {line.text} <span className={cx('text-sm font-semibold tabular-nums', big && 'lg:text-base')}>×{line.count}</span>
+        {line.text}{' '}
+        <span key={line.count} data-grow="bump" className={cx('inline-block text-sm font-semibold tabular-nums', big && 'lg:text-base')}>
+          ×{line.count}
+        </span>
       </span>
     )
   }
   if (line.kind === 'event') {
     return (
       <span
+        data-grow="row"
         className={cx(
-          'animate-enter rounded-full bg-base-950/85 px-3 py-1 text-xs text-white/85 ring-1 ring-white/10 backdrop-blur-sm motion-reduce:animate-none',
+          'rounded-full bg-base-950/85 px-3 py-1 text-xs text-white/85 ring-1 ring-white/10 backdrop-blur-sm',
           big && 'lg:px-4 lg:py-1.5 lg:text-sm',
         )}
       >
@@ -209,16 +214,17 @@ export function RoomToast({ room, line, big = false }: { room: Room; line: Toast
   }
   return (
     <span
+      data-grow="row"
       className={cx(
-        'flex max-w-full animate-enter items-start gap-2 rounded-xl bg-base-950/90 py-1.5 pr-3 pl-1.5 text-left ring-1 ring-white/10 backdrop-blur-sm motion-reduce:animate-none',
+        'flex max-w-full items-start gap-2 rounded-xl bg-base-950/90 py-1.5 pr-3 pl-1.5 text-left ring-1 ring-white/10 backdrop-blur-sm',
         big && 'lg:gap-2.5 lg:rounded-2xl lg:py-2 lg:pr-4 lg:pl-2',
       )}
     >
       <RoomAvatar name={line.from ?? '?'} src={room.avatarOf(line.member)} big={big} />
       <span className="min-w-0">
         <span className={cx('block truncate text-xs font-semibold text-accent-300', big && 'lg:text-sm')}>{line.from}</span>
-        {line.kind === 'react' ? (
-          <span className={cx('block text-2xl leading-tight', big && 'lg:text-4xl')}>{line.text}</span>
+        {line.kind === 'react' || onlyEmoji(line.text) ? (
+          <span className={cx('line-clamp-4 text-2xl leading-tight break-words', big && 'lg:text-4xl')}>{line.text}</span>
         ) : (
           <span className={cx('line-clamp-4 text-sm leading-snug break-words text-white', big && 'lg:text-lg')}>{line.text}</span>
         )}
@@ -244,7 +250,7 @@ export function TogetherToasts({ room, on, big = false }: { room: Room; on: bool
         )}
       >
         {waiting && (
-          <span className={cx('rounded-full bg-base-950/75 px-3 py-1 text-xs text-amber-200 backdrop-blur-sm', big && 'lg:px-4 lg:py-1.5 lg:text-sm')}>
+          <span data-grow="row" className={cx('rounded-full bg-base-950/75 px-3 py-1 text-xs text-amber-200 backdrop-blur-sm', big && 'lg:px-4 lg:py-1.5 lg:text-sm')}>
             {waitingLine}
           </span>
         )}
@@ -260,7 +266,7 @@ export function TogetherToasts({ room, on, big = false }: { room: Room; on: bool
 export function MoreToasts({ more, big = false }: { more: number; big?: boolean }) {
   if (more <= 0) return null
   return (
-    <span className={cx('rounded-full bg-base-950/75 px-3 py-1 text-xs text-white/80 backdrop-blur-sm', big && 'lg:px-4 lg:py-1.5 lg:text-sm')}>
+    <span data-grow="row" className={cx('rounded-full bg-base-950/75 px-3 py-1 text-xs text-white/80 backdrop-blur-sm', big && 'lg:px-4 lg:py-1.5 lg:text-sm')}>
       +{more} more in the chat
     </span>
   )

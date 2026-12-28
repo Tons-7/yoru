@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
@@ -6,6 +6,7 @@ import { api, ApiError, query, type ReleaseCandidate } from '../lib/api'
 import { bytes, cx } from '../lib/format'
 import { Badge, Button, CloseButton, Skeleton, TextInput } from './ui'
 import { useDismiss, useModalFocus } from '../lib/hooks'
+import { useSmoothHeight } from '../lib/motion'
 import { usePortalHome } from './keys'
 
 interface Found {
@@ -87,7 +88,7 @@ export function ReleasePicker({
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" />
+      <div className="absolute inset-0 animate-fade-in bg-black/70 backdrop-blur-sm" />
       <div
         ref={panel}
         role="dialog"
@@ -292,7 +293,7 @@ function Why({ reasons }: { reasons: string[] }) {
         {open ? 'Hide why' : 'Why this rank'}
       </button>
       {open && (
-        <ul className="mt-1 list-disc space-y-0.5 pl-4">
+        <ul data-grow="row" className="mt-1 list-disc space-y-0.5 pl-4">
           {reasons.map((reason) => (
             <li key={reason}>{reason}</li>
           ))}
@@ -304,9 +305,11 @@ function Why({ reasons }: { reasons: string[] }) {
 
 function CuratorNotes({ notes, compare, long }: { notes?: string; compare: string[]; long: boolean }) {
   const [open, setOpen] = useState(false)
+  const text = useRef<HTMLParagraphElement>(null)
+  useSmoothHeight(text, open)
   return (
     <div className="space-y-1 px-3 pb-2 text-xs text-base-400">
-      {notes && <p className={cx('whitespace-pre-line', long && !open && 'line-clamp-2')}>{notes}</p>}
+      {notes && <p ref={text} className={cx('whitespace-pre-line', long && !open && 'line-clamp-2')}>{notes}</p>}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         {long && (
           <button aria-expanded={open} onClick={() => setOpen((o) => !o)} className="inline-flex items-center py-1 font-medium text-accent-300 hover:underline pointer-coarse:min-h-11">

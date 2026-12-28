@@ -57,7 +57,7 @@ export function OpenInApp({ source, size, open, onClose }: { source: string; siz
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4">
-      <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" />
+      <div className="absolute inset-0 animate-fade-in bg-black/70 backdrop-blur-sm" />
       <div
         ref={panel}
         role="dialog"

@@ -268,7 +268,7 @@ export function SelectBar({
   const opener = useFocusBack(confirming)
 
   return (
-    <div className="sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-30 sm:bottom-4">
+    <div data-grow="row" className="sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-30 sm:bottom-4">
       <div
         role="toolbar"
         aria-label="Selected episodes"

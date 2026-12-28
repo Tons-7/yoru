@@ -86,7 +86,7 @@ export function AvatarEditor({ file, onCancel, onSave }: { file: File; onCancel:
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" />
+      <div className="absolute inset-0 animate-fade-in bg-black/70 backdrop-blur-sm" />
       <div
         ref={panel}
         role="dialog"

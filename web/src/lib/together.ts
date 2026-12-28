@@ -80,6 +80,11 @@ export interface RoomLine {
   reacts?: LineReact[]
 }
 
+const EMOJI = String.raw`(?:\p{RI}\p{RI}|[#*0-9]\uFE0F?\u20E3|(?![©®™])\p{ExtPict}(?:\uFE0F|\p{EMod})?[\u{E0020}-\u{E007F}]*(?:\u200D\p{ExtPict}(?:\uFE0F|\p{EMod})?)*)`
+const ONLY_EMOJI = new RegExp(String.raw`^(?:${EMOJI}\s*){1,30}$`, 'u')
+
+export const onlyEmoji = (text: string) => text.length <= 300 && ONLY_EMOJI.test(text)
+
 function toggleReact(reacts: LineReact[], emoji: string, me: Reactor): LineReact[] {
   const r = reacts.find((x) => x.emoji === emoji)
   if (!r) return [...reacts, { emoji, by: [me] }]

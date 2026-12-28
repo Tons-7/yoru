@@ -29,7 +29,7 @@ function Row({ item, showStatus }: { item: LibraryItem; showStatus: boolean }) {
   const p = useProgress(item)
   const { name, season } = seasonOf(item.title, item.format)
   return (
-    <li className="flex min-h-20 items-center gap-2 py-1.5">
+    <li data-grow="row" className="flex min-h-20 items-center gap-2 py-1.5">
       <Link to={`/anime/${item.id}`} className="flex min-w-0 flex-1 items-center gap-3 py-0.5" aria-label={item.title}>
         <Thumb item={item} className="w-12" />
         <span className="min-w-0 flex-1">

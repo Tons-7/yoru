@@ -1101,7 +1101,7 @@ function NotInterestedRow() {
             {shown.map((h) => {
               const title = h.title || `Show ${h.animeId}`
               return (
-                <li key={h.animeId} className="flex min-h-14 items-center gap-3 py-1.5">
+                <li key={h.animeId} data-grow="row" className="flex min-h-14 items-center gap-3 py-1.5">
                   <Link to={`/anime/${h.animeId}`} className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-base-100 transition-colors hover:text-white">
                     {h.cover ? (
                       <img src={h.cover} alt="" loading="lazy" decoding="async" className="aspect-2/3 w-8 shrink-0 rounded-md object-cover" />
@@ -2878,7 +2878,7 @@ function TrackerCard({ tracker, host }: { tracker: Tracker; host: boolean }) {
       {importFavs.isError && <p role="alert" className="text-xs text-red-300">{importFavs.error.message}</p>}
 
       {confirmingOut && (
-        <p className="text-xs text-base-500">
+        <p data-grow="row" className="text-xs text-base-500">
           Forgets the account on this computer. Watch history stays. The
           authorisation remains on your {tracker.name} account until you remove
           it there.
@@ -2886,7 +2886,7 @@ function TrackerCard({ tracker, host }: { tracker: Tracker; host: boolean }) {
       )}
 
       {pasting && quick && (
-        <div className="space-y-3 rounded-lg border border-base-850 bg-base-950/40 p-3">
+        <div data-grow="row" className="space-y-3 rounded-lg border border-base-850 bg-base-950/40 p-3">
           <p className="text-xs text-base-400">
             Approve Yoru on the AniList page that opened, then paste the code it shows here.
           </p>
@@ -2915,7 +2915,7 @@ function TrackerCard({ tracker, host }: { tracker: Tracker; host: boolean }) {
       )}
 
       {editing && (
-        <div className="space-y-3 rounded-lg border border-base-850 bg-base-950/40 p-3">
+        <div data-grow="row" className="space-y-3 rounded-lg border border-base-850 bg-base-950/40 p-3">
           <p className="text-xs text-base-400">
             Create an API client at{' '}
             <a

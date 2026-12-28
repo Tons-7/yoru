@@ -316,7 +316,7 @@ function ShowCard({ group, stopped }: { group: ShowGroup; stopped: boolean }) {
   const waiting = group.entries.filter(justWaiting).map((e) => e.q!.episode)
   const first = group.entries.findIndex(justWaiting)
   return (
-    <li className={row}>
+    <li data-grow="row" className={row}>
       <div className="flex items-center gap-2">
         {group.cover && <img src={group.cover} alt="" loading="lazy" className="h-9 w-6 shrink-0 rounded object-cover" />}
         <p className="truncate text-xs font-medium text-base-100">{group.title}</p>
@@ -346,7 +346,7 @@ function EpisodeLine({ d, stopped }: { d: Download; stopped: boolean }) {
   const retry = retryNote(d.queued, stopped)
   const unit = useSpeedUnit()
   return (
-    <li title={d.name}>
+    <li data-grow="row" title={d.name}>
       <p className="flex items-baseline gap-2 text-xs">
         {label && <span className="shrink-0 font-medium text-base-200">{label}</span>}
         {d.pinned && <span className="shrink-0 text-accent-300">playing</span>}
@@ -367,7 +367,7 @@ function QueuedLine({ q, note, failed, stopped }: Entry & { stopped: boolean }) 
     onSuccess: () => refreshDownloads(qc),
   })
   return (
-    <li>
+    <li data-grow="row">
       <p className="flex flex-wrap items-baseline gap-x-2 text-xs">
         <span className="shrink-0 font-medium text-base-200">Episode {q!.episode}</span>
         {got && <span className="shrink-0 text-base-500">{wholePercent(got.percent)}% on disk</span>}

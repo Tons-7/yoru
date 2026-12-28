@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Navigate, useLocation, useSearchParams } from 'react-router-dom'
@@ -11,6 +11,7 @@ import { PlayIcon } from '../components/PosterCard'
 import { useClampPage, useDismiss, useModalFocus } from '../lib/hooks'
 import { historyUpNext, outDay, timeLeft, type UpNext } from '../lib/libraryText'
 import { useMarkWatched } from '../lib/library'
+import { useFold } from '../lib/motion'
 import { refreshListState, useNow } from '../lib/queries'
 import { episodeCount } from '../lib/shelf'
 import { buttonClass, confirmPanel, confirmTitle, focusRing } from '../lib/ui'
@@ -269,6 +270,8 @@ function hours(seconds: number) {
 function Stats() {
   const [open, setOpen] = useState(false)
   const [picked, setPicked] = useState<string | null>(null)
+  const stats = useRef<HTMLElement>(null)
+  useFold(stats, open, 'block')
   const now = useNow()
   const { data, isError, isFetching, refetch } = useQuery({
     queryKey: ['watch-stats'],
@@ -324,7 +327,7 @@ function Stats() {
           <path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       </button>
-      <section id="watch-stats" className={cx('surface p-4', !open && 'max-sm:hidden')} aria-label="Watch stats">
+      <section ref={stats} id="watch-stats" className={cx('surface p-4', !open && 'max-sm:hidden')} aria-label="Watch stats">
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-5 xl:grid-cols-2">
           <Stat label="Last 7 days" value={hours(data.weekSeconds)} />
           <Stat label="Last 30 days" value={hours(data.monthSeconds)} />
@@ -413,7 +416,7 @@ function ShowGroup({
   const show = `/anime/${latest.animeId}`
 
   return (
-    <li className="surface overflow-hidden">
+    <li data-grow="row" className="surface overflow-hidden">
       <div className="flex items-center gap-3 p-3">
         <Link to={show} tabIndex={-1} aria-hidden className="shrink-0">
           {art ? (
@@ -513,7 +516,7 @@ function EpisodeRow({
   ].join(', ')
 
   return (
-    <li className="flex items-center border-t border-base-800/60">
+    <li data-grow="row" className="flex items-center border-t border-base-800/60">
       <Link
         to={`/watch/${entry.animeId}/${entry.episode}`}
         aria-label={said}

@@ -103,6 +103,7 @@ export const SavingJob = memo(function SavingJob({
       </div>
       {asking && (
         <div
+          data-grow="row"
           onKeyDown={(e) => {
             if (e.key !== 'Escape') return
             e.preventDefault()

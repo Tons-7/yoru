@@ -158,7 +158,7 @@ try {
 
   const panel = page.getByText('Playing on')
   check(await until(() => panel.isVisible()), 'the player becomes the TV’s remote')
-  check(await page.getByText('Living Room TV').isVisible(), 'naming the TV')
+  check(await page.getByText('Living Room TV', { exact: true }).isVisible(), 'naming the TV')
   check(await video.evaluate((v) => v.paused), 'the video here waits')
   await page.screenshot({ path: `${SHOTS}/cast-panel.png` })
   await page.getByRole('button', { name: 'Pause on the TV' }).click()

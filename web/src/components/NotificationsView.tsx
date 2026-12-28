@@ -202,7 +202,7 @@ function FeedRowItem({
     { label: 'Remove', run: () => onRemove(row), danger: true },
   ]
   return (
-    <li className={cx('flex items-center gap-2 py-2 pr-2 pl-3', row.unread.length > 0 && 'bg-sky-400/5')}>
+    <li data-grow="row" className={cx('flex items-center gap-2 py-2 pr-2 pl-3', row.unread.length > 0 && 'bg-sky-400/5')}>
       <span
         aria-hidden
         className={cx('size-2 shrink-0 rounded-full', row.unread.length > 0 ? 'bg-sky-400' : 'bg-transparent')}
@@ -401,7 +401,7 @@ function DeviceStatus() {
       }
     >
       {steps && help && (
-        <ol className="mt-3 list-decimal space-y-1 pl-5 text-sm text-base-300">
+        <ol data-grow="row" className="mt-3 list-decimal space-y-1 pl-5 text-sm text-base-300">
           {steps.map((step) => (
             <li key={step}>{step}</li>
           ))}
@@ -520,7 +520,7 @@ function AlertShowRow({
 }) {
   const { change, pending } = useAlertSwitch(show.animeId, show.title, onAlert)
   return (
-    <li className="flex items-center gap-3 py-2 pr-3 pl-3">
+    <li data-grow="row" className="flex items-center gap-3 py-2 pr-3 pl-3">
       <Link to={`/anime/${show.animeId}`} className="flex min-w-0 flex-1 items-center gap-3">
         {show.cover ? (
           <img src={show.cover} alt="" loading="lazy" className="h-14 w-10 shrink-0 rounded object-cover" />

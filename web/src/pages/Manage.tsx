@@ -1346,7 +1346,7 @@ function PcList({ host }: { host: boolean }) {
               )
             if ('offer' in r)
               return (
-                <li key={`offer-${r.offer.animeId}`} className={cx(card, 'flex items-center gap-3 p-3')}>
+                <li key={`offer-${r.offer.animeId}`} data-grow="row" className={cx(card, 'flex items-center gap-3 p-3')}>
                   <Poster src={r.offer.cover} />
                   <BetterCopyOffer offer={r.offer} className="min-w-0 flex-1" />
                 </li>
@@ -1555,7 +1555,7 @@ function RunCard({
   const to = rows[rows.length - 1].position
   const place = !open && from != null && to != null ? ` · ${from} to ${to} in line` : ''
   return (
-    <li ref={sortable?.ref} style={sortable?.style} className={card}>
+    <li ref={sortable?.ref} data-grow="row" style={sortable?.style} className={card}>
       <div className={cx('flex items-center gap-3 p-3', confirming && 'max-sm:flex-wrap')}>
         <Link to={`/anime/${animeId}`} aria-label={name} className="shrink-0">
           <Poster src={cover} />
@@ -1605,7 +1605,11 @@ function RunCard({
           <ChevronGlyph open={open} />
         </button>
       </div>
-      {open && <ul aria-label={name}>{children}</ul>}
+      {open && (
+        <ul data-grow="row" aria-label={name}>
+          {children}
+        </ul>
+      )}
     </li>
   )
 }
@@ -1711,7 +1715,7 @@ function HoldRow({
   const title = hold.title || `Anime ${hold.animeId}`
   const spoiler = spoilerItem(hold.animeId, look)
   return (
-    <li className={cx(card, 'p-3')}>
+    <li data-grow="row" className={cx(card, 'p-3')}>
       <div className="flex items-center gap-3 max-sm:flex-wrap">
         <RowArt
           animeId={hold.animeId}
@@ -1923,7 +1927,7 @@ const ShowRows = memo(function ShowRows({
   const watched = facts.reduce((n, f) => n + f.watched, 0)
 
   return (
-    <li className={cx(card, 'overflow-hidden')}>
+    <li data-grow="row" className={cx(card, 'overflow-hidden')}>
       <div className={cx('flex items-center gap-3 p-3', roomy && 'max-sm:flex-wrap')}>
         {picked ? (
           <CheckBox
@@ -1981,7 +1985,7 @@ const ShowRows = memo(function ShowRows({
         </button>
       </div>
       {open && (
-        <ul>
+        <ul data-grow="row">
           {show.items.map((d, i) => (
             <DownloadRow key={d.key} d={d} facts={facts[i]} actions={actions} nested groupKept={allKept} />
           ))}
@@ -2165,6 +2169,7 @@ const DownloadRow = memo(function DownloadRow({
   return (
     <li
       ref={sortable?.ref}
+      data-grow="row"
       style={sortable?.style}
       className={cx(
         'p-3',
@@ -2285,7 +2290,7 @@ function Group({
   control?: ReactNode
 }) {
   return (
-    <li className="px-1 pt-3 first:pt-0">
+    <li data-grow="row" className="px-1 pt-3 first:pt-0">
       <div className={cx('flex justify-between gap-3', control ? 'items-center' : 'items-baseline')}>
         <h2 className="text-[13px] font-semibold text-base-300">{label}</h2>
         {(meta || control) && (
@@ -2366,6 +2371,7 @@ const QueueRow = memo(function QueueRow({
   return (
     <li
       ref={sortable?.ref}
+      data-grow="row"
       style={sortable?.style}
       className={cx(
         'group p-3',
@@ -3105,7 +3111,9 @@ export function LocalFiles() {
                   </button>
                 </div>
                 {open && (
-                  <AssignFile file={f} onDone={() => setAssigning(null)} />
+                  <div data-grow="row">
+                    <AssignFile file={f} onDone={() => setAssigning(null)} />
+                  </div>
                 )}
               </li>
               )

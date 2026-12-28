@@ -10,7 +10,7 @@ export function ExitDialog({ stops, onClose }: { stops: ExitStops; onClose: () =
   const { exit, exiting, done, failed } = useExitYoru()
   return createPortal(
     <div className="fixed inset-0 z-60 flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" />
+      <div className="absolute inset-0 animate-fade-in bg-black/70 backdrop-blur-sm" />
       <div
         ref={panel}
         role="alertdialog"

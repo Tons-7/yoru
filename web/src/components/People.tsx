@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { ApiError, statusLabel } from '../lib/api'
 import { cx, motion, personName } from '../lib/format'
+import { useSmoothHeight, whenStill } from '../lib/motion'
 import { initials, realImage } from '../lib/people'
 import { Button, Empty, ErrorState, Skeleton } from './ui'
 
@@ -172,15 +173,20 @@ export function PeopleHeader({
   const { picture, onError } = usePicture(image)
   const [open, setOpen] = useState(false)
   const text = useRef<HTMLParagraphElement>(null)
+  useSmoothHeight(text, open)
   const [clamped, setClamped] = useState(false)
   useLayoutEffect(() => {
     const el = text.current
     if (!el || open) return
-    const measure = () => setClamped(el.scrollHeight > el.clientHeight + 1)
+    let shut = true
+    const measure = () => whenStill(el, () => shut && setClamped(el.scrollHeight > el.clientHeight + 1))
     measure()
     const watcher = new ResizeObserver(measure)
     watcher.observe(el)
-    return () => watcher.disconnect()
+    return () => {
+      shut = false
+      watcher.disconnect()
+    }
   }, [about, open])
   return (
     <header className="flex flex-col gap-5 sm:flex-row sm:items-start">

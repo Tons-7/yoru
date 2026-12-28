@@ -43,6 +43,7 @@ import { readKey, writeKey } from '../lib/storage'
 import { buttonClass } from '../lib/ui'
 import { copyText } from '../lib/downloads'
 import { attachVideo, detachVideo, setTV } from '../lib/miniplayer'
+import { moving, useAsideGlide } from '../lib/motion'
 import { jump } from '../lib/seekIntent'
 import { heldByRoom, keepApart } from '../lib/together'
 import { actionFor, keyHint, keyScope, useKeymap, type KeyAction } from '../lib/keymap'
@@ -847,7 +848,14 @@ export function Player({
     const root = shell.current
     if (!root || !video) return
     const view = root.ownerDocument.defaultView ?? window
+    let frame = 0
+    let later = 0
     const measure = () => {
+      if (moving(video)) {
+        view.clearTimeout(later)
+        later = view.setTimeout(measure, 60)
+        return
+      }
       const box = video.getBoundingClientRect()
       const height = video.videoWidth && video.videoHeight ? Math.min(box.height, (box.width * video.videoHeight) / video.videoWidth) : 0
       if (height <= 0) return setLift(0)
@@ -861,8 +869,6 @@ export function Player({
       const covered = bottom - top
       setLift(covered > 0 ? Math.min(0.5, Math.ceil((covered / height) * 200) / 200) : 0)
     }
-    let frame = 0
-    let later = 0
     const settle = () => {
       measure()
       view.cancelAnimationFrame(frame)
@@ -1849,7 +1855,7 @@ export function Player({
   }, [])
   const staged = fullscreen && document.fullscreenElement === host
   useLayoutEffect(() => {
-    host.className = staged ? 'flex size-full bg-black' : ''
+    host.className = staged ? 'relative flex size-full overflow-clip bg-black' : ''
   }, [host, staged])
   const wide = useMediaQuery('(min-width: 40rem)')
   const touch = useMediaQuery('(pointer: coarse)')
@@ -1862,6 +1868,8 @@ export function Player({
   const goFullscreen = useCallback(() => toggleFullscreen(shell.current, video, sideways), [video, sideways])
   const swipes = fullscreen || (!wide && !!onMinimize && !mini)
   const [fill, setFill] = useState(false)
+  const asideBox = useRef<HTMLDivElement>(null)
+  useAsideGlide(shell, asideBox, staged, asideOpen, fill)
   const idleHold = useRef(false)
   const gesturedAt = useRef(-Infinity)
   const scrubFrom = useRef<{ id?: string; at: number } | null>(null)
@@ -2810,15 +2818,16 @@ export function Player({
           {body}
           {staged && aside && (
             <div
+              ref={asideBox}
               inert={!asideOpen}
               className={cx(
-                'h-full shrink-0 overflow-hidden',
-                asideOpen ? 'w-[min(22rem,42vw)] [@media(max-height:32rem)]:w-[17rem]' : 'w-0',
+                'h-full w-[min(22rem,42vw)] shrink-0 overflow-clip [@media(max-height:32rem)]:w-[17rem]',
+                asideOpen ? 'relative' : 'pointer-events-none absolute top-0 right-0',
               )}
             >
               <div
                 className={cx(
-                  'h-full w-[min(22rem,42vw)] transition-[translate] duration-300 ease-out motion-reduce:transition-none [@media(max-height:32rem)]:w-[17rem]',
+                  'h-full transition-[translate] duration-280 ease-standard motion-reduce:transition-none',
                   !asideOpen && 'translate-x-full',
                 )}
               >
@@ -2860,7 +2869,7 @@ function Notice({ board, volume }: { board: ReturnType<typeof noticeBoard>; volu
       {text && (
         <div
           aria-hidden
-          className="pointer-events-none absolute top-6 left-1/2 z-30 w-max max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-2xl bg-base-950/80 px-3 py-1 text-center text-sm font-medium text-white tabular-nums"
+          className="pointer-events-none absolute top-6 left-1/2 z-30 w-max animate-fade-in max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-2xl bg-base-950/80 px-3 py-1 text-center text-sm font-medium text-white tabular-nums"
         >
           {text}
         </div>
@@ -3276,7 +3285,7 @@ function AudioSubtitlesPanel({
         <span className={cx('whitespace-nowrap', label ? '@max-[54rem]/player:sr-only' : 'max-[359px]:sr-only')}>Audio &amp; subtitles</span>
       </button>
 
-      {open && narrow && <div aria-hidden className="fixed inset-0 z-50 bg-black/50" onClick={close} />}
+      {open && narrow && <div aria-hidden className="fixed inset-0 z-50 animate-fade-in bg-black/50" onClick={close} />}
       {open && (
         <div
           ref={panel}
@@ -3284,12 +3293,12 @@ function AudioSubtitlesPanel({
           aria-label="Audio & subtitles"
           style={!narrow ? { maxHeight: room } : swipe.dragging && swipe.drop ? { transform: `translateY(${swipe.drop}px)` } : undefined}
           className={cx(
-            'z-50 flex animate-rise flex-col overflow-hidden bg-base-750 text-left shadow-xl shadow-black/60 ring-1 ring-line',
+            'z-50 flex flex-col overflow-hidden bg-base-750 text-left shadow-xl shadow-black/60 ring-1 ring-line',
             narrow && !swipe.dragging && 'transition-transform duration-200',
             narrow
-              ? 'fixed inset-x-0 bottom-0 max-h-[60dvh] rounded-t-sheet pb-[max(0.5rem,env(safe-area-inset-bottom))]'
+              ? 'fixed inset-x-0 bottom-0 max-h-[60dvh] animate-sheet rounded-t-sheet pb-[max(0.5rem,env(safe-area-inset-bottom))]'
               : cx(
-                  'absolute right-0 bottom-full mb-2 max-w-[calc(100vw-1rem)] origin-bottom-right rounded-xl',
+                  'absolute right-0 bottom-full animate-rise mb-2 max-w-[calc(100vw-1rem)] origin-bottom-right rounded-xl',
                   columns ? 'w-[560px]' : 'w-[340px]',
                 ),
           )}
@@ -4161,7 +4170,7 @@ function PlaybackInfo({
       role="region"
       aria-label="Playback info"
       data-playback-info
-      className="pointer-events-auto z-30 overflow-y-auto bg-base-950/90 p-3 text-xs text-base-200 ring-1 ring-white/15 scrollbar-thin max-sm:fixed max-sm:inset-x-0 max-sm:bottom-0 max-sm:z-50 max-sm:max-h-[60dvh] max-sm:overscroll-contain max-sm:rounded-t-sheet max-sm:bg-base-950 max-sm:px-4 max-sm:pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:absolute sm:top-20 sm:left-4 sm:max-h-[calc(100%-6rem)] sm:w-80 sm:max-w-[calc(100%-2rem)] sm:rounded-lg"
+      className="pointer-events-auto z-30 animate-rise overflow-y-auto bg-base-950/90 p-3 text-xs text-base-200 ring-1 ring-white/15 scrollbar-thin max-sm:fixed max-sm:inset-x-0 max-sm:bottom-0 max-sm:z-50 max-sm:max-h-[60dvh] max-sm:overscroll-contain max-sm:rounded-t-sheet max-sm:bg-base-950 max-sm:px-4 max-sm:pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:absolute sm:top-20 sm:left-4 sm:max-h-[calc(100%-6rem)] sm:w-80 sm:max-w-[calc(100%-2rem)] sm:rounded-lg"
     >
       <div className="mb-2 flex items-center justify-between gap-2">
         <p className="text-sm font-medium text-white">Playback info</p>
@@ -4814,7 +4823,7 @@ function usePopSheet(anchor: RefObject<HTMLElement | null>, open: boolean, close
   const swipe = useSwipeDown(close)
   return {
     wide,
-    backdrop: open && !wide ? <div aria-hidden className="fixed inset-0 z-50 touch-none bg-black/50" onClick={close} /> : null,
+    backdrop: open && !wide ? <div aria-hidden className="fixed inset-0 z-50 animate-fade-in touch-none bg-black/50" onClick={close} /> : null,
     grip: (edges: string) =>
       wide ? null : (
         <div aria-hidden onPointerDown={swipe.start} className={cx('sticky top-0 z-10 cursor-grab touch-none bg-base-750 pt-2 pb-3', edges)}>
@@ -4826,11 +4835,11 @@ function usePopSheet(anchor: RefObject<HTMLElement | null>, open: boolean, close
       : { maxHeight: '70vh', ...(swipe.dragging && swipe.drop ? { transform: `translateY(${swipe.drop}px)` } : {}) },
     className: (width: string, pad: string) =>
       cx(
-        'z-50 animate-rise overflow-y-auto overscroll-contain bg-base-750 shadow-xl shadow-black/60 ring-1 ring-line scrollbar-thin',
+        'z-50 overflow-y-auto overscroll-contain bg-base-750 shadow-xl shadow-black/60 ring-1 ring-line scrollbar-thin',
         pad,
         wide
-          ? cx('absolute right-0 bottom-full mb-2 origin-bottom-right rounded-lg', width)
-          : 'fixed inset-x-0 bottom-0 rounded-t-xl pb-[max(0.5rem,env(safe-area-inset-bottom))]',
+          ? cx('absolute right-0 bottom-full mb-2 origin-bottom-right animate-rise rounded-lg', width)
+          : 'fixed inset-x-0 bottom-0 animate-sheet rounded-t-xl pb-[max(0.5rem,env(safe-area-inset-bottom))]',
         !wide && !swipe.dragging && 'transition-transform duration-200',
       ),
   }
@@ -5071,7 +5080,7 @@ function CastingPanel({
   return (
     <div
       className={cx(
-        'absolute inset-0 z-20 flex flex-col items-center justify-center gap-4 bg-black/85 text-center @max-[40rem]/player:grid @max-[40rem]/player:grid-cols-[minmax(0,1fr)_auto] @max-[40rem]/player:content-center @max-[40rem]/player:gap-x-3 @max-[40rem]/player:gap-y-1 @max-[40rem]/player:px-3 @max-[40rem]/player:pt-13 @max-[40rem]/player:pb-2',
+        'absolute inset-0 z-20 flex animate-fade-in flex-col items-center justify-center gap-4 bg-black/85 text-center @max-[40rem]/player:grid @max-[40rem]/player:grid-cols-[minmax(0,1fr)_auto] @max-[40rem]/player:content-center @max-[40rem]/player:gap-x-3 @max-[40rem]/player:gap-y-1 @max-[40rem]/player:px-3 @max-[40rem]/player:pt-13 @max-[40rem]/player:pb-2',
         bar ? 'px-6 pt-6 pb-16' : 'p-6',
       )}
     >

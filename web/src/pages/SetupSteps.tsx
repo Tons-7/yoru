@@ -260,7 +260,7 @@ function TrackerCard({ tracker }: { tracker: Tracker }) {
         </p>
       )}
       {pasting && quick && open && (
-        <div className="flex flex-wrap items-end gap-2.5 border-t border-base-850 pt-3">
+        <div data-grow="row" className="flex flex-wrap items-end gap-2.5 border-t border-base-850 pt-3">
           <label className="min-w-0 flex-1 basis-56 text-xs font-medium text-base-300">
             Approve Yoru on the page that opened, then paste its code
             <input
@@ -450,7 +450,7 @@ export function Storage({ guide, setup, back, next }: StepProps) {
           })}
         </div>
         {budgetChoice.asking && (
-          <div className="mt-3.5">
+          <div data-grow="row" className="mt-3.5">
             <BudgetAsk choice={budgetChoice} />
           </div>
         )}

@@ -74,6 +74,7 @@ import {
 } from '../components/ui'
 import { RemoveNote, ScoreSync } from '../components/Rating'
 import { useDocumentTitle, useMediaQuery, walkMenu } from '../lib/hooks'
+import { useSmoothHeight, whenStill } from '../lib/motion'
 
 interface AnimeDetail {
   id: number
@@ -399,14 +400,19 @@ function Synopsis({ text }: { text: string }) {
   const [open, setOpen] = useState(false)
   const [clamped, setClamped] = useState(false)
   const body = useRef<HTMLParagraphElement>(null)
+  useSmoothHeight(body, open)
 
   useEffect(() => {
     const el = body.current
-    if (!el) return
-    const check = () => setClamped(el.scrollHeight > el.clientHeight + 4)
+    if (!el || open) return
+    let shut = true
+    const check = () => whenStill(el, () => shut && setClamped(el.scrollHeight > el.clientHeight + 4))
     check()
     window.addEventListener('resize', check)
-    return () => window.removeEventListener('resize', check)
+    return () => {
+      shut = false
+      window.removeEventListener('resize', check)
+    }
   }, [text, open])
 
   return (
@@ -882,7 +888,7 @@ const CHOICE =
 
 function Confirming({ children }: { children: ReactNode }) {
   return (
-    <div className="mt-1 flex flex-wrap items-center gap-2 rounded-lg bg-base-800 px-3 py-2.5 **:data-confirm-note:basis-full **:data-confirm-note:text-[13px] **:data-confirm-note:text-base-300">
+    <div data-grow="row" className="mt-1 flex flex-wrap items-center gap-2 rounded-lg bg-base-800 px-3 py-2.5 **:data-confirm-note:basis-full **:data-confirm-note:text-[13px] **:data-confirm-note:text-base-300">
       {children}
     </div>
   )
@@ -1716,7 +1722,7 @@ function ShowGroups({ animeId }: { animeId: number }) {
       }
     >
       {open && (
-        <div className="mb-2 space-y-2">
+        <div data-grow="row" className="mb-2 space-y-2">
           {SHOW_LISTS.map((l) => (
             <ShowList
               key={l.key}

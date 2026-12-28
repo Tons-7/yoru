@@ -206,7 +206,7 @@ function Row({
   const unread = row.unread.length > 0
   const release = item.kind === 'release' && !!item.animeId
   return (
-    <li className="group/row relative">
+    <li data-grow="row" className="group/row relative">
       <Link
         to={release ? `/watch/${item.animeId}/${episodeToPlay(row)}` : notificationTarget(item)}
         onClick={onOpen}

@@ -105,6 +105,7 @@ import { ActionRow, ChoiceRow, Choices, PanelGroup, SegmentRow, SwitchRow } from
 import { SKIP_MODES, skipMode } from '../player/skipMode'
 import { skipKind, warmPlayer } from '../player/hooks'
 import { keyHint } from '../lib/keymap'
+import { useGlide, useSmoothHeight, whenStill } from '../lib/motion'
 import { airplayHere } from '../player/airplay'
 import { castPlace } from '../player/cast'
 import { deviceCaps } from '../player/decode'
@@ -310,19 +311,23 @@ export function Watch({
   const chatSeen = roomLive && (full ? fullChat : focus ? focusChat : wide ? pageChat : sheetShown)
   const unread = useUnread(room, chatSeen)
   const playerBox = useRef<HTMLDivElement>(null)
+  useGlide(playerBox, mini ? 'mini' : focus ? (docked ? 'focus-chat' : 'focus') : 'page')
   const [playerHeight, setPlayerHeight] = useState(0)
   const measured = !mini && !focus && (side || sheetShown)
   useEffect(() => {
     const el = playerBox.current
     if (!el || !measured) return
-    const sizing = new ResizeObserver(() => setPlayerHeight(Math.round(el.getBoundingClientRect().height)))
+    const sizing = new ResizeObserver(() => setPlayerHeight(el.offsetHeight))
     sizing.observe(el)
     return () => sizing.disconnect()
   }, [measured])
   const [sheetTop, setSheetTop] = useState(0)
   useEffect(() => {
     if (!sheetShown) return
-    const place = () => setSheetTop(Math.max(0, Math.round(playerBox.current?.getBoundingClientRect().bottom ?? 0)))
+    const place = () => {
+      const el = playerBox.current
+      if (el) whenStill(el, () => setSheetTop(Math.max(0, Math.round(el.getBoundingClientRect().bottom))))
+    }
     place()
     window.addEventListener('resize', place)
     window.addEventListener('scroll', place, { passive: true })
@@ -1589,15 +1594,19 @@ export function Watch({
         ) : !wide ? (
           <RoomRow room={room} unread={unread} onOpen={() => setSheet(true)} label="Open chat" />
         ) : !pageChat ? (
-          <RoomRow room={room} unread={unread} onOpen={() => setPageChat(true)} />
+          <div key="row" data-grow="row">
+            <RoomRow room={room} unread={unread} onOpen={() => setPageChat(true)} />
+          </div>
         ) : (
-          <RoomPanel
-            {...panelProps}
-            onHide={() => setPageChat(false)}
-            quiet={fullChatShown}
-            className="rounded-xl"
-            style={{ height: side ? Math.max(playerHeight, 384) : 416 }}
-          />
+          <div key="chat" data-grow="row">
+            <RoomPanel
+              {...panelProps}
+              onHide={() => setPageChat(false)}
+              quiet={fullChatShown}
+              className="rounded-xl"
+              style={{ height: side ? Math.max(playerHeight, 384) : 416 }}
+            />
+          </div>
         ))}
     </>
   )
@@ -2237,7 +2246,7 @@ export function Watch({
             </aside>
           )}
           {docked && (
-            <div className="sticky top-0 h-dvh w-[min(22rem,40vw)] shrink-0">
+            <div data-grow="side" className="sticky top-0 h-dvh w-[min(22rem,40vw)] shrink-0">
               <RoomPanel {...panelProps} onHide={() => setFocusChat(false)} hideIcon="right" quiet={fullChatShown} className="h-full border-l border-line" />
             </div>
           )}
@@ -2337,7 +2346,7 @@ function ChatSheet({ top, children }: { top: number; children: React.ReactNode }
   }, [])
   const above = keyboard > 0 ? Math.max(0, Math.min(top, window.innerHeight - keyboard - CHAT_ROOM)) : top
   return (
-    <div className="fixed inset-x-0 z-50 flex flex-col" style={{ top: above, bottom: keyboard }}>
+    <div className="fixed inset-x-0 z-50 flex animate-sheet flex-col" style={{ top: above, bottom: keyboard }}>
       {children}
     </div>
   )
@@ -2345,12 +2354,14 @@ function ChatSheet({ top, children }: { top: number; children: React.ReactNode }
 
 function Synopsis({ text, file }: { text?: string; file?: string }) {
   const [open, setOpen] = useState(false)
+  const words = useRef<HTMLParagraphElement>(null)
+  useSmoothHeight(words, open)
   if (!text && !file) return null
   const more = text ? (open ? 'Show less' : 'Show more') : open ? 'Hide release' : 'Release'
   return (
     <div className="text-sm text-base-300">
-      {text && <p className={cx('leading-relaxed', !open && 'line-clamp-2')}>{text}</p>}
-      {open && file && <p className="mt-1.5 text-xs break-all text-base-400">Release: {file}</p>}
+      {text && <p ref={words} className={cx('leading-relaxed', !open && 'line-clamp-2')}>{text}</p>}
+      {open && file && <p data-grow="row" className="mt-1.5 text-xs break-all text-base-400">Release: {file}</p>}
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -2722,7 +2733,7 @@ function NoRelease({
     <div
       className={cx(
         'grid place-items-center overflow-y-auto overscroll-contain p-6 text-center max-sm:p-3',
-        inPlayer ? 'absolute inset-0 z-30 bg-black/90' : 'aspect-video',
+        inPlayer ? 'absolute inset-0 z-30 animate-fade-in bg-black/90' : 'aspect-video',
       )}
     >
       <div className="max-w-lg">

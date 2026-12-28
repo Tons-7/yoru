@@ -529,7 +529,7 @@ export function EpisodeList({
           )}
 
           {confirmAll && canMarkAll && (
-            <div className="flex flex-wrap items-center justify-end gap-2 surface p-2.5">
+            <div data-grow="row" className="flex flex-wrap items-center justify-end gap-2 surface p-2.5">
               <span className="mr-auto text-[13px] text-base-300">
                 Mark {allFrom} to {allTo} watched?
               </span>
@@ -580,7 +580,7 @@ export function EpisodeList({
             </button>
           </p>
           {why && (
-            <p className="mt-1 text-base-400">
+            <p data-grow="row" className="mt-1 text-base-400">
               Yoru knows only how many episodes the show has, so it numbers them itself, and a release may count them
               differently.
               {!allPlanned && ' Episodes Yoru hasn\'t matched to a release yet say "Not found yet".'}
@@ -774,7 +774,7 @@ function EpisodeSelectBar({
 }) {
   const opener = useFocusBack(confirming)
   return (
-    <div className="sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-30 sm:bottom-4">
+    <div data-grow="row" className="sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-30 sm:bottom-4">
       <div
         role="toolbar"
         aria-label="Selected episodes"
@@ -1390,7 +1390,7 @@ const EpisodeRow = memo(function EpisodeRow({
 
   const markFailed = mark.isError && !confirming && mark.variables !== watched
   const failures = !onToggle && (confirming || markFailed || fetch.isError) && (
-    <div className="space-y-2 px-3 pb-2.5">
+    <div data-grow="row" className="space-y-2 px-3 pb-2.5">
       {confirming && (
         <div className="flex flex-wrap items-center justify-end gap-2">
           <span className="mr-auto text-[13px] text-base-300">{tickLabel}?</span>

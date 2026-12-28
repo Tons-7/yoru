@@ -18,6 +18,7 @@ import {
   memberState,
   memberStatus,
   NOT_REACHED,
+  onlyEmoji,
   setDraft,
   setOverlay,
   UNREACHABLE,
@@ -346,14 +347,14 @@ export function RoomPanel({
       </div>
 
       {pinned && (
-        <div className="max-h-[45%] shrink-0 space-y-2 overflow-y-auto px-2.5 pt-2.5 scrollbar-thin">
+        <div data-grow="row" className="max-h-[45%] shrink-0 space-y-2 overflow-y-auto px-2.5 pt-2.5 scrollbar-thin">
           {away && (
-            <p role="status" className="rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
+            <p data-grow="row" role="status" className="rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
               {room.unreachable && !host ? UNREACHABLE : 'Reconnecting to the room…'}
             </p>
           )}
           {unshared && (
-            <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
+            <div data-grow="row" role="status" className="flex flex-wrap items-center gap-2 rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
               <span className="min-w-0 flex-1">This episode is a file of yours, so the room can't follow.</span>
               {onPickRelease && (
                 <Button size="sm" onClick={onPickRelease}>
@@ -390,7 +391,7 @@ export function RoomPanel({
             </Pinned>
           )}
           {waiting && (
-            <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
+            <div data-grow="row" role="status" className="flex flex-wrap items-center gap-2 rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
               <span className="min-w-0 flex-1">Waiting for {names(room.waitingFor)} to load…</span>
               {host && (
                 <Button size="sm" variant="secondary" onClick={() => orSay(room.act('start'))}>
@@ -578,7 +579,11 @@ function Group({ title, children }: { title: string; children: ReactNode }) {
 }
 
 function Pinned({ children }: { children: ReactNode }) {
-  return <div className="flex flex-wrap items-center gap-2.5 rounded-lg bg-accent-500/10 px-3 py-2 text-sm">{children}</div>
+  return (
+    <div data-grow="row" className="flex flex-wrap items-center gap-2.5 rounded-lg bg-accent-500/10 px-3 py-2 text-sm">
+      {children}
+    </div>
+  )
 }
 
 function MenuItem({ children, hint, danger, onClick }: { children: ReactNode; hint?: string; danger?: boolean; onClick: () => void }) {
@@ -613,15 +618,32 @@ function SettingRow({ label, hint, on, onChange }: { label: string; hint: string
 function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
   const feed = useRef<HTMLOListElement>(null)
   const atEnd = useRef(true)
+  const handled = useRef(0)
+  const handle = () => {
+    handled.current = performance.now() + 300
+  }
   const [leftAt, setLeftAt] = useState<number | null>(null)
   const newest = room.lines.at(-1)
   const last = newest?.id ?? 0
   const sentByMe = !!newest && newest.kind !== 'event' && isMine(room, newest)
   useEffect(() => {
-    if (atEnd.current || sentByMe) feed.current?.scrollTo({ top: feed.current.scrollHeight })
+    if (sentByMe) atEnd.current = true
+    if (atEnd.current) feed.current?.scrollTo({ top: feed.current.scrollHeight })
   }, [last, sentByMe])
   useEffect(() => {
     if (atEnd.current) feed.current?.scrollTo({ top: feed.current.scrollHeight })
+  }, [room.lines])
+  useEffect(() => {
+    let frame = 0
+    const until = performance.now() + 320
+    const follow = () => {
+      const el = feed.current
+      if (!el || !atEnd.current) return
+      if (performance.now() > handled.current) el.scrollTop = el.scrollHeight
+      if (performance.now() < until) frame = requestAnimationFrame(follow)
+    }
+    frame = requestAnimationFrame(follow)
+    return () => cancelAnimationFrame(frame)
   }, [room.lines])
   const [picking, setPicking] = useState<number | null>(null)
   const pickLine = useCallback((line: RoomLine) => setPicking(line.id), [])
@@ -636,6 +658,7 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
         ref={feed}
         aria-label="Room messages"
         onKeyDown={(e) => {
+          if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) handle()
           if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
           const from = e.target as HTMLElement
           if (!from.matches('[data-react-more]')) return
@@ -645,6 +668,11 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
           e.preventDefault()
           to.focus({ preventScroll: true })
           to.closest('li')?.scrollIntoView({ block: 'nearest' })
+        }}
+        onWheel={handle}
+        onTouchMove={handle}
+        onPointerDown={(e) => {
+          if (e.target === e.currentTarget) handle()
         }}
         onScroll={(e) => {
           const el = e.currentTarget
@@ -681,20 +709,20 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
         )}
       </ol>
       {picked && <ReactSheet line={picked} me={room.me?.id} onReact={(emoji) => room.reactTo(picked, emoji)} onClose={() => setPicking(null)} />}
-      {below > 0 && (
-        <div className="relative">
+      <div className="relative">
+        {below > 0 && (
           <button
             type="button"
             onClick={(e) => {
               feed.current?.scrollTo({ top: feed.current.scrollHeight, behavior: motion() })
               if (e.detail === 0) [...(feed.current?.querySelectorAll<HTMLElement>('[data-react-more]') ?? [])].at(-1)?.focus({ preventScroll: true })
             }}
-            className="press absolute bottom-2 left-1/2 min-h-9 -translate-x-1/2 rounded-full bg-accent-500 px-3 text-xs font-semibold text-on-accent shadow-lg pointer-coarse:min-h-11"
+            className="press absolute bottom-2 left-1/2 min-h-9 -translate-x-1/2 animate-rise rounded-full bg-accent-500 px-3 text-xs font-semibold text-on-accent shadow-lg pointer-coarse:min-h-11"
           >
             {below} new {below === 1 ? 'message' : 'messages'} ↓
           </button>
-        </div>
-      )}
+        )}
+      </div>
       {!quiet && (
         <p className="sr-only" aria-live="polite">
           {heard ? `${heard.from ?? 'Someone'}: ${heard.text}` : ''}
@@ -753,7 +781,7 @@ const reactorNames = (r: LineReact, me?: string) => r.by.map((b) => (b.member ==
 
 function Pills({ reacts, me, onReact }: { reacts: LineReact[]; me?: string; onReact: (emoji: string) => void }) {
   return (
-    <span className="mt-1 flex flex-wrap gap-1">
+    <span data-grow="chips" className="mt-1 flex flex-wrap gap-1">
       {reacts.map((r) => {
         const mineToo = r.by.some((b) => b.member === me)
         const who = reactorNames(r, me)
@@ -761,17 +789,20 @@ function Pills({ reacts, me, onReact }: { reacts: LineReact[]; me?: string; onRe
           <button
             key={r.emoji}
             type="button"
+            data-grow="chip"
             onClick={() => onReact(r.emoji)}
             aria-pressed={mineToo}
             aria-label={`${r.emoji} ${r.by.length}, from ${who}`}
             title={who}
             className={cx(
-              'tap relative flex h-7 items-center gap-1 rounded-full px-2 text-sm font-medium tabular-nums ring-1 transition-colors',
+              'tap press relative flex h-7 items-center gap-1 rounded-full px-2 text-sm font-medium tabular-nums ring-1 transition-colors',
               mineToo ? 'bg-accent-500/20 text-accent-200 ring-accent-400/60 hover:bg-accent-500/30' : 'bg-base-850 text-base-300 ring-white/10 hover:bg-base-800',
             )}
           >
             <span className="text-base leading-none">{r.emoji}</span>
-            {r.by.length}
+            <span key={r.by.length} data-grow="bump" className="inline-block">
+              {r.by.length}
+            </span>
           </button>
         )
       })}
@@ -853,10 +884,15 @@ const Line = memo(function Line({
   const react = (emoji: string) => onReact(line, emoji)
   const pick = () => onPick(line)
   const hold = useHold(reactable ? pick : undefined)
-  if (line.kind === 'event') return <li className="py-1 text-center text-sm text-base-500">{line.text}</li>
+  if (line.kind === 'event')
+    return (
+      <li data-grow="row" className="py-1 text-center text-sm text-base-500">
+        {line.text}
+      </li>
+    )
   const body =
-    line.kind === 'react' ? (
-      <span className="block text-3xl leading-tight">{line.text}</span>
+    line.kind === 'react' || onlyEmoji(line.text) ? (
+      <span className="block text-3xl leading-tight break-words">{line.text}</span>
     ) : (
       <span className="break-words text-base-100">{line.text}</span>
     )
@@ -872,14 +908,14 @@ const Line = memo(function Line({
   )
   if (cont)
     return (
-      <li className={cx(shell, 'pl-14')} {...hold}>
+      <li data-grow="row" className={cx(shell, 'pl-14')} {...hold}>
         <span className="block min-w-0">{body}</span>
         {pills}
         {bar}
       </li>
     )
   return (
-    <li className={cx(shell, 'flex items-start gap-2.5 pt-2')} {...hold}>
+    <li data-grow="row" className={cx(shell, 'flex items-start gap-2.5 pt-2')} {...hold}>
       <RoomAvatar name={line.from ?? '?'} src={src} big />
       <span className="min-w-0 flex-1">
         <span className={cx('block text-sm font-semibold', mine ? 'text-accent-300' : 'text-base-300')}>{line.from}</span>
@@ -1068,7 +1104,7 @@ function Composer({ room, away = false, reactions = true }: { room: Room; away?:
               disabled={away}
               onClick={() => void room.act('react', { text: r }).catch(() => toast("That didn't reach the room."))}
               aria-label={`React ${r}`}
-              className="tap grid h-11 min-w-0 place-items-center rounded-full bg-base-850 text-2xl transition-colors hover:bg-base-800 disabled:opacity-50"
+              className="tap press grid h-11 min-w-0 place-items-center rounded-full bg-base-850 text-2xl transition-colors hover:bg-base-800 disabled:opacity-50"
             >
               {r}
             </button>

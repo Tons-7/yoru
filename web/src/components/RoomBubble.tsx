@@ -80,7 +80,7 @@ export function RoomBubble({ hidden = false }: { hidden?: boolean }) {
     <div
       ref={dockRef}
       className={cx(
-        'fixed z-40 flex gap-2',
+        'fixed z-40 flex animate-fade-in gap-2',
         left ? 'flex-row' : 'flex-row-reverse',
         top ? 'items-start' : 'items-end',
         (pastMini ? PAST_MINI : PLACE)[corner],

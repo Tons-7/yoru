@@ -1,6 +1,7 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { cx, motion } from '../lib/format'
+import { useFold } from '../lib/motion'
 import { reach } from '../lib/reach'
 import { buttonClass } from '../lib/ui'
 import { Skeleton } from './ui'
@@ -125,6 +126,10 @@ export function Rail({
     el.scrollBy({ left: direction * Math.round(el.clientWidth * 0.8), behavior: motion() })
   }
 
+  const [cards, setCards] = useState(children)
+  if (!folded && cards !== children) setCards(children)
+  useFold(track, !folded, 'flex', () => setCards(null))
+
   return (
     <section className="group/rail">
       <div className="mb-3 flex items-center justify-between gap-3 md:min-h-11">
@@ -161,7 +166,7 @@ export function Rail({
         data-rail-track
         className={cx('no-scrollbar -mx-1 flex snap-x snap-mandatory scroll-px-1 gap-3 overflow-x-auto motion-safe:scroll-smooth px-1 pb-1', folded && 'hidden')}
       >
-        {children}
+        {folded ? cards : children}
       </div>
 
       {!folded && (

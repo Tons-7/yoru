@@ -65,6 +65,7 @@ const CHECKS = [
   ['people-check.mjs', {}, ALONE],
   ['miniplayer-check.mjs'],
   ['together-check.mjs', { YORU_TOGETHER_LOCAL: 'room' }],
+  ['motion-check.mjs', { YORU_TOGETHER_LOCAL: 'room' }, ALONE],
   ['offline-check.mjs'],
   ['over-budget-note-check.mjs'],
   ['pip-check.mjs'],

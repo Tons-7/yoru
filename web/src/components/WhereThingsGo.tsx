@@ -134,12 +134,14 @@ export function WhereThingsGo({ setup }: { setup: SetupState }) {
           }
         >
           {moving && (
-            <DataDirPicker
-              fallback={setup.defaultDataDir ?? setup.dataDir}
-              current={setup.dataDir}
-              onBusy={setBusy}
-              onMoved={() => setMoved(true)}
-            />
+            <div data-grow="row">
+              <DataDirPicker
+                fallback={setup.defaultDataDir ?? setup.dataDir}
+                current={setup.dataDir}
+                onBusy={setBusy}
+                onMoved={() => setMoved(true)}
+              />
+            </div>
           )}
         </Place>
         <Place

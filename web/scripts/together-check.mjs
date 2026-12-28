@@ -255,7 +255,14 @@ try {
   }
   let took = await turns(host, 'Alex', 'Ready')
   check(took >= 0, 'the host sees the friend as Ready while both play', `${took} ms`)
-  await friend.evaluate(() => document.querySelector('video').dispatchEvent(new Event('waiting')))
+  await friend.evaluate(async () => {
+    const v = document.querySelector('video')
+    const end = performance.now() + 10_000
+    for (let steady = 0; steady < 10 && performance.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+      steady = !v.seeking && !v.paused && v.readyState >= 3 ? steady + 1 : 0
+    }
+    v.dispatchEvent(new Event('waiting'))
+  })
   took = await turns(host, 'Alex', 'Loading')
   check(took >= 0 && took < 1500, 'a friend who stalls turns to Loading for the host at once', `${took} ms`)
   await friend.evaluate(() => document.querySelector('video').dispatchEvent(new Event('canplay')))

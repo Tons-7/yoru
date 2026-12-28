@@ -193,7 +193,7 @@ export function DeviceList({ offline = false, back = false }: { offline?: boolea
               )
               const saving = jobs.filter((j) => j.animeId === show.animeId).length
               return (
-                <li key={show.animeId} className="surface overflow-hidden">
+                <li key={show.animeId} data-grow="row" className="surface overflow-hidden">
                   {single ? (
                     <SavedRow
                       episode={show.episodes[0]}
@@ -230,9 +230,9 @@ export function DeviceList({ offline = false, back = false }: { offline?: boolea
                         }
                       />
                       {showOpen && (
-                        <ul>
+                        <ul data-grow="row">
                           {show.episodes.map((e) => (
-                            <li key={e.key}>
+                            <li key={e.key} data-grow="row">
                               <SavedRow
                                 episode={e}
                                 through={watchedThrough(e, watched)}
@@ -355,7 +355,7 @@ function ShowRow({
         )}
       </div>
       {confirm && (
-        <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-3">
+        <div data-grow="row" className="flex flex-wrap items-center justify-end gap-2 px-3 pb-3">
           <ConfirmInline
             size="sm"
             label={`Remove ${episodeCount(show.episodes.length)}`}
@@ -478,7 +478,7 @@ function ReadyToSave({ why, word }: { why: string | null; word: string }) {
       <h2 className="px-1 text-[13px] font-semibold text-base-300">Ready to save</h2>
       <ul className="surface divide-y divide-line px-3">
         {ready.map(({ item, episode }) => (
-          <li key={item.id} className="flex min-h-16 items-center gap-3 py-2">
+          <li key={item.id} data-grow="row" className="flex min-h-16 items-center gap-3 py-2">
             <Poster src={item.cover} small />
             <div className="min-w-0 flex-1">
               <p className="flex text-sm text-base-100">

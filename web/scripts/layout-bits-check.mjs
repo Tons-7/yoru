@@ -43,8 +43,11 @@ const down = page.getByRole('button', { name: 'Scroll to bottom' })
 await page.evaluate(() => window.scrollTo(0, 0))
 await page.waitForTimeout(400)
 check(!(await up.isVisible()) && !(await down.isVisible()), 'at the top the arrows stay out of the way')
-await page.evaluate(() => window.scrollTo(0, window.innerHeight + 200))
-check(await until(async () => (await up.isVisible()) && (await down.isVisible()), 5000), 'a screen down, the up and down arrows show')
+await page.evaluate(() => {
+  const room = document.documentElement.scrollHeight - window.innerHeight
+  window.scrollTo(0, Math.min(window.innerHeight + 200, room * 0.75))
+})
+check(await until(async () => (await up.isVisible()) && (await down.isVisible()), 5000), 'part way down, the up and down arrows show')
 await down.click()
 check(await until(() => page.evaluate(() => window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 30)), 'down goes to the bottom')
 check(await until(() => down.isDisabled()), 'where down rests')

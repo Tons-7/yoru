@@ -37,7 +37,7 @@ export function AccessRequests() {
       onClickCapture={(e) => {
         if (performance.now() - since.current < SKIPPED_GUARD) e.stopPropagation()
       }}
-      className="fixed right-4 bottom-4 z-90 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 max-sm:top-[calc(0.75rem+env(safe-area-inset-top))] max-sm:bottom-auto"
+      className="fixed right-4 bottom-4 z-90 flex w-80 animate-rise max-w-[calc(100vw-2rem)] flex-col gap-2 max-sm:top-[calc(0.75rem+env(safe-area-inset-top))] max-sm:bottom-auto"
     >
       {waiting.slice(0, 3).map((d) => (
         <div key={d.id} role="alert" tabIndex={-1} className="rounded-xl border border-white/10 bg-base-900 p-4 shadow-2xl">

@@ -90,7 +90,7 @@ function Dialog({
   useModalFocus(panel)
   return createPortal(
     <div ref={layer} className="fixed inset-0 z-70 flex items-center justify-center sm:p-6">
-      <div className="absolute inset-0 bg-black/75 backdrop-blur-sm" />
+      <div className="absolute inset-0 animate-fade-in bg-black/75 backdrop-blur-sm" />
       <div
         ref={panel}
         role="dialog"
