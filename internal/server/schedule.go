@@ -110,14 +110,11 @@ func scheduleZone(name string, offsetMinutes int) *time.Location {
 }
 
 func groupByDayIn(items []scheduleItem, zone *time.Location, start int64, count int) []scheduleDay {
-	if count < 0 {
-		count = 0
-	} else if count > 28 {
-		count = 28
-	}
+	const most = 28
+	count = min(max(count, 0), most)
 	today := time.Now().In(zone).Format("2006-01-02")
 
-	days := make([]scheduleDay, 0, count)
+	days := make([]scheduleDay, 0, most)
 	index := map[string]int{}
 
 	for i := range count {

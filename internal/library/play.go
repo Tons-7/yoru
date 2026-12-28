@@ -1982,8 +1982,9 @@ func (p *Playback) InWindow(animeID, episode int) bool { return p.windowPlays(an
 func (p *Playback) windowPlays(animeID, episode int) bool {
 	p.turn.mu.Lock()
 	defer p.turn.mu.Unlock()
+	ep := p.trackEp.Load()
 	return p.turn.running != 0 && p.turn.running == p.trackGen.Load() &&
-		p.trackEp.Load() == uint64(uint32(animeID))<<32|uint64(uint32(episode))
+		int(int32(ep>>32)) == animeID && int(int32(uint32(ep))) == episode
 }
 
 var leadingGroup = regexp.MustCompile(`^\[([^\]]+)\]`)
