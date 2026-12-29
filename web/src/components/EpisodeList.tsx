@@ -1,8 +1,21 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { memo, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import { createPortal } from 'react-dom'
 import { Link, NavigationType, useNavigationType } from 'react-router-dom'
-import { api, hasFiller, type Episode } from '../lib/api'
+import { api, hasFiller, passedOver, type Episode } from '../lib/api'
+import { useNoFiller } from '../lib/noFiller'
 import { airTime, clockTime, cx, motion, relativeTime, sinceLabel } from '../lib/format'
 import {
   refreshDownloads,
@@ -23,6 +36,7 @@ import { buttonClass } from '../lib/ui'
 import { readKey, writeKey } from '../lib/storage'
 import { toast } from '../lib/toast'
 import { Badge, Button, CloseButton, ConfirmInline, SearchInput, Segmented } from './ui'
+import { ToggleChip } from './Chips'
 import { MoreMenu, type MoreItem } from './MoreMenu'
 import { useInUpNext } from '../lib/upnext'
 import { conceal, reveal, useRevealed } from '../lib/spoilers'
@@ -30,6 +44,20 @@ import { useAnchorBox, useDismiss, useFocusBack, useModalFocus, walkOptions } fr
 
 const PAGE_SIZE = 50
 const DAY = 86_400_000
+const RUNS = [5, 12, 24]
+const HEADER = 64
+
+const shownNumber = (e: Episode) => e.display || e.number
+
+function readSearch(text: string): { find?: number; span?: { from: number; to: number } } {
+  const typed = /^0*([1-9]\d*)\s*(?:([-–])\s*(\d*))?$/.exec(text)
+  if (!typed) return {}
+  const from = Number(typed[1])
+  const to = Number(typed[3])
+  return typed[2] && to >= from ? { span: { from, to } } : { find: from }
+}
+
+const narrows = (text: string) => text.trim() !== '' && !readSearch(text.trim()).find
 
 function EpisodeKind({ episode }: { episode: Episode }) {
   const filler = hasFiller(episode)
@@ -81,7 +109,7 @@ const HERE_WORDS: Record<Here, string> = {
 
 const arriving = (pull?: Pull) => !!pull && pull.word !== 'Queued for download'
 
-const views = new Map<string, { term: string; show: Show; page: number; placedFor?: string; place?: number; at: number }>()
+const views = new Map<string, { term: string; show: Show; page: number; foundFor: string; placedFor?: string; place?: number; at: number }>()
 
 export function EpisodeList({
   animeId,
@@ -116,12 +144,16 @@ export function EpisodeList({
   const [term, setTerm] = useState(kept?.term ?? '')
   const [show, setShow] = useState<Show>(kept?.show ?? 'all')
   const [page, setPage] = useState(kept?.page ?? 0)
-  const view = useRef({ term, show, page, placedFor: kept?.placedFor, place })
+  const [foundFor, setFoundFor] = useState(kept?.foundFor ?? '')
+  const view = useRef({ term, show, page, foundFor, placedFor: kept?.placedFor, place })
 
   const root = useRef<HTMLDivElement>(null)
   const byKey = useRef(false)
+  const startedAt = useRef<number | undefined>(undefined)
   const [selecting, setSelecting] = useState(false)
   const [picked, setPicked] = useState<Set<number>>(() => new Set())
+  const [taps, setTaps] = useState<{ last?: number; before?: number }>({})
+  const [run, setRun] = useState<number[]>([])
   const [unsaved, setUnsaved] = useState<string | null>(null)
   const [why, setWhy] = useState(false)
   const [confirmAll, setConfirmAll] = useState(false)
@@ -239,31 +271,64 @@ export function EpisodeList({
     },
   })
   const [confirmMany, setConfirmMany] = useState(false)
-  const noteKeyboard = () => {
-    byKey.current = !!root.current?.querySelector('[data-select-episodes]:focus-visible, [role="toolbar"] :focus-visible')
-  }
   const stopSelecting = () => {
-    noteKeyboard()
+    byKey.current = !!root.current?.querySelector('[role="toolbar"] :focus-visible')
     setSelecting(false)
     setPicked(new Set())
+    setTaps({})
+    setRun([])
     setConfirmMany(false)
   }
-  useEffect(() => {
-    if (!byKey.current) return
-    byKey.current = false
-    const next = selecting ? '[aria-label="Stop selecting"]' : '[data-select-episodes]'
-    root.current?.querySelector<HTMLElement>(next)?.focus({ preventScroll: true })
-  }, [selecting])
-  const toggle = useCallback(
-    (number: number) =>
-      setPicked((prev) => {
-        const next = new Set(prev)
-        if (next.has(number)) next.delete(number)
-        else next.add(number)
-        return next
-      }),
-    [],
+  const resetDownload = download.reset
+  const startSelecting = useCallback(
+    (first?: number) => {
+      startedAt.current = first
+      setUnsaved(null)
+      resetDownload()
+      setConfirmAll(false)
+      setSelecting(true)
+      if (first === undefined) return
+      setPicked(new Set([first]))
+      setTaps({ last: first })
+    },
+    [resetDownload],
   )
+  useEffect(() => {
+    const row = startedAt.current
+    const next = selecting ? row !== undefined && `[data-episode="${row}"] button` : byKey.current && '[data-select-episodes]'
+    startedAt.current = undefined
+    byKey.current = false
+    if (next) root.current?.querySelector<HTMLElement>(next)?.focus({ preventScroll: true })
+  }, [selecting])
+  const leaveByKey = useEffectEvent((e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || e.defaultPrevented || download.isPending || lineUp.isPending) return
+    if (e.target instanceof HTMLInputElement) return
+    stopSelecting()
+  })
+  useEffect(() => {
+    if (!selecting) return
+    const onKey = (e: KeyboardEvent) => leaveByKey(e)
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selecting])
+  const choice = useRef<{ numbers: number[]; picked: Set<number>; last?: number }>({ numbers: [], picked })
+  const toggle = useCallback((number: number, through: boolean) => {
+    const { numbers, picked: chosen, last } = choice.current
+    const [from, to] = [last === undefined ? -1 : numbers.indexOf(last), numbers.indexOf(number)]
+    setRun([])
+    if (through && from >= 0 && to >= 0) {
+      setPicked(new Set([...chosen, ...numbers.slice(Math.min(from, to), Math.max(from, to) + 1)]))
+      setTaps({ last: number })
+      return
+    }
+    const next = new Set(chosen)
+    if (next.delete(number)) setTaps({})
+    else {
+      next.add(number)
+      setTaps({ last: number, before: last })
+    }
+    setPicked(next)
+  }, [])
 
   const { aired, later } = useMemo(() => {
     const out: Episode[] = []
@@ -284,14 +349,17 @@ export function EpisodeList({
   const art: Art = aired.some((e) => e.still) ? 'still' : 'tile'
   const allPlanned = released.length > 0 && released.every((e) => e.planned)
   const planned = released.some((e) => e.planned)
+  const { on: noFiller, known: fillerKnown, set: setNoFiller } = useNoFiller(animeId)
+  const hasBoth = !compact && released.some(passedOver) && !released.every(passedOver)
+  const lean = hasBoth && noFiller
 
   const long = aired.length > PAGE_SIZE
   const [, reorder] = useState(0)
   const newest = long && readKey(`yoru.episodes.newest.${animeId}`) === '1'
 
   const q = useDeferredValue(term).trim().toLowerCase()
-  const byNumber = Number.isInteger(Number(q)) && Number(q) > 0
-  const byWords = q !== '' && !byNumber
+  const { find, span } = useMemo(() => readSearch(q), [q])
+  const byWords = q !== '' && !find && !span
   const isRevealed = useRevealed()
   const secret = (e: Episode) => hides(e) && e.number !== current && !isRevealed(animeId, e.number)
   const secrets = byWords ? aired.filter(secret).map((e) => e.number).join() : ''
@@ -304,17 +372,18 @@ export function EpisodeList({
         .map((e) => [e.number, `${e.titleEn ?? ''} ${e.titleJa ?? ''} ${e.overview ?? ''}`.toLowerCase()]),
     )
   }, [aired, byWords, secrets])
-  const filtered = useMemo(() => {
+  const matching = useMemo(() => {
     let list = aired
     if (show === 'unwatched') list = list.filter((e) => !e.watched)
     if (show === 'downloaded') list = list.filter((e) => isHere(e, pulling, failedEps))
     if (words) list = list.filter((e) => words.get(e.number)?.includes(q))
-    else if (q) list = list.filter((e) => String(e.display || e.number).includes(q))
-    if (newest) list = list.toReversed()
-    if (!q || words) return list
-    const exact = list.findIndex((e) => String(e.display || e.number) === q)
-    return exact > 0 ? [list[exact], ...list.toSpliced(exact, 1)] : list
-  }, [aired, q, words, show, newest, pulling, failedEps])
+    else if (span) list = list.filter((e) => shownNumber(e) >= span.from && shownNumber(e) <= span.to)
+    return newest ? list.toReversed() : list
+  }, [aired, q, words, span, show, newest, pulling, failedEps])
+  const filtered = useMemo(() => (lean ? matching.filter((e) => !passedOver(e)) : matching), [matching, lean])
+  const foundAt = find ? filtered.findIndex((e) => shownNumber(e) === find) : -1
+  const sought = foundAt >= 0 ? filtered[foundAt].number : undefined
+  const findKey = find ? `${find} ${show} ${newest} ${foundAt >= 0}` : ''
 
   const firstUnwatched = useMemo(() => aired.find((e) => !e.watched && !later.has(e.number)), [aired, later])
   const marking = (from: number, to: number) => {
@@ -337,7 +406,8 @@ export function EpisodeList({
   const pickedInOrder = () => [...picked].toSorted((a, b) => a - b)
   const listedNumbers = new Set(selectableAll)
   const notShown = [...picked].filter((n) => !listedNumbers.has(n)).length
-  const pick = (numbers: number[], on: boolean) =>
+  const pick = (numbers: number[], on: boolean) => {
+    setRun([])
     setPicked((prev) => {
       const next = new Set(prev)
       for (const n of numbers) {
@@ -346,10 +416,28 @@ export function EpisodeList({
       }
       return next
     })
+  }
+  useEffect(() => {
+    choice.current = { numbers: selectableAll, picked, last: taps.last }
+  })
+
+  const pickable = lean ? released.filter((e) => !passedOver(e)) : released
+  const order = pickable.map((e) => e.number)
+  const label = (n: number) => shownNumber(pickable[order.indexOf(n)])
+  const start = taps.last ?? sought ?? (upNext === undefined ? undefined : order.find((n) => n >= upNext))
+  const startAt = start === undefined ? -1 : order.indexOf(start)
+  const ends = [taps.before, taps.last].map((n) => (n === undefined ? -1 : order.indexOf(n))).toSorted((a, b) => a - b)
+  const between = ends[0] >= 0 ? order.slice(ends[0], ends[1] + 1) : []
+  const pickRun = (length: number) => {
+    const numbers = order.slice(startAt, startAt + length)
+    const last = new Set(run)
+    setPicked(new Set([...[...picked].filter((n) => !last.has(n)), ...numbers]))
+    setRun(numbers)
+  }
 
   const [placedFor, setPlacedFor] = useState<string | undefined>(kept?.placedFor)
   useEffect(() => {
-    view.current = { term, show, page, placedFor, place }
+    view.current = { term, show, page, foundFor, placedFor, place }
   })
   useEffect(
     () => () => {
@@ -358,12 +446,17 @@ export function EpisodeList({
     [viewKey],
   )
   const placeKey = current != null ? `${animeId} playing ${current}` : `${animeId} next`
-  if (place && placedFor !== placeKey) {
-    const index = filtered.findIndex((e) => e.number === place)
+  if (place && placedFor !== placeKey && !find && (!hasBoth || fillerKnown)) {
+    const exact = filtered.findIndex((e) => e.number === place)
+    const index = exact < 0 && lean && !newest ? filtered.findIndex((e) => e.number > place) : exact
     if (index >= 0) {
       setPlacedFor(placeKey)
       setPage(Math.floor(index / PAGE_SIZE))
     }
+  }
+  if (foundFor !== findKey) {
+    setFoundFor(findKey)
+    if (foundAt >= 0) setPage(Math.floor(foundAt / PAGE_SIZE))
   }
   const setOrder = (toNewest: boolean) => {
     if (toNewest === newest) return
@@ -372,44 +465,117 @@ export function EpisodeList({
     setPage(index >= 0 ? Math.floor((filtered.length - 1 - index) / PAGE_SIZE) : 0)
     reorder((n) => n + 1)
   }
+  const pageBefore = useRef(0)
   const search = (value: string) => {
     setTerm(value)
-    setPage(0)
+    if (narrows(value)) {
+      if (!narrows(term)) pageBefore.current = at
+      toTop.current = true
+      setPage(0)
+    } else if (narrows(term)) setPage(pageBefore.current)
   }
   const filterBy = (value: Show) => {
     setShow(value)
     setPage(0)
   }
 
-  const top = useRef<HTMLElement>(null)
+  const bar = useRef<HTMLDivElement>(null)
   const list = useRef<HTMLUListElement>(null)
-  const turn = (n: number, below: boolean) => {
+  const toTop = useRef(false)
+  const held = useRef<{ number: number; top: number } | undefined>(undefined)
+  const leaveOutFiller = (on: boolean) => {
+    const under = HEADER + (bar.current?.offsetHeight ?? 0)
+    const inside = (list.current?.getBoundingClientRect().top ?? under) < under
+    const staying = paged.filter((e) => !passedOver(e))
+    const topOf = (e: Episode) =>
+      list.current?.querySelector(`[data-episode="${e.number}"]`)?.getBoundingClientRect().top ?? 0
+    const anchor = (inside && staying.find((e) => topOf(e) >= under)) || staying[0] || paged[0]
+    if (anchor) {
+      if (inside) held.current = { number: anchor.number, top: topOf(anchor) }
+      const before = matching.slice(0, matching.indexOf(anchor))
+      setPage(Math.floor((on ? before.filter((e) => !passedOver(e)) : before).length / PAGE_SIZE))
+    }
+    if (on) {
+      const fillers = new Set(released.filter(passedOver).map((e) => e.number))
+      setPicked(new Set([...picked].filter((n) => !fillers.has(n))))
+      if (taps.last !== undefined && fillers.has(taps.last)) setTaps({})
+    }
+    setRun([])
+    setNoFiller(on)
+  }
+  useLayoutEffect(() => {
+    const was = held.current
+    held.current = undefined
+    const el = was && list.current?.querySelector(`[data-episode="${was.number}"]`)
+    if (el) window.scrollBy({ top: el.getBoundingClientRect().top - was.top, behavior: 'instant' })
+  }, [lean])
+  const onList = `${at} ${lean} ${words || span ? q : ''}`
+  const lastOnList = useRef(onList)
+  useLayoutEffect(() => {
+    if (lastOnList.current === onList) return
+    lastOnList.current = onList
+    const el = list.current
+    if (!el) return
+    if (toTop.current && compact) el.scrollTo({ top: 0 })
+    if (toTop.current && !compact) {
+      const above = el.getBoundingClientRect().top - (bar.current?.offsetHeight ?? 0) - HEADER - 12
+      if (above < 0) window.scrollBy({ top: above, behavior: 'instant' })
+    }
+    toTop.current = false
+    if (motion() === 'smooth') el.animate([{ opacity: 0.35 }, { opacity: 1 }], { duration: 200, easing: 'ease-out' })
+  }, [onList, compact])
+  const bring = useEffectEvent((n: number) => {
+    const el = root.current?.querySelector<HTMLElement>(`[data-episode="${n}"]`)
+    if (!el) return
+    if (!compact) return el.scrollIntoView({ block: 'center', behavior: motion() })
+    const box = list.current
+    if (!box) return
+    const above = el.getBoundingClientRect().top - box.getBoundingClientRect().top
+    box.scrollTo({ top: box.scrollTop + above - (box.clientHeight - el.clientHeight) / 2, behavior: motion() })
+  })
+  const [entered, setEntered] = useState(0)
+  const bringKey = findKey && `${findKey} ${entered}`
+  const broughtFor = useRef(bringKey)
+  useEffect(() => {
+    if (broughtFor.current === bringKey) return
+    const timer = setTimeout(() => {
+      broughtFor.current = bringKey
+      if (sought !== undefined) bring(sought)
+    }, 250)
+    return () => clearTimeout(timer)
+  }, [bringKey, sought])
+  const searchEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return
+    if (window.matchMedia('(pointer: coarse)').matches) e.currentTarget.blur()
+    setEntered((n) => n + 1)
+    if (foundAt >= 0) setPage(Math.floor(foundAt / PAGE_SIZE))
+  }
+  const turn = (n: number) => {
+    toTop.current = true
     setPage(n)
-    if (compact) list.current?.scrollTo({ top: 0 })
-    if (below) top.current?.scrollIntoView({ block: 'start', behavior: motion() })
   }
   const pager = (below: boolean, inline = false) => (
     <nav
-      ref={below ? undefined : top}
-      className={cx('flex scroll-mt-24 items-center gap-1.5', !inline && 'justify-center')}
+      className={cx('flex shrink-0 items-center gap-1.5', !inline && 'justify-center')}
       aria-label={below ? 'Episode pages, below the list' : 'Episode pages'}
     >
-      <Button size="sm" disabled={at === 0} onClick={() => turn(at - 1, below)}>
+      <Button size="sm" disabled={at === 0} onClick={() => turn(at - 1)} className={inline ? 'max-lg:hidden' : undefined}>
         Previous
       </Button>
       <RangeMenu
         page={at}
         pages={pages}
         total={filtered.length}
+        tight={inline}
         rangeFor={(n) => {
           const slice = filtered.slice(n * PAGE_SIZE, (n + 1) * PAGE_SIZE)
           const first = slice[0]
           const last = slice[slice.length - 1]
           return first && last ? `${first.display} to ${last.display}` : ''
         }}
-        onPick={(n) => turn(n, below)}
+        onPick={turn}
       />
-      <Button size="sm" disabled={at >= pages - 1} onClick={() => turn(at + 1, below)}>
+      <Button size="sm" disabled={at >= pages - 1} onClick={() => turn(at + 1)} className={inline ? 'max-lg:hidden' : undefined}>
         Next
       </Button>
     </nav>
@@ -429,7 +595,71 @@ export function EpisodeList({
   const unsearched = secrets && (
     <p className="text-[13px] text-base-500">Hidden titles aren't searched.</p>
   )
-  const tools = filterCount > 1 || spoilerSwitch || (canMarkAll && !selecting) || searchable || pages > 1
+  const tools = filterCount > 1 || spoilerSwitch || canMarkAll || long || hasBoth
+  const unpicked = filtered.filter((e) => !later.has(e.number) && !picked.has(e.number))
+  const picks = unpicked.length
+  const plain = unpicked.filter((e) => !passedOver(e)).map((e) => e.number)
+  const missed = find && foundAt < 0
+  const elsewhere = missed ? aired.find((e) => shownNumber(e) === find) : undefined
+  const leftOut = lean && !!elsewhere && passedOver(elsewhere)
+  const note = missed ? (
+    <>
+      <span role="status">
+        {leftOut
+          ? `Episode ${find} is ${elsewhere.recap ? 'a recap' : 'filler'}.`
+          : elsewhere
+            ? `Episode ${find} isn't in ${show === 'unwatched' ? 'Unwatched' : 'Downloaded'}.`
+            : find <= Math.max(count, ...episodes.map(shownNumber))
+              ? `Episode ${find} isn't out yet.`
+              : `There is no episode ${find}.`}
+      </span>
+      {elsewhere && (
+        <Button
+          size="sm"
+          onClick={() => {
+            if (leftOut) setNoFiller(false)
+            filterBy('all')
+          }}
+        >
+          Show all
+        </Button>
+      )}
+    </>
+  ) : (span || words) && filtered.length > 0 ? (
+    <>
+      <span role="status">
+        {filtered.length.toLocaleString()}
+        <span className="max-sm:sr-only"> episode{filtered.length === 1 ? '' : 's'}</span> found
+      </span>
+      {selectable && !compact && picks > 0 && (
+        <Button
+          size="sm"
+          onClick={() => {
+            if (!selecting) startSelecting()
+            pick(selectableAll, true)
+          }}
+        >
+          Select {picks.toLocaleString()}
+        </Button>
+      )}
+      {selectable && !compact && plain.length > 0 && plain.length < picks && (
+        <Button
+          size="sm"
+          onClick={() => {
+            if (!selecting) startSelecting()
+            pick(plain, true)
+          }}
+        >
+          Select {plain.length.toLocaleString()} non-filler
+        </Button>
+      )}
+    </>
+  ) : null
+  const noteRow = note && (
+    <div data-grow="row" className="mt-2 flex min-h-9 items-center gap-3 text-[13px] text-base-300 tabular-nums pointer-coarse:min-h-11">
+      {note}
+    </div>
+  )
 
   const progress = (
     <p className="min-w-0 text-sm text-base-400">
@@ -451,28 +681,53 @@ export function EpisodeList({
     </p>
   )
 
+  const toolbar = !compact && (searchable || pages > 1 || selectable) && (
+    <div
+      ref={bar}
+      data-stuck="always"
+      data-episode-bar
+      className="sticky top-[var(--bar,4rem)] z-20 -mx-4 bg-base-950 px-4 py-2 transition-[top] duration-200 sm:-mx-2 sm:px-2"
+    >
+      <div className="flex items-center gap-2">
+        {searchable ? (
+          <SearchInput
+            value={term}
+            onChange={(e) => search(e.target.value)}
+            onClear={() => search('')}
+            onKeyDown={searchEnter}
+            enterKeyHint="search"
+            placeholder="Title, 12 or 12-24"
+            aria-label="Search episodes"
+            className="min-w-0 flex-1 sm:max-w-72"
+          />
+        ) : (
+          progress
+        )}
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          {pages > 1 && pager(false, true)}
+          {selectable && (
+            <Button
+              size="sm"
+              data-select-episodes
+              onClick={() => (selecting ? stopSelecting() : startSelecting())}
+              className="min-w-17"
+            >
+              {selecting ? 'Cancel' : 'Select'}
+              <span className="sr-only">{selecting ? ' selecting' : ' episodes…'}</span>
+            </Button>
+          )}
+        </div>
+      </div>
+      {noteRow}
+    </div>
+  )
+
   return (
     <div ref={root} className="space-y-3">
+      {!searchable && toolbar}
       {!compact && (
         <div className="space-y-2.5">
-          <div className="flex min-h-11 items-center justify-between gap-3">
-            {progress}
-            {selectable && !selecting && (
-              <Button
-                size="sm"
-                data-select-episodes
-                onClick={() => {
-                  noteKeyboard()
-                  setUnsaved(null)
-                  download.reset()
-                  setConfirmAll(false)
-                  setSelecting(true)
-                }}
-              >
-                Select<span className="sr-only"> episodes…</span>
-              </Button>
-            )}
-          </div>
+          {(searchable || !toolbar) && progress}
           {released.length > 0 && (
             <div aria-hidden className="h-1 overflow-hidden rounded-full bg-base-800">
               <div
@@ -488,42 +743,38 @@ export function EpisodeList({
           {tools && (
             <div className="flex flex-wrap items-center gap-2">
               {filterCount > 1 && <Filters value={show} onChange={filterBy} options={filterOptions} />}
+              {hasBoth && (
+                <ToggleChip on={lean} onChange={leaveOutFiller}>
+                  No filler
+                </ToggleChip>
+              )}
               {spoilerSwitch && (
                 <Button variant="ghost" size="sm" onClick={() => setSpoilers(showsAll ? '' : 'off')} disabled={setPref.isPending}>
                   {showsAll ? 'Hide spoilers again' : 'Show all titles'}
                 </Button>
               )}
-              {canMarkAll && !selecting && (
-                <Button variant="ghost" size="sm" onClick={() => setConfirmAll(true)} disabled={confirmAll || markAll.isPending}>
+              {canMarkAll && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setConfirmAll(true)}
+                  disabled={selecting || confirmAll || markAll.isPending}
+                >
                   Mark all watched
                 </Button>
               )}
-              {(searchable || pages > 1) && (
-                <div className="flex w-full flex-wrap items-center gap-2 sm:ml-auto sm:w-auto">
-                  {long && (
-                    <Segmented
-                      label="Episode order"
-                      size="sm"
-                      value={newest ? 'newest' : 'oldest'}
-                      onChange={(v) => setOrder(v === 'newest')}
-                      options={[
-                        { value: 'oldest', label: 'Oldest' },
-                        { value: 'newest', label: 'Newest' },
-                      ]}
-                    />
-                  )}
-                  {searchable && (
-                    <SearchInput
-                      value={term}
-                      onChange={(e) => search(e.target.value)}
-                      onClear={() => search('')}
-                      placeholder="Find an episode"
-                      aria-label="Search episodes"
-                      className="w-full sm:w-56"
-                    />
-                  )}
-                  {pages > 1 && pager(false, true)}
-                </div>
+              {long && (
+                <Segmented
+                  label="Episode order"
+                  size="sm"
+                  className="sm:ml-auto"
+                  value={newest ? 'newest' : 'oldest'}
+                  onChange={(v) => setOrder(v === 'newest')}
+                  options={[
+                    { value: 'oldest', label: 'Oldest' },
+                    { value: 'newest', label: 'Newest' },
+                  ]}
+                />
               )}
             </div>
           )}
@@ -555,15 +806,20 @@ export function EpisodeList({
         </div>
       )}
 
+      {searchable && toolbar}
+
       {compact && searchable && (
         <SearchInput
           value={term}
           onChange={(e) => search(e.target.value)}
           onClear={() => search('')}
+          onKeyDown={searchEnter}
+          enterKeyHint="search"
           placeholder={`Search ${episodes.length} episodes`}
           aria-label="Search episodes"
         />
       )}
+      {compact && noteRow}
       {unsearched}
 
       {planned && (
@@ -616,8 +872,10 @@ export function EpisodeList({
             active={episode.number === current}
             upNext={episode.number === upNext}
             compact={compact}
+            found={episode.number === sought}
             selected={picked.has(episode.number)}
             onToggle={selecting ? toggle : undefined}
+            onSelect={selectable ? startSelecting : undefined}
             queued={busy.has(episode.number)}
             failed={failedEps.has(episode.number)}
             listed={listed.has(episode.number)}
@@ -647,11 +905,13 @@ export function EpisodeList({
         ))}
         {paged.length === 0 && (
           <li className="surface p-6 text-center text-sm text-base-500">
-            {term.trim() || show === 'all'
-              ? 'No episode matches that.'
-              : show === 'unwatched'
-                ? 'All caught up.'
-                : 'Nothing downloaded yet.'}
+            {matching.length > 0
+              ? 'Only filler here. Turn off No filler to see it.'
+              : term.trim() || show === 'all'
+                ? 'No episode matches that.'
+                : show === 'unwatched'
+                  ? 'All caught up.'
+                  : 'Nothing downloaded yet.'}
           </li>
         )}
       </ul>
@@ -661,8 +921,16 @@ export function EpisodeList({
       {!compact && selecting && (
         <EpisodeSelectBar
           count={picked.size}
-          total={released.length}
+          total={order.length}
           notShown={notShown}
+          noFiller={hasBoth ? lean : undefined}
+          onNoFiller={leaveOutFiller}
+          from={startAt >= 0 && start !== undefined ? label(start) : undefined}
+          runs={startAt >= 0 ? RUNS.filter((length) => order.length - startAt >= length) : []}
+          run={run.length}
+          onRun={pickRun}
+          between={between.some((n) => !picked.has(n)) ? [label(between[0]), label(between[between.length - 1])] : undefined}
+          onBetween={() => pick(between, true)}
           guest={guest}
           paged={pages > 1}
           pageChosen={pageNumbers.length > 0 && pageNumbers.every((n) => picked.has(n))}
@@ -671,8 +939,10 @@ export function EpisodeList({
           onPage={(on) => pick(pageNumbers, on)}
           onAll={(on) => {
             setConfirmMany(false)
-            if (on) pick(selectableAll, true)
-            else setPicked(new Set())
+            if (on) return pick(selectableAll, true)
+            setPicked(new Set())
+            setTaps({})
+            setRun([])
           }}
           onClose={stopSelecting}
           confirming={confirmMany}
@@ -733,6 +1003,14 @@ function EpisodeSelectBar({
   count,
   total,
   notShown,
+  noFiller,
+  onNoFiller,
+  from,
+  runs,
+  run,
+  onRun,
+  between,
+  onBetween,
   guest,
   paged,
   pageChosen,
@@ -754,6 +1032,14 @@ function EpisodeSelectBar({
   count: number
   total: number
   notShown: number
+  noFiller?: boolean
+  onNoFiller: (on: boolean) => void
+  from?: number
+  runs: number[]
+  run: number
+  onRun: (length: number) => void
+  between?: number[]
+  onBetween: () => void
   guest: boolean
   paged: boolean
   pageChosen: boolean
@@ -787,6 +1073,41 @@ function EpisodeSelectBar({
         className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-card bg-base-750 p-2 shadow-panel"
       >
         {problem && <div className="basis-full px-2 py-1">{problem}</div>}
+        {!confirming && (count === 0 || runs.length > 0 || between || noFiller !== undefined) && (
+          <div className="flex min-h-8 basis-full flex-wrap items-center gap-1.5 px-2 text-[13px] whitespace-nowrap text-base-300 pointer-coarse:min-h-11">
+            {between && (
+              <Button size="sm" onClick={onBetween} className="mr-1.5 tabular-nums">
+                All {between[0]}–{between[1]}
+              </Button>
+            )}
+            {from !== undefined && runs.length > 0 ? (
+              <>
+                <span className="tabular-nums">From {from}:</span>
+                {runs.map((length) => (
+                  <Button
+                    key={length}
+                    size="sm"
+                    aria-pressed={run === length}
+                    aria-label={`Pick ${length} episodes from ${from}`}
+                    onClick={() => onRun(length)}
+                    className={cx('min-w-11 tabular-nums', run === length && 'ring-2 ring-accent-500 ring-inset')}
+                  >
+                    {length}
+                  </Button>
+                ))}
+              </>
+            ) : (
+              !between && count === 0 && <span>Pick an episode to start from</span>
+            )}
+            {noFiller !== undefined && (
+              <span className="ml-auto flex">
+                <ToggleChip on={noFiller} onChange={onNoFiller}>
+                  No filler
+                </ToggleChip>
+              </span>
+            )}
+          </div>
+        )}
         {confirming ? (
           <>
             <p className="min-w-0 flex-1 pl-2 text-sm text-base-100 tabular-nums">
@@ -801,8 +1122,10 @@ function EpisodeSelectBar({
           </>
         ) : (
           <>
-            <CloseButton onClick={onClose} label="Stop selecting" />
-            <p aria-live="polite" className="mr-1 text-sm whitespace-nowrap text-base-200 tabular-nums">
+            <span className="max-sm:hidden">
+              <CloseButton onClick={onClose} label="Stop selecting" />
+            </span>
+            <p aria-live="polite" className="mr-1 text-sm max-sm:pl-2 whitespace-nowrap text-base-200 tabular-nums">
               <span className="font-semibold text-white">{count.toLocaleString()}</span> of {total.toLocaleString()} selected
               {notShown > 0 && ` · ${notShown.toLocaleString()} not shown`}
             </p>
@@ -859,12 +1182,14 @@ function RangeMenu({
   page,
   pages,
   total,
+  tight,
   rangeFor,
   onPick,
 }: {
   page: number
   pages: number
   total: number
+  tight: boolean
   rangeFor: (page: number) => string
   onPick: (page: number) => void
 }) {
@@ -885,10 +1210,11 @@ function RangeMenu({
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className={cx(buttonClass('ghost', 'sm'), 'min-w-36 tabular-nums')}
+        className={cx(buttonClass('ghost', 'sm'), 'tabular-nums', tight ? 'max-sm:px-2 sm:min-w-36' : 'min-w-36')}
       >
+        <span className="sr-only">Episodes </span>
         {rangeFor(page)}
-        <span className="text-base-500">of {total}</span>
+        <span className={cx('text-base-500', tight && 'max-sm:hidden')}>of {total}</span>
         <svg viewBox="0 0 24 24" className="size-3 opacity-70" aria-hidden>
           <path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
         </svg>
@@ -947,6 +1273,7 @@ const ICON = {
   eyeOff:
     'M3 3l18 18M10.6 5.6c.5-.1.9-.1 1.4-.1 6 0 9.5 6.5 9.5 6.5a17 17 0 0 1-2.7 3.5M6.6 6.6C3.9 8.4 2.5 12 2.5 12S6 18.5 12 18.5c1.6 0 3.1-.4 4.4-1.1M9.9 9.9a3 3 0 0 0 4.2 4.2',
   chat: 'M20 12a8 8 0 0 1-11.8 7L4 20l1-4.2A8 8 0 1 1 20 12Z',
+  select: 'M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm2.5 8.3 2.4 2.4 4.6-5.2',
 }
 
 function Glyph({ d, className }: { d: string; className?: string }) {
@@ -976,8 +1303,10 @@ const EpisodeRow = memo(function EpisodeRow({
   active,
   upNext,
   compact,
+  found,
   selected,
   onToggle,
+  onSelect,
   queued,
   pullWord,
   pullPercent = 0,
@@ -1006,8 +1335,10 @@ const EpisodeRow = memo(function EpisodeRow({
   active: boolean
   upNext?: boolean
   compact?: boolean
+  found: boolean
   selected?: boolean
-  onToggle?: (episode: number) => void
+  onToggle?: (episode: number, through: boolean) => void
+  onSelect?: (episode: number) => void
   queued?: boolean
   pullWord?: string
   pullPercent?: number
@@ -1297,6 +1628,12 @@ const EpisodeRow = memo(function EpisodeRow({
           },
         ],
         [
+          !!onSelect && {
+            label: 'Select',
+            run: () => onSelect(episode.number),
+            icon: <Glyph d={ICON.select} />,
+            disabled: unaired,
+          },
           {
             label: listed ? 'Remove from Up next' : 'Add to Up next',
             run: () => onUpNext(episode.number, listed),
@@ -1378,9 +1715,28 @@ const EpisodeRow = memo(function EpisodeRow({
     </button>
   )
 
+  const downloadName = isQueued ? pull?.word || 'Queued for download' : guest ? 'Download to the PC' : 'Download'
+  const downloadButton = pill && (
+    <span className="hidden size-10 shrink-0 sm:block">
+      {canDownload && !unaired && (
+        <button
+          type="button"
+          onClick={() => fetch.mutate()}
+          disabled={fetch.isPending || isQueued}
+          aria-label={`${downloadName}, episode ${number}`}
+          title={downloadName}
+          className="tap press relative grid size-10 place-items-center rounded-full text-base-400 transition-[background-color,color,transform] hover:bg-base-800 hover:text-white disabled:text-base-500 disabled:hover:bg-transparent"
+        >
+          <Glyph d={isQueued || fetch.isPending ? ICON.clock : ICON.download} className="size-5" />
+        </button>
+      )}
+    </span>
+  )
+
   const controls = !onToggle && (
     <span className="flex shrink-0 items-center">
       {toggleButton}
+      {downloadButton}
       {menu}
     </span>
   )
@@ -1430,8 +1786,10 @@ const EpisodeRow = memo(function EpisodeRow({
   return (
     <li
       ref={row}
+      data-episode={episode.number}
       className={cx(
         'relative overflow-hidden rounded-card transition-colors',
+        found && 'outline-2 -outline-offset-2 outline-accent-500',
         active
           ? 'bg-base-900 bg-[linear-gradient(var(--tint),var(--tint))] shadow-[inset_3px_0_0_var(--color-accent-500)]'
           : onToggle && selected
@@ -1454,9 +1812,9 @@ const EpisodeRow = memo(function EpisodeRow({
       ) : onToggle ? (
         <button
           type="button"
-          onClick={() => onToggle(episode.number)}
+          onClick={(e) => onToggle(episode.number, e.shiftKey)}
           aria-pressed={selected}
-          className={cx('flex w-full items-center gap-3 px-3 text-left', pad)}
+          className={cx('flex w-full items-center gap-3 px-3 text-left select-none', pad)}
         >
           <span
             aria-hidden
@@ -1475,6 +1833,11 @@ const EpisodeRow = memo(function EpisodeRow({
           <Link
             to={`/watch/${animeId}/${episode.number}`}
             replace={compact}
+            onClick={(e) => {
+              if (!onSelect || !(e.ctrlKey || e.metaKey)) return
+              e.preventDefault()
+              onSelect(episode.number)
+            }}
             aria-current={active ? 'true' : undefined}
             aria-label={[hidden ? `Episode ${number}` : `Episode ${number}: ${title}`, ...stateWords].join(', ')}
             aria-describedby={!compact && !hidden && episode.overview ? synopsis : undefined}

@@ -171,6 +171,9 @@ func (s *Store) ImportEntries(ctx context.Context, entries []ExportEntry) (Impor
 					e.AnimeID); err != nil {
 					return rep, err
 				}
+				if err := endRewatches(ctx, tx, e.AnimeID, true); err != nil {
+					return rep, err
+				}
 			}
 			rep.Entries++
 		}

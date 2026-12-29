@@ -909,7 +909,8 @@ function PlaybackTab() {
         </Row>
         <Row
           label="Skip filler and recap episodes"
-          hint="Next and download ahead step over them. Each show can differ, from its watch page."
+          hint="In auto-download, download ahead and Next. Each show can differ, from its page."
+          keywords="canon auto-download automatic release"
         >
           <Switch on={f.get('playback.skip_filler')} onChange={(v) => f.set('playback.skip_filler', String(v))} />
         </Row>
@@ -2319,7 +2320,7 @@ interface PreviewRow {
   animeId: number
   title: string
   episode?: number
-  state: 'download' | 'wait' | 'blocked' | 'none' | 'have' | 'queued' | 'taken' | 'current'
+  state: 'download' | 'wait' | 'blocked' | 'none' | 'have' | 'queued' | 'taken' | 'skipped' | 'current'
   release?: string
   size?: number
   reason?: string
@@ -2341,6 +2342,8 @@ function previewWords(row: PreviewRow): string {
       return 'In the download queue'
     case 'taken':
       return 'Found before but not downloaded, and auto-download takes an episode once. Choose a release to get it.'
+    case 'skipped':
+      return 'Skipped: filler or a recap'
     default:
       return 'Up to date: nothing new has aired'
   }

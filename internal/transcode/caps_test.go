@@ -58,6 +58,21 @@ func TestPlanCopiesWhatTheDeviceDecodes(t *testing.T) {
 	}
 }
 
+func TestMP3SoundIsConverted(t *testing.T) {
+	for _, video := range []string{"mpeg4", "h264"} {
+		info := &MediaInfo{Video: &Stream{Codec: video, BitDepth: 8}, Audio: []Stream{{Codec: "mp3", Channels: 2}}}
+		for _, caps := range []string{"", "ch2", "av1-10,hevc-10,flac,ch6"} {
+			p := planFor(info, "h264_nvenc", 0, sound.Options{}, ParseCaps(caps))
+			if p.AudioCopy || p.AudioCodec != "aac" || p.Channels != 2 {
+				t.Errorf("%s with MP3 to %q: copied %v, %q with %d channels; want AAC stereo", video, caps, p.AudioCopy, p.AudioCodec, p.Channels)
+			}
+			if p.VideoCopy != (video == "h264") {
+				t.Errorf("%s with MP3 to %q: picture copied %v", video, caps, p.VideoCopy)
+			}
+		}
+	}
+}
+
 func TestChannelsFollowTheDevice(t *testing.T) {
 	ac3 := Stream{Codec: "ac3", Channels: 6}
 	truehd := Stream{Codec: "truehd", Channels: 8}

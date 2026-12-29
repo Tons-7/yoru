@@ -1105,7 +1105,7 @@ export function Watch({
   const sent = opened?.audio?.[opened.audioTrack ?? 0]
   const copiesMore =
     (!!opened?.plan?.videoCopy && !(opened.video?.codec === 'h264' && (opened.video.bitDepth ?? 8) <= 8)) ||
-    (!!opened?.plan?.audioCopy && !['aac', 'mp3'].includes(sent?.codec ?? 'aac')) ||
+    (!!opened?.plan?.audioCopy && (sent?.codec ?? 'aac') !== 'aac') ||
     /^(hevc|av1)_/.test(opened?.plan?.videoCodec ?? '')
   const convertInstead = useCallback(() => {
     if (!copiesMore || strict || !source) return false

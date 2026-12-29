@@ -130,7 +130,7 @@ func (s *Server) markFound(ctx context.Context, animeID int, eps []store.Episode
 		e := &eps[i]
 		found := ready[[2]int{animeID, e.Number}]
 		e.Found = e.Planned && found
-		if found || e.Watched || e.OnDisk || e.Local || e.AirDate == nil || *e.AirDate > now || !cover.Searches(e.Number) {
+		if found || e.Watched || e.OnDisk || e.Local || e.AirDate == nil || *e.AirDate > now || !s.watcher.LooksFor(ctx, animeID, e.Number, cover) {
 			continue
 		}
 		e.Missing = true

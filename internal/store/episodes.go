@@ -1249,6 +1249,32 @@ func flagsKey(malID int) string {
 	return "flags:" + strconv.Itoa(malID)
 }
 
+type ListedEpisode struct {
+	Episode int
+	Season  int
+	Number  int
+}
+
+func (s *Store) ListedEpisodes(ctx context.Context, animeID int) ([]ListedEpisode, error) {
+	rows, err := s.r.QueryContext(ctx, `
+		SELECT number, season_number, tvdb_number FROM episode
+		WHERE anime_id = ? AND is_special = 0 AND number > 0 AND season_number > 0 AND tvdb_number > 0
+		ORDER BY number`, animeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ListedEpisode
+	for rows.Next() {
+		var e ListedEpisode
+		if err := rows.Scan(&e.Episode, &e.Season, &e.Number); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) EpisodeTitles(ctx context.Context, animeID int) (map[int][]string, error) {
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT number, coalesce(title_en, ''), coalesce(title_ja, ''), coalesce(title_romaji, '')

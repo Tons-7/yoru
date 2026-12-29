@@ -49,7 +49,7 @@ type ScopeFor func(ctx context.Context, animeID int) PackView
 func (v PackView) pick(files []torrent.File, nums []int) (torrent.File, bool) {
 	f, _, ok := pickFile(files, score.Result{Candidate: score.Candidate{
 		Release: parse.Release{Batch: true}, Film: v.Film, Episode: nums[0], Numbers: nums,
-		Season: v.Season, Counted: v.Counted, Others: v.Others, Named: v.Named,
+		Season: v.Season, Counted: v.Counted, Others: v.Others, Named: v.Named, Listed: v.Listed,
 	}})
 	return f, ok
 }

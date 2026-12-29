@@ -328,6 +328,7 @@ func (f *Finder) Find(ctx context.Context, req Request) (Candidates, error) {
 	identity := newShowIdentity(append(append([]string{}, titles...), english))
 	others := otherEntries(req, append(append([]string{}, titles...), english))
 	named, _ := f.store.EpisodeTitles(ctx, req.AnimeID)
+	listed := f.listedPlaces(ctx, req.AnimeID)
 	held, _ := f.store.ShowTorrents(ctx, req.AnimeID)
 
 	seen := map[string]struct{}{}
@@ -392,6 +393,7 @@ func (f *Finder) Find(ctx context.Context, req Request) (Candidates, error) {
 				Counted:   req.Counted,
 				Others:    others,
 				Named:     named,
+				Listed:    listed,
 				Held:      held[strings.ToLower(t.InfoHash)],
 
 				OnlySpecial: onlySpecial,
@@ -774,8 +776,20 @@ func (f *Finder) packRequest(ctx context.Context, animeID, episode, season int) 
 	english, _ := f.store.EnglishTitle(ctx, animeID)
 	req := f.numbering(ctx, Request{AnimeID: animeID, Episode: episode, Season: season}, titles, english)
 	named, _ := f.store.EpisodeTitles(ctx, animeID)
-	return req, torrent.Scope{Season: req.Season, Counted: req.Counted, Named: named,
+	return req, torrent.Scope{Season: req.Season, Counted: req.Counted, Named: named, Listed: f.listedPlaces(ctx, animeID),
 		Others: otherEntries(req, append(append([]string{}, titles...), english))}
+}
+
+func (f *Finder) listedPlaces(ctx context.Context, animeID int) map[int]torrent.Place {
+	listed, err := f.store.ListedEpisodes(ctx, animeID)
+	if err != nil || !slices.ContainsFunc(listed, func(e store.ListedEpisode) bool { return e.Season != listed[0].Season }) {
+		return nil
+	}
+	out := make(map[int]torrent.Place, len(listed))
+	for _, e := range listed {
+		out[e.Episode] = torrent.Place{Season: e.Season, Number: e.Number}
+	}
+	return out
 }
 
 func (f *Finder) PackView(ctx context.Context, animeID int) PackView {

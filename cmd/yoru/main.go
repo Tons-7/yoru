@@ -623,6 +623,7 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 		log.Warn("vlc_path does not exist", "path", want)
 	}
 	prefetcher := library.NewPrefetcher(st, finder, torrents, log)
+	prefetcher.RecallSilent(ctx)
 	relations := library.NewRelations(st, al, log)
 	ingester.Relations = relations
 	finder.WithFranchise(relations.Ensure)

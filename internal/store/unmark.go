@@ -20,6 +20,7 @@ type BeforeMark struct {
 	Followed    bool   `json:"followed,omitempty"`
 	Watched     bool   `json:"watched,omitempty"`
 	Dismissed   bool   `json:"dismissed,omitempty"`
+	Rewatch     bool   `json:"rewatch,omitempty"`
 	UpNext      []int  `json:"upNext,omitempty"`
 	Place       int    `json:"place,omitempty"`
 	Begun       []int  `json:"begun,omitempty"`
@@ -45,8 +46,11 @@ func (s *Store) BeforeMark(ctx context.Context, animeID, episode int) (BeforeMar
 	if err := s.r.QueryRowContext(ctx, `
 		SELECT EXISTS (SELECT 1 FROM follow WHERE anime_id = ?1),
 		       (SELECT count(DISTINCT anime_id) FROM up_next
-		        WHERE show_pos < (SELECT min(show_pos) FROM up_next WHERE anime_id = ?1))`,
-		animeID).Scan(&b.Followed, &b.Place); err != nil {
+		        WHERE show_pos < (SELECT min(show_pos) FROM up_next WHERE anime_id = ?1)),
+		       EXISTS (SELECT 1 FROM cache_entry c
+		               JOIN torrent_file f ON f.info_hash = c.info_hash AND f.file_index = c.file_index
+		               WHERE c.rewatch = 1 AND f.anime_id = ?1 AND f.ep_key = ?2)`,
+		animeID, strconv.Itoa(episode)).Scan(&b.Followed, &b.Place, &b.Rewatch); err != nil {
 		return BeforeMark{}, err
 	}
 	if b.Begun, err = s.numbers(ctx, `
@@ -119,6 +123,14 @@ func (s *Store) UndoMark(ctx context.Context, animeID, episode int, b BeforeMark
 	for _, n := range b.Begun {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE playback SET dismissed = 0 WHERE anime_id = ? AND ep_key = ?`, animeID, strconv.Itoa(n)); err != nil {
+			return err
+		}
+	}
+	if err := endRewatches(ctx, tx, animeID, false); err != nil {
+		return err
+	}
+	if b.Rewatch {
+		if err := setRewatch(ctx, tx, animeID, episode, true); err != nil {
 			return err
 		}
 	}

@@ -94,6 +94,9 @@ func (s *Store) MarkWatched(ctx context.Context, animeID, episode int) (bool, er
 		now, animeID, strconv.Itoa(episode)); err != nil {
 		return false, err
 	}
+	if err := setRewatch(ctx, tx, animeID, episode, false); err != nil {
+		return false, err
+	}
 
 	n, _ := res.RowsAffected()
 	if n > 0 {
@@ -109,20 +112,25 @@ func (s *Store) MarkWatched(ctx context.Context, animeID, episode int) (bool, er
 
 const numberedEpisode = `ep_key GLOB '[1-9]*' AND ep_key NOT GLOB '*[^0-9]*'`
 
-func listProgress(ctx context.Context, tx *sql.Tx, animeID int) (progress int, listed bool, err error) {
-	err = tx.QueryRowContext(ctx, `SELECT progress FROM list_entry WHERE anime_id = ?`, animeID).Scan(&progress)
+func listProgress(ctx context.Context, tx *sql.Tx, animeID int) (at ListedEntry, listed bool, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(status, ''), progress FROM list_entry WHERE anime_id = ?`, animeID).
+		Scan(&at.Status, &at.Progress)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
+		return ListedEntry{}, false, nil
 	}
-	return progress, err == nil, err
+	return at, err == nil, err
 }
 
-func followProgress(ctx context.Context, tx *sql.Tx, animeID, before int, at int64) error {
-	after, listed, err := listProgress(ctx, tx, animeID)
+func followProgress(ctx context.Context, tx *sql.Tx, animeID int, was ListedEntry, at int64) error {
+	now, listed, err := listProgress(ctx, tx, animeID)
+	before, after := was.Progress, now.Progress
 	if err != nil || !listed || after == before {
 		return err
 	}
 	if after < before {
+		if err := endRewatches(ctx, tx, animeID, now.Status == StatusRepeating && was.Status != StatusRepeating); err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, `
 			WITH fresh(yes) AS (SELECT EXISTS (SELECT 1 FROM list_entry WHERE anime_id = ?1 AND status = 'REPEATING'))
 			UPDATE playback SET watched = 0, dismissed = 0,
@@ -204,6 +212,9 @@ func (s *Store) UnwatchRun(ctx context.Context, animeID, episode, through int) e
 		UPDATE playback SET watched = 0, position_s = 0, played_s = 0, dismissed = 0
 		WHERE anime_id = ? AND ep_key GLOB '[0-9]*' AND CAST(ep_key AS INTEGER) BETWEEN ? AND ?`,
 		animeID, episode, through); err != nil {
+		return err
+	}
+	if err := endRewatches(ctx, tx, animeID, false); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -397,6 +408,9 @@ func (s *Store) SetListStatus(ctx context.Context, animeID int, status string, s
 			return err
 		}
 	}
+	if err := endRewatches(ctx, tx, animeID, starting); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -518,6 +532,9 @@ func (s *Store) RemoveListEntry(ctx context.Context, animeID int) error {
 		if _, err := tx.ExecContext(ctx, q, animeID); err != nil {
 			return err
 		}
+	}
+	if err := endRewatches(ctx, tx, animeID, false); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err

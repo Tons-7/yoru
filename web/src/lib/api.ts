@@ -357,6 +357,8 @@ export function hasFiller(episode: Episode) {
   return episode.filler === 'filler' || episode.filler === 'mixed'
 }
 
+export const passedOver = (episode: Episode) => episode.filler === 'filler' || episode.recap
+
 export interface PlaySession {
   animeId: number
   episode: number

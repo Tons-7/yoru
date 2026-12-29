@@ -322,7 +322,7 @@ func (s *Server) schedule(w http.ResponseWriter, r *http.Request) {
 		if !item.Watched {
 			aired := int64(e.AiringAt) <= now
 			item.Out = aired && ready[key]
-			if c, ok := coverage[e.MediaID]; ok && !item.Out && aired && c.Searches(e.Episode) {
+			if c, ok := coverage[e.MediaID]; ok && !item.Out && aired && s.watcher.LooksFor(r.Context(), e.MediaID, e.Episode, c) {
 				item.Watch, item.NoSites = true, noSites && !e.Media.IsAdult
 				if at, ok := s.watcher.CheckedAt(e.MediaID, e.Episode); ok {
 					item.CheckedAt = at.Unix()

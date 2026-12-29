@@ -446,7 +446,7 @@ func pickFile(files []torrent.File, r score.Result) (torrent.File, int, bool) {
 				return f, i, true
 			}
 		}
-		scope := torrent.Scope{Season: r.Season, Counted: r.Counted, Others: r.Others, Named: r.Named}
+		scope := torrent.Scope{Season: r.Season, Counted: r.Counted, Others: r.Others, Named: r.Named, Listed: r.Listed}
 		own, at, held := torrent.File{}, -1, false
 		if r.OwnCount && r.Episode > 0 && !slices.Contains(r.Numbers, r.Episode) {
 			own, at, held = torrent.PickInPack(files, r.Episode, []int{r.Episode}, scope)

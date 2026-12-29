@@ -136,8 +136,9 @@ type CacheEntry struct {
 	Title      string `json:"title,omitempty"`
 	LastPlayed int64  `json:"lastPlayed"`
 
-	Name  string `json:"-"`
-	Added int64  `json:"-"`
+	Name    string `json:"-"`
+	Added   int64  `json:"-"`
+	Rewatch bool   `json:"-"`
 }
 
 type CacheUsage struct {
@@ -158,7 +159,7 @@ const cacheListQuery = `
 SELECT c.info_hash, c.file_index, t.engine_id, c.bytes_on_disk, c.complete, c.pinned, c.kept,
        CASE WHEN e.status IN ('CURRENT','REPEATING') THEN 1 ELSE 0 END,
        f.anime_id, coalesce(f.ep_key, ''), coalesce(a.title_romaji, t.name),
-       c.last_played_at, t.name, c.added_at
+       c.last_played_at, t.name, c.added_at, c.rewatch
 FROM cache_entry c
 JOIN torrent t           ON t.info_hash = c.info_hash
 LEFT JOIN torrent_file f ON f.info_hash = c.info_hash AND f.file_index = c.file_index
@@ -181,7 +182,7 @@ func (s *Store) CacheEntries(ctx context.Context) ([]CacheEntry, error) {
 		)
 		if err := rows.Scan(&e.InfoHash, &e.FileIndex, &e.EngineID, &e.Bytes,
 			&complete, &pinned, &kept, &protected, &e.AnimeID, &e.EpKey, &e.Title,
-			&e.LastPlayed, &e.Name, &e.Added); err != nil {
+			&e.LastPlayed, &e.Name, &e.Added, &e.Rewatch); err != nil {
 			return nil, err
 		}
 		e.Complete, e.Pinned, e.Kept, e.Protected = complete == 1, pinned == 1, kept == 1, protected == 1

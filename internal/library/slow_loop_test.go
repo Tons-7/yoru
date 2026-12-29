@@ -27,6 +27,9 @@ func inProcess(h http.Handler) http.RoundTripper {
 		}
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, in)
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
 		res := w.Result()
 		res.Request = r
 		return res, nil

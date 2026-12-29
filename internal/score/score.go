@@ -12,6 +12,7 @@ import (
 	"yoru/internal/film"
 	"yoru/internal/indexer"
 	"yoru/internal/parse"
+	"yoru/internal/torrent"
 )
 
 var tierResolution = regexp.MustCompile(`(?i)^\d{3,4}[pi]$`)
@@ -170,11 +171,12 @@ type Candidate struct {
 
 	ByHand bool
 
-	Season  int              `json:"-"`
-	Counted int              `json:"-"`
-	Others  []string         `json:"-"`
-	Named   map[int][]string `json:"-"`
-	Held    bool             `json:"held,omitempty"`
+	Season  int                   `json:"-"`
+	Counted int                   `json:"-"`
+	Others  []string              `json:"-"`
+	Named   map[int][]string      `json:"-"`
+	Listed  map[int]torrent.Place `json:"-"`
+	Held    bool                  `json:"held,omitempty"`
 
 	OnePart      bool       `json:"-"`
 	Movie        bool       `json:"-"`

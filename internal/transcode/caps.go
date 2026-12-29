@@ -70,7 +70,7 @@ func (c *Caps) Decodes(codec string, depth int) bool {
 		key += "-10"
 	}
 	switch key {
-	case "h264", "aac", "mp3":
+	case "h264", "aac":
 		return true
 	}
 	return c != nil && c.codecs[key]

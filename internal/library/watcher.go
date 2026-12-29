@@ -97,6 +97,11 @@ func (c Coverage) Searches(episode int) bool {
 	return c.inWindow() && (episode == c.Latest || c.catchesUp(episode))
 }
 
+func (w *Watcher) LooksFor(ctx context.Context, animeID, episode int, c Coverage) bool {
+	return c.Searches(episode) &&
+		(episode == c.Latest || episode == c.Wanted || !w.store.SkipsEpisode(ctx, animeID, episode))
+}
+
 func (w *Watcher) Coverage(ctx context.Context) map[int]Coverage {
 	out := map[int]Coverage{}
 	global, err := w.store.Prefs(ctx, 0)
@@ -325,7 +330,7 @@ func (w *Watcher) Poll(ctx context.Context) (WatchReport, error) {
 		if seen, _ := w.store.AlreadyNotified(ctx, "", f.AnimeID, latest); seen || w.waitingFor(f.AnimeID, latest) {
 			continue
 		}
-		answered := w.check(ctx, f.AnimeID, latest, notifyOn, auto, want, fresh, &rep)
+		answered := w.check(ctx, f.AnimeID, latest, notifyOn, auto && !w.store.SkipsEpisode(ctx, f.AnimeID, latest), want, fresh, &rep)
 		if slowly && !w.store.EpisodeFetched(ctx, f.AnimeID, latest) {
 			w.lookLater(f.AnimeID, latest, answered)
 		}
@@ -517,7 +522,8 @@ func (w *Watcher) catchUp(ctx context.Context, animeID int, c Coverage, want fun
 	c.First = w.store.FirstRecorded(ctx, animeID)
 	tried := 0
 	for ep := c.catchUpFrom(); c.catchesUp(ep) && tried < catchUpPerPoll; ep++ {
-		if w.store.EpisodeFetched(ctx, animeID, ep) || w.waitingFor(animeID, ep) || w.store.HeldEpisode(ctx, animeID, ep) {
+		if w.store.EpisodeFetched(ctx, animeID, ep) || w.waitingFor(animeID, ep) || w.store.HeldEpisode(ctx, animeID, ep) ||
+			w.store.SkipsEpisode(ctx, animeID, ep) {
 			continue
 		}
 		tried++
@@ -645,7 +651,7 @@ func (w *Watcher) settle(ctx context.Context, f store.Follow, latest int, rep *W
 	held := map[int]bool{}
 	for _, h := range waits {
 		held[h.Episode] = true
-		if h.Episode <= f.Progress || w.store.HeldEpisode(ctx, f.AnimeID, h.Episode) {
+		if h.Episode <= f.Progress || w.store.HeldEpisode(ctx, f.AnimeID, h.Episode) || w.store.SkipsEpisode(ctx, f.AnimeID, h.Episode) {
 			w.store.EndWait(ctx, f.AnimeID, h.Episode)
 			continue
 		}
@@ -824,6 +830,8 @@ func (w *Watcher) Preview(ctx context.Context) ([]PreviewRow, error) {
 			row.State, row.Episode = "queued", latest
 		case !holds[[2]int{f.AnimeID, latest}] && w.store.EpisodeFetched(ctx, f.AnimeID, latest):
 			row.State, row.Episode = "taken", latest
+		case w.store.SkipsEpisode(ctx, f.AnimeID, latest):
+			row.State, row.Episode = "skipped", latest
 		default:
 			row.Episode = latest
 			search = append(search, len(out))

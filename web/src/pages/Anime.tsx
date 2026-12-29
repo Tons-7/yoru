@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   api,
   LIST_STATUSES,
+  passedOver,
   statusLabel,
   type Bookmark,
   type DiscoverItem,
@@ -17,6 +18,7 @@ import { cannotSave, saveEpisodes, savedKey, useSaved } from '../lib/offline'
 import { useDeviceWord } from '../lib/shelf'
 import { byEpisode, sortDownloads } from '../lib/downloads'
 import { isUnaired, notOutNumbers } from '../lib/episodes'
+import { followSkipSetting, useNoFiller } from '../lib/noFiller'
 import { toast } from '../lib/toast'
 import {
   refreshDownloads,
@@ -70,6 +72,7 @@ import {
   Skeleton,
   StarRating,
   Switch,
+  SwitchTrack,
   TextInput,
 } from '../components/ui'
 import { RemoveNote, ScoreSync } from '../components/Rating'
@@ -152,8 +155,6 @@ const STATUS: Record<string, { label: string; tone: string }> = {
   HIATUS: { label: 'On hiatus', tone: 'text-amber-300' },
   CANCELLED: { label: 'Cancelled', tone: 'text-base-400' },
 }
-
-const passedOver = (episode: Episode) => episode.filler === 'filler' || episode.recap
 
 const isFilm = (media: Media) => media.format?.toUpperCase() === 'MOVIE'
 
@@ -1155,13 +1156,20 @@ function DownloadAction({
   )
   const unfinished = aired.filter((e) => !e.local && !inLine.has(e.number) && going.has(e.number)).length
   const unwatched = missing.filter((e) => !e.watched)
-  const toDownload = (unwatched.length ? unwatched : missing).map((e) => e.number)
+  const { on: noFiller, set: setNoFiller } = useNoFiller(animeId)
+  const wanted = unwatched.length ? unwatched : missing
+  const fillers = wanted.filter(passedOver)
+  const canSkip = fillers.length > 0 && (noFiller || fillers.length < wanted.length)
+  const toDownload = (noFiller ? wanted.filter((e) => !passedOver(e)) : wanted).map((e) => e.number)
+  const onlyFiller = fillers.length > 0 && toDownload.length === 0
   const what =
     toDownload.length === 1
       ? '1 episode'
-      : toDownload.length < missing.length
-        ? `${toDownload.length} unwatched`
-        : `all ${toDownload.length}`
+      : noFiller && fillers.length > 0
+        ? `${toDownload.length} non-filler`
+        : toDownload.length < missing.length
+          ? `${toDownload.length} unwatched`
+          : `all ${toDownload.length}`
   const sized = byEpisode(downloads.data?.items ?? []).filter(
     (d) => d.animeId === animeId && d.episodes.length > 0 && d.totalBytes > 0,
   )
@@ -1171,13 +1179,15 @@ function DownloadAction({
   const need = toDownload.length * perEpisode
   const free = room.data?.freeBytes
   const wontFit = free != null && need > free
-  const asks = wontFit || toDownload.length > MANY_TO_DOWNLOAD
+  const asks = wontFit || toDownload.length > MANY_TO_DOWNLOAD || (canSkip && !noFiller)
   const guest = !!access.data && !access.data.host
-  const unseen = aired.filter((e) => !e.watched)
+  const hasStory = aired.some((e) => !passedOver(e))
+  const savable = noFiller && hasStory ? aired.filter((e) => !passedOver(e)) : aired
+  const unseen = savable.filter((e) => !e.watched)
   const { saved, jobs } = useSaved()
   const device = useDeviceWord()
   const here = new Set([...saved, ...jobs].map((e) => savedKey(e.animeId, e.episode)))
-  const toSave = (unseen.length ? unseen : aired).map((e) => e.number).filter((n) => !here.has(savedKey(animeId, n)))
+  const toSave = (unseen.length ? unseen : savable).map((e) => e.number).filter((n) => !here.has(savedKey(animeId, n)))
   const why = guest ? cannotSave() : null
 
   const close = () => {
@@ -1222,7 +1232,7 @@ function DownloadAction({
 
   const idle = waiting === 0 && toDownload.length === 0
   const partly = idle && unfinished > 0
-  const done = idle && aired.length > 0 && unfinished === 0
+  const done = idle && aired.length > 0 && unfinished === 0 && !onlyFiller
   const wideLabel = downloadAll.isPending
     ? 'Queuing…'
     : waiting > 0
@@ -1231,13 +1241,15 @@ function DownloadAction({
         ? `Download ${what}`
         : partly
           ? `${unfinished} unfinished`
-          : done
-            ? 'All on the PC'
-            : failed
-              ? "Couldn't load"
-              : episodes.length > 0
-                ? 'Nothing out yet'
-                : 'No episodes yet'
+          : onlyFiller
+            ? 'Only filler left'
+            : done
+              ? 'All on the PC'
+              : failed
+                ? "Couldn't load"
+                : episodes.length > 0
+                  ? 'Nothing out yet'
+                  : 'No episodes yet'
   const caption = downloadAll.isPending ? (
     'Queuing…'
   ) : waiting > 0 ? (
@@ -1246,6 +1258,8 @@ function DownloadAction({
     what.charAt(0).toUpperCase() + what.slice(1)
   ) : partly ? (
     `${unfinished} unfinished`
+  ) : onlyFiller ? (
+    'Only filler'
   ) : done ? (
     <span className="text-emerald-300">All on PC</span>
   ) : failed ? (
@@ -1254,6 +1268,17 @@ function DownloadAction({
     'Not out yet'
   ) : (
     'No episodes'
+  )
+  const fillerSwitch = canSkip && (
+    <button type="button" role="switch" aria-checked={noFiller} onClick={() => setNoFiller(!noFiller)} className={OPTION}>
+      <span className="min-w-0 flex-1">
+        <span className="block text-sm font-medium text-base-100">No filler</span>
+        <span className="block text-[13px] text-base-400">
+          {noFiller ? 'Leaves out' : 'Would leave out'} {fillers.length.toLocaleString()} episode{fillers.length === 1 ? '' : 's'}
+        </span>
+      </span>
+      <SwitchTrack on={noFiller} />
+    </button>
   )
 
   return (
@@ -1279,8 +1304,9 @@ function DownloadAction({
         onClick={press}
       />
       <PopSheet open={open} onClose={close} title="Download" anchor={trigger} width={320}>
-        {step === 'space' ? (
+        {step === 'space' && toDownload.length > 0 ? (
           <div className="flex flex-wrap items-center gap-2 sm:p-1.5">
+            {fillerSwitch}
             <ConfirmInline
               tone="accent"
               label={downloadAll.isPending ? 'Queuing…' : wontFit ? 'Download anyway' : `Download ${toDownload.length}`}
@@ -1331,7 +1357,10 @@ function DownloadAction({
                 </div>
               </div>
             ) : null}
-            {waiting > 0 && toDownload.length === 0 ? null : toDownload.length > 0 ? (
+            {fillerSwitch}
+            {onlyFiller && !partly ? (
+              waiting === 0 && <p className="px-3 py-2 text-sm text-base-400">Only filler isn't on the PC.</p>
+            ) : waiting > 0 && toDownload.length === 0 ? null : toDownload.length > 0 ? (
               <button type="button" onClick={start} disabled={downloadAll.isPending} className={OPTION}>
                 <DownloadIcon className="size-5 shrink-0 text-base-300" />
                 <span className="min-w-0 flex-1">
@@ -1548,6 +1577,7 @@ function ShowSettings({
       <div className="divide-y divide-line">
         {notify && <NotifyMe animeId={animeId} state={notify} />}
         <AutoDownload animeId={animeId} notify={notify} status={status} />
+        <SkipFiller animeId={animeId} />
         <ShowGroups animeId={animeId} />
       </div>
       {prefs.isError && !prefs.data && (
@@ -1683,6 +1713,29 @@ function AutoDownload({ animeId, notify, status }: { animeId: number; notify?: F
         </ShowSubRow>
       )}
     </ShowRow>
+  )
+}
+
+function SkipFiller({ animeId }: { animeId: number }) {
+  const prefs = usePrefs(animeId)
+  const episodes = useEpisodes(animeId)
+  const setPref = useSetPref()
+  if (!prefs.data || !episodes.data?.items.some(passedOver)) return null
+  return (
+    <ShowRow
+      label="Skip filler and recaps"
+      hint="In auto-download, download ahead and Next."
+      control={
+        <Switch
+          on={prefs.data.effective['playback.skip_filler'] === 'true'}
+          onChange={(next) => {
+            followSkipSetting(animeId)
+            setPref.mutate({ animeId, key: 'playback.skip_filler', value: String(next) })
+          }}
+          busy={setPref.isPending}
+        />
+      }
+    />
   )
 }
 

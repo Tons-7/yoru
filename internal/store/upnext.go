@@ -265,6 +265,18 @@ func (s *Store) isFinale(ctx context.Context, p Pick) bool {
 	return total > 0 && (p.Episode >= total || s.onlyFillerAfter(ctx, p, total))
 }
 
+func (s *Store) SkipsEpisode(ctx context.Context, animeID, episode int) bool {
+	prefs, err := s.Prefs(ctx, animeID)
+	if err != nil || !prefs.Bool("playback.skip_filler") {
+		return false
+	}
+	var one int
+	return s.r.QueryRowContext(ctx, `
+		SELECT 1 FROM anime a
+		JOIN filler f ON f.mal_id = a.mal_id AND f.number = ?
+		WHERE a.id = ? AND (f.kind = 'filler' OR f.recap = 1)`, episode, animeID).Scan(&one) == nil
+}
+
 func (s *Store) onlyFillerAfter(ctx context.Context, p Pick, total int) bool {
 	prefs, err := s.Prefs(ctx, p.AnimeID)
 	if err != nil || !prefs.Bool("playback.skip_filler") {

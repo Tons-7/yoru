@@ -39,6 +39,9 @@ var (
 	afterYear     = regexp.MustCompile(`\b(?:19|20)\d{2}$`)
 	danglingThe   = regexp.MustCompile(`(?i)\s*[:–-]\s*the$`)
 	sceneGroup    = regexp.MustCompile(`(?i)-([a-z0-9]+(?:-(?:raws|subs|fansubs))?)$`)
+	rangeEnd      = regexp.MustCompile(`(?:^|\s)\d{1,4}-\d{1,4}$`)
+	episodeRun    = regexp.MustCompile(`(^|\s)(\d{3,4}(?:-\d{3,4}){2,})(\s|$)`)
+	dottedRange   = regexp.MustCompile(`\.0\d{2,3}(?:-\d{3,4})+(?:\.|$)`)
 	crc32Re       = regexp.MustCompile(`(?i)^[0-9A-F]{8}$`)
 	resolution    = regexp.MustCompile(`(?i)(?:\b|_|BD|WEB|DVD|HDTV|Rip)(\d{3,4})[pi]` + frameRate + `\b|\b(\d{3,4})x(\d{3,4})(?:[pi]` + frameRate + `)?\b`)
 	seasonEp      = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*E(\d{1,4})(?:v(\d))?\b`)
@@ -127,6 +130,10 @@ func Parse(name string) Release {
 	if !strings.Contains(work, " ") && strings.Count(work, "_") >= 2 {
 		work = strings.ReplaceAll(work, "_", " ")
 	}
+	if !strings.Contains(work, " ") && dottedRange.MatchString(work) {
+		work = strings.ReplaceAll(work, ".", " ")
+	}
+	work = shortRun(work)
 
 	r.Group = detectGroup(work)
 	work = seasonVersion.ReplaceAllString(work, "$1 v$2")
@@ -232,6 +239,21 @@ func spans(from, to string) bool {
 	return hi > lo
 }
 
+func shortRun(work string) string {
+	m := episodeRun.FindStringSubmatch(work)
+	if m == nil {
+		return work
+	}
+	all := strings.Split(m[2], "-")
+	for i := 1; i < len(all); i++ {
+		before, _ := strconv.Atoi(all[i-1])
+		if n, _ := strconv.Atoi(all[i]); n != before+1 {
+			return work
+		}
+	}
+	return strings.Replace(work, m[2], all[0]+"-"+all[len(all)-1], 1)
+}
+
 func wholeRange(work string) string {
 	m := halfRange.FindStringSubmatch(work)
 	if m == nil || m[3] == "" && m[6] == "" {
@@ -264,7 +286,7 @@ func detectGroup(work string) string {
 	}
 
 	stripped := strings.TrimSpace(withoutBrackets(work))
-	if m := sceneGroup.FindStringSubmatch(stripped); m != nil && !strings.EqualFold(m[1], "DL") {
+	if m := sceneGroup.FindStringSubmatch(stripped); m != nil && !strings.EqualFold(m[1], "DL") && !rangeEnd.MatchString(stripped) {
 		return m[1]
 	}
 

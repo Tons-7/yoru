@@ -603,9 +603,9 @@ func (c *Cache) goingWatched(ctx context.Context, animeID int, mode string, down
 	if err != nil {
 		return nil, nil, err
 	}
-	again := func(ep int, added int64) bool {
+	again := func(ep int, e store.CacheEntry) bool {
 		at, ok := finishedAt[ep]
-		return partway[ep] || (ok && at > 0 && added > at)
+		return partway[ep] || (ok && at > 0 && e.Added > at) || (!ok && e.Rewatch)
 	}
 	done := func(ep int) bool {
 		return watched[ep] && (mode == "now" || (watched[ep+1] && watched[ep+2]) || later[ep] >= 2)
@@ -614,7 +614,7 @@ func (c *Cache) goingWatched(ctx context.Context, animeID int, mode string, down
 	staying := map[string]bool{}
 	for _, e := range entries {
 		ep, err := strconv.Atoi(e.EpKey)
-		if e.AnimeID == nil || *e.AnimeID != animeID || err != nil || e.Pinned || (e.Kept && !downloads) || !done(ep) || again(ep, e.Added) {
+		if e.AnimeID == nil || *e.AnimeID != animeID || err != nil || e.Pinned || (e.Kept && !downloads) || !done(ep) || again(ep, e) {
 			staying[e.InfoHash] = true
 			continue
 		}

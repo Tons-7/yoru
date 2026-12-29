@@ -580,7 +580,7 @@ func planWith(info *MediaInfo, encoder string, track int, snd sound.Options, cap
 			plan.AudioCopy = caps.Decodes(a.Codec, 0)
 		} else {
 			switch a.Codec {
-			case "aac", "mp3", "opus", "flac":
+			case "aac", "opus", "flac":
 			default:
 				plan.AudioCopy = false
 			}

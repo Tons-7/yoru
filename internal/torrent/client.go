@@ -888,6 +888,9 @@ func PickInPack(files []File, episode int, numbers []int, scope Scope) (File, in
 		if slices.Contains(numbers, got) || (got == 0 && episode <= 1) {
 			return only, videos[0], true
 		}
+		if place, ok := scope.Listed[episode]; ok && got > 0 && place == (Place{PathSeason(only.Name), got}) {
+			return only, videos[0], true
+		}
 		return File{}, -1, false
 	}
 
@@ -919,6 +922,12 @@ func PickInPack(files []File, episode int, numbers []int, scope Scope) (File, in
 	}
 	matches = inScope(files, matches, scope)
 	if len(matches) == 0 {
+		if i, ok := listedFile(files, videos, numbered, episode, scope); ok {
+			return files[i], i, true
+		}
+		if i, ok := countedThrough(files, videos, episode, want, scope); ok {
+			return files[i], i, true
+		}
 		return File{}, -1, false
 	}
 	best := matches[0]
@@ -935,6 +944,7 @@ type Scope struct {
 	Counted int
 	Others  []string
 	Named   map[int][]string
+	Listed  map[int]Place
 }
 
 const titleLetters = 6

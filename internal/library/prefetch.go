@@ -2,10 +2,12 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -201,8 +203,11 @@ const (
 	healthySwarm = 10
 	slowSwitches = 2
 	slowForget   = 6 * time.Hour
+	silentForget = 2 * time.Hour
 	slowWindow   = 3 * time.Minute
 	slowShare    = 0.25
+
+	silentSetting = "downloads.silent"
 )
 
 func (p *Prefetcher) ruleOut(animeID, episode int, hash string) int {
@@ -228,6 +233,63 @@ func (p *Prefetcher) ruleOut(animeID, episode int, hash string) int {
 	key := fetchKey(animeID, episode)
 	p.switched[key] = append(p.switched[key], now)
 	return len(p.switched[key])
+}
+
+func (p *Prefetcher) passSilent(ctx context.Context, hashes []string) {
+	if len(hashes) == 0 {
+		return
+	}
+	until := time.Now().Add(silentForget)
+	p.passUntil(hashes, until)
+	silent := p.silentBefore(ctx)
+	for _, h := range hashes {
+		h = strings.ToLower(h)
+		silent[h] = until
+		p.log.Info("a release sent nothing while another one did; the next episodes try others first", "hash", h, "for", silentForget)
+	}
+	raw, err := json.Marshal(silent)
+	if err == nil {
+		err = p.store.SetSetting(ctx, silentSetting, string(raw))
+	}
+	if err != nil {
+		p.log.Warn("remember the releases that sent nothing", "err", err)
+	}
+}
+
+func (p *Prefetcher) passUntil(hashes []string, until time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.slow == nil {
+		p.slow, p.switched = map[string]time.Time{}, map[string][]time.Time{}
+	}
+	for _, h := range hashes {
+		if h = strings.ToLower(h); until.After(p.slow[h]) {
+			p.slow[h] = until
+		}
+	}
+}
+
+func (p *Prefetcher) silentBefore(ctx context.Context) map[string]time.Time {
+	silent := map[string]time.Time{}
+	raw, err := p.store.Setting(ctx, silentSetting)
+	if err == nil && raw != "" {
+		err = json.Unmarshal([]byte(raw), &silent)
+	}
+	if err != nil {
+		p.log.Warn("read the releases that sent nothing", "err", err)
+		return map[string]time.Time{}
+	}
+	now := time.Now()
+	maps.DeleteFunc(silent, func(_ string, until time.Time) bool {
+		return !now.Before(until) || until.Sub(now) > silentForget
+	})
+	return silent
+}
+
+func (p *Prefetcher) RecallSilent(ctx context.Context) {
+	for h, until := range p.silentBefore(ctx) {
+		p.passUntil([]string{h}, until)
+	}
 }
 
 func (p *Prefetcher) ruledOut(hash string) bool {
@@ -1068,7 +1130,8 @@ func (p *Prefetcher) switchAway(ctx context.Context, animeID, episode, season in
 	if playing, err := p.pinned(ctx, ""); err != nil || playing {
 		return false
 	}
-	if !p.alternative(ctx, animeID, episode, season, prefs, hash) {
+	dead := percent <= 0 && slow.Rate <= 0
+	if !p.replacement(ctx, animeID, episode, season, prefs, hash, dead) {
 		p.log.Info("queued release downloads slowly, but nothing else could replace it",
 			"anime", animeID, "episode", episode, "release", d.Name)
 		return false
@@ -1106,13 +1169,17 @@ func (p *Prefetcher) switchAway(ctx context.Context, animeID, episode, season in
 }
 
 func (p *Prefetcher) alternative(ctx context.Context, animeID, episode, season int, prefs score.Preferences, slow string) bool {
+	return p.replacement(ctx, animeID, episode, season, prefs, slow, false)
+}
+
+func (p *Prefetcher) replacement(ctx context.Context, animeID, episode, season int, prefs score.Preferences, slow string, dead bool) bool {
 	found, err := p.finder.Find(ctx, Request{AnimeID: animeID, Episode: episode, Season: season, Prefs: prefs})
 	if err != nil {
 		return false
 	}
 	need, rank := 1, 0.0
 	for _, r := range found.Results {
-		if strings.EqualFold(r.Torrent.InfoHash, slow) {
+		if !dead && strings.EqualFold(r.Torrent.InfoHash, slow) {
 			rank = score.ResolutionRank(r.Release.Resolution, prefs)
 			if r.Torrent.SeedersKnown {
 				need = min(r.Torrent.Seeders+1, healthySwarm)
@@ -1466,6 +1533,7 @@ func (f *Finder) byHash(ctx context.Context, animeID, episode, season int, hash 
 		Counted:       scope.Counted,
 		Others:        scope.Others,
 		Named:         scope.Named,
+		Listed:        scope.Listed,
 	}}
 }
 
@@ -1506,12 +1574,13 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 	var index int
 	var putBack func(context.Context)
 	lastErr := fmt.Errorf("no release found")
-	var stale string
+	var silent error
+	var stale, mute []string
 	allowRuled, skippedRuled, skippedPaused, attempted := pick != "", false, false, false
 	addFirst := func(results []score.Result) error {
 		tried := 0
 		for _, cand := range results {
-			if (!cand.AutoPick && pick == "") || tried >= fetchAttempts || cand.Torrent.InfoHash == stale {
+			if (!cand.AutoPick && pick == "") || tried >= fetchAttempts || slices.Contains(stale, cand.Torrent.InfoHash) {
 				continue
 			}
 			if pick == "" && p.pausedByUser(cand.Torrent.InfoHash) {
@@ -1540,6 +1609,9 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 			ins, err := inspect(ctx, cand.Torrent.Magnet())
 			if err != nil {
 				lastErr = err
+				if swarmFailure(err) {
+					silent = err
+				}
 				continue
 			}
 			f, i, err := automaticFile(ins.Details.Files, cand)
@@ -1548,7 +1620,7 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 				continue
 			}
 			if err != nil {
-				lastErr = &undelivered{message: fmt.Sprintf("the release does not hold episode %d", episode), cause: err}
+				lastErr = notDelivered(episode, pick != "", []error{err}, 0)
 				continue
 			}
 			if pick != "" {
@@ -1574,6 +1646,11 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 			return
 		}
 		p.discardIfAlone(clean, added.ID, best.Torrent.InfoHash)
+	}
+
+	choice := func() func() {
+		r, ins, a, f, i, back := best, inspected, added, file, index, putBack
+		return func() { best, inspected, added, file, index, putBack = r, ins, a, f, i, back }
 	}
 
 	torrentRecord := func() store.TorrentRecord {
@@ -1618,7 +1695,18 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 		return nil
 	}
 
-	start := func(keepDead bool) error {
+	remember := func() bool {
+		switch err := record(context.WithoutCancel(ctx)); {
+		case errors.Is(err, errOvertaken):
+			letGo()
+			return false
+		case err != nil:
+			p.log.Warn("record interrupted download", "err", err)
+		}
+		return true
+	}
+
+	start := func() error {
 		p.claim(flight, best.Torrent.InfoHash)
 		p.setTorrent(flight, torrentRecord())
 		err := p.torrent.WaitLive(ctx, added.ID, 2*time.Minute)
@@ -1637,14 +1725,8 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 			letGo()
 			return err
 		}
-		if err != nil && (ctx.Err() != nil || keepDead) {
-			switch rerr := record(context.WithoutCancel(ctx)); {
-			case errors.Is(rerr, errOvertaken):
-				letGo()
-				return err
-			case rerr != nil:
-				p.log.Warn("record interrupted download", "err", rerr)
-			}
+		if err != nil && ctx.Err() != nil && !remember() {
+			return err
 		}
 		if err != nil {
 			p.stop(context.WithoutCancel(ctx), added.ID, index, true, "did not start", err)
@@ -1667,14 +1749,17 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 			return 0, false, err
 		}
 		if added != nil {
-			err := start(false)
+			err := start()
 			if err != nil && (ctx.Err() != nil || errors.Is(err, errOvertaken)) {
 				return 0, false, err
 			}
 			if err != nil {
 				p.log.Info("release resolved ahead did not start, searching", "anime", animeID, "episode", episode)
 				letGo()
-				stale, added, lastErr = rel.Torrent.InfoHash, nil, err
+				stale, added, lastErr = append(stale, rel.Torrent.InfoHash), nil, err
+				if swarmFailure(err) {
+					silent, mute = err, append(mute, rel.Torrent.InfoHash)
+				}
 			}
 		}
 	}
@@ -1696,40 +1781,50 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 				results = []score.Result{p.finder.byHash(ctx, animeID, episode, season, pick)}
 			}
 		}
-		if err := addFirst(results); err != nil {
-			return 0, false, err
-		}
-		if added == nil && skippedRuled {
-			allowRuled = true
+		choose := func() error {
+			allowRuled, skippedRuled = pick != "", false
 			if err := addFirst(results); err != nil {
-				return 0, false, err
+				return err
 			}
-		}
-		if more := score.Fallbacks(results); added == nil && pick == "" && !skippedPaused && len(more) > 0 {
-			allowRuled = false
-			prior := lastErr
-			if err := addFirst(more); err != nil {
-				return 0, false, err
-			}
-			if added == nil && swarmFailure(prior) {
-				lastErr = prior
-			}
-		}
-		if packs := score.SpecialPacks(results, prefs); added == nil && pick == "" && !skippedPaused && len(packs) > 0 {
-			if aired, _ := p.store.EpisodeAired(ctx, animeID, episode); aired {
-				allowRuled = false
-				before := attempted
-				if err := addFirst(packs); err != nil {
-					return 0, false, err
+			if added == nil && skippedRuled {
+				allowRuled = true
+				if err := addFirst(results); err != nil {
+					return err
 				}
-				attempted = before || !errors.Is(lastErr, errNotInside)
 			}
+			if more := score.Fallbacks(results); added == nil && pick == "" && !skippedPaused && len(more) > 0 {
+				allowRuled = false
+				prior := lastErr
+				if err := addFirst(more); err != nil {
+					return err
+				}
+				if added == nil && swarmFailure(prior) {
+					lastErr = prior
+				}
+			}
+			if packs := score.SpecialPacks(results, prefs); added == nil && pick == "" && !skippedPaused && len(packs) > 0 {
+				if aired, _ := p.store.EpisodeAired(ctx, animeID, episode); aired {
+					allowRuled = false
+					before := attempted
+					if err := addFirst(packs); err != nil {
+						return err
+					}
+					attempted = before || !errors.Is(lastErr, errNotInside)
+				}
+			}
+			return nil
+		}
+		if err := choose(); err != nil {
+			return 0, false, err
 		}
 		if added == nil && byHash {
 			return 0, false, fmt.Errorf("no site lists that release now, and it could not be fetched without one: %w", lastErr)
 		}
 		if added == nil && skippedPaused {
 			return 0, false, errReleasePaused
+		}
+		if added == nil && silent != nil && (errors.Is(lastErr, errNotInside) || errors.Is(lastErr, errTooLarge)) {
+			return 0, false, silent
 		}
 		if added == nil && !attempted && pick == "" {
 			aired, airsAt := p.store.EpisodeAired(ctx, animeID, episode)
@@ -1742,9 +1837,38 @@ func (p *Prefetcher) fetchRelease(ctx context.Context, animeID, episode, season 
 		if added == nil {
 			return 0, false, lastErr
 		}
-		if err := start(true); err != nil {
+		for {
+			err := start()
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil || errors.Is(err, errOvertaken) {
+				return 0, false, err
+			}
+			if pick == "" && errors.Is(err, ErrSeedersSilent) && len(stale) < fetchAttempts-1 {
+				dead, hash := choice(), best.Torrent.InfoHash
+				stale, mute, added = append(stale, hash), append(mute, hash), nil
+				p.setTorrent(flight, store.TorrentRecord{})
+				if cerr := choose(); cerr == nil && added != nil {
+					next := choice()
+					dead()
+					p.log.Info("a release sent nothing, trying the next one", "anime", animeID, "episode", episode, "release", best.Torrent.Title)
+					letGo()
+					next()
+					continue
+				}
+				dead()
+			}
+			if errors.Is(context.Cause(ctx), errRemoved) {
+				letGo()
+			} else {
+				remember()
+			}
 			return 0, false, err
 		}
+	}
+	if pick == "" {
+		p.passSilent(context.WithoutCancel(ctx), mute)
 	}
 
 	switch err := record(ctx); {

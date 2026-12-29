@@ -324,6 +324,9 @@ func dropMissingEntries(ctx context.Context, tx *sql.Tx, keep []Entry) (int, err
 				return 0, err
 			}
 		}
+		if err := endRewatches(ctx, tx, id, false); err != nil {
+			return 0, err
+		}
 	}
 	return len(stale), nil
 }

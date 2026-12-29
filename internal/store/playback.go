@@ -126,6 +126,13 @@ func (s *Store) recordTorrent(ctx context.Context, t TorrentRecord, allowed []st
 		return err
 	}
 
+	var sameEpisode bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM torrent_file WHERE info_hash = ? AND file_index = ? AND anime_id IS ? AND ep_key IS ?)`,
+		t.InfoHash, t.FileIndex, nullableInt(t.AnimeID), nullable(t.EpKey)).Scan(&sameEpisode); err != nil {
+		return err
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO torrent_file (info_hash, file_index, path, size_bytes, anime_id, ep_key, selected, picked)
 		VALUES (?,?,?,?,?,?,?,?)
@@ -155,11 +162,15 @@ func (s *Store) recordTorrent(ctx context.Context, t TorrentRecord, allowed []st
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO cache_entry (info_hash, file_index, bytes_on_disk, pinned, last_played_at, kept, added_at)
-		VALUES (?1,?2,0,0,?3,?4,?3)
+		INSERT INTO cache_entry (info_hash, file_index, bytes_on_disk, pinned, last_played_at, kept, added_at, rewatch)
+		VALUES (?1,?2,0,0,?3,?4,?3,
+		    EXISTS (SELECT 1 FROM list_entry WHERE anime_id = ?5 AND CAST(?6 AS INTEGER) BETWEEN 1 AND progress)
+		    AND NOT EXISTS (SELECT 1 FROM playback WHERE anime_id = ?5 AND ep_key = ?6 AND watched = 1))
 		ON CONFLICT(info_hash, file_index) DO UPDATE SET
-		    last_played_at=excluded.last_played_at, kept=max(cache_entry.kept, excluded.kept)`,
-		t.InfoHash, t.FileIndex, now, kept); err != nil {
+		    last_played_at=excluded.last_played_at, kept=max(cache_entry.kept, excluded.kept),
+		    added_at=CASE WHEN ?7 THEN cache_entry.added_at ELSE excluded.added_at END,
+		    rewatch=CASE WHEN ?7 THEN cache_entry.rewatch ELSE excluded.rewatch END`,
+		t.InfoHash, t.FileIndex, now, kept, nullableInt(t.AnimeID), nullable(t.EpKey), sameEpisode); err != nil {
 		return err
 	}
 	if t.Aside {
@@ -584,8 +595,8 @@ func listBehind(ctx context.Context, tx *sql.Tx, animeID int, key string) (bool,
 	if err != nil {
 		return false, nil
 	}
-	progress, listed, err := listProgress(ctx, tx, animeID)
-	return listed && progress < number, err
+	at, listed, err := listProgress(ctx, tx, animeID)
+	return listed && at.Progress < number, err
 }
 
 func (s *Store) Reached(ctx context.Context, p PlaybackState) bool {

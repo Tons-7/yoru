@@ -1,0 +1,1228 @@
+1	1	1	The Big Shrink
+2	1	2	The Kidnapped Debutante
+3	1	3	Beware of Idols
+4	1	4	Fish Marks the Spot
+5	1	5	The Time Bomb Express
+6	1	6	Tragic Valentine
+7	1	7	The Case of the Mysterious Gifts
+8	1	8	The Art Museum Murder Case
+9	1	9	Festival Fiasco
+10	1	10	Deadly Game
+11	1	11	The Moonlight Sonata Murder Case
+12	1	12	Kidnapped: Ayumi
+13	1	13	Mystery Mastermind
+14	1	14	The Shooter
+15	1	15	The Two Faced Brother
+16	1	16	A Loan Repaid
+17	1	17	The Case of the Hi-Jacked Department Store
+18	1	18	Wedding Day Blues
+19	1	19	Fashion Sense
+20	1	20	The Disappearing Act
+21	1	21	Lights, Camera... Murder
+22	1	22	Smooth Sailing: Part 1
+23	1	23	Smooth Sailing: Part 2
+24	1	24	Better Off Forgotten
+25	1	25	The Counterfeit Ransom Kidnapping
+26	1	26	Jack Attacks!
+27	1	27	Kogorou's Class Reunion: Part 1
+28	1	28	Kogorou's Class Reunion: Part 2
+29	2	1	The Computer Murder
+30	2	2	The Missing Melody
+31	2	3	Murder at the Television Studio
+32	2	4	Murder at the Local Diner
+33	2	5	A Hunting We Will Go
+34	2	6	Mountain Villa Murder: Part 1
+35	2	7	Mountain Villa Murder: Part 2
+36	2	8	Wrong Place at the Wrong Time
+37	2	9	Prickly Past
+38	2	10	Flames of Confusion
+39	2	11	Billionaire Birthday Blues: Part 1
+40	2	12	Billionaire Birthday Blues: Part 2
+41	2	13	Left in Tatters
+42	2	14	Karaoke Killing
+43	2	15	Conan Is Kidnapped
+44	2	16	Unhappy Birthday
+45	2	17	Unexpected Visitors
+46	2	18	A Game of Murder
+47	2	19	The Last Dive
+48	2	20	No Immunity for the Diplomat: Part 1
+49	2	21	No Immunity for the Diplomat: Part 2
+50	2	22	The Book Without Pages
+51	2	23	Driving a Bomb
+52	2	24	The Mist Goblin Murder
+53	2	25	Weapon of Choice
+54	2	26	Game Gone Bad
+55	3	1	Train Trick
+56	3	2	The Sunfish Murder
+57	3	3	Footsteps of the Hero: Part 1
+58	3	4	Footsteps of the Hero: Part 2
+59	3	5	Shopping Can Be Murder
+60	3	6	Illustrated Murder
+61	3	7	Ghost Ship Murder: Part 1
+62	3	8	Ghost Ship Murder: Part 2
+63	3	9	Gomera!
+64	3	10	The Three Fingerprints
+65	3	11	The Crab and Whale
+66	3	12	Moonless Murder
+67	3	13	The Case of the Murdered Actress
+68	3	14	Knight Baron Mystery: Part 1
+69	3	15	Knight Baron Mystery: Part 2
+70	3	16	Knight Baron Mystery: Part 3
+71	3	17	The Stalker
+72	3	18	Triple Terror
+73	3	19	The Shipwreck Murder
+74	3	20	Jinnai, King of Death
+75	3	21	Murder and Mahjong
+76	3	22	Phantom Thief 1412
+77	3	23	Mysterious Masked Murder: Part 1
+78	3	24	Mysterious Masked Murder: Part 2
+79	3	25	The Revengeful Robber
+80	3	26	Dead Hobo
+81	3	27	Two Times Trouble: Part 1
+82	3	28	Two Times Trouble: Part 2
+83	4	1	The Set Up
+84	4	2	Massacre Night: Part 1
+85	4	3	Massacre Night: Part 2
+86	4	4	Find the Kidnap Site!
+87	4	5	For the Birds
+88	4	6	Vampire Villa: Part 1
+89	4	7	Vampire Villa: Part 2
+90	4	8	Deadly Art
+91	4	9	Hospital Homicide
+92	4	10	Mountain Fox: Part 1
+93	4	11	Mountain Fox: Part 2
+94	4	12	The Other Girl
+95	4	13	Kogorou's Deadly Date
+96	4	14	Shinichi Kudou Revealed
+97	4	15	The Farewell Wine Murder Case
+98	4	16	Potter's Gambit: Part 1
+99	4	17	Potter's Gambit: Part 2
+100	4	18	The Memories of First Love: Part 1
+101	4	19	The Memories of First Love: Part 2
+102	4	20	Fame and Misfortune: Part 1
+103	4	21	Fame and Misfortune: Part 2
+104	4	22	The Mystery of Bludcraven Manor: Part 1
+105	4	23	The Mystery of Bludcraven Manor: Part 2
+106	4	24	Snapshots of Death
+107	5	1	The Mysterious Moletian Case: Part 1
+108	5	2	The Mysterious Moletian Case: Part 2
+109	5	3	Hit and Run
+110	5	4	Recipe for Murder: Part 1
+111	5	5	Recipe for Murder: Part 2
+112	5	6	School of Ghouls
+113	5	7	Prescription for Murder
+114	5	8	Scuba Dying: Part 1
+115	5	9	Scuba Dying: Part 2
+116	5	10	The Mystery Writer Disappearance: Part 1
+117	5	11	The Mystery Writer Disappearance: Part 2
+118	5	12	License to Die
+119	5	13	The Masked Yaiba Murder Mystery
+120	5	14	The Big Sting
+121	5	15	The Forgotten Bond: Part 1
+122	5	16	The Forgotten Bond: Part 2
+123	5	17	The Disappearing Weather Girl
+124	5	18	The Mysterious Sniper Murder Case (Part 1)
+125	5	19	The Mysterious Sniper Murder Case (Part 2)
+126	5	20	The Traveling Drama Murder Case (Part 1)
+127	5	21	The Traveling Drama Murder Case (Part 2)
+128	5	22	The Case of the Black Syndicate: One Billion Yen Robbery!
+129	5	23	The Woman from the Black Organization and the University Professor Murder Case
+130	5	24	The Stadium Indiscriminate Threatening Case (Part 1)
+131	5	25	The Stadium Indiscriminate Threatening Case (Part 2)
+132	5	26	Magic Lover's Murder Case (Part 1: The Murder)
+133	5	27	Magic Lover's Murder Case (Part 2: The Suspicion)
+134	5	28	Magic Lover's Murder Case (Part 3: The Resolution)
+135	6	1	The Search for the Disappearing Weapon Case
+136	6	2	The Old Castle Investigation Case (Part 1)
+137	6	3	The Old Castle Investigation Case (Part 2)
+138	6	4	The Final Screening Murder Case (Part 1)
+139	6	5	The Final Screening Murder Case (Part 2)
+140	6	6	SOS! The Message from Ayumi
+141	6	7	The Night Before the Wedding Locked Room Murder Case (Part 1)
+142	6	8	The Night Before the Wedding Locked Room Murder Case (Part 2)
+143	6	9	The Suspicious Astronomical Observation
+144	6	10	The North Star #3 Express Leaving Ueno (Part 1)
+145	6	11	The North Star #3 Express Leaving Ueno (Part 2)
+146	6	12	The Metropolitan Police Detective Love Story (Part 1)
+147	6	13	The Metropolitan Police Detective Love Story (Part 2)
+148	6	14	The Sudden Streetcar Stopping Case
+149	6	15	The Amusement Park Bungee Jumping Case
+150	6	16	The Truth of the Exploding Car Case (Part 1)
+151	6	17	The Truth of the Exploding Car Case (Part 2)
+152	6	18	The Mysterious Old Man Disappearance Case
+153	6	19	Sonoko's Dangerous Summer Story (Part 1)
+154	6	20	Sonoko's Dangerous Summer Story (Part 2)
+155	6	21	The Underwater Locked Room Case
+156	6	22	The Metropolitan Police Detective Love Story 2 (Part 1)
+157	6	23	The Metropolitan Police Detective Love Story 2 (Part 2)
+158	6	24	The Silent Kanjo Line
+159	6	25	The Legend of the Mysterious Pagoda (Part 1)
+160	6	26	The Legend of the Mysterious Pagoda (Part 2)
+161	6	27	The Murder Floating in the Stream Restaurant
+162	6	28	The Flying Locked Room: Kudo Shinichi's First Case
+163	7	1	The Secret of the Sun, Moon and Stars! (Part 1)
+164	7	2	The Secret of the Sun, Moon and Stars! (Part 2)
+165	7	3	The Vanishing Detective Club Case
+166	7	4	The Monster of the Tottori Spider Mansion (Part 1: The Murder)
+167	7	5	The Monster of the Tottori Spider Mansion (Part 2: The Suspicion)
+168	7	6	The Monster of the Tottori Spider Mansion (Part 3: The Solution)
+169	7	7	The Kiss of Venus
+170	7	8	The Blind Spot in the Darkness (Part 1)
+171	7	9	The Blind Spot in the Darkness (Part 2)
+172	7	10	The Resurrected Dying Message (Part 1)
+173	7	11	The Resurrected Dying Message (Part 2)
+174	7	12	The 20 Year old Murder Case: The Symphony Serial Murders
+175	7	13	The Man Who Was Killed Four Times
+176	7	14	The Reunion with the Black Corps (Part 1: Haibara)
+177	7	15	The Reunion with the Black Corps (Part 2: Conan)
+178	7	16	The Reunion with the Black Corps (Part 3: The Resolution)
+179	7	17	The Coffee Shop Truck Crash Case
+180	7	18	The Red Murderous Nocturne (Part 1)
+181	7	19	The Red Murderous Nocturne (Part 2)
+182	7	20	The Nine Doors Investigation
+183	7	21	The Dangerous Recipe
+184	7	22	The Cursed Masks Smile Coldly
+185	7	23	The Murdered Detective (Part 1)
+186	7	24	The Murdered Detective (Part 2)
+187	7	25	The Mysterious Gunshot Echoing in the Darkness
+188	7	26	The Life or Death Recovery: The Detective Club in the Cave
+189	7	27	The Life or Death Recovery: The Injured Detective
+190	7	28	The Life or Death Recovery: The Third Choice
+191	7	29	The Life or Death Recovery: The Black Knight
+192	7	30	The Life or Death Recovery: The Return of Shinichi...
+193	7	31	The Life or Death Recovery: The Promised Place
+194	8	1	The Meaningful Music Box (Part 1)
+195	8	2	The Meaningful Music Box (Part 2)
+196	8	3	The Unseen Weapon: Ran's First Deduction
+197	8	4	The Trap of the Super Car (Part 1)
+198	8	5	The Trap of the Super Car (Part 2)
+199	8	6	Suspect: Mori Kogoro (Part 1)
+200	8	7	Suspect: Mori Kogoro (Part 2)
+201	8	8	The Tenth Passenger (Part 1)
+202	8	9	The Tenth Passenger (Part 2)
+203	8	10	The Black Wings of Icarus (Part 1)
+204	8	11	The Black Wings of Icarus (Part 2)
+205	8	12	The Metropolitan Police Detective Love Story 3 (Part 1)
+206	8	13	The Metropolitan Police Detective Love Story 3 (Part 2)
+207	8	14	The Deduction That Was Too Good
+208	8	15	The Entrance to the Maze: The Anger of the Colossus
+209	8	16	The Falling from Mt. Ryushin Case
+210	8	17	The Water Palace of Five Colors (Part 1)
+211	8	18	The Water Palace of Five Colors (Part 2)
+212	8	19	Mushrooms, Bears, and the Detective Boys (Part 1)
+213	8	20	Mushrooms, Bears, and the Detective Boys (Part 2)
+214	8	21	The Mysterious Retro Room Case
+215	8	22	The Bay of Revenge (Part 1)
+216	8	23	The Bay of Revenge (Part 2)
+217	8	24	Megure's Locked Away Secret (Part 1)
+218	8	25	Megure's Locked Away Secret (Part 2)
+219	8	26	The Gathered Detectives! Shinichi vs. Kaito Kid
+220	9	1	The Client Full of Lies (Part 1)
+221	9	2	The Client Full of Lies (Part 2)
+222	9	3	And Then There Were No Mermaids (Part 1: The Murder)
+223	9	4	And Then There Were No Mermaids (Part 2: The Deduction)
+224	9	5	And Then There Were No Mermaids (Part 3: The Solution)
+225	9	6	The Secret of the High Sales
+226	9	7	The Battle Game Trap (Part 1)
+227	9	8	The Battle Game Trap (Part 2)
+228	9	9	The Murderous Pottery Class (Part 1)
+229	9	10	The Murderous Pottery Class (Part 2)
+230	9	11	The Mysterious Passenger (Part 1)
+231	9	12	The Mysterious Passenger (Part 2)
+232	9	13	The Falling off the Condo Case
+233	9	14	The Evidence That Didn't Disappear (Part 1)
+234	9	15	The Evidence That Didn't Disappear (Part 2)
+235	9	16	The Locked Wine Cellar
+236	9	17	The Nanki Shirahama Mystery Tour (Part 1)
+237	9	18	The Nanki Shirahama Mystery Tour (Part 2)
+238	9	19	The Osaka 3 "K" Case (Part 1)
+239	9	20	The Osaka 3 "K" Case (Part 2)
+240	9	21	The Bullet Train Transport Case (Part 1)
+241	9	22	The Bullet Train Transport Case (Part 2)
+242	9	23	Boy Genta's Misfortune
+243	9	24	Mouri Kogoro's Imposter (Part 1)
+244	9	25	Mouri Kogoro's Imposter (Part 2)
+245	9	26	The Gunshot in the Sunflower Building
+246	9	27	The Mystery in the Net (Part 1)
+247	9	28	The Mystery in the Net (Part 2)
+248	9	29	The Alibi of the Soothing Forest
+249	9	30	The Idol Stars' Secret (Part 1)
+250	9	31	The Idol Stars' Secret (Part 2)
+251	9	32	The Tragedy at the OK Corral
+252	9	33	The Kidnapper in the Picture
+253	9	34	The Metro Police HQ Love Story 4 (Part 1)
+254	9	35	The Metro Police HQ Love Story 4 (Part 2)
+255	10	1	The 14th Round of the Matsue Tamazo Linked Verse Contest (Part 1)
+256	10	2	The 14th Round of the Matsue Tamazo Linked Verse Contest (Part 2)
+257	10	3	The Mysterious Punishment from Heaven
+258	10	4	The Man from Chicago (Part 1)
+259	10	5	The Man from Chicago (Part 2)
+260	10	6	The Shaking Restaurant
+261	10	7	The Fearful Legend of the Snowy Night (Part 1)
+262	10	8	The Fearful Legend of the Snowy Night (Part 2)
+263	10	9	The Osaka Double Mystery: The Swordsman and Toyotomi's Castle
+264	10	10	The Courtroom Battle: Kisaki vs. Kogoro (Part 1)
+265	10	11	The Courtroom Battle: Kisaki vs. Kogoro (Part 2)
+266	10	12	The Truth Behind Valentine's (Part 1: The Murder)
+267	10	13	The Truth Behind Valentine's (Part 2: The Deduction)
+268	10	14	The Truth Behind Valentine's (Part 3: The Solution)
+269	10	15	The Forgotten Memento from the Crime (Part 1)
+270	10	16	The Forgotten Memento from the Crime (Part 2)
+271	10	17	Secret Rushed Omission (Part 1)
+272	10	18	Secret Rushed Omission (Part 2)
+273	10	19	The Quiz Oba-san's Disappearance Case
+274	10	20	Truth About the Haunted House (Part 1)
+275	10	21	Truth About the Haunted House (Part 2)
+276	10	22	Case of the Missing Policeman's Notebook
+277	10	23	English Teacher vs Great Western Detective (Part 1)
+278	10	24	English Teacher vs Great Western Detective (Part 2)
+279	10	25	Labyrinth's Hooligan (Part 1)
+280	10	26	Labyrinth's Hooligan (Part 2)
+281	10	27	The Small Eye Witnesses
+282	10	28	Mystery of the Water Flowing Stone Garden (Part 1)
+283	10	29	Mystery of the Water Flowing Stone Garden (Part 2)
+284	10	30	Chinatown Deja Vu in the Rain (Part 1)
+285	10	31	Chinatown Deja Vu in the Rain (Part 2)
+286	11	1	The Kudou Shinichi NY Case (Part 1: The Murder)
+287	11	2	The Kudou Shinichi NY Case (Part 2: The Deduction)
+288	11	3	The Kudou Shinichi NY Case (Part 3: The Solution)
+289	11	4	Mitsuhiko's Mystifying Forest (Part 1)
+290	11	5	Mitsuhiko's Mystifying Forest (Part 2)
+291	11	6	Solitary Island of the Princess and the Dragon King's Palace (Part 1: The Murder)
+292	11	7	Solitary Island of the Princess and the Dragon King's Palace (Part 2: The Deduction)
+293	11	8	Solitary Island of the Princess and the Dragon King's Palace (Part 3: The Solution)
+294	11	9	Smash of Love and Determination (Part 1)
+295	11	10	Smash of Love and Determination (Part 2)
+296	11	11	Houseboat Fishing Shock
+297	11	12	Courtroom Confrontation II: Kisaki vs Kujo Reiko (Part 1)
+298	11	13	Courtroom Confrontation II: Kisaki vs Kujo Reiko (Part 2)
+299	11	14	Kanmon Strait of Friendship and Murderous Intent (Part 1)
+300	11	15	Kanmon Strait of Friendship and Murderous Intent (Part 2)
+301	11	16	Parade of Malice and Saints (Part 1)
+302	11	17	Parade of Malice and Saints (Part 2)
+303	0	0	The Victim Who Came Back
+304	11	19	12 Million Hostages
+305	11	20	The Unseen Suspect (Part 1)
+306	11	21	The Unseen Suspect (Part 2)
+307	11	22	The Dark Footprint (Part 1)
+308	11	23	The Dark Footprint (Part 2)
+309	11	24	Contact with the Black Organization: Negotiation Chapter (Part 1)
+310	11	25	Contact with the Black Organization: Negotiation Chapter (Part 2)
+311	11	26	Contact with the Black Organization: Negotiation Chapter (Part 3)
+312	11	27	Festival Dolls Dyed in the Setting Sun (Part 1)
+313	11	28	Festival Dolls Dyed in the Setting Sun (Part 2)
+314	11	29	The Broken Fence of the Viewing Platform
+315	11	30	Place Exposed to the Sun
+316	12	1	The Tarnished Masked Hero (Part 1)
+317	12	2	The Tarnished Masked Hero (Part 2)
+318	12	3	Cigar Case of Good Fortune (Part 1)
+319	12	4	Cigar Case of Good Fortune (Part 2)
+320	12	5	Art of Ninja Alibi Craft
+321	12	6	The Vanished Kidnapper's Getaway Car (Part 1)
+322	12	7	The Vanished Kidnapper's Getaway Car (Part 2)
+323	12	8	Hattori Heiji's Desperate Situation! (Part 1)
+324	12	9	Hattori Heiji's Desperate Situation! (Part 2)
+325	12	10	Red Horse Inside the Flame (Part 1: The Murder)
+326	12	11	Red Horse Inside the Flame (Part 2: Investigation)
+327	12	12	Red Horse Inside the Flame (Part 3: Solution)
+328	12	13	Mystery of the Birthday Wine
+329	12	14	Friendship Money Can't Buy (Part 1)
+330	12	15	Friendship Money Can't Buy (Part 2)
+331	12	16	Suspicious Curry (Part 1)
+332	12	17	Suspicious Curry (Part 2)
+333	12	18	Alike Princesses (Part 1)
+334	12	19	Alike Princesses (Part 2)
+335	12	20	Secret of the Touto Film Developer Place (Part 1)
+336	12	21	Secret of the Touto Film Developer Place (Part 2)
+337	12	22	Hidden Circumstances of the Falling Incident
+338	12	23	Four Porsches (Part 1)
+339	12	24	Four Porsches (Part 2)
+340	12	25	Hidden Bathroom Secret (Part 1)
+341	12	26	Hidden Bathroom Secret (Part 2)
+342	12	27	Bride of Huis Ten Bosch
+343	12	28	The Convenience Store Trap (Part 1)
+344	12	29	The Convenience Store Trap (Part 2)
+345	12	30	Confrontation with the Black Organization. Two Mysteries on the Night of the Full Moon
+346	12	31	Find the Buttocks' Mark! (Part 1)
+347	12	32	Find the Buttocks' Mark! (Part 2)
+348	12	33	Love, a Ghost, and a Wordly Inheritance (Part 1)
+349	12	34	Love, a Ghost, and a Wordly Inheritance (Part 2)
+350	12	35	The Forgotten Cell Phone (Part 1)
+351	12	36	The Forgotten Cell Phone (Part 2)
+352	12	37	Fishing Tournament Tragedy (Part 1)
+353	12	38	Fishing Tournament Tragedy (Part 2)
+354	13	1	A Small Client (Part 1)
+355	13	2	A Small Client (Part 2)
+356	13	3	The Skywalking Wonder, Kaito Kid
+357	13	4	Sweetheart Is an Illusion of Spring
+358	13	5	Metropolitan Police Detective Love Story 5 (Part 1)
+359	13	6	Metropolitan Police Detective Love Story 5 (Part 2)
+360	13	7	A Mysterious Spring Beetle
+361	13	8	The Teitan High Hauntings (Part 1)
+362	13	9	The Teitan High Hauntings (Part 2)
+363	13	10	The City Crows
+364	13	11	The Synchronicity Case, Part 1
+365	13	12	The Synchronicity Case, Part 2
+366	13	13	The Tragedy of the Pier in Plain Sight, Part 1
+367	13	14	The Tragedy of the Pier in Plain Sight, Part 2
+368	13	15	The Candy House the Witch Lives In
+369	13	16	A Lucky Man's Suspense
+370	13	17	Running Away in a Game
+371	13	18	A Course Without Protest (Part 1)
+372	13	19	A Course Without Protest (Part 2)
+373	13	20	Poisonous Spider Trap
+374	13	21	A Code for Star and Tobacco (Part 1)
+375	13	22	A Code for Star and Tobacco (Part 2)
+376	13	23	Time Limit: 1500 Hours
+377	13	24	Momotarou Mystery Solving Tour (Part 1)
+378	13	25	Momotarou Mystery Solving Tour (Part 2)
+379	13	26	Case of the Long Sleeved Kimono at the Hidden Hot Spring on a Snowy Night (Part 1)
+380	13	27	Case of the Long Sleeved Kimono at the Hidden Hot Spring on a Snowy Night (Part 2)
+381	13	28	Which One's Reasoning Show (Part 1)
+382	13	29	Which One's Reasoning Show (Part 2)
+383	13	30	Miracle at Koshien Ball Park! The Defiants Face the Dark Demon
+384	13	31	The Target Is Mouri Kogoro!
+385	13	32	Dissonance of the Stradivarius Violin (Overture)
+386	13	33	Dissonance of the Stradivarius Violin (Interlude)
+387	13	34	Dissonance of the Stradivarius Violin (Last Tune)
+388	13	35	Kogoro Gets Drunk in Satsuma (Part 1)
+389	13	36	Kogoro Gets Drunk in Satsuma (Part 2)
+390	14	1	Metropolitan Police Detective Love Story 6 (Part 1)
+391	14	2	Metropolitan Police Detective Love Story 6 (Part 2)
+392	14	3	The Mysterious Height Difference of 20cm
+393	14	4	The Apparent Kidnapping Case
+394	14	5	Grand Adventure in the Eccentric Mansion (Part 1: The Seal)
+395	14	6	Grand Adventure in the Eccentric Mansion (Part 2: The Scheming)
+396	14	7	Grand Adventure in the Eccentric Mansion (Part 3: The Resolution)
+397	14	8	The Harsh Bittersweet Juice
+398	14	9	The Strange Family's Request (Part 1)
+399	14	10	The Strange Family's Request (Part 2)
+400	14	11	Ran's Suspicions
+401	14	12	The Caught Red-Handed Jewel Robber (Part 1)
+402	14	13	The Caught Red-Handed Jewel Robber (Part 2)
+403	14	14	The Mysterious Angel's Mansion (Part 1)
+404	14	15	The Mysterious Angel's Mansion (Part 2)
+405	14	16	Man Who Went to Call an Ambulance
+406	14	17	Conan Heiji's Mysterious Magic (Gadget Chapter)
+407	14	18	Conan Heiji's Mysterious Magic (Hotel Chapter)
+408	14	19	Conan Heiji's Mysterious Magic (Resolution Chapter)
+409	14	20	Advanced Staging and Kidnapping at the Same Time (Part 1)
+410	14	21	Advanced Staging and Kidnapping at the Same Time (Part 2)
+411	14	22	The Shrine Gate's Suprising Password (Part 1)
+412	14	23	The Shrine Gate's Suprising Password (Part 2)
+413	14	24	The Perfect Half Crime's Riddle
+414	14	25	The Detective Boys' Bluebird Chase
+415	14	26	Evil Spirit Appearing on an Unlucky Day (The Incident Chapter)
+416	14	27	Evil Spirit Appearing on an Unlucky Day (The Suspicion Chapter)
+417	14	28	Evil Spirit Appearing on an Unlucky Day (The Solution Chapter)
+418	14	29	Beika Town's Grenier House
+419	14	30	Eight Headed Serpent Sword (Part 1)
+420	14	31	Eight Headed Serpent Sword (Part 2)
+421	14	32	First Love of Ginkgo Color (Part 1)
+422	14	33	First Love of Ginkgo Color (Part 2)
+423	14	34	Detective Team and 4 Caterpillar Siblings
+424	14	35	Photo Mail from the Clown
+425	14	36	Black Impact! The Instant Where the Hand of Organization Reaches
+426	14	37	Love Letter to Ran
+427	15	1	Super Secret of the Road to School (Part 1)
+428	15	2	Super Secret of the Road to School (Part 2)
+429	15	3	Two People Who Can't Return Yet (Part 1)
+430	15	4	Two People Who Can't Return Yet (Part 2)
+431	15	5	Metropolitan Police Detective Love Story 7 (Part 1)
+432	15	6	Metropolitan Police Detective Love Story 7 (Part 2)
+433	15	7	Conan, a Strange Child
+434	15	8	The Great Dog Coeur's Triumph
+435	15	9	Information Gathered on the Detective Boys (Part 1)
+436	15	10	Information Gathered on the Detective Boys (Part 2)
+437	15	11	Aya Ueto and Shin'ichi: The Promise from 4 Years Ago
+438	15	12	The Pursuit of the Fish Mail
+439	15	13	And Everyone Should Have Stopped Being
+440	15	14	Car Stunt at the Utmost Limit
+441	15	15	The "Ahh" at the End of Life
+442	15	16	The Man Obstructed by the Steel Frame
+443	15	17	Gathering Shellfish with a Sigh (Part 1)
+444	15	18	Gathering Shellfish with a Sigh (Part 2)
+445	15	19	The Secret of the Russian Blue
+446	15	20	The Sealed Western-style Window (Part 1)
+447	15	21	The Sealed Western-style Window (Part 2)
+448	15	22	The Meguro Fish Case
+449	15	23	Metropolitan Police Detective Love Story: The Wedding of Lies
+450	15	24	Trick vs. Magic (Part 1)
+451	15	25	Trick vs. Magic (Part 2)
+452	15	26	The Mysterious Person from Konpira
+453	15	27	Preview Meeting of Friendship and Fate
+454	15	28	Upsetting Outcome (Part 1)
+455	15	29	Upsetting Outcome (Part 2)
+456	15	30	The Mystery We Loved
+457	15	31	Sonoko's Red Handkerchief (Part 1)
+458	15	32	Sonoko's Red Handkerchief (Part 2)
+459	15	33	Mysterious Person, the Strict Regulations Man
+460	15	34	Year 1 Class B's Big Strategy!
+461	15	35	The Missing Page
+462	15	36	Shadow of the Black Organization: The Young Witness
+463	15	37	Shadow of the Black Organization: The Strange Illumination
+464	15	38	Shadow of the Black Organization: Mystery of the Big Reward
+465	15	39	Shadow of the Black Organization: Shining Star of Pearl
+466	16	1	The Unsmashable Snowman (Part 1)
+467	16	2	The Unsmashable Snowman (Part 2)
+468	16	3	The Mysterious Case Near the Pond
+469	16	4	Kaito Kid and the 4 Masterpieces (Part 1)
+470	16	5	Kaito Kid and the 4 Masterpieces (Part 2)
+471	16	6	The Uncontrollable Rent-A-Car!
+472	16	7	Young Kudo Shinichi's Adventure (Part 1)
+473	16	8	Young Kudo Shinichi's Adventure (Part 2)
+474	16	9	Attorney Kisaki Eri's Love
+475	16	10	Bad Luck Grand Prix
+476	16	11	Genta's Certain Kill Shot (Part 1)
+477	16	12	Genta's Certain Kill Shot (Part 2)
+478	16	13	Real 30 Minutes
+479	16	14	Three Days with Hattori Heiji
+480	16	15	A Yellow Alibi
+481	16	16	A Mountain Witch's Knife (Part 1)
+482	16	17	A Mountain Witch's Knife (Part 2)
+483	16	18	Disappearing Policeman
+484	16	19	The Whereabouts of the Black Photograph (Part 1)
+485	16	20	The Whereabouts of the Black Photograph (Part 2)
+486	16	21	Beckoning Cat from the Right to the Left
+487	16	22	Metropolitan Police Detective Love Story 8: The Wedding Finger
+488	16	23	Demon of the TV Station
+489	16	24	Courtroom Confrontation III: A Lawyer as Eyewitness
+490	16	25	Hattori Heiji vs. Kudo Shinichi! The Grand Deduction Battle
+491	17	1	Clash of Red and Black! (Part 1: The Beginning)
+492	17	2	Clash of Red and Black! (Part 2: Blood Relative)
+493	17	3	Clash of Red and Black! (Part 3: The Exclamation)
+494	17	4	Clash of Red and Black! (Part 4: The Underworld)
+495	17	5	Clash of Red and Black! (Part 5: Coma)
+496	17	6	Clash of Red and Black! (Part 6: Invasion)
+497	17	7	Clash of Red and Black! (Part 7: Awakening)
+498	17	8	Clash of Red and Black! (Part 8: Disturbance)
+499	17	9	Clash of Red and Black! (Part 9: Disguise)
+500	17	10	Clash of Red and Black! (Part 10: Testament)
+501	17	11	Clash of Red and Black! (Part 11: Suspicion)
+502	17	12	Clash of Red and Black! (Part 12: Innocence)
+503	17	13	Clash of Red and Black! (Part 13: Ready For Death)
+504	17	14	Clash of Red and Black! (Part 14: Killed On Duty)
+505	17	15	Lawyer Eri Kisaki's Testimony (Part 1)
+506	17	16	Lawyer Eri Kisaki's Testimony (Part 2)
+507	17	17	The Blind Spot of the Karaoke Box (Part 1)
+508	17	18	The Blind Spot of the Karaoke Box (Part 2)
+509	17	19	Red, White, Yellow, and the Detective Boys
+510	0	0	Double Code Mystery
+511	17	21	Deduction Showdown! Shinichi vs. Subaru Okiya
+512	17	22	The Broken Horoscope
+513	17	23	Coffee Aroma with Murderous Intention (Part 1)
+514	17	24	Coffee Aroma with Murderous Intention (Part 2)
+515	17	25	Kaitou Kid's Teleportation Magic
+516	17	26	Fuurinkazan: The Mysterious Armoured Knight
+517	17	27	Fuurinkazan Shadow and Lightning's Conclusion
+518	17	28	Meiji Restoration Mystery Tour: Investigation Chapter
+519	17	29	Meiji Restoration Mystery Tour: Decipher Chapter
+520	17	30	Indictment by Red Wine
+521	17	31	Murderer, Kudou Shin'ichi
+522	17	32	Shin'ichi's True Colours and Ran's Tears
+523	17	33	What She Truly Wants to Ask
+524	18	1	The Blue Spark of Hate (Part 1)
+525	18	2	The Blue Spark of Hate (Part 2)
+526	18	3	A Present from the True Culprit
+527	18	4	Evil Intent Behind a Mask
+528	18	5	Might over Mystery (Part 1)
+529	18	6	Might over Mystery (Part 2)
+530	18	7	The Truth of the Urban Legend (Part 1)
+531	18	8	The Truth of the Urban Legend (Part 2)
+532	18	9	The Scar of First Love
+533	18	10	The Scar That Invokes the Past
+534	18	11	A New Scar & the Whistling Man
+535	18	12	An Old Scar and the Detective's Spirit
+536	18	13	The Secret of the Vanished Masterpiece
+537	18	14	Kaitou Kid vs. the Strongest Safe (Part 1)
+538	18	15	Kaitou Kid vs. the Strongest Safe (Part 2)
+539	18	16	A Fool's Inheritance
+540	18	17	The Day Mouri Kogorou Ceased Being a Detective (Part 1)
+541	18	18	The Day Mouri Kogorou Ceased Being a Detective (Part 2)
+542	18	19	Ikkaku Rock's Disappearing Fish (Part 1)
+543	18	20	Ikkaku Rock's Disappearing Fish (Part 2)
+544	18	21	The Hand That Plays in Dissonance
+545	18	22	The Witch Smothered in Mist (Part 1)
+546	18	23	The Witch Smothered in Mist (Part 2)
+547	18	24	Two Days with the Criminal (First Day)
+548	18	25	Two Days with the Criminal (Second Day)
+549	18	26	Sushi Train Mystery (Part 1)
+550	18	27	Sushi Train Mystery (Part 2)
+551	18	28	The Culprit Is Genta's Dad (Part 1)
+552	18	29	The Culprit Is Genta's Dad (Part 2)
+553	18	30	The Interrogation Room
+554	18	31	The Stork Mystery Tour (Ran's Search Chapter)
+555	18	32	Stork Mystery Tour (Haruna Pursuit Part)
+556	18	33	Intersection of Fear
+557	18	34	A Dangerous Party of Two
+558	18	35	The Mansion of Death and the Red Wall: Three Visits
+559	18	36	The Mansion of Death and the Red Wall: Item in Hand
+560	18	37	The Mansion of Death and the Red Wall: The Late Koumei
+561	18	38	The Mansion of Death and the Red Wall: Empty Fort Strategy
+562	18	39	Rainbow Colour Kidnapping
+563	18	40	Detective Boys vs Robber Group (Turmoil)
+564	18	41	Detective Boys vs Robber Group (Silence)
+565	18	42	The Eye-Witness Who Did Not See
+566	19	1	The Partner Is Santa-san
+567	19	2	Murderous Intent Raining on an Outdoor Spa
+568	19	3	Inspector Shiratori, Memories of the Cherry Blossom (Part 1)
+569	19	4	Inspector Shiratori, Memories of the Cherry Blossom (Part 2)
+570	19	5	The Crime with Zero Possibility to Be Proven
+571	19	6	Battle of the Haunted Warehouse's Treasure (Part 1)
+572	19	7	Battle of the Haunted Warehouse's Treasure (Part 2)
+573	19	8	The Whereabouts of the Embarrassing Charm (Part 1)
+574	19	9	The Whereabouts of the Embarrassing Charm (Part 2)
+575	19	10	The Alibi of the Black Dress (Part 1)
+576	19	11	The Alibi of the Black Dress (Part 2)
+577	19	12	The Truth Lit Up by the Fireflies
+578	19	13	The Crisis Beckoned by the Red Omen
+579	19	14	The Suggestion of Black Thirteen
+580	19	15	The Black Time Limit Drawing Near
+581	19	16	The Red Trembling Target
+582	19	17	The Night the Zombie Died
+583	19	18	Miss Kobayashi's Love
+584	19	19	Inspector Shiratori's Broken Heart
+585	19	20	Timeless Sakura's Love
+586	19	21	The Kirin's Horn Vanished into Darkness
+587	19	22	Kid vs Four God's Detective Team
+588	19	23	The Trap of the Rooftop Farm
+589	19	24	The Worst Birthday (Part 1)
+590	19	25	The Worst Birthday (Part 2)
+591	19	26	The House with the Aquarium
+592	19	27	The Detective Memoir of Monkey and Rake (Part 1)
+593	19	28	The Detective Memoir of Monkey and Rake (Part 2)
+594	19	29	Hiroshima Miyajima Seven Wonders Tour (Part 1: Miyajima)
+595	19	30	Hiroshima Miyajima Seven Wonders Tour (Part 2: Hiroshima)
+596	19	31	The Alibi of the Fall
+597	19	32	The Scenario of the Steaming Locked Room (Part 1)
+598	19	33	The Scenario of the Steaming Locked Room (Part 2)
+599	19	34	A Friend of Justice
+600	19	35	The Dream the Kappa Saw (Part 1)
+601	19	36	The Dream the Kappa Saw (Part 2)
+602	19	37	The Devil Lurking on the Tennis Court
+603	19	38	The Seance's Double Locked Room Mystery Case (First Locked Room)
+604	19	39	The Seance's Double Locked Room Mystery Case (Second Locked Room)
+605	19	40	The Seance's Double Locked Room Mystery Case (Opened Locked Room)
+606	0	0	Courtroom Confrontation IV: Juror Kobayashi Sumiko (Part 1)
+607	20	1	Courtroom Confrontation IV: Juror Kobayashi Sumiko (Part 2)
+608	20	3	White Day of Betrayal (Part 1)
+609	0	0	White Day of Betrayal (Part 2)
+610	0	0	The Victim Is Kudou Shin'ichi
+611	20	6	Inubushi Castle: The Ablazed Demon Dog (Will-o'-the-Wisp Chapter)
+612	20	7	Inubushi Castle: The Ablazed Demon Dog (Footprint Chapter)
+613	20	8	Inubushi Castle: The Ablazed Demon Dog (Princess Chapter)
+614	20	9	The Secret the Diary Plays (Part 1)
+615	20	10	The Secret the Diary Plays (Part 2)
+616	20	11	Holmes' Revelation (Holmes' Apprentice)
+617	20	12	Holmes' Revelation (Love Is 0)
+618	20	13	Holmes' Revelation (Satan)
+619	20	14	Holmes' Revelation (Code Break)
+620	20	15	Holmes' Revelation (Grass Court Queen)
+621	20	16	Holmes' Revelation (0 Is Start)
+622	20	17	State of Emergency 252 (Part 1)
+623	20	18	State of Emergency 252 (Part 2)
+624	20	19	Video Letter of First Love
+625	20	20	The Screaming Operation Room (Part 1)
+626	20	21	The Screaming Operation Room (Part 2)
+627	20	22	The Ryouma Treasure Battle Between Conan and Kid (Part 1)
+628	20	23	The Ryouma Treasure Battle Between Conan and Kid (Part 2)
+629	20	24	The Shooting of the Promotional Video Case (Part 1)
+630	20	25	The Shooting of the Promotional Video Case (Part 2)
+631	20	26	What the Flower Clock Knew
+632	20	27	The Guardian of Time's Sword (Part 1)
+633	20	28	The Guardian of Time's Sword (Part 2)
+634	20	29	The Super Narrow Shop Crime Scene
+635	20	30	Beware of Dieting
+636	20	31	The Most Useful School in the World Case (Part 1)
+637	20	32	The Most Useful School in the World Case (Part 2)
+638	20	33	Solving Mysteries at the Red Leaf Palace (Part 1)
+639	20	34	Solving Mysteries at the Red Leaf Palace (Part 2)
+640	20	35	The Memory Trip of the Eight Sketches (Okayama Part)
+641	20	36	The Memory Trip of the Eight Sketches (Kurashiki Part)
+642	20	37	Grabbing Karuta Cards in Dire Straits (Part 1)
+643	20	38	Grabbing Karuta Cards in Dire Straits (Part 2)
+644	20	39	Ramen So Good It's to Die For (Part 1)
+645	20	40	Ramen So Good It's to Die For (Part 2)
+646	21	1	Deduction Showdown at the Haunted Hotel (Part 1)
+647	21	2	Deduction Showdown at the Haunted Hotel (Part 2)
+648	21	3	The Case of the Besieged Detective Agency (Outbreak)
+649	21	4	The Case of the Besieged Detective Agency (Sniping)
+650	21	5	The Case of the Besieged Detective Agency (Release)
+651	21	6	Conan vs Heiji: Deduction Battle Between the Detectives of the East and West
+652	21	7	The Design of Poison and Mirage (Eye)
+653	21	8	The Design of Poison and Mirage (S)
+654	21	9	The Design of Poison and Mirage (Poison)
+655	21	10	The Design of Poison and Mirage (Illusion)
+656	21	11	The Professor's Video Site (Part 1)
+657	21	12	The Professor's Video Site (Part 2)
+658	21	13	The Hot Trap of Chocolat
+659	21	14	Co-Investigating with a First Love (Part 1)
+660	21	15	Co-Investigating with a First Love (Part 2)
+661	21	16	Kogorou-san Is a Good Man (Part 1)
+662	21	17	Kogorou-san Is a Good Man (Part 2)
+663	21	18	The Mountain Beetle Chase
+664	21	19	Famous Dog Coeur's Achievement 2
+665	21	20	Suspicion of Initial K
+666	21	21	The Intimidator in a Rainy Night
+667	21	22	Wedding Eve (Part 1)
+668	21	23	Wedding Eve (Part 2)
+669	21	24	Treasure in the Tower of Darkness (Part 1)
+670	21	25	Treasure in the Tower of Darkness (Part 2)
+671	21	26	Detectives' Nocturne (The Case)
+672	21	27	Detectives' Nocturne (The Abduction)
+673	21	28	Detectives' Nocturne (The Reasoning)
+674	21	29	Detectives' Nocturne (Bourbon)
+675	21	30	Won't Forgive Even One Millimetre (Part 1)
+676	21	31	Won't Forgive Even One Millimetre (Part 2)
+677	21	32	The Footprintless Beach
+678	21	33	The Nagasaki Mystery Theatre (Bakumatsu Case)
+679	21	34	The Nagasaki Mystery Theatre (Present Day Case)
+680	21	35	Cactus Rhapsody
+681	22	1	The Life-Threatening Broadcast of Love (Begin Broadcasting)
+682	22	2	The Life-Threatening Broadcast of Love (Crisis State)
+683	22	3	The Life-Threatening Broadcast of Love (Rush to the Scene)
+684	22	4	Froth, Steam and Smoke (Part 1)
+685	22	5	Froth, Steam and Smoke (Part 2)
+686	22	6	The Car Carrying a Time Bomb
+687	22	7	The Unsolvable Ice Trap
+688	22	8	Detective Takagi Finds 30 Million Yen
+689	22	9	The Client's Message
+690	22	10	Yuusaku Kudou's Cold Case (Part 1)
+691	22	11	Yuusaku Kudou's Cold Case (Part 2)
+692	22	12	The Evening Cherry Blossom Viewing Route on Sumida River (Part 1)
+693	22	13	The Evening Cherry Blossom Viewing Route on Sumida River (Part 2)
+694	22	14	The Missing Sweets in the Old Shop
+695	22	15	The Roses in the Vineyard
+696	22	16	The Flowerbed Vandal's Scheme
+697	22	17	The Window at the Girls' School
+698	22	18	Unbelievable! The Case of the Crashed UFO
+699	22	19	The Shadow Approaching Haibara's Secret (Part 1)
+700	22	20	The Shadow Approaching Haibara's Secret (Part 2)
+701	22	21	The Jet-Black Mystery Train (Departure)
+702	22	22	The Jet-Black Mystery Train (Tunnel)
+703	22	23	The Jet-Black Mystery Train (Intersection)
+704	22	24	The Jet-Black Mystery Train (Destination)
+705	22	25	Conan in a Locked Room
+706	22	26	Bourbon Figures It Out
+707	22	27	The Great Detective Is Framed
+708	22	28	The Man Who Fell Slowly
+709	22	29	The Case of the Unconfirmed Crash
+710	22	30	Everybody Witnessed It (Part 1)
+711	22	31	Everybody Witnessed It (Part 2)
+712	22	32	Hattori Heiji and the Vampire Mansion (One)
+713	22	33	Hattori Heiji and the Vampire Mansion (Two)
+714	22	34	Hattori Heiji and the Vampire Mansion (Three)
+715	22	35	Hattori Heiji and the Vampire Mansion (Four)
+716	22	36	Demons Dance at Noh Mask Mansion (Part 1)
+717	22	37	Demons Dance at the Noh Mask Mansion (Part 2)
+718	22	38	A Devilish Cycle
+719	22	39	A Dispute over a Platinum Ticket
+720	22	40	The Mystery Tour of Fire and Water (Touring Aso)
+721	22	41	The Mystery Tour of Fire and Water (Kumamoto Part)
+722	22	42	A Sweet and Cold Delivery Service (Part 1)
+723	22	43	A Sweet and Cold Delivery Service (Part 2)
+724	23	1	Kaitou Kid and the Blush Mermaid (Part 1)
+725	23	2	Kaitou Kid and the Blush Mermaid (Part 2)
+726	23	3	A Happy E-Mail Brings Sadness
+727	23	4	The Treasure Chest Filled with Fruits (Part 1)
+728	23	5	The Treasure Chest Filled with Fruits (Part 2)
+729	23	6	A Diamond, a Picture, and a Famous Actress
+730	23	7	The Figure That Was Too Good
+731	23	8	The Ex-Boyfriend Living Next to a Crime Scene (Part 1)
+732	23	9	The Ex-Boyfriend Living Next to a Crime Scene (Part 2)
+733	23	10	The Banquet and the Two Gunshots
+734	23	11	Jodie's Memories and the Flower Viewing Trap
+735	23	12	A Coded Invitation
+736	23	13	The Secret of the Statue of Kogoro Mouri
+737	23	14	The Suspicious Walking Path
+738	23	15	Kogoro in the Bar (Part 1)
+739	23	16	Kogoro in the Bar (Part 2)
+740	23	17	Bathroom Where Ran Collapsed As Well (Part 1)
+741	23	18	Bathroom Where Ran Collapsed As Well (Part 2)
+742	23	19	Promise with a J-Leaguer
+743	23	20	Two Coincidental Successes
+744	23	21	The Suspect Is Makoto Kyogoku (Part 1)
+745	23	22	The Suspect Is Makoto Kyogoku (Part 2)
+746	23	23	Kaitou Kid VS Makoto Kyogoku (Part 1)
+747	23	24	Kaitou Kid VS Makoto Kyogoku (Part 2)
+748	23	25	Metropolitan Police Detective Love Story (Confession)
+749	23	26	Metropolitan Police Detective Love Story (Truth)
+750	23	27	The Man Betrayed by the Sea
+751	23	28	The Beckoning Calico Cat Case (Part 1)
+752	23	29	The Beckoning Calico Cat Case (Part 2)
+753	23	30	The Blind Spot in the Share House
+754	23	31	Tragedy of the Red Woman (Steam)
+755	23	32	Tragedy of the Red Woman (Evil Spirit)
+756	23	33	Tragedy of the Red Woman (Revenge)
+757	23	34	The Comedian Who Turned Himself In (Part 1)
+758	23	35	The Comedian Who Turned Himself In (Part 2)
+759	23	36	The Romance Novel with the Unexpected Conclusion (Part 1)
+760	23	37	The Romance Novel with the Unexpected Conclusion (Part 2)
+761	23	38	Kaga Hyakumangoku Mystery Tour (Kanazawa Arc)
+762	23	39	Kaga Hyakumangoku Mystery Tour (Kaga Hot Springs Arc)
+763	24	1	Conan and Heiji's Code of Love (Part 1)
+764	24	2	Conan and Heiji's Code of Love (Part 2)
+765	24	3	Teimuzu River Kite Flying Case (Part 1)
+766	24	4	Teimuzu River Kite Flying Case (Part 2)
+767	24	5	The Lover Gone Missing in a Snowstorm
+768	24	6	Haibara Ai Imprisonment Case
+769	24	7	The Troublesome Emergency Patient
+770	24	8	The Tense Tea Party (Part 1)
+771	24	9	The Tense Tea Party (Part 2)
+772	24	10	Kudo Shinichi Aquarium Case (Part 1)
+773	24	11	Kudo Shinichi Aquarium Case (Part 2)
+774	24	12	Munch's Missing Scream
+775	24	13	The Manipulated Great Detective (Part 1)
+776	24	14	The Manipulated Great Detective (Part 2)
+777	24	15	The Detective Boys vs the Silver Detectives
+778	24	16	Mirage of the Disappearing Angel
+779	24	17	The Scarlet Prologue
+780	24	18	The Scarlet Pursuit
+781	24	19	The Scarlet Intersection
+782	24	20	The Scarlet Return
+783	24	21	The Scarlet Truth
+784	24	22	Welcome to Club Orihime
+785	24	23	Taiko Meijin's Match of Love (Part 1)
+786	24	24	Taiko Meijin's Match of Love (Part 2)
+787	24	25	The Mystery Sinking in the Midsummer Pool (Part 1)
+788	24	26	The Mystery Sinking in the Midsummer Pool (Part 2)
+789	24	27	The Queen's Weather Forecast
+790	24	28	Bekapon's Bleeding Service
+791	24	29	Detective Takagi on the Run in Handcuffs
+792	24	30	Three First Discoverers (Part 1)
+793	24	31	Three First Discoverers (Part 2)
+794	24	32	Bodyguard Mori Kogoro
+795	24	33	The Secret of the Missing Young Lady
+796	24	34	The Lovebirds' Ruse
+797	24	35	The Dreaming Girl's Confused Deduction
+798	24	36	The Moving Target
+799	24	37	The Detective Boys' Locked Room Mystery Battle
+800	24	38	After That Hundred Million Yen
+801	24	39	The Tottori Sand Dunes Mystery Tour (Kurayoshi Arc)
+802	24	40	The Tottori Sand Dunes Mystery Tour (Tottori Arc)
+803	24	41	The Pitfall of Fire Precautions
+804	25	1	Conan and Ebizo's Kabuki Juhachiban Mystery (Part 1)
+805	25	2	Conan and Ebizo's Kabuki Juhachiban Mystery (Part 2)
+806	25	3	The Ventriloquist's Illusion (Part 1)
+807	25	4	The Ventriloquist's Illusion (Part 2)
+808	25	5	The Kamaitachi Inn (Part 1)
+809	25	6	The Kamaitachi Inn (Part 2)
+810	25	7	The Darkness of the Prefectural Police (Part 1)
+811	25	8	The Darkness of the Prefectural Police (Part 2)
+812	25	9	The Darkness of the Prefectural Police (Part 3)
+813	25	10	The Shadow Approaching Amuro
+814	25	11	The Actress Blogger's Locked Room Case (Part 1)
+815	25	12	The Actress Blogger's Locked Room Case (Part 2)
+816	25	13	The Disappointing and Kind Alien
+817	25	14	The Missing Fiancee
+818	25	15	Kogoro's Pursuit of Rage (Part 1)
+819	25	16	Kogoro's Pursuit of Rage (Part 2)
+820	25	17	The Seven People in the Waiting Room
+821	25	18	The Hidden Secret of Dongaraji Temple
+822	25	19	The Suspects Are a Passionate Couple (Part 1)
+823	25	20	The Suspects Are a Passionate Couple (Part 2)
+824	25	21	The Detective Boys Get Out of the Rain
+825	25	22	The Tidal Park Comeback Case
+826	25	23	The Beauty, the Lie, and the Secret
+827	25	24	Ramen to Die For: 2 (Part 1)
+828	25	25	Ramen to Die For: 2 (Part 2)
+829	25	26	The Mysterious Boy
+830	25	27	A Cottage Surrounded by Zombies (Part 1)
+831	25	28	A Cottage Surrounded by Zombies (Part 2)
+832	25	29	A Cottage Surrounded by Zombies (Part 3)
+833	25	30	The Great Detective's Weakness
+834	25	31	The Man Who Died Twice (Part 1)
+835	25	32	The Man Who Died Twice (Part 2)
+836	25	33	The Unfriendly Girls Band (Part 1)
+837	25	34	The Unfriendly Girls Band (Part 2)
+838	25	35	Mystery in a Hot Air Balloon
+839	25	36	You Can Hear the Tengu's Voice
+840	25	37	The Last Gift
+841	25	38	The Rainy Bus Stop
+842	25	39	Turning Point on a Driving Date
+843	25	40	The Detectives in a Grove (Part 1)
+844	25	41	The Detectives in a Grove (Part 2)
+845	25	42	Conan Cornered in the Darkness (Part 1)
+846	25	43	Conan Cornered in the Darkness (Part 2)
+847	25	44	Chiba's UFO Case (Part 1)
+848	25	45	Chiba's UFO Case (Part 2)
+849	25	46	The Marriage Registration's Password (Part 1)
+850	25	47	The Marriage Registration's Password (Part 2)
+851	25	48	The Descent into Hell Tour of Love (Beppu Chapter)
+852	25	49	The Descent into Hell Tour of Love (Oita Chapter)
+853	25	50	Memories from Sakura Class (Ran Girl)
+854	25	51	Memories from Sakura Class (Shinichi Boy)
+855	25	52	Mystery of the Missing Black Belt
+856	25	53	The Socialite Couple's Secret
+857	25	54	The Shifting Mystery of Beika City (Part 1)
+858	25	55	The Shifting Mystery of Beika City (Part 2)
+859	25	56	The Dark Mountain Route
+860	25	57	The Security System's Pitfall
+861	25	58	Just Like a 17 Year Old Crime Scene (Part 1)
+862	25	59	Just Like a 17 Year Old Crime Scene (Part 2)
+863	25	60	The Spirit Detective's Murder (Part 1)
+864	25	61	The Spirit Detective's Murder (Part 2)
+865	25	62	The Foul-Mouthed Myna Bird
+866	25	63	The Traitor's Stage (Part 1)
+867	25	64	The Traitor's Stage (Part 2)
+868	25	65	The Whistling Bookstore
+869	25	66	Conan Disappears over a Cliff (Part 1)
+870	25	67	Conan Disappears over a Cliff (Part 2)
+871	25	68	The Nobunaga 450 Case
+872	25	69	Conan and Heiji's Nue Legend (Roar Chapter)
+873	25	70	Conan and Heiji's Nue Legend (Scratch Arc)
+874	25	71	Conan and Heiji's Nue Legend (Resolution Arc)
+875	25	72	The Mysterious Prophetic Buddha
+876	25	73	The Mechanical Witness
+877	25	74	A Pair of Crossing Fates
+878	25	75	The Blind Spot in the Changing Room (Part 1)
+879	25	76	The Blind Spot in the Changing Room (Part 2)
+880	25	77	The Detective Boys and the Haunted House
+881	25	78	The Magician of the Waves (Part 1)
+882	25	79	The Magician of the Waves (Part 2)
+883	25	80	The Pop-up Book Bomber (Part 1)
+884	25	81	The Pop-up Book Bomber (Part 2)
+885	25	82	Solving Mysteries at the Poirot Cafe (Part 1)
+886	25	83	Solving Mysteries at the Poirot Cafe (Part 2)
+887	26	1	Kaito Kid and the Trick Box (Part 1)
+888	26	2	Kaito Kid and the Trick Box (Part 2)
+889	26	3	The New Teacher's Skeleton Case (Part 1)
+890	26	4	The New Teacher's Skeleton Case (Part 2)
+891	26	5	The Meiji Restoration Mystery Tour (Yamaguchi Arc)
+892	26	6	The Meiji Restoration Mystery Tour (Hagi Arc)
+893	26	7	The Mystery of the Michelin Starred Restaurant
+894	26	8	The Tokyo-Style Detective Show Next Door (Part 1)
+895	26	9	The Tokyo-Style Detective Show Next Door (Part 2)
+896	26	10	The Woman with White Hands (Part 1)
+897	26	11	The Woman with White Hands (Part 2)
+898	26	12	The Melting Cake!
+899	26	13	The Real Culprit's Scream
+900	26	14	Solving Mysteries in a Locked Room
+901	26	15	Counselor Kisaki's SOS (Part 1)
+902	26	16	Counselor Kisaki's SOS (Part 2)
+903	26	17	Birds of a Feather at Loggerheads
+904	26	18	Result of the Draw
+905	26	19	Eye Witness Testimony Seven Years Later (Part 1)
+906	26	20	Eye Witness Testimony Seven Years Later (Part 2)
+907	26	21	The J League Bodyguard
+908	26	22	Friendship Washed Away in the Riverbed
+909	26	23	Mystery of the Burning Tent (Part 1)
+910	26	24	Mystery of the Burning Tent (Part 2)
+911	26	25	The Job Request from Inspector Megure
+912	26	26	The Detective Boys Become Models
+913	26	27	Conan Kidnapped (Part 1)
+914	26	28	Conan Kidnapped (Part 2)
+915	26	29	High School Girl Detective Suzuki Sonoko
+916	26	30	Kendo Tournament of Love and Mystery (Part 1)
+917	26	31	Kendo Tournament of Love and Mystery (Part 2)
+918	26	32	The Mini-Patrol Car Police's Big Chase
+919	26	33	The High School Girl Trio's Secret Cafe (Part 1)
+920	26	34	The High School Girl Trio's Secret Cafe (Part 2)
+921	26	35	The Murderous Carpool
+922	26	36	The Disappearing Detective Boys
+923	26	37	A Day Without Conan
+924	26	38	The Sun Sets over Tangerine Fields
+925	26	39	The Heartfelt Strap (Part 1)
+926	26	40	The Heartfelt Strap (Part 2)
+927	27	1	The Scarlet School Trip (Bright Red Arc)
+928	27	2	The Scarlet School Trip (Red Love Arc)
+929	27	3	The Woman Standing in the Window (Part 1)
+930	27	4	The Woman Standing in the Window (Part 2)
+931	27	5	The Northern Kyushu Mystery Tour (Kokura Arc)
+932	27	6	The Northern Kyushu Mystery Tour (Moji Arc)
+933	27	7	The Thoroughbred Kidnapping Case (Part 1)
+934	27	8	The Thoroughbred Kidnapping Case (Part 2)
+935	27	9	The Fortune Teller and the Three Customers
+936	27	10	Intrigue at the Food Court
+937	27	11	The Killer Fist of Talos (Part 1)
+938	27	12	The Killer Fist of Talos (Part 2)
+939	27	13	The Dangerous Fossil Finding Trip
+940	27	14	The Missing Girlfriend
+941	27	15	Find Maria-chan! (Part 1)
+942	27	16	Find Maria-chan! (Part 2)
+943	27	17	The Tokyo Barls Collection
+944	27	18	The Cost of Likes (Part 1)
+945	27	19	The Cost of Likes (Part 2)
+946	27	20	The Cursed Tears of Borgia (Part 1)
+947	27	21	The Cursed Tears of Borgia (Part 2)
+948	27	22	The Man Crushed by a Dinosaur
+949	27	23	The Radio Questions and Concerns Show (Challenge Arc)
+950	27	24	The Radio Questions and Concerns Show (Solution Arc)
+951	27	25	The Whistling Bookstore 2
+952	27	26	The Unsolved Cocktail Case (Part 1)
+953	27	27	The Unsolved Cocktail Case (Part 2)
+954	27	28	The Unsolved Cocktail Case (Part 3)
+955	27	29	The Secret of the Insect Man
+956	27	30	The Mystery-Solving Water Taxi (Part 1)
+957	27	31	The Mystery-Solving Water Taxi (Part 2)
+958	27	32	The Poodle and the Shotgun (Part 1)
+959	27	33	The Poodle and the Shotgun (Part 2)
+960	27	34	Miss Lonely and the Detective Boys
+961	27	35	The Glamping Mystery
+962	27	36	Mori Kogoro's Grand Lecture (Part 1)
+963	27	37	Mori Kogoro's Grand Lecture (Part 2)
+964	27	38	Mori Kogoro's Grand Lecture (Part 3)
+965	28	1	Kaiju Gomera VS Kamen Yaiba (Prologue)
+966	28	2	Kaiju Gomera VS Kamen Yaiba (Interlude)
+967	28	3	Kaiju Gomera VS Kamen Yaiba (Climax)
+968	28	4	Kaiju Gomera VS Kamen Yaiba (Finale)
+969	28	5	The Young Kaga Lady's Mystery Tour (Part 1)
+970	28	6	The Young Kaga Lady's Mystery Tour (Part 2)
+971	28	7	Target: MPD Transportation Department (Part 1)
+972	28	8	Target: MPD Transportation Department (Part 2)
+973	28	9	Target: MPD Transportation Department (Part 3)
+974	28	10	Target: MPD Transportation Department (Part 4)
+975	28	11	The Secret of the Search for His Wife
+976	28	12	Follow Them! Detective Taxi
+977	28	13	The Broken Fishbowl
+978	28	14	The Case on the Opposite Shore
+979	28	15	Leading a Detective Around by the Nose
+980	28	16	An Encouragement of the Perfect Crime
+981	28	17	Welcome to Bocchan Restaurant (Part 1)
+982	28	18	Welcome to Bocchan Restaurant (Part 2)
+983	28	19	Kid vs. Komei: The Targeted Lips (Part 1)
+984	28	20	Kid vs. Komei: The Targeted Lips (Part 2)
+985	28	21	The Two Faces (Part 1)
+986	28	22	The Two Faces (Part 2)
+987	28	23	The Company Dissolution Party
+988	28	24	The Feuding Girls
+989	28	25	The Case of Ayumi's Illustrated Diary
+990	28	26	The Automatic Tragedy (Part 1)
+991	28	27	The Automatic Tragedy (Part 2)
+992	28	28	Murder at the Townhouse Cafe
+993	29	1	Kyogoku Makoto the Understudy (Part 1)
+994	29	2	Kyogoku Makoto the Understudy (Part 2)
+995	29	3	Kyogoku Makoto the Understudy (Part 3)
+996	29	4	The Skilled Hawk Hides His Crimes
+997	29	5	Intrigue at Smile Village
+998	29	6	The Frying Pan of Hatred
+999	29	7	Troublesome Kindness
+1000	29	8	The Moonlight Sonata Murder (Part 1)
+1001	29	9	The "Moonlight Sonata" Murder (Part 2)
+1002	29	10	The Beika City Shopping Center Garbage Bin Mystery
+1003	29	11	The 36-Cell Perfect Game (Part 1)
+1004	29	12	The 36-Cell Perfect Game (Part 2)
+1005	29	13	The 36-Cell Perfect Game (Part 3)
+1006	29	14	Who Poisoned the Victim?
+1007	29	15	Out for Revenge (Part 1)
+1008	29	16	Out for Revenge (Part 2)
+1009	29	17	The Lost Article That Smells Like a Case
+1010	29	18	The Idol Whose Smile Disappeared
+1011	29	19	Picking Wild Plants and Clovers (Part 1)
+1012	29	20	Picking Wild Plants and Clovers (Part 2)
+1013	29	21	The Man Who Loved Too Much
+1014	29	22	The Novelist Known as the Demon King
+1015	29	23	Stakeout
+1016	29	24	The Monorail Sniper Case (Part 1)
+1017	29	25	The Monorail Sniper Case (Part 2)
+1018	29	26	The Antique Tray Can't Be Hidden (Part 1)
+1019	29	27	The Antique Tray Can't Be Hidden (Part 2)
+1020	29	28	The Antique Tray Can't Be Hidden (Part 3)
+1021	29	29	Rondo in Bad Company
+1022	29	30	The Cursed Museum
+1023	29	31	The Whistling Bookstore 3
+1024	29	32	Ooka Momiji's Challenge (Part 1)
+1025	29	33	Ooka Momiji's Challenge (Part 2)
+1026	29	34	The Wordless Witness
+1027	29	35	Beyond the Curtain
+1028	29	36	Ballad of the Woman Who Loved Cake
+1029	29	37	Police Academy Arc: Wild Police Story - Case. Matsuda Jinpei
+1030	29	38	The Blank Year (Part 1)
+1031	29	39	The Blank Year (Part 2)
+1032	29	40	Mori Ran, the Model
+1033	30	1	Taiko Meijin's Shogi Board (Opening Move)
+1034	30	2	Taiko Meijin's Shogi Board (Brilliant Move)
+1035	30	3	Taiko Meijin's Shogi Board (Checkmate)
+1036	30	4	Whiteout (Part 1)
+1037	30	5	Whiteout (Part 2)
+1038	30	6	Police Academy Arc: Wild Police Story - Case. Date Wataru
+1039	30	7	The Flying Jack-o'-lantern
+1040	30	8	The Case of Ayumi's Illustrated Diary 2
+1041	30	9	The Unstated Alibi
+1042	30	10	Police Academy Arc Wild Police Story CASE. Hagiwara Kenji
+1043	30	11	The Figure of Revenge
+1044	30	12	The Deadly Pork Soup Signal
+1045	30	13	The Birthday Party of Divine Punishment (Part 1)
+1046	30	14	The Birthday Party of Divine Punishment (Part 2)
+1047	30	15	The Red Sheep's Eerie Game (Part 1)
+1048	30	16	The Red Sheep's Eerie Game (Part 2)
+1049	30	17	The Threat to Megure's Police Career
+1050	30	18	Intrigue at Morikawa Mansion (Part 1)
+1051	30	19	Intrigue at Morikawa Mansion (Part 2)
+1052	30	20	The Detective Boys' Test of Courage
+1053	30	21	The Spark That Fell on the Ranch (Part 1)
+1054	30	22	The Spark That Fell on the Ranch (Part 2)
+1055	30	23	The Ghost's Revenge
+1056	30	24	I Want My Husband Back
+1057	30	25	Bad Guys
+1058	30	26	The Man Who Camped Out at the Police Station
+1059	30	27	Okino Yoko and the Locked Attic (Part 1)
+1060	30	28	Okino Yoko and the Locked Attic (Part 2)
+1061	30	29	Police Academy Arc Wild Police Story Case. Morofushi Hiromitsu
+1062	30	30	The Spiral of Rain and Malice
+1063	30	31	The Targeted Chicken Sexer
+1064	30	32	The Dreamy-Eyed Woman's Last Shot at Love
+1065	30	33	Detectives Don't Sleep
+1066	30	34	'Til Death Do Us Part
+1067	30	35	The Shopping Center in Love
+1068	31	1	Tsuburaya Mitsuhiko's Detective Notes
+1069	31	2	The Sweet Voice Heard Through the Phone
+1070	31	3	The Surprise That Leads to Tragedy
+1071	31	4	Kudo Yusaku's Detective Show (Part 1)
+1072	31	5	Kudo Yusaku's Detective Show (Part 2)
+1073	31	6	The Detective Boys' Pursuit of the Purse-snatcher
+1074	31	7	The Boiled Fugu Mystery Tour Showdown (Mojiko & Kura Part)
+1075	31	8	The Boiled Fugu Mystery Tour Showdown (Shimonoseki Part)
+1076	31	9	The Charismatic CEO's Secret Plan
+1077	31	10	The Black Organization's Scheme (Hunt)
+1078	31	11	The Black Organization's Scheme (Landing)
+1079	31	12	The Black Organization's Scheme (Identity)
+1080	31	13	The Cameras Targeting Haibara
+1081	31	14	My Beloved Dog Pan-kun Is a Good Boy
+1082	31	15	The Alley of Sad Betrayal
+1083	31	16	Behind the Scenes of the J League Finals
+1084	31	17	The Freezing Cold Men
+1085	31	18	The Inauspicious Matchmaking (Part 1)
+1086	31	19	The Inauspicious Matchmaking (Part 2)
+1087	31	20	The Case of Ayumi's Illustrated Diary 3
+1088	31	21	The Unfortunate and Suspicious Victim
+1089	31	22	The Genius Restaurant
+1090	31	23	The Culprit Who Disappeared into the Sleeping Town
+1091	31	24	Girls Day Mystery
+1092	31	25	Stakeout 2
+1093	31	26	Miyano Akemi's Time Capsule (Part 1)
+1094	31	27	Miyano Akemi's Time Capsule (Part 2)
+1095	31	28	The Missing Man's Dream
+1096	31	29	Tsuburaya Mitsuhiko's Detective Notes 2
+1097	31	30	Did I Do It?
+1098	31	31	Hagiwara Chihaya, Goddess of the Wind (Part 1)
+1099	31	32	Hagiwara Chihaya, Goddess of the Wind (Part 2)
+1100	31	33	The Troublesome 20 Million Yen
+1101	31	34	Pride of the Immortal Man
+1102	31	35	The Akabeko and the Three Lucky Men
+1103	31	36	The Teen Novel That Smells Like Guilt
+1104	31	37	The True Culprit Is on the Run
+1105	31	38	Kid vs. Amuro: Queen's Bang (Part 1)
+1106	31	39	Kid vs. Amuro: Queen's Bang (Part 2)
+1107	31	40	I Was Set Up!
+1108	31	41	The Secret Hidden by the Cards
+1109	32	1	Takagi and Date and the Notebook Promise (Part 1)
+1110	32	2	Takagi and Date and the Notebook Promise (Part 2)
+1111	32	3	Rube Goldberg Machine (Part 1)
+1112	32	4	Rube Goldberg Machine (Part 2)
+1113	32	5	Last Dinner for You
+1114	32	6	The Holed-Up Sensation
+1115	32	7	Chihaya and Jugo's Matchmaking Party (Part 1)
+1116	32	8	Chihaya and Jugo's Matchmaking Party (Part 2)
+1117	32	9	Karate Teacher Mori Ran
+1118	32	10	Girls Day Mystery 2
+1119	32	11	The Four-Person Class Reunion
+1120	32	12	Mystery of the Lost Treasure
+1121	32	13	The Dangerous Melon Field
+1122	32	14	Stakeout 3
+1123	32	15	The Body on the Gunma-Nagano Border (Part 1)
+1124	32	16	The Body on the Gunma-Nagano Border (Part 2)
+1125	32	17	The Case of Ayumi's Illustrated Diary 4
+1126	32	18	The Detective Who Lost His Mind
+1127	32	19	Interrogation Room 2
+1128	32	20	Conan and Megure's Two Hostages (Part 1)
+1129	32	21	Conan and Megure's Two Hostages (Part 2)
+1130	32	22	The Suspected Infidelity of the Triple Collab (Part 1)
+1131	32	23	The Suspected Infidelity of the Triple Collab (Part 2)
+1132	32	24	Tsuburaya Mitsuhiko's Detective Notes 3
+1133	32	25	Best Husband
+1134	32	26	Misfortune of the Positive Man
+1135	32	27	Ooka Momiji's Sweet Trap (Part 1)
+1136	32	28	Ooka Momiji's Sweet Trap (Part 2)
+1137	32	29	The Secret of the Popular Restaurant's Changing Flavor
+1138	32	30	The Moving Police Box
+1139	32	31	The Sister Troubled by Her Naughty Brother
+1140	32	32	Girls Day Mystery 3
+1141	32	33	The Mori Family House Sits
+1142	32	34	The Ranpo Mansion Murder (Part 1)
+1143	32	35	The Ranpo Mansion Murder (Part 2)
+1144	32	36	The Hotel Serial Bombing Case (Part 1)
+1145	32	37	The Hotel Serial Bombing Case (Part 2)
+1146	32	38	The Whistling Bookstore 4
+1147	32	39	Stakeout 4
+1148	33	1	The Detective Boys and the Two Leaders (Part 1)
+1149	33	2	The Detective Boys and the Two Leaders (Part 2)
+1150	33	3	Kaito Kid and the Crown Trick (Part 1)
+1151	33	4	Kaito Kid and the Crown Trick (Part 2)
+1152	33	5	Last Dance
+1153	33	6	The Yamahime of Yakushima (Part 1)
+1154	33	7	The Yamahime of Yakushima (Part 2)
+1155	33	8	Follow Them! Detective Taxi 2
+1156	33	9	The Ishikawa Yorumasshi Mystery (Part 1)
+1157	33	10	The Ishikawa Yorumasshi Mystery (Part 2)
+1158	33	11	The Detective Boys and the Traditional Dream House
+1159	33	12	The Whereabouts of the Goodbye
+1160	33	13	When the Shishiodoshi Sounds
+1161	33	14	The Secret's Afterimage
+1162	33	15	Ayumi's Illustrated Diary 5
+1163	33	16	The Counting Song Heard in the Dark
+1164	33	17	The 17-Year-Old Truth: The Bloody Knight
+1165	33	18	The 17-Year-Old Truth: The Perceptive Devil
+1166	33	19	The 17-Year-Old Truth: The Far-Sighted Bishop
+1167	33	20	The 17-Year-Old Truth: The Queen's Gambit
+1168	33	21	Genta's Casebook of the Eel
+1169	33	22	The Mystery of the Man-Eating Classroom (Part 1)
+1170	33	23	The Mystery of the Man-Eating Classroom (Part 2)
+1171	33	24	The Reason He Became a Butler (Part 1)
+1172	33	25	The Reason He Became a Butler (Part 2)
+1173	33	26	It's a Ghost!
+1174	33	27	The Glassy Water's Surface (Part 1)
+1175	33	28	The Glassy Water's Surface (Part 2)
+1176	33	29	The Hero of Ishinomaki
+1177	33	30	Find the Phantom Giant
+1178	33	31	The Crimson Skeleton of Mt. Washio (Part 1)
+1179	33	32	The Crimson Skeleton of Mt. Washio (Part 2)
+1180	33	33	The Lucky Cat Saw Everything
+1181	33	34	Buchi Returns a Favor
+1182	33	35	Arrest That Face
+1183	33	36	The Interrogation Room 3
+1184	33	37	The Red-Brick Warehouse and the Vanishing Kidnapper (Part 1)
+1185	33	38	The Red-Brick Warehouse and the Vanishing Kidnapper (Part 2)
+1186	33	39	Girls Day Mystery 4
+1187	34	1	Episode "Zero" Kudo Shinichi and the Aquarium Case
+1188	34	2	Follow Them! Detective Taxi 3
+1189	34	3	Double Alibi
+1190	34	4	The Lover Who Vanished on Pont Koitani (Tottori Tour)
+1191	34	5	The Lover Who Vanished on Pont Koitani (Misasa Arc)
+1192	34	6	Tsuburaya Mitsuhiko's Detective Notes 4
+1193	34	7	Kid vs Hakuba: The Azure Throne (Part 1)
+1194	34	8	Kid vs Hakuba: The Azure Throne (Part 2)
+1195	34	9	The Spiral Mansion Mystery (Part 1)
+1196	34	10	The Spiral Mansion Mystery (Part 2)
+1197	34	11	The Cosplay Rider of the Wind
+1198	34	12	Cinderella's Shoe
+1199	34	13	The Detective Boys vs the Silver Detectives 2
+1200	34	14	The Porch Pirate Epidemic
+1201	34	15	I'm the Culprit
+1202	34	16	I Cannot Lie to Archery
+1203	34	17	Sonoko and Conan's Spooky Story Night
+1204	34	18	Who Kidnapped Conan and Azusa? (Part 1)
+1205	34	19	Who Kidnapped Conan and Azusa? (Part 2)
+1206	34	20	The Man Who Came Falling Down
+1207	34	21	The J. League Starting Whistle
+1208	34	22	Welcome to the Stone Age Village
+1209	34	23	Who's the Target?
+1210	34	24	The Cursed Neighbor's House
+1211	34	25	The Birdman Rally Bombing (Part 1)
+1212	34	26	The Birdman Rally Bombing (Part 2)
+1213	34	27	Mori Ran the Eyewitness
+1214	34	28	The Crimson Closing Day (Opening Day)
+1215	34	29	The Crimson Closing Day (The Penultimate Show)
+1216	34	30	The Crimson Closing Day (The Final Show)
+1217	34	31	The Hands Pushing Their Back
+1218	34	32	A Paw-sitively Wonderful Investigation
+1219	34	33	The Cafe of Many Refusals
+1220	34	34	Girls Day Mystery 5 (Part 1)
+1221	34	35	Girls Day Mystery 5 (Part 2)
+1222	34	36	Mystery of the Rare Book Library
+1223	34	37	A Challenge from Edogawa Conan: Murder on Misohito Island (Inciting Incident)
+1224	34	38	A Challenge from Edogawa Conan: Murder on Misohito Island (Investigation)
+1225	34	39	A Challenge from Edogawa Conan: Murder on Misohito Island (Resolution)
+1226	35	1	The Masked Author and the Fortune Teller (Part 1)
+1227	35	2	The Masked Author and the Fortune Teller (Part 2)
+1228	0	0	
