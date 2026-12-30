@@ -233,10 +233,29 @@ func asUTF8(raw []byte) []byte {
 			return out
 		}
 	}
+	if commonKanji(raw) > 1 {
+		if out, err := japanese.EUCJP.NewDecoder().Bytes(raw); err == nil && !bytes.ContainsRune(out, utf8.RuneError) {
+			return out
+		}
+	}
 	if out, err := charmap.Windows1252.NewDecoder().Bytes(raw); err == nil {
 		return out
 	}
 	return raw
+}
+
+func commonKanji(euc []byte) int {
+	found := 0
+	for i := 0; i+1 < len(euc); i++ {
+		if euc[i] < 0x80 {
+			continue
+		}
+		if euc[i] >= 0xB0 && euc[i] <= 0xCF && euc[i+1] >= 0xA1 {
+			found++
+		}
+		i++
+	}
+	return found
 }
 
 func mostlyUTF8(raw []byte) bool {

@@ -55,6 +55,9 @@ func (a *attempt) watched() bool {
 
 func (a *attempt) claim() error {
 	a.claimed = true
+	if err := update.Settle(a.exe); err != nil {
+		a.log.Warn("an update stopped halfway and the app's old files could not be put back", "err", err)
+	}
 	if !a.watched() {
 		return nil
 	}

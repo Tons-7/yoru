@@ -220,8 +220,9 @@ func TestTheProgramIsFoundInsideTheArchive(t *testing.T) {
 		}
 		w.Close()
 		f.Close()
-		dest := filepath.Join(dir, "fresh")
-		err := extractExe(archive, dest)
+		exe := filepath.Join(dir, want)
+		dest := exe + ".new"
+		_, err := unpack(archive, exe)
 		if (err == nil) != c.ok {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -229,7 +230,7 @@ func TestTheProgramIsFoundInsideTheArchive(t *testing.T) {
 			t.Errorf("%s: wrote %q", name, b)
 		}
 	}
-	if err := extractExe(filepath.Join(t.TempDir(), "none.zip"), "x"); err == nil {
+	if _, err := unpack(filepath.Join(t.TempDir(), "none.zip"), filepath.Join(t.TempDir(), "x")); err == nil {
 		t.Error("a missing archive unpacked")
 	}
 }

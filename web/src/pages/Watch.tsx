@@ -45,7 +45,7 @@ import {
   type Download,
   type Season,
 } from '../lib/queries'
-import type { DownloadPart } from '../lib/downloads'
+import { episodeSpan, type DownloadPart } from '../lib/downloads'
 import {
   focusComposer,
   joinRoom,
@@ -779,7 +779,10 @@ export function Watch({
     const own: (Download & { parts?: DownloadPart[] }) | undefined = d.items.find((it) => !!hash && it.infoHash === hash)
     const parts = own?.parts ?? []
     const part = parts.length > 1 ? parts.find((p) => p.fileIndex === play.data?.fileIndex) : undefined
+    const video = parts.length > 1 ? part : parts[0]
+    const inVideo = video?.also ? [video.epKey, ...video.also] : []
     return {
+      beside: inVideo.includes(String(ep)) ? inVideo : [],
       playing: own && {
         infoHash: own.infoHash,
         file: part?.fileIndex,
@@ -789,7 +792,7 @@ export function Watch({
       held: d.items.some((it) => {
         const pieces = (it as Download & { parts?: DownloadPart[] }).parts ?? []
         return (
-          pieces.some((p) => p.complete && (p.animeId ?? it.animeId) === id && p.epKey === String(ep)) ||
+          pieces.some((p) => p.complete && (p.animeId ?? it.animeId) === id && [p.epKey, ...(p.also ?? [])].includes(String(ep))) ||
           (pieces.length < 2 && it.animeId === id && it.episodes.includes(String(ep)) && it.percent >= 100)
         )
       }),
@@ -814,6 +817,17 @@ export function Watch({
     onSuccess: () => refreshDownloads(qc),
   })
   const held = !!downloads.data?.held
+  const inVideo = downloads.data?.beside ?? []
+  const earlier = inVideo.slice(0, Math.max(inVideo.indexOf(String(ep)), 0))
+  const further = inVideo.slice(earlier.length + 1)
+  const videoStart = Number(earlier[0] ?? ep)
+  const videoEnd = Number(further.at(-1) ?? ep)
+  const videoNote =
+    earlier.length > 0
+      ? `In one video with episode${earlier.length > 1 ? 's' : ''} ${episodeSpan(earlier)}, which play${earlier.length > 1 ? '' : 's'} first.`
+      : further.length > 0
+        ? `This video also holds episode${further.length > 1 ? 's' : ''} ${episodeSpan(further)}.`
+        : ''
 
   const detail = useQuery({
     enabled: id !== 0,
@@ -839,7 +853,7 @@ export function Watch({
   const skipFiller = flag('playback.skip_filler')
   const now = useNow()
   const notOut = notOutNumbers(list, now)
-  const later = list.filter((e) => e.number > ep && !notOut.has(e.number))
+  const later = list.filter((e) => e.number > videoEnd && !notOut.has(e.number))
   const next = later.find((e) => !(skipFiller && (e.filler === 'filler' || e.recap)))
   const after = useQuery({
     enabled: id !== 0 && ep > 0,
@@ -855,11 +869,11 @@ export function Watch({
   })
   const fromList = after.data?.fromList ? after.data.next : undefined
   const franchise = useFranchise(id)
-  const upcoming = next ? undefined : list.find((e) => e.number > ep && notOut.has(e.number))
+  const upcoming = next ? undefined : list.find((e) => e.number > videoEnd && notOut.has(e.number))
   const total = detail.data?.episodes ?? 0
   const stillAiring = detail.data?.status === 'RELEASING'
   const onlyFiller = !next && later.length > 0 && !stillAiring
-  const lastOne = !upcoming && ((total > 0 && ep >= total) || onlyFiller)
+  const lastOne = !upcoming && ((total > 0 && videoEnd >= total) || onlyFiller)
   const finale = !fromList && !next && lastOne
   const undated = !fromList && !next && !upcoming && !finale && list.length > 0 && stillAiring
   const askScore = flag('playback.ask_score') && !detail.data?.score
@@ -972,7 +986,7 @@ export function Watch({
     (raised: boolean) => setPrefMutate({ key: 'subtitle.raise', value: String(raised) }),
     [setPrefMutate],
   )
-  const previous = list.findLast((e) => e.number < ep && !isUnaired(e, now))
+  const previous = list.findLast((e) => e.number < videoStart && !isUnaired(e, now))
   const previousPath = previous ? `/watch/${id}/${previous.number}` : undefined
   const goPrevious = useCallback(() => {
     if (!previousPath) return
@@ -2067,6 +2081,7 @@ export function Watch({
                         {episodeLabel}
                       </h1>
                       {factLine && <p className="text-[13px] text-base-400">{factLine}</p>}
+                      {videoNote && <p className="text-[13px] text-base-300">{videoNote}</p>}
                     </div>
                     {wide && (previous || nextButton) && (
                       <div className="flex max-w-full flex-wrap items-center gap-2">

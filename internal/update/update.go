@@ -1,7 +1,6 @@
 package update
 
 import (
-	"archive/zip"
 	"cmp"
 	"context"
 	"crypto/ed25519"
@@ -932,13 +931,16 @@ func (u *Updater) install(version string) error {
 	if err := replaceable(u.exe); err != nil {
 		return err
 	}
-	fresh := u.exe + ".new"
-	if err := extractExe(archive, fresh); err != nil {
-		os.Remove(fresh)
+	beside, err := unpack(archive, u.exe)
+	if err != nil {
 		return worded{"The update couldn't be unpacked. Check the free disk space, then try again.", fmt.Errorf("unpack: %w", err)}
 	}
-	if err := swap(u.exe, fresh); err != nil {
-		os.Remove(fresh)
+	if len(beside) == 0 && config.HasDesktop(u.exe) {
+		u.log.Warn("this update has no app; the one here stays as it is", "version", version)
+	}
+	if err := swapAll(u.exe, beside); err != nil {
+		os.Remove(u.exe + ".new")
+		dropNew(u.exe, beside)
 		return worded{"Yoru couldn't replace its own program file. Try again later.", fmt.Errorf("replace executable: %w", err)}
 	}
 	if err := u.launch(u.exe); err != nil {
@@ -971,6 +973,7 @@ func Rollback(exe string) error {
 		return err
 	}
 	os.Remove(startsMark(exe))
+	Settle(exe)
 	return nil
 }
 
@@ -1102,37 +1105,6 @@ func verifyArchive(raw, sig []byte, archive string) error {
 	return nil
 }
 
-func extractExe(archive, dest string) error {
-	r, err := zip.OpenReader(archive)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	want := config.ExeName(config.Name)
-	for _, f := range r.File {
-		if filepath.Base(f.Name) != want || f.FileInfo().IsDir() {
-			continue
-		}
-		src, err := f.Open()
-		if err != nil {
-			return err
-		}
-		defer src.Close()
-
-		out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(out, src)
-		if err == nil {
-			err = out.Sync()
-		}
-		return errors.Join(err, out.Close())
-	}
-	return fmt.Errorf("%s not in the archive", want)
-}
-
 func swap(exe, fresh string) error {
 	old := exe + ".old"
 	os.Remove(old)
@@ -1151,6 +1123,7 @@ func Cleanup(exe string) {
 	os.Remove(exe + ".new")
 	os.Remove(exe + ".failed")
 	os.Remove(startsMark(exe))
+	cleanPair(exe)
 }
 
 func RelaunchSelf(exe string) error { return relaunch(exe) }

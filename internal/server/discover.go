@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"yoru/internal/anilist"
+	"yoru/internal/store"
 )
 
 type discoverItem struct {
@@ -51,6 +52,8 @@ type discoverItem struct {
 	EndDate      string           `json:"endDate,omitempty"`
 	Duration     *int             `json:"duration,omitempty"`
 	Studios      []anilist.Studio `json:"studios,omitempty"`
+
+	Art *store.Art `json:"art,omitempty"`
 }
 
 func isoDate(d anilist.FuzzyDate) string {

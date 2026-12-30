@@ -206,7 +206,8 @@ func deviceName(ua string) string {
 	}
 	system := pick("Android", "Android", "iPhone", "iPhone", "iPad", "iPad", "Windows", "Windows",
 		"Mac OS X", "Mac", "CrOS", "ChromeOS", "Linux", "Linux")
-	browser := pick("Firefox", "Firefox", "Edg", "Edge", "OPR", "Opera", "SamsungBrowser", "Samsung Internet",
+	browser := pick("Yoru/", "Yoru app",
+		"Firefox", "Firefox", "Edg", "Edge", "OPR", "Opera", "SamsungBrowser", "Samsung Internet",
 		"Chrome", "Chrome", "Safari", "Safari")
 	switch {
 	case system != "" && browser != "":

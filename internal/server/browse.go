@@ -304,6 +304,7 @@ func (s *Server) decorateOnly(r *http.Request, media []anilist.Media) []discover
 		s.log.Warn("follows", "err", err)
 	}
 
+	keys := s.keyArts(r.Context(), media)
 	items := make([]discoverItem, 0, len(media))
 	for _, m := range media {
 		entry, listed := onList[m.ID]
@@ -331,6 +332,7 @@ func (s *Server) decorateOnly(r *http.Request, media []anilist.Media) []discover
 			Description: m.Description,
 			OnList:      listed,
 			Progress:    entry.Progress,
+			Art:         s.artOf(m, keys[m.ID]),
 		}
 		if listed && entry.Status != "" {
 			status := entry.Status

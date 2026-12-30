@@ -17,6 +17,7 @@ import (
 	"yoru/internal/config"
 	"yoru/internal/shortcut"
 	"yoru/internal/tray"
+	"yoru/internal/update"
 )
 
 var openLink = config.OpenLink
@@ -205,6 +206,22 @@ func (s *Server) appShow(w http.ResponseWriter, r *http.Request) {
 	}
 	go s.showWindow()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) appPair(w http.ResponseWriter, r *http.Request) {
+	native := map[string]any{"here": s.desktop.Here()}
+	if version := s.desktop.Version(); version != "" {
+		native["version"] = version
+	}
+	send(w, http.StatusOK, map[string]any{"version": update.Version, "native": native})
+}
+
+func (s *Server) appClosed(w http.ResponseWriter, r *http.Request) {
+	if s.appLeft == nil {
+		send(w, http.StatusOK, map[string]any{"stays": true})
+		return
+	}
+	send(w, http.StatusOK, map[string]any{"stays": s.appLeft()})
 }
 
 func (s *Server) logText(w http.ResponseWriter, r *http.Request) {

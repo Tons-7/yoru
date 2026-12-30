@@ -14,6 +14,7 @@ export interface DownloadPart {
   title?: string
   cover?: string
   epKey: string
+  also?: string[]
   fileIndex: number
   size: number
   done: number
@@ -30,6 +31,21 @@ export interface EpisodeRow extends Download {
   files?: number
   part?: DownloadPart
   after?: string
+  oneVideo?: boolean
+}
+
+export function episodeSpan(keys: string[]): string {
+  const run = keys.length > 1 && keys.every((k, i) => Number(k) === Number(keys[0]) + i)
+  return run ? `${keys[0]}–${keys.at(-1)}` : keys.join(', ')
+}
+
+const PART_WORDS = /\s*[([]?\s*\bpart\s+(\d+|[ivx]+|one|two|three|four)\b.*$/i
+
+export function sharedTitle(titles: (string | undefined)[]): string | undefined {
+  const names = titles.filter((t): t is string => !!t)
+  if (names.length < titles.length) return names[0]
+  const stems = new Set(names.map((t) => t.replace(PART_WORDS, '') || t))
+  return [...stems].join(' + ') || undefined
 }
 
 export interface DownloadSections {
@@ -62,7 +78,7 @@ export function byEpisode(items: Download[]): EpisodeRow[] {
     const own = (p?: DownloadPart) =>
       p?.animeId ? { animeId: p.animeId, title: p.title ?? d.title, cover: p.cover ?? d.cover } : {}
     const pack = parts.length > 1 || (parts.length === 1 && ((d as EpisodeRow).files ?? 0) > 1)
-    if (!pack) return [{ ...one, ...own(parts[0]), key: d.infoHash }]
+    if (!pack) return [{ ...one, ...own(parts[0]), key: d.infoHash, oneVideo: !!parts[0]?.also?.length }]
     const going = parts.filter((p) => !p.complete && !p.paused).toSorted((a, b) => a.fileIndex - b.fileIndex)
     const lead = going.find((p) => p.fileIndex === d.lead)
     const order = lead ? [lead, ...going.filter((p) => p !== lead)] : going
@@ -74,8 +90,8 @@ export function byEpisode(items: Download[]): EpisodeRow[] {
         ...one,
         ...own(p),
         key,
-        episodes: [p.epKey],
-        episode: p.epKey,
+        episodes: [p.epKey, ...(p.also ?? [])],
+        episode: [p.epKey, ...(p.also ?? [])].join(', '),
         totalBytes: p.size,
         bytesOnDisk: p.done,
         percent: p.complete ? 100 : p.size > 0 ? Math.min(99.9, (p.done / p.size) * 100) : 0,
@@ -84,6 +100,7 @@ export function byEpisode(items: Download[]): EpisodeRow[] {
         paused: !!d.paused || p.paused,
         readiedUntil: p.readiedUntil ?? d.readiedUntil,
         part: p,
+        oneVideo: !!p.also?.length,
         ...(lead && p !== lead && { mbps: 0 }),
         ...((p.paused || p.complete) && { mbps: 0, peers: 0 }),
         ...(ahead && { after: ahead.epKey, mbps: 0, peers: 0 }),

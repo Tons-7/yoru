@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"yoru/internal/config"
 )
 
 const HasStartMenu = true
@@ -126,13 +128,27 @@ func inStartMenu() (path, exe string) {
 	return path, exe
 }
 
+func opened(exe string) string {
+	if config.HasDesktop(exe) {
+		return config.DesktopExe(exe)
+	}
+	return exe
+}
+
+func ours(there, exe string) bool {
+	return there != "" && !stale(there) && (otherCopy(there, exe) == "" || otherCopy(there, config.DesktopExe(exe)) == "")
+}
+
 func InStartMenu(exe string) bool {
 	_, there := inStartMenu()
-	return there != "" && !stale(there) && otherCopy(there, exe) == ""
+	return ours(there, exe)
 }
 
 func OtherInStartMenu(exe string) string {
 	_, there := inStartMenu()
+	if ours(there, exe) {
+		return ""
+	}
 	return otherCopy(there, exe)
 }
 
@@ -142,7 +158,7 @@ func SetInStartMenu(exe string, on bool) error {
 		return err
 	}
 	if on {
-		return writeLink(path, exe)
+		return writeLink(path, opened(exe))
 	}
 	if !InStartMenu(exe) {
 		if _, there := inStartMenu(); !stale(there) {
@@ -157,8 +173,8 @@ func SetInStartMenu(exe string, on bool) error {
 
 func FollowMoveInStartMenu(exe string) (bool, error) {
 	path, there := inStartMenu()
-	if !stale(there) {
+	if !stale(there) && !(ours(there, exe) && otherCopy(there, opened(exe)) != "") {
 		return false, nil
 	}
-	return true, writeLink(path, exe)
+	return true, writeLink(path, opened(exe))
 }

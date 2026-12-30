@@ -16,7 +16,7 @@ if ($Version -notmatch '^\d{4}\.\d{2}\.\d{2}(\.\d+)?$') { throw "version $Versio
 if ($Publish) {
     $latest = (gh release view --repo Tons-7/yoru --json tagName -q .tagName) -replace '^v', ''
     if ($latest -and [version]$Version -le [version]$latest) { throw "version $Version is not newer than the latest release $latest" }
-    if (git -C $root status --porcelain -- cmd internal web scripts go.mod go.sum LICENSE.md) { throw 'there are uncommitted changes; commit and push them before publishing' }
+    if (git -C $root status --porcelain -- cmd internal web desktop scripts go.mod go.sum LICENSE.md) { throw 'there are uncommitted changes; commit and push them before publishing' }
     git -C $root fetch --quiet origin main
     if ($LASTEXITCODE -ne 0) { throw 'git fetch origin main failed' }
     $commit = git -C $root rev-parse HEAD
@@ -47,6 +47,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $staging = Join-Path ([IO.Path]::GetTempPath()) ("yoru-package-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 $exe = Join-Path $staging 'yoru.exe'
+$desktop = Join-Path $staging 'yoru-desktop.exe'
 
 $readme = @"
 Yoru $Version
@@ -71,12 +72,15 @@ Where things go.
 
 Updates: Yoru checks for a new version on launch and every 6 hours, downloads
 it by itself, and installs it when you press Restart to update. Only yoru.exe
-is replaced; the downloaded programs, the episode cache and your settings stay.
-To update by hand, replace yoru.exe, never the whole folder.
+and yoru-desktop.exe are replaced; the downloaded programs, the episode cache and
+your settings stay. To update by hand, replace those two, never the whole folder.
 
 To remove Yoru, turn off starting at sign-in in Settings, and the Start menu entry
-in the setup guide, choose Exit Yoru, then delete this folder, %LOCALAPPDATA%\yoru
-and the inbound rules whose names start with Yoru in Windows Defender Firewall.
+in the setup guide, choose Exit Yoru, then delete this folder, %LOCALAPPDATA%\yoru,
+%LOCALAPPDATA%\yoru-desktop and the inbound rules whose names start with Yoru in
+Windows Defender Firewall. Two small registry keys stay and do nothing on their own;
+to delete them too, remove HKEY_CURRENT_USER\Software\Classes\yoru and
+HKEY_CURRENT_USER\Software\Classes\AppUserModelId\Yoru.Desktop.
 
 Connecting AniList is one step, in the setup guide or Settings -> Accounts.
 "@
@@ -134,6 +138,11 @@ try {
     & (Join-Path $PSScriptRoot 'build.ps1') -Version $Version -Target 'windows/amd64' -Out $exe
     if ($LASTEXITCODE -ne 0) { throw 'build failed' }
     if (-not (Test-Path $exe)) { throw "yoru.exe not found at $exe" }
+    & (Join-Path $PSScriptRoot 'build-desktop.ps1') -Version $Version -Out $desktop
+    if ($LASTEXITCODE -ne 0) { throw 'building the desktop app failed' }
+    if (-not (Test-Path $desktop)) { throw "yoru-desktop.exe not found at $desktop" }
+    $appLicenses = Join-Path $staging 'THIRD-PARTY-APP.txt'
+    & (Join-Path $PSScriptRoot 'app-licenses.ps1') -Out $appLicenses
 
     $readmeFile = Join-Path $staging 'README.txt'
     Set-Content -Path $readmeFile -Value $readme -Encoding utf8
@@ -146,11 +155,11 @@ try {
 
     Write-Step 'full'
     $fullZip = Join-Path $OutDir "yoru-$Version.zip"
-    New-Zip $fullZip @{ 'yoru.exe' = $exe; 'README.txt' = $readmeFile; 'LICENSE.md' = $license; 'THIRD-PARTY.txt' = $thirdParty }
+    New-Zip $fullZip @{ 'yoru.exe' = $exe; 'yoru-desktop.exe' = $desktop; 'README.txt' = $readmeFile; 'LICENSE.md' = $license; 'THIRD-PARTY.txt' = $thirdParty; 'THIRD-PARTY-APP.txt' = $appLicenses }
 
     Write-Step 'update'
     $updateZip = Join-Path $OutDir "yoru-$Version-update.zip"
-    New-Zip $updateZip @{ 'yoru.exe' = $exe }
+    New-Zip $updateZip @{ 'yoru.exe' = $exe; 'yoru-desktop.exe' = $desktop }
 
     $unixzip = Join-Path $staging 'unixzip.exe'
     go -C $root build -o $unixzip ./scripts/unixzip
@@ -205,7 +214,7 @@ try {
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Write-Host ''
-$allowed = @('yoru.exe', 'yoru', 'README.txt', 'LICENSE.md', 'THIRD-PARTY.txt', 'Yoru.app/Contents/Resources/THIRD-PARTY.txt',
+$allowed = @('yoru.exe', 'yoru-desktop.exe', 'yoru', 'README.txt', 'LICENSE.md', 'THIRD-PARTY.txt', 'THIRD-PARTY-APP.txt', 'Yoru.app/Contents/Resources/THIRD-PARTY.txt',
     'Yoru.app/Contents/MacOS/yoru', 'Yoru.app/Contents/Info.plist', 'Yoru.app/Contents/Resources/yoru.icns',
     'Yoru.app/Contents/Resources/LICENSE.md')
 foreach ($zip in @($fullZip, $updateZip) + $platformZips + $appZips) {

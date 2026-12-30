@@ -26,7 +26,7 @@ const (
 )
 
 func (s *Server) castLink(w http.ResponseWriter, r *http.Request) {
-	session, ok := s.stream(w, r)
+	session, ok := s.converted(w, r)
 	if !ok {
 		return
 	}

@@ -33,7 +33,9 @@ import {
   PACES,
   readiedNote,
   retryNote,
+  episodeSpan,
   rowKey,
+  sharedTitle,
   sortDownloads,
   unanswered,
   waitsForEngine,
@@ -1146,6 +1148,17 @@ function PcList({ host }: { host: boolean }) {
       percent: e?.position && e.duration && !e.watched ? (e.position / e.duration) * 100 : 0,
     }
   }
+  const videoLook = (d: EpisodeRow): EpisodeLook | undefined => {
+    const all = d.episodes.map((e) => lookOf(d.animeId, e)).filter((l): l is EpisodeLook => !!l)
+    const [first] = all
+    if (!first) return undefined
+    return {
+      ...first,
+      title: first.hidden ? undefined : sharedTitle(all.map((l) => l.title)),
+      watched: all.every((l) => l.watched),
+      percent: all.find((l) => l.percent > 0)?.percent ?? 0,
+    }
+  }
   const stopped = queuePaused || !!queue.data?.short || !!queue.data?.watching
   const deviceState = (d: Download): RowFacts['onDevice'] => {
     const keys = d.episodes.map((e) => savedKey(d.animeId ?? 0, Number(e)))
@@ -1153,7 +1166,8 @@ function PcList({ host }: { host: boolean }) {
     return keys.some((k) => savingHere.has(k)) ? 'saving' : 'none'
   }
   const factsOf = (d: EpisodeRow): RowFacts => ({
-    look: lookOf(d.animeId, d.episodes.length === 1 ? d.episodes[0] : undefined),
+    look: d.oneVideo ? videoLook(d) : lookOf(d.animeId, d.episodes.length === 1 ? d.episodes[0] : undefined),
+    start: d.oneVideo ? d.episodes.find((e) => !lookOf(d.animeId, e)?.watched) : undefined,
     watched: d.episodes.filter((e) => lookOf(d.animeId, e)?.watched).length,
     retry: retryNote(d.queued, stopped),
     held: d.episodes.length > 0 && d.episodes.every((e) => waitingKeys.has(`${d.animeId}-${e}`)),
@@ -1809,6 +1823,7 @@ interface RowActions extends RowVerbs {
 
 interface RowFacts {
   look?: EpisodeLook
+  start?: string
   watched: number
   retry: string
   held: boolean
@@ -2042,7 +2057,7 @@ function releaseFacts(d: EpisodeRow): string[] {
 
 const DownloadRow = memo(function DownloadRow({
   d,
-  facts: { look, retry, held, chosen, toggling, readied, onDevice },
+  facts: { look, start, watched, retry, held, chosen, toggling, readied, onDevice },
   position,
   next = false,
   actions,
@@ -2063,7 +2078,8 @@ const DownloadRow = memo(function DownloadRow({
   const factsId = useId()
   const unfinished = d.percent < 100
   const unit = useSpeedUnit()
-  const numbers = d.episodes.length > 0 && `${d.episodes.length > 1 ? 's' : ''} ${d.episode}`
+  const numbers =
+    d.episodes.length > 0 && `${d.episodes.length > 1 ? 's' : ''} ${d.oneVideo ? episodeSpan(d.episodes) : d.episode}`
   const waiting = !!d.paused && held
   const loose = unfinished && !!d.paused && !d.pinned && !d.animeId && d.episodes.length === 0
   const wide = useMediaQuery('(min-width: 40rem)')
@@ -2082,8 +2098,8 @@ const DownloadRow = memo(function DownloadRow({
   const name = `${d.title ?? d.name}${numbers ? ` episode${numbers}` : ''}`
   const onPhone = !unfinished && onDevice === 'saved'
   const onHost = useAccess().data?.host === true
-  const one = d.episodes.length === 1 ? d.episodes[0] : undefined
-  const play = d.animeId && first > 0 ? `/watch/${d.animeId}/${first}` : undefined
+  const one = d.episodes.length === 1 || d.oneVideo ? d.episodes[0] : undefined
+  const play = d.animeId && first > 0 ? `/watch/${d.animeId}/${start ?? first}` : undefined
   const items = [
     !!play && { label: 'Play', to: play },
     onHost && d.bytesOnDisk > 0 && {
@@ -2115,7 +2131,10 @@ const DownloadRow = memo(function DownloadRow({
     nested && !one ? null : (
       <RowArt animeId={d.animeId} epKey={one} look={look} cover={d.cover} nested={nested} big={unfinished} play={to} name={name} />
     )
-  const seen = look?.watched ? 'Watched' : look && look.percent > 0 ? `${Math.max(1, Math.round(look.percent))}% watched` : ''
+  const partly = look && look.percent > 0 ? `${Math.max(1, Math.round(look.percent))}% watched` : ''
+  const some = d.oneVideo && watched > 0 ? `${watched} of ${d.episodes.length} watched` : ''
+  const seen = look?.watched ? 'Watched' : some || partly
+  const together = d.oneVideo ? `${d.episodes.length === 2 ? 'Both' : `All ${d.episodes.length}`} in one video` : ''
   const progress = unfinished && (
     <>
       <p className="mt-1 text-[13px] font-medium text-base-100 tabular-nums">
@@ -2126,6 +2145,7 @@ const DownloadRow = memo(function DownloadRow({
           `${bytes(d.bytesOnDisk)} of ${bytes(d.totalBytes)}`,
           !d.paused && d.mbps ? speed(d.mbps, unit) : '',
           !d.paused && d.peers ? `${d.peers} ${d.peers === 1 ? 'peer' : 'peers'}` : '',
+          together,
           ...facts,
         ]
           .filter(Boolean)
@@ -2160,7 +2180,7 @@ const DownloadRow = memo(function DownloadRow({
       ) : (
         <p id={factsId} className="mt-0.5 text-[13px] text-base-400 tabular-nums">
           {seen && <span className={look?.watched ? 'text-emerald-300' : 'text-accent-300'}>{seen} · </span>}
-          {[...facts, bytes(d.bytesOnDisk)].join(' · ')}
+          {[together, ...facts, bytes(d.bytesOnDisk)].filter(Boolean).join(' · ')}
         </p>
       )}
     </div>

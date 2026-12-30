@@ -18,12 +18,14 @@ func TestPrefsFallBackToDefaults(t *testing.T) {
 		t.Errorf("anime4k mode = %q, want the default", got)
 	}
 	for _, key := range []string{
-		"playback.autoplay", "playback.autonext",
-		"playback.autoskip_op", "playback.autoskip_ed", "playback.anime4k",
+		"playback.autonext", "playback.autoskip_op", "playback.autoskip_ed", "playback.anime4k",
 	} {
 		if p.Bool(key) {
 			t.Errorf("%s should default off", key)
 		}
+	}
+	if !p.Bool("playback.autoplay") {
+		t.Error("auto play should default on in a new Yoru")
 	}
 	if got, want := p.Int64("cache.budget_bytes"), int64(5<<30); got != want {
 		t.Errorf("cache budget = %d, want %d", got, want)

@@ -69,6 +69,8 @@ var components = []component{
 	{name: "anime4k", glob: "*.glsl", into: "shaders", resolve: resolveAnime4K},
 	{name: "flyhigh", files: FlyHighFiles, from: []string{"pkg", "models"}, into: FlyHighDir, resolve: resolveFlyHigh},
 	{name: "cloudflared", files: componentFiles("cloudflared"), resolve: resolveCloudflared},
+	{name: "player", files: PlayerFiles, from: []string{"bin"}, resolve: resolvePlayer},
+	{name: "motion", files: MotionFiles, from: []string{"lib", "models"}, into: MotionDir, resolve: resolveMotion},
 }
 
 type Stage string

@@ -83,17 +83,22 @@ const (
 func (s *Server) connectFailed(w http.ResponseWriter, r *http.Request, provider, why string) {
 	s.log.Warn("sign-in failed", "provider", provider, "why", why)
 	back := "/settings?tab=Accounts"
-	if from, _ := s.store.Setting(r.Context(), "auth.back"); from == "setup" {
+	from, _ := s.store.Setting(r.Context(), "auth.back")
+	s.store.SetSetting(r.Context(), "auth.back", "")
+	switch from {
+	case "app":
+		http.Redirect(w, r, "/signed-in/"+provider+"?why="+why, http.StatusFound)
+		return
+	case "setup":
 		back = "/setup?step=account"
 	}
-	s.store.SetSetting(r.Context(), "auth.back", "")
 	http.Redirect(w, r, back+"&failed="+provider+"&why="+why, http.StatusFound)
 }
 
 func (s *Server) rememberBack(r *http.Request) {
 	back := ""
-	if r.URL.Query().Get("from") == "setup" {
-		back = "setup"
+	if from := r.URL.Query().Get("from"); from == "setup" || from == "app" {
+		back = from
 	}
 	s.store.SetSetting(r.Context(), "auth.back", back)
 }
@@ -101,10 +106,47 @@ func (s *Server) rememberBack(r *http.Request) {
 func (s *Server) afterConnect(ctx context.Context, provider string) string {
 	back, _ := s.store.Setting(ctx, "auth.back")
 	s.store.SetSetting(ctx, "auth.back", "")
-	if back == "setup" {
+	switch back {
+	case "app":
+		return "/signed-in/" + provider
+	case "setup":
 		return "/setup?step=account"
 	}
 	return "/settings?connected=" + provider
+}
+
+func (s *Server) signedIn(w http.ResponseWriter, r *http.Request) {
+	provider := r.PathValue("provider")
+	name, known := map[string]string{"anilist": "AniList", "mal": "MyAnimeList"}[provider]
+	if !known {
+		http.NotFound(w, r)
+		return
+	}
+	title, detail, link := "You're signed in to "+name, "Go back to Yoru. You can close this tab.", "yoru://signed-in/"+provider
+	switch why := r.URL.Query().Get("why"); why {
+	case "":
+	case connectDeclined, connectExpired, connectRefused:
+		title, detail = name+" didn't sign you in", "Go back to Yoru to see why and try again."
+		link += "?why=" + why
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write([]byte(signedInPage(title, detail, link)))
+}
+
+func signedInPage(title, detail, link string) string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#0b0c10">
+<title>Yoru</title><style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0c10;color:#d6dbe6;font:16px/1.5 system-ui,sans-serif}
+main{max-width:22rem;padding:2rem;text-align:center}h1{font-size:1.25rem;margin:0 0 .5rem}p{margin:0;color:#8b93a7}
+a{display:inline-flex;align-items:center;min-height:44px;margin-top:1.25rem;padding:0 1.25rem;border-radius:.75rem;background:#d6dbe6;color:#0b0c10;font-weight:600;text-decoration:none}
+a:focus-visible{outline:2px solid #fff;outline-offset:3px}
+</style></head><body><main><h1>` + title + `</h1><p>` + detail + `</p><a href="` + link + `">Open Yoru</a></main>
+<script>location.href=document.querySelector('a').href</script></body></html>`
 }
 
 func (s *Server) authToken(w http.ResponseWriter, r *http.Request) {

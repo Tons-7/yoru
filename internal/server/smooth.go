@@ -20,7 +20,9 @@ func (s *Server) hasFlyHigh() bool {
 	return true
 }
 
-var pinnedTools = map[string]string{"flyhigh": deps.FlyHighVersion, "cloudflared": deps.CloudflaredVersion}
+var pinnedTools = map[string]string{
+	"flyhigh": deps.FlyHighVersion, "motion": deps.FlyHighVersion, "cloudflared": deps.CloudflaredVersion,
+}
 
 func (s *Server) refreshPinned() {
 	if s.deps == nil || s.cfg.BinDir == "" {

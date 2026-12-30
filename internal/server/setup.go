@@ -99,6 +99,10 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
+	if exe, err := os.Executable(); err == nil && deps.AppParts() && config.HasDesktop(exe) {
+		components = append(components, s.appParts(versions)...)
+	}
+
 	for i := range components {
 		if !components[i].Present {
 			continue
@@ -579,6 +583,38 @@ func (s *Server) describeSystemFFmpeg(ctx context.Context, c *Component) {
 		c.Present = false
 		c.Problem = "The ffmpeg on this system cannot encode H.264 (no libx264, no working hardware encoder)."
 	}
+}
+
+func (s *Server) appParts(versions map[string]string) []Component {
+	own := holdsAll(s.cfg.BinDir, deps.PlayerFiles)
+	system := !own && slices.ContainsFunc(filepath.SplitList(os.Getenv("PATH")), func(dir string) bool {
+		return holdsAll(dir, deps.PlayerFiles)
+	})
+	player := Component{
+		Name: "player", Label: "Yoru's player",
+		Purpose: "FFmpeg's libraries. Yoru's own player opens every episode with them, with no conversion.",
+		Size:    "85 MB",
+		Role:    "Needed for Yoru's own player",
+		Present: own || system,
+		System:  system,
+	}
+	if own {
+		player.Version = versions["player"]
+	}
+	return []Component{player, {
+		Name: "motion", Label: "Smooth motion in Yoru's player",
+		Purpose: "FlyHigh frame generation for Yoru's own player: frames between the episode's own, made on this " +
+			"computer's graphics card.",
+		Size:    "30 MB",
+		Present: holdsAll(filepath.Join(s.cfg.BinDir, deps.MotionDir), deps.MotionFiles),
+		Version: versions["motion"],
+	}}
+}
+
+func holdsAll(dir string, files []string) bool {
+	return filepath.IsAbs(dir) && !slices.ContainsFunc(files, func(name string) bool {
+		return !fileExists(filepath.Join(dir, name))
+	})
 }
 
 func (s *Server) hasBinary(name string) bool {

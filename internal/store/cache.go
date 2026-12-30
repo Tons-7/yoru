@@ -136,10 +136,13 @@ type CacheEntry struct {
 	Title      string `json:"title,omitempty"`
 	LastPlayed int64  `json:"lastPlayed"`
 
-	Name    string `json:"-"`
-	Added   int64  `json:"-"`
-	Rewatch bool   `json:"-"`
+	Also    []string `json:"-"`
+	Name    string   `json:"-"`
+	Added   int64    `json:"-"`
+	Rewatch bool     `json:"-"`
 }
+
+func (e CacheEntry) Episodes() []string { return append([]string{e.EpKey}, e.Also...) }
 
 type CacheUsage struct {
 	Bytes      int64        `json:"bytes"`
@@ -168,6 +171,10 @@ LEFT JOIN list_entry e   ON e.anime_id = f.anime_id
 ORDER BY c.pinned DESC, c.last_played_at DESC`
 
 func (s *Store) CacheEntries(ctx context.Context) ([]CacheEntry, error) {
+	also, err := s.alsoInFiles(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.r.QueryContext(ctx, cacheListQuery)
 	if err != nil {
 		return nil, err
@@ -185,6 +192,7 @@ func (s *Store) CacheEntries(ctx context.Context) ([]CacheEntry, error) {
 			&e.LastPlayed, &e.Name, &e.Added, &e.Rewatch); err != nil {
 			return nil, err
 		}
+		e.Also = also[FileRef{e.InfoHash, e.FileIndex}]
 		e.Complete, e.Pinned, e.Kept, e.Protected = complete == 1, pinned == 1, kept == 1, protected == 1
 		out = append(out, e)
 	}
@@ -241,7 +249,7 @@ func (s *Store) DownloadFiles(ctx context.Context, infoHash string) ([]DownloadF
 		SELECT f.file_index, coalesce(f.ep_key, ''), coalesce(c.kept, 0), coalesce(c.complete, 0)
 		FROM torrent_file f
 		LEFT JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index = f.file_index
-		WHERE f.info_hash = ? AND (f.selected = 1 OR `+backAgain+`)
+		WHERE f.info_hash = ? AND (f.selected = 1 OR `+backAgain+` OR `+heldForAnother+`)
 		ORDER BY CAST(f.ep_key AS INTEGER), f.file_index`, infoHash)
 	if err != nil {
 		return nil, err
@@ -275,7 +283,7 @@ func (s *Store) Superseded(ctx context.Context, animeID int, epKey string) ([]st
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT DISTINCT f.info_hash FROM torrent_file f
 		WHERE f.anime_id = ? AND f.ep_key = ? AND f.selected = 0
-		  AND NOT EXISTS (SELECT 1 FROM torrent_file s
+		  AND NOT EXISTS (SELECT 1 FROM episode_file s
 		                  WHERE s.info_hash = f.info_hash AND s.selected = 1 AND s.file_index <> ?)`,
 		animeID, epKey, WholeTorrent)
 	if err != nil {
@@ -303,7 +311,8 @@ func (s *Store) SupersededFiles(ctx context.Context, animeID int, epKey string) 
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT DISTINCT f.info_hash, f.file_index FROM torrent_file f
 		WHERE f.anime_id = ? AND f.ep_key = ? AND f.selected = 0 AND f.file_index >= 0
-		  AND EXISTS (SELECT 1 FROM torrent_file s
+		  AND NOT `+heldForAnother+`
+		  AND EXISTS (SELECT 1 FROM episode_file s
 		              WHERE s.info_hash = f.info_hash AND s.selected = 1 AND s.file_index <> ?)`,
 		animeID, epKey, WholeTorrent)
 	if err != nil {
@@ -322,9 +331,14 @@ func (s *Store) SupersededFiles(ctx context.Context, animeID int, epKey string) 
 }
 
 func (s *Store) SupersededFileReady(ctx context.Context, animeID int, epKey string, f FileRef) (bool, error) {
-	var pinned, held, replaced int
+	var pinned, held, replaced, stranded int
 	err := s.r.QueryRowContext(ctx, `
 		SELECT
+		  EXISTS (SELECT 1 FROM file_episode x
+		          WHERE x.info_hash = ? AND x.file_index = ?
+		            AND NOT EXISTS (SELECT 1 FROM torrent_file n
+		                            JOIN cache_entry c ON c.info_hash = n.info_hash AND (c.file_index = n.file_index OR c.file_index = ?)
+		                            WHERE n.anime_id = x.anime_id AND n.ep_key = x.ep_key AND n.selected = 1 AND c.complete = 1)),
 		  EXISTS (SELECT 1 FROM cache_entry WHERE info_hash = ? AND pinned = 1),
 		  EXISTS (SELECT 1 FROM cache_entry WHERE info_hash = ? AND file_index = ? AND (complete = 1 OR bytes_on_disk > 0)),
 		  EXISTS (SELECT 1 FROM torrent_file n
@@ -332,12 +346,13 @@ func (s *Store) SupersededFileReady(ctx context.Context, animeID int, epKey stri
 		          WHERE n.anime_id = ? AND n.ep_key = ? AND n.selected = 1 AND c.complete = 1
 		            AND (n.info_hash <> ? OR (n.file_index <> ? AND NOT EXISTS (
 		                SELECT 1 FROM cache_entry k WHERE k.info_hash = ? AND k.file_index = ? AND k.kept = 1))))`,
+		f.InfoHash, f.FileIndex, WholeTorrent,
 		f.InfoHash, f.InfoHash, f.FileIndex, WholeTorrent, animeID, epKey,
-		f.InfoHash, f.FileIndex, f.InfoHash, f.FileIndex).Scan(&pinned, &held, &replaced)
+		f.InfoHash, f.FileIndex, f.InfoHash, f.FileIndex).Scan(&stranded, &pinned, &held, &replaced)
 	if err != nil {
 		return false, err
 	}
-	return pinned == 0 && (held == 0 || replaced == 1), nil
+	return pinned == 0 && (held == 0 || (replaced == 1 && stranded == 0)), nil
 }
 
 func (s *Store) SupersededReady(ctx context.Context, animeID int, epKey, infoHash string) (bool, error) {
@@ -349,7 +364,7 @@ func (s *Store) SupersededReady(ctx context.Context, animeID int, epKey, infoHas
 		  EXISTS (SELECT 1 FROM torrent_file n
 		          JOIN cache_entry c ON c.info_hash = n.info_hash AND (c.file_index = n.file_index OR c.file_index = ?2)
 		          WHERE n.anime_id = ?3 AND n.ep_key = ?4 AND n.selected = 1 AND n.info_hash <> ?1 AND c.complete = 1),
-		  EXISTS (SELECT 1 FROM torrent_file o
+		  EXISTS (SELECT 1 FROM episode_file o
 		          JOIN cache_entry oc ON oc.info_hash = o.info_hash AND oc.file_index = o.file_index AND oc.complete = 1
 		          WHERE o.info_hash = ?1 AND o.selected = 0 AND o.file_index >= 0
 		            AND o.anime_id IS NOT NULL AND o.ep_key IS NOT NULL
@@ -473,8 +488,8 @@ func (s *Store) StillToWatch(ctx context.Context) (map[string]bool, error) {
 		       coalesce(p.watched, 0), coalesce(p.dismissed, 0), coalesce(p.last_played_at, 0),
 		       coalesce(e.status, '') = 'COMPLETED' OR CAST(f.ep_key AS INTEGER) BETWEEN 1 AND coalesce(e.progress, 0)
 		FROM cache_entry c
-		JOIN torrent_file f    ON f.info_hash = c.info_hash AND f.file_index = c.file_index
-		LEFT JOIN playback p   ON p.anime_id = f.anime_id AND p.ep_key = f.ep_key
+		JOIN episode_file f    ON f.info_hash = c.info_hash AND f.file_index = c.file_index
+		LEFT JOIN playback p  ON p.anime_id = f.anime_id AND p.ep_key = f.ep_key
 		LEFT JOIN list_entry e ON e.anime_id = f.anime_id
 		WHERE f.anime_id IS NOT NULL AND coalesce(f.ep_key, '') <> ''
 		  AND (f.selected = 1 OR c.complete = 1 AND NOT EXISTS (
@@ -566,7 +581,7 @@ func (s *Store) UnpinEpisode(ctx context.Context, animeID int, epKey string) err
 	_, err := s.w.ExecContext(ctx, `
 		UPDATE cache_entry SET pinned = 0, last_played_at = ?
 		WHERE pinned = 1 AND EXISTS (
-		    SELECT 1 FROM torrent_file f
+		    SELECT 1 FROM episode_file f
 		    WHERE f.info_hash = cache_entry.info_hash AND (f.file_index = cache_entry.file_index OR cache_entry.file_index = ?)
 		      AND f.anime_id = ? AND f.ep_key = ?)`,
 		time.Now().Unix(), WholeTorrent, animeID, epKey)
@@ -575,7 +590,7 @@ func (s *Store) UnpinEpisode(ctx context.Context, animeID int, epKey string) err
 
 func (s *Store) EpisodeEngines(ctx context.Context, animeID int, epKey string) ([]int, error) {
 	rows, err := s.r.QueryContext(ctx, `
-		SELECT DISTINCT t.engine_id FROM torrent_file f
+		SELECT DISTINCT t.engine_id FROM episode_file f
 		JOIN torrent t ON t.info_hash = f.info_hash
 		WHERE f.anime_id = ? AND f.ep_key = ? AND coalesce(t.engine_id, 0) > 0`, animeID, epKey)
 	if err != nil {
@@ -605,7 +620,7 @@ func (s *Store) PinPlaying(ctx context.Context, animeID int, epKey, infoHash str
 	_, err := s.w.ExecContext(ctx, `
 		UPDATE cache_entry SET pinned = 0
 		WHERE pinned = 1 AND NOT (info_hash = ? AND file_index = ?) AND EXISTS (
-		    SELECT 1 FROM torrent_file f
+		    SELECT 1 FROM episode_file f
 		    WHERE f.info_hash = cache_entry.info_hash AND (f.file_index = cache_entry.file_index OR cache_entry.file_index = ?)
 		      AND f.anime_id = ? AND f.ep_key = ?)`,
 		infoHash, fileIndex, WholeTorrent, animeID, epKey)
@@ -669,7 +684,7 @@ func (s *Store) ReadiedTorrents(ctx context.Context) ([]ReadiedTorrent, error) {
 		SELECT t.info_hash, coalesce(max(f.anime_id), 0), coalesce(max(f.ep_key), ''), t.readied_at,
 		       EXISTS (SELECT 1 FROM cache_entry c WHERE lower(c.info_hash) = lower(t.info_hash)
 		               AND (c.pinned = 1 OR c.kept = 1 OR c.complete = 1))
-		       OR EXISTS (SELECT 1 FROM torrent_file q JOIN download_queue d ON d.anime_id = q.anime_id AND d.ep_key = q.ep_key
+		       OR EXISTS (SELECT 1 FROM episode_file q JOIN download_queue d ON d.anime_id = q.anime_id AND d.ep_key = q.ep_key
 		               WHERE q.info_hash = t.info_hash AND q.selected = 1)
 		       OR count(DISTINCT f.ep_key) > 1
 		FROM torrent t
@@ -697,7 +712,7 @@ func (s *Store) CachedFile(ctx context.Context, animeID int, epKey string) (stri
 	var hash string
 	var index int
 	err := s.r.QueryRowContext(ctx, `
-		SELECT info_hash, file_index FROM torrent_file
+		SELECT info_hash, file_index FROM episode_file
 		WHERE anime_id = ? AND ep_key = ? AND selected = 1
 		LIMIT 1`, animeID, epKey).Scan(&hash, &index)
 	if err != nil {

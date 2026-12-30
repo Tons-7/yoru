@@ -284,12 +284,17 @@ func (s *Server) setWatched(w http.ResponseWriter, r *http.Request) {
 		Through  int   `json:"through"`
 
 		Undo *store.BeforeMark `json:"undo"`
+		Kept string            `json:"kept"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
 	if body.AnimeID == 0 || body.Episode <= 0 {
 		send(w, http.StatusBadRequest, map[string]any{"error": "animeId and episode are required"})
+		return
+	}
+	if body.Kept != "" {
+		s.undoUnmark(w, r, body.AnimeID, body.Episode, body.Kept)
 		return
 	}
 	if body.Undo != nil {
@@ -310,6 +315,13 @@ func (s *Server) setWatched(w http.ResponseWriter, r *http.Request) {
 		}
 		answer["undo"] = before
 	}
+	var unmarked undoShow
+	if !watched && body.Undoable {
+		if unmarked.before, err = s.store.Keep(ctx, body.AnimeID); err != nil {
+			s.fail(w, "set watched", err)
+			return
+		}
+	}
 	if watched && body.Undoable && s.cache != nil {
 		s.cache.HoldAutoDelete(body.AnimeID, undoGrace)
 	}
@@ -323,6 +335,13 @@ func (s *Server) setWatched(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.fail(w, "set watched", err)
 		return
+	}
+	if !watched && body.Undoable {
+		if unmarked.after, err = s.store.Keep(ctx, body.AnimeID); err != nil {
+			s.log.Warn("no undo for unmarking", "anime", body.AnimeID, "err", err)
+		} else {
+			answer["kept"] = s.undos.keep(undoStep{shows: []undoShow{unmarked}})
+		}
 	}
 	s.pushSoon(body.AnimeID)
 	if watched && s.cache != nil {
@@ -362,12 +381,7 @@ func (s *Server) undoWatched(w http.ResponseWriter, r *http.Request, animeID, ep
 			s.fail(w, "undo watched", err)
 			return
 		}
-		if s.syncer != nil {
-			err = s.syncer.Remove(ctx, animeID)
-		} else {
-			err = s.store.RemoveListEntry(ctx, animeID)
-		}
-		if err != nil {
+		if err := s.takeOffList(ctx, animeID); err != nil {
 			s.log.Warn("undo watched", "anime", animeID, "err", err)
 			send(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
@@ -468,26 +482,32 @@ func (s *Server) setStatus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	before, err := s.store.ListEntry(ctx, body.AnimeID)
-	if err != nil {
-		s.fail(w, "read list entry", err)
-		return
-	}
-	if err := s.store.SetListStatus(ctx, body.AnimeID, body.Status, score); err != nil {
+	if err := s.changeStatus(ctx, body.AnimeID, body.Status, score); err != nil {
 		s.fail(w, "set status", err)
 		return
 	}
 
-	watching := body.Status == store.StatusCurrent || body.Status == store.StatusRepeating
-	stillPlanned := body.Status == "PLANNING" && (before.Status == "" || before.Status == "PLANNING")
-	if !watching && !stillPlanned {
-		if err := s.store.Unfollow(ctx, body.AnimeID); err != nil {
-			s.log.Warn("follow on status change", "anime", body.AnimeID, "err", err)
-		}
-	}
-
 	s.pushSoon(body.AnimeID)
 	send(w, http.StatusOK, s.withNotify(ctx, body.AnimeID, map[string]any{"animeId": body.AnimeID, "status": body.Status}))
+}
+
+func (s *Server) changeStatus(ctx context.Context, animeID int, status string, score int) error {
+	before, err := s.store.ListEntry(ctx, animeID)
+	if err != nil {
+		return err
+	}
+	if err := s.store.SetListStatus(ctx, animeID, status, score); err != nil {
+		return err
+	}
+	watching := status == store.StatusCurrent || status == store.StatusRepeating
+	stillPlanned := status == "PLANNING" && (before.Status == "" || before.Status == "PLANNING")
+	if watching || stillPlanned {
+		return nil
+	}
+	if err := s.store.Unfollow(ctx, animeID); err != nil {
+		s.log.Warn("follow on status change", "anime", animeID, "err", err)
+	}
+	return nil
 }
 
 func (s *Server) withNotify(ctx context.Context, animeID int, answer map[string]any) map[string]any {
@@ -503,29 +523,34 @@ func (s *Server) removeStatus(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusBadRequest, map[string]any{"error": "anime id is required"})
 		return
 	}
-	if s.syncer != nil {
-		err = s.syncer.Remove(r.Context(), animeID)
-	} else {
-		err = s.store.RemoveListEntry(r.Context(), animeID)
-	}
-	if err != nil {
+	if err := s.takeOffList(r.Context(), animeID); err != nil {
 		s.log.Warn("remove from list", "anime", animeID, "err", err)
-		reason := "Couldn't remove the show, so it's still on your list. Check your accounts in Settings and try again."
-		fromMAL := strings.HasPrefix(err.Error(), "remove from MyAnimeList")
-		switch {
-		case errors.Is(err, library.ErrMALReconnect):
-			reason = "MyAnimeList needs you to sign in again. Reconnect it in Settings, then remove the show."
-		case errors.Is(err, library.ErrReconnect):
-			reason = "AniList needs you to sign in again. Reconnect it in Settings, then remove the show."
-		case fromMAL && mal.Unreachable(err):
-			reason = "MyAnimeList isn't answering, so the show is still on your list. Try again later."
-		case strings.HasPrefix(err.Error(), "remove from AniList") && (errors.Is(err, anilist.ErrBusy) || anilist.Unreachable(r.Context(), err)):
-			reason = "AniList isn't answering, so the show is still on your list. Try again later."
-		}
-		send(w, http.StatusBadGateway, map[string]any{"error": reason})
+		send(w, http.StatusBadGateway, map[string]any{"error": removeReason(r.Context(), err)})
 		return
 	}
 	send(w, http.StatusOK, s.withNotify(r.Context(), animeID, map[string]any{"animeId": animeID, "removed": true}))
+}
+
+func (s *Server) takeOffList(ctx context.Context, animeID int) error {
+	if s.syncer != nil {
+		return s.syncer.Remove(ctx, animeID)
+	}
+	return s.store.RemoveListEntry(ctx, animeID)
+}
+
+func removeReason(ctx context.Context, err error) string {
+	fromMAL := strings.HasPrefix(err.Error(), "remove from MyAnimeList")
+	switch {
+	case errors.Is(err, library.ErrMALReconnect):
+		return "MyAnimeList needs you to sign in again. Reconnect it in Settings, then remove the show."
+	case errors.Is(err, library.ErrReconnect):
+		return "AniList needs you to sign in again. Reconnect it in Settings, then remove the show."
+	case fromMAL && mal.Unreachable(err):
+		return "MyAnimeList isn't answering, so the show is still on your list. Try again later."
+	case strings.HasPrefix(err.Error(), "remove from AniList") && (errors.Is(err, anilist.ErrBusy) || anilist.Unreachable(ctx, err)):
+		return "AniList isn't answering, so the show is still on your list. Try again later."
+	}
+	return "Couldn't remove the show, so it's still on your list. Check your accounts in Settings and try again."
 }
 
 func (s *Server) dismissResume(w http.ResponseWriter, r *http.Request) {

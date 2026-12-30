@@ -17,7 +17,7 @@ const (
 
 var Defaults = map[string]string{
 	"playback.player":      "browser",
-	"playback.autoplay":    "false",
+	"playback.autoplay":    "true",
 	"playback.autoskip_op": SkipButton,
 	"playback.autoskip_ed": SkipButton,
 
@@ -82,6 +82,8 @@ var Defaults = map[string]string{
 	"display.accent": "",
 
 	"home.hidden": `[]`,
+	"home.order":  `[]`,
+	"home.folded": `[]`,
 
 	"home.adult_picks": "false",
 

@@ -40,6 +40,11 @@ func TestWhichBuildsArePicked(t *testing.T) {
 				{"name":"mpv-x86_64-20261101-git-abc1234.7z","browser_download_url":"plain","digest":%[1]q}]}`, digest)
 		case "/repos/bloc97/Anime4K/releases/latest":
 			io.WriteString(w, `{"tag_name":"v4.0.1","assets":[{"name":"notes.txt","browser_download_url":"n"},{"name":"Anime4K_v4.0.zip","browser_download_url":"zip"}]}`)
+		case "/repos/BtbN/FFmpeg-Builds/releases/tags/latest":
+			fmt.Fprintf(w, `{"tag_name":"latest","assets":[
+				{"name":"ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip","browser_download_url":"gpl","digest":%[1]q},
+				{"name":"ffmpeg-n9.1-latest-win64-lgpl-9.1.zip","browser_download_url":"static","digest":%[1]q},
+				{"name":"ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip","browser_download_url":"right","digest":%[1]q}]}`, digest)
 		case "/release-version":
 			io.WriteString(w, "8.0\n")
 		case "/ffmpeg-release-full.7z.sha256":
@@ -51,6 +56,10 @@ func TestWhichBuildsArePicked(t *testing.T) {
 	mpv, err := mpvBuild(t.Context(), m)
 	if err != nil || mpv.URL != "plain" || mpv.Version != "20261101-git-abc1234" || mpv.Digest != strings.Repeat("a", 64) {
 		t.Errorf("mpv %+v, %v", mpv, err)
+	}
+	player, err := playerBuild(t.Context(), m)
+	if err != nil || player.URL != "right" || player.Version != "9.1" || player.Digest != strings.Repeat("a", 64) {
+		t.Errorf("player %+v, %v", player, err)
 	}
 	shaders, err := resolveAnime4K(t.Context(), m)
 	if err != nil || shaders.URL != "zip" || shaders.Version != "4.0.1" || shaders.Digest != anime4kSums["v4.0.1"] {

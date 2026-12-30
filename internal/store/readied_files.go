@@ -43,6 +43,8 @@ func (s *Store) ReadiedFiles(ctx context.Context) ([]ReadiedFile, error) {
 		               AND (c.file_index = f.file_index OR c.file_index = ?)
 		               AND (c.pinned = 1 OR c.kept = 1 OR c.complete = 1))
 		       OR EXISTS (SELECT 1 FROM download_queue d WHERE d.anime_id = f.anime_id AND d.ep_key = f.ep_key)
+		       OR EXISTS (SELECT 1 FROM download_queue d JOIN file_episode x ON x.anime_id = d.anime_id AND x.ep_key = d.ep_key
+		                  WHERE x.info_hash = f.info_hash AND x.file_index = f.file_index)
 		FROM torrent_file f
 		WHERE f.readied_at IS NOT NULL`, WholeTorrent)
 	if err != nil {

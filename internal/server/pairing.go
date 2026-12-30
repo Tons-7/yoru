@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"crypto/rand"
 	"html"
 	"maps"
@@ -25,6 +26,7 @@ type pairing struct {
 	addr     string
 	created  time.Time
 	approved bool
+	app      bool
 }
 
 func newPairCode() string {
@@ -53,17 +55,21 @@ func (s *Server) expirePairs(now time.Time) {
 
 func (s *Server) pairOf(r *http.Request, now time.Time) (string, *pairing) {
 	s.expirePairs(now)
-	c, err := r.Cookie(pairCookie)
-	if err != nil {
-		return "", nil
+	secret, app := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !app {
+		c, err := r.Cookie(pairCookie)
+		if err != nil {
+			return "", nil
+		}
+		secret = c.Value
 	}
-	return c.Value, s.pairs[c.Value]
+	if p := s.pairs[secret]; p != nil && p.app == app {
+		return secret, p
+	}
+	return "", nil
 }
 
-func (s *Server) pairPage(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
-	s.pairMu.Lock()
-	_, p := s.pairOf(r, now)
+func (s *Server) newPairing(r *http.Request, now time.Time, app bool) (string, *pairing) {
 	addr := clientAddr(r)
 	from := 0
 	for _, other := range s.pairs {
@@ -71,15 +77,62 @@ func (s *Server) pairPage(w http.ResponseWriter, r *http.Request) {
 			from++
 		}
 	}
-	if p == nil && len(s.pairs) < maxPairing && from < pairPerAddr {
-		secret := NewAccessToken()
-		p = &pairing{code: newPairCode(), name: deviceName(r.UserAgent()), addr: addr, created: now}
-		s.pairs[secret] = p
-		http.SetCookie(w, &http.Cookie{
-			Name: pairCookie, Value: secret, Path: "/",
-			MaxAge: int(pairFor / time.Second), HttpOnly: true, Secure: secureRequest(r), SameSite: http.SameSiteLaxMode,
+	if len(s.pairs) >= maxPairing || from >= pairPerAddr {
+		return "", nil
+	}
+	secret := NewAccessToken()
+	p := &pairing{code: newPairCode(), name: deviceName(r.UserAgent()), addr: addr, created: now, app: app}
+	s.pairs[secret] = p
+	s.log.Info("device asks to pair with a code", "device", p.name, "addr", addr)
+	return secret, p
+}
+
+func (s *Server) pairAsk(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case fromHost(r):
+		send(w, http.StatusConflict, map[string]any{
+			"error": "The computer running Yoru needs no pairing.", "code": "host",
 		})
-		s.log.Info("device asks to pair with a code", "device", p.name, "addr", addr)
+		return
+	case r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" || r.Header.Get("Sec-Fetch-Mode") != "":
+		send(w, http.StatusForbidden, map[string]any{"error": "not for browsers"})
+		return
+	case s.accessToken() == "":
+		send(w, http.StatusServiceUnavailable, map[string]any{"error": "remote access is not configured"})
+		return
+	}
+	now := time.Now()
+	s.pairMu.Lock()
+	secret, p := s.pairOf(r, now)
+	if p == nil {
+		secret, p = s.newPairing(r, now, true)
+	}
+	s.pairMu.Unlock()
+	if p == nil {
+		send(w, http.StatusTooManyRequests, map[string]any{
+			"error": "Too many devices are waiting to pair. Try again in a few minutes.",
+		})
+		return
+	}
+	send(w, http.StatusOK, map[string]any{
+		"code": p.code[:3] + "-" + p.code[3:], "secret": secret, "name": p.name,
+		"seconds": int(p.created.Add(pairFor).Sub(now).Seconds()), "hostOnly": s.gated(r.Context()),
+	})
+}
+
+func (s *Server) pairPage(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	s.pairMu.Lock()
+	_, p := s.pairOf(r, now)
+	if p == nil {
+		var secret string
+		if secret, p = s.newPairing(r, now, false); p != nil {
+			http.SetCookie(w, &http.Cookie{
+				Name: pairCookie, Value: secret, Path: "/",
+				MaxAge: int(pairFor / time.Second), HttpOnly: true, Secure: secureRequest(r),
+				SameSite: http.SameSiteLaxMode,
+			})
+		}
 	}
 	code, name := "", ""
 	if p != nil {
@@ -109,20 +162,25 @@ func (s *Server) pairWait(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusOK, map[string]any{"status": "expired"})
 	case !approved:
 		send(w, http.StatusOK, map[string]any{"status": "waiting"})
+	case p.app:
+		device := cmp.Or(s.acceptPaired(r, name), NewAccessToken())
+		send(w, http.StatusOK, map[string]any{"status": "approved", "token": s.accessToken(), "device": device})
 	default:
 		keepCookie(w, r, accessCookie, s.accessToken())
-		s.acceptPaired(w, r, name)
+		if device := s.acceptPaired(r, name); device != "" {
+			keepCookie(w, r, deviceCookie, device)
+		}
 		send(w, http.StatusOK, map[string]any{"status": "approved"})
 	}
 }
 
-func (s *Server) acceptPaired(w http.ResponseWriter, r *http.Request, name string) {
+func (s *Server) acceptPaired(r *http.Request, name string) string {
 	a := &s.approvals
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s.loadApprovals(r.Context())
 	if a.mode == approvalOff {
-		return
+		return ""
 	}
 	secret := NewAccessToken()
 	if c, err := r.Cookie(deviceCookie); err == nil {
@@ -133,15 +191,15 @@ func (s *Server) acceptPaired(w http.ResponseWriter, r *http.Request, name strin
 	id := deviceID(secret)
 	if err := s.store.RequestAccess(r.Context(), id, name, clientAddr(r)); err != nil {
 		s.log.Warn("record a paired device", "err", err)
-		return
+		return ""
 	}
 	if err := s.store.DecideDevice(r.Context(), id, store.DeviceApproved); err != nil {
 		s.log.Warn("accept a paired device", "err", err)
-		return
+		return ""
 	}
-	keepCookie(w, r, deviceCookie, secret)
 	now := time.Now()
 	a.status[id], a.seen[id], a.used[id] = store.DeviceApproved, now, now
+	return secret
 }
 
 func (s *Server) pairApprove(w http.ResponseWriter, r *http.Request) {

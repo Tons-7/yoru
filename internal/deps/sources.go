@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -214,6 +215,55 @@ func resolveFlyHigh(context.Context, *Manager) (Release, error) {
 		URL:     fmt.Sprintf("https://github.com/Tons-7/flyhigh-engine/releases/download/v%s/flyhigh-v%s-web.tar.gz", v, v),
 		Archive: true,
 		Digest:  flyhighDigest,
+	}, nil
+}
+
+const (
+	playerVersion = "9.1"
+	motionDigest  = "29aed0d93d928f75cce78edf98135892a1e291e224e3dccc47291f12f2442b05"
+	MotionDir     = "motion"
+)
+
+var (
+	PlayerFiles = []string{"avutil-61.dll", "swresample-7.dll", "swscale-10.dll", "avcodec-63.dll", "avformat-63.dll"}
+	MotionFiles = []string{"flyhigh.dll", "dxcompiler.dll", "dxil.dll", "flyhighfg.bin", "flyhighfg.json", "graph.json"}
+)
+
+func AppParts() bool { return runtime.GOOS == "windows" && runtime.GOARCH == "amd64" }
+
+var errNoApp = errors.New("Yoru's own app is only for Windows on a 64-bit PC so far")
+
+func resolvePlayer(ctx context.Context, m *Manager) (Release, error) {
+	if !AppParts() {
+		return Release{}, errNoApp
+	}
+	return playerBuild(ctx, m)
+}
+
+func playerBuild(ctx context.Context, m *Manager) (Release, error) {
+	var release ghRelease
+	if err := m.getJSON(ctx, m.github+"/repos/BtbN/FFmpeg-Builds/releases/tags/latest", &release); err != nil {
+		return Release{}, err
+	}
+	want := fmt.Sprintf("ffmpeg-n%[1]s-latest-win64-lgpl-shared-%[1]s.zip", playerVersion)
+	for _, a := range release.Assets {
+		if a.Name == want {
+			return Release{Version: playerVersion, URL: a.URL, Archive: true, Digest: sha256Of(a.Digest)}, nil
+		}
+	}
+	return Release{}, fmt.Errorf("no %s in %s", want, release.Tag)
+}
+
+func resolveMotion(context.Context, *Manager) (Release, error) {
+	if !AppParts() {
+		return Release{}, errNoApp
+	}
+	v := FlyHighVersion
+	return Release{
+		Version: v,
+		URL:     fmt.Sprintf("https://github.com/Tons-7/flyhigh-engine/releases/download/v%s/flyhigh-v%s-windows-x86_64.zip", v, v),
+		Archive: true,
+		Digest:  motionDigest,
 	}, nil
 }
 

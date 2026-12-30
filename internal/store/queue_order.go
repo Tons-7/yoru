@@ -136,7 +136,7 @@ func (s *Store) NextFromTorrents(ctx context.Context, hashes []string, downloadi
 	}
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT q.anime_id, q.ep_key, f.info_hash, f.file_index FROM download_queue q
-		JOIN torrent_file f ON f.anime_id = q.anime_id AND f.ep_key = q.ep_key AND f.selected = 1
+		JOIN episode_file f ON f.anime_id = q.anime_id AND f.ep_key = q.ep_key AND f.selected = 1
 		WHERE q.state = 'pending' AND (q.retry_at IS NULL OR q.retry_at <= ?)
 		  AND lower(f.info_hash) IN (`+strings.TrimSuffix(strings.Repeat("?,", len(hashes)), ",")+`)
 		  AND (q.info_hash IS NULL OR lower(q.info_hash) = lower(f.info_hash))
@@ -205,7 +205,7 @@ func (s *Store) SetQueuedPaused(ctx context.Context, animeID int, epKey string, 
 func (s *Store) DropFinishedPaused(ctx context.Context) (int, error) {
 	res, err := s.w.ExecContext(ctx, `
 		DELETE FROM download_queue WHERE state = 'paused' AND EXISTS (
-			SELECT 1 FROM torrent_file f
+			SELECT 1 FROM episode_file f
 			JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index IN (f.file_index, ?)
 			WHERE f.anime_id = download_queue.anime_id AND f.ep_key = download_queue.ep_key
 			  AND f.selected = 1 AND c.complete = 1
@@ -237,7 +237,7 @@ func (s *Store) ReleaseEpisodes(ctx context.Context, infoHash string, fileIndex 
 func (s *Store) releaseEpisodes(ctx context.Context, infoHash string, fileIndex int) ([]releaseEpisode, error) {
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT f.anime_id, f.ep_key, coalesce(max(c.complete), 0), coalesce(max(c.kept), 0), coalesce(t.name, '')
-		FROM torrent_file f
+		FROM episode_file f
 		JOIN torrent t ON t.info_hash = f.info_hash
 		LEFT JOIN cache_entry c ON c.info_hash = f.info_hash AND (c.file_index = f.file_index OR c.file_index = ?)
 		WHERE lower(f.info_hash) = lower(?) AND f.selected = 1 AND f.anime_id IS NOT NULL AND f.ep_key IS NOT NULL

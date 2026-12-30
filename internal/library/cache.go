@@ -296,8 +296,10 @@ func (c *Cache) MakeRoom(ctx context.Context, need int64, animeID int) bool {
 		if e.AnimeID == nil || *e.AnimeID != animeID {
 			continue
 		}
-		if n, err := strconv.Atoi(e.EpKey); err != nil || !watched[n] {
-			spared[e.InfoHash] = true
+		for _, key := range e.Episodes() {
+			if n, err := strconv.Atoi(key); err != nil || !watched[n] {
+				spared[e.InfoHash] = true
+			}
 		}
 	}
 	freed := torrentBytes(usage.Entries)
@@ -415,7 +417,7 @@ func (c *Cache) inUse(ctx context.Context, hash string) bool {
 func evictionOrder(entries []store.CacheEntry, stalled map[string]bool, watching episodeRef) []store.CacheEntry {
 	held := map[string]bool{}
 	for _, e := range entries {
-		inProgress := e.AnimeID != nil && *e.AnimeID == watching.animeID && e.EpKey == watching.epKey
+		inProgress := e.AnimeID != nil && *e.AnimeID == watching.animeID && slices.Contains(e.Episodes(), watching.epKey)
 		if e.Pinned || e.Kept || inProgress || (!e.Complete && !stalled[strings.ToLower(e.InfoHash)]) {
 			held[e.InfoHash] = true
 		}
@@ -613,8 +615,11 @@ func (c *Cache) goingWatched(ctx context.Context, animeID int, mode string, down
 	going := map[string][]store.CacheEntry{}
 	staying := map[string]bool{}
 	for _, e := range entries {
-		ep, err := strconv.Atoi(e.EpKey)
-		if e.AnimeID == nil || *e.AnimeID != animeID || err != nil || e.Pinned || (e.Kept && !downloads) || !done(ep) || again(ep, e) {
+		needed := func(key string) bool {
+			ep, err := strconv.Atoi(key)
+			return err != nil || !done(ep) || again(ep, e)
+		}
+		if e.AnimeID == nil || *e.AnimeID != animeID || e.Pinned || (e.Kept && !downloads) || slices.ContainsFunc(e.Episodes(), needed) {
 			staying[e.InfoHash] = true
 			continue
 		}

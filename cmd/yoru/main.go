@@ -36,6 +36,7 @@ import (
 	"yoru/internal/corpus"
 	"yoru/internal/db"
 	"yoru/internal/deps"
+	"yoru/internal/desktop"
 	"yoru/internal/engine"
 	"yoru/internal/indexer"
 	"yoru/internal/jobs"
@@ -236,6 +237,8 @@ const logFileLimit = 32 << 20
 
 const handoverLockWait = 3 * time.Minute
 
+const menuWaits = 300 * time.Millisecond
+
 func (s *logSink) rotate() {
 	path := s.file.Name()
 	debug.SetCrashOutput(nil, debug.CrashOptions{})
@@ -367,6 +370,8 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	}
 	out.earlyDir = cfg.DataDir()
 
+	native := desktop.Beside(exe, log)
+	face := &front{app: native, log: log}
 	answers := func() bool { return yoruAnswers(cfg.LocalURL()) != "" }
 	showRunning := func() error {
 		shows := windowWanted() && !startedInTray()
@@ -376,7 +381,7 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 			}
 		}
 		log.Info("Yoru is already running; showing it", "url", cfg.LocalURL())
-		if shows && !askToShow(cfg.LocalURL()) {
+		if shows && !askToShow(cfg.LocalURL()) && !face.opened(ctx) {
 			config.OpenApp(ctx, cfg.LocalURL(), cfg.ProfileDir(), log)
 		}
 		return nil
@@ -543,14 +548,24 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 		log.Warn("phone alerts off", "err", err)
 	} else {
 		pusher = push.NewSender(keys, st, log)
-		st.OnNotification(func(n store.Notification) {
-			ctx, cancel := context.WithTimeout(context.Background(), push.SendTime)
-			defer cancel()
-			if alert, ok := server.ReleaseAlert(ctx, st, n); ok {
-				pusher.Send(ctx, alert)
-			}
-		})
 	}
+	bell := &alerts{
+		here: func() bool { return windowWanted() && screenHere(runtime.GOOS) && native.Here() },
+		show: native.Notify,
+		send: func(ctx context.Context, a push.Alert, wanted func(store.PushSubscription) bool) {
+			if pusher != nil {
+				pusher.SendWhere(ctx, a, wanted)
+			}
+		},
+		log: log,
+	}
+	st.OnNotification(func(n store.Notification) {
+		ctx, cancel := context.WithTimeout(context.Background(), push.SendTime)
+		defer cancel()
+		if alert, ok := server.ReleaseAlert(ctx, st, n); ok {
+			bell.tell(ctx, n.ID, alert)
+		}
+	})
 
 	sites := indexer.NewSites()
 	siteList, saved, err := server.LoadSites(ctx, st, cfg)
@@ -647,6 +662,11 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	if err := st.UnpinAll(ctx); err != nil {
 		log.Warn("clear stale cache pins", "err", err)
 	}
+	if noted, err := st.NoteSharedFiles(ctx); err != nil {
+		log.Warn("find the files that hold several episodes", "err", err)
+	} else if noted > 0 {
+		log.Info("episodes that share a file with another one", "count", noted)
+	}
 	downloader.Quiet(ctx)
 
 	watcher.WithDownloader(downloader)
@@ -717,7 +737,10 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	var updater *update.Updater
 	if exe != "" && update.Version != "dev" {
 		updater = update.New(st, exe, filepath.Join(cfg.CacheDir, "update"), log).
-			WithRestart(cancel)
+			WithRestart(func() {
+				face.close(true)
+				cancel()
+			})
 		if restored {
 			if err := keepRunningVersion(ctx, st); err != nil {
 				log.Warn("remember the running version", "err", err)
@@ -838,11 +861,22 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 		api.SessionIdle(sessionID)
 	})
 
+	leave := func() {
+		face.close(false)
+		cancel()
+	}
 	leaver := &leaving{
 		stops: func() []string { return api.ExitStops(ctx) },
 		ask:   proc.Ask,
-		exit:  cancel,
+		exit:  leave,
 		log:   log,
+	}
+	windowClosed := func() (stays bool) {
+		if mode, _ := st.Setting(context.Background(), "window.on_close"); mode == "tray" && (!tray.Available || tray.Shown()) {
+			log.Info("window closed; Yoru keeps running")
+			return true
+		}
+		return false
 	}
 	window := &config.Window{
 		Profile: cfg.ProfileDir(),
@@ -852,17 +886,27 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 			return mode == "maximized"
 		},
 		Closed: func() {
-			if mode, _ := st.Setting(context.Background(), "window.on_close"); mode == "tray" && (!tray.Available || tray.Shown()) {
-				log.Info("window closed; Yoru keeps running")
-				return
+			if !windowClosed() {
+				leaver.leave(ctx, "window closed")
 			}
-			leaver.leave(ctx, "window closed")
 		},
+	}
+	face.showBrowser = func(ctx context.Context) { window.Show(ctx, cfg.LocalURL()) }
+	face.openBrowser = func(ctx context.Context) { window.Open(ctx, cfg.LocalURL()) }
+	appLeft := func() (stays bool) {
+		if face.leaving.Load() || ctx.Err() != nil {
+			return false
+		}
+		if !windowWanted() || windowClosed() {
+			return true
+		}
+		go leaver.leave(ctx, "app closed")
+		return false
 	}
 
 	var showWindow func()
 	if windowWanted() && screenHere(runtime.GOOS) {
-		showWindow = func() { window.Show(ctx, cfg.LocalURL()) }
+		showWindow = func() { face.show(ctx) }
 	}
 
 	api = server.New(server.Deps{
@@ -888,12 +932,17 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 		Updater:    updater,
 		Engine:     torrents,
 		Presence:   presence,
-		Relaunch:   relaunchSelf(exe, cancel, log),
+		Relaunch: relaunchSelf(exe, func() {
+			face.stay()
+			cancel()
+		}, log),
 		Exit: func() {
 			log.Info("exit chosen in the app")
-			cancel()
+			leave()
 		},
 		ShowWindow: showWindow,
+		Desktop:    native,
+		AppLeft:    appLeft,
 		Token:      token,
 		Player:     mpv,
 		Sites:      sites,
@@ -1028,7 +1077,7 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 			if moved, err := shortcut.FollowMoveInStartMenu(exe); err != nil {
 				log.Warn("the Start menu still points to the old folder", "err", err)
 			} else if moved {
-				log.Info("Yoru moved; the Start menu follows it", "exe", exe)
+				log.Info("the Start menu entry follows Yoru", "exe", exe, "app", native.Here())
 			}
 		}
 	}
@@ -1045,8 +1094,30 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	icon, err := tray.Start(tray.Options{
 		Tip:    "Yoru",
 		Hidden: !windowWanted(),
-		Open:   func() { window.Show(ctx, cfg.LocalURL()) },
-		Exit:   func() { leaver.leave(ctx, "exit chosen in the tray") },
+		Open:   func() { face.show(ctx) },
+		Play: func() tray.Item {
+			if !native.Here() {
+				return tray.Item{}
+			}
+			quick, cancel := context.WithTimeout(ctx, menuWaits)
+			defer cancel()
+			next, ok := nextUp(quick, st)
+			if !ok {
+				return tray.Item{}
+			}
+			return tray.Item{Label: next.label(), Do: func() { face.play(ctx, next) }}
+		},
+		Downloads: func() tray.Item {
+			if !native.Here() {
+				return tray.Item{}
+			}
+			return pauseItem(downloader.Paused(), func(paused bool) {
+				if err := downloader.SetPaused(ctx, paused); err != nil {
+					log.Warn("pause downloads from the tray", "err", err)
+				}
+			})
+		},
+		Exit: func() { leaver.leave(ctx, "exit chosen in the tray") },
 		Ending: func() {
 			log.Info("Windows is ending the session; stopping")
 			ending.Store(true)
@@ -1073,17 +1144,18 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	switch {
 	case !windowWanted():
 	case !startedInTray() || icon == nil:
-		go window.Open(ctx, cfg.LocalURL())
+		go face.open(ctx)
 	case err != nil:
 		go func() {
 			if !iconAppears(ctx, tray.Shown, 35*time.Second) && ctx.Err() == nil {
-				window.Open(ctx, cfg.LocalURL())
+				face.open(ctx)
 			}
 		}()
 	}
 
 	<-ctx.Done()
 	if !ending.Load() {
+		face.close(false)
 		playback.ClosePlayers(3 * time.Second)
 	}
 	<-drained

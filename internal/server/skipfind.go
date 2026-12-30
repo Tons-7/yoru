@@ -166,17 +166,21 @@ func (s *Server) releaseOnDisk(ctx context.Context, animeID, episode int, length
 		return "", false
 	}
 	session, playing := s.streams.EpisodeOf(sessionID(animeID, episode), length)
-	if !playing || !isTorrentSource(session.Source) {
-		if playing {
-			path = session.Source
-		}
-		return path, playing
+	if !playing {
+		return "", false
+	}
+	return s.wholePath(ctx, session, animeID, episode), true
+}
+
+func (s *Server) wholePath(ctx context.Context, session *transcode.Session, animeID, episode int) string {
+	if !isTorrentSource(session.Source) {
+		return session.Source
 	}
 	rec, found, err := s.torrentBehind(ctx, animeID, episode, session.Source)
 	if err != nil || !found || !s.torrentWhole(ctx, rec) {
-		return "", true
+		return ""
 	}
-	return s.cachePath(rec), true
+	return s.cachePath(rec)
 }
 
 func (s *Server) episodeOnDisk(ctx context.Context, animeID, episode int) (string, bool) {

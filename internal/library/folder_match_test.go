@@ -58,6 +58,10 @@ func TestAFolderIsMatchedAtOnce(t *testing.T) {
 		}
 	}
 
+	if len(got.Before) != 3 || got.Before[0].AnimeID != 0 {
+		t.Fatalf("before = %+v, want the three files as they were", got.Before)
+	}
+
 	if err := st.AssignLocalFiles(ctx, 7, got.Episodes); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +69,7 @@ func TestAFolderIsMatchedAtOnce(t *testing.T) {
 		t.Fatalf("episode 12 = %+v, want the file numbered 36, set by hand", f)
 	}
 	again, err := MatchFolder(ctx, st, ids["Show/[Grp] Odd Name - 25.mkv"], 8, 1)
-	if err != nil || again.Files != 3 {
+	if err != nil || again.Files != 3 || again.Before[0].AnimeID != 7 {
 		t.Fatalf("a wrong match can't be put right at once: %+v %v", again, err)
 	}
 }

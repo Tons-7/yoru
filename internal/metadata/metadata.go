@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -116,13 +117,32 @@ type anizipResponse struct {
 		AniDB  int `json:"anidb_id"`
 		TvdbID int `json:"thetvdb_id"`
 	} `json:"mappings"`
+	Images json.RawMessage `json:"images"`
 }
 
 type Mapping struct {
 	MalID    int
 	AniDBID  int
 	TvdbID   int
+	KeyArt   string
 	Episodes []Episode
+}
+
+func keyArt(images json.RawMessage) string {
+	var list []struct {
+		CoverType string `json:"coverType"`
+		Type      string `json:"type"`
+		URL       string `json:"url"`
+	}
+	if json.Unmarshal(images, &list) != nil {
+		return ""
+	}
+	for _, image := range list {
+		if strings.EqualFold(cmp.Or(image.CoverType, image.Type), "fanart") && image.URL != "" {
+			return image.URL
+		}
+	}
+	return ""
 }
 
 func (c *Client) Episodes(ctx context.Context, anilistID int) (Mapping, error) {
@@ -142,6 +162,7 @@ func (c *Client) Episodes(ctx context.Context, anilistID int) (Mapping, error) {
 		MalID:   res.Mappings.MalID,
 		AniDBID: res.Mappings.AniDB,
 		TvdbID:  res.Mappings.TvdbID,
+		KeyArt:  keyArt(res.Images),
 	}
 
 	for key, ep := range res.Episodes {

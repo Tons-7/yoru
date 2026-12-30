@@ -6,6 +6,67 @@ import (
 	"testing"
 )
 
+func TestTheStartMenuOpensTheAppBesideYoru(t *testing.T) {
+	menu, was := t.TempDir(), programsDir
+	programsDir = func() (string, error) { return menu, nil }
+	t.Cleanup(func() { programsDir = was })
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, app := filepath.Join(dir, "yoru.exe"), filepath.Join(dir, "yoru-desktop.exe")
+	link := filepath.Join(menu, "Yoru.lnk")
+	put := func(path string) {
+		t.Helper()
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opens := func(want string) {
+		t.Helper()
+		if got, err := readLink(link); err != nil || got != want {
+			t.Errorf("the entry opens %q, %v, want %q", got, err, want)
+		}
+		if !InStartMenu(exe) || OtherInStartMenu(exe) != "" {
+			t.Error("the entry doesn't count as this Yoru's")
+		}
+	}
+	follows := func(want bool) {
+		t.Helper()
+		if did, err := FollowMoveInStartMenu(exe); did != want || err != nil {
+			t.Errorf("the entry changed: %v, %v, want %v", did, err, want)
+		}
+	}
+	put(exe)
+	if err := SetInStartMenu(exe, true); err != nil {
+		t.Fatal(err)
+	}
+	opens(exe)
+	follows(false)
+	put(app)
+	opens(exe)
+	follows(true)
+	opens(app)
+	follows(false)
+	if err := os.Remove(app); err != nil {
+		t.Fatal(err)
+	}
+	follows(true)
+	opens(exe)
+	put(app)
+	if err := SetInStartMenu(exe, true); err != nil {
+		t.Fatal(err)
+	}
+	opens(app)
+	if err := SetInStartMenu(exe, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(link); err == nil {
+		t.Error("the entry is still there after turning it off")
+	}
+	follows(false)
+}
+
 func TestTheStartMenuEntryIsWrittenAndRemoved(t *testing.T) {
 	menu, was := t.TempDir(), programsDir
 	programsDir = func() (string, error) { return menu, nil }

@@ -1,6 +1,7 @@
 package library
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +58,7 @@ type Prefetcher struct {
 	room func(ctx context.Context, need int64, animeID int) bool
 	full map[int]fullStop
 
+	idle       map[string]idleSince
 	slow       map[string]time.Time
 	switched   map[string][]time.Time
 	userPaused map[string]bool
@@ -205,6 +208,7 @@ const (
 	slowForget   = 6 * time.Hour
 	silentForget = 2 * time.Hour
 	slowWindow   = 3 * time.Minute
+	silentAfter  = 2 * time.Minute
 	slowShare    = 0.25
 
 	silentSetting = "downloads.silent"
@@ -1077,22 +1081,13 @@ func (p *Prefetcher) DownloadRelease(ctx context.Context, animeID, episode, seas
 
 func (p *Prefetcher) download(ctx context.Context, animeID, episode, season int, prefs score.Preferences, stall time.Duration, pick string) error {
 	switching := pick == ""
-	var carried time.Duration
-	last := int64(-1)
 	for {
-		err := p.downloadOnce(ctx, animeID, episode, season, prefs, max(stall-carried, torrent.AwaitPoll), pick, true)
+		err := p.downloadOnce(ctx, animeID, episode, season, prefs, stall, pick, true)
 		var slow *torrent.SlowError
 		if !errors.As(err, &slow) {
 			return err
 		}
-		if slow.Bytes == last {
-			carried += slow.Quiet
-		} else {
-			carried = slow.Quiet
-		}
-		last = slow.Bytes
 		if switching && p.replaceable(ctx, animeID, episode) && p.switchAway(ctx, animeID, episode, season, prefs, slow) {
-			carried, last = 0, -1
 			continue
 		}
 		p.reportSlow(animeID, episode)
@@ -1282,7 +1277,13 @@ func (p *Prefetcher) awaitPaced(ctx context.Context, id int, stall time.Duration
 			pace.MinRate = 0
 		}
 		pace.Window, pace.FewPeers = slowWindow, fewPeers
+		if pace.MinRate > 0 {
+			pace.Silent = silentAfter
+		}
 	}
+	waiting := fmt.Sprintf("%d/%s/%s", animeID, rec.EpKey, cmp.Or(strings.ToLower(rec.InfoHash), strconv.Itoa(id)))
+	idle := p.idleOf(waiting)
+	pace.Idle = &idle
 	if rec.FileIndex >= 0 && rec.EpKey != "" && rec.InfoHash != "" {
 		hash := strings.ToLower(rec.InfoHash)
 		claim := p.claimLead(hash, store.EpisodeRef{AnimeID: animeID, EpKey: rec.EpKey}, rec.FileIndex)
@@ -1293,13 +1294,40 @@ func (p *Prefetcher) awaitPaced(ctx context.Context, id int, stall time.Duration
 	err := p.torrent.AwaitPaced(ctx, id, stall, pace)
 	var slow *torrent.SlowError
 	if errors.As(err, &slow) && p.limitIsWhy(ctx, pace.MinRate) {
-		pace.MinRate, slow = 0, nil
+		pace.MinRate, pace.Silent, slow = 0, 0, nil
 		err = p.torrent.AwaitPaced(ctx, id, stall, pace)
 	}
+	var stalled *torrent.StallError
+	p.keepIdle(waiting, idle, err == nil || errors.As(err, &stalled))
 	if err != nil && !errors.Is(err, torrent.ErrPaused) && !errors.As(err, &slow) {
 		p.stop(context.WithoutCancel(ctx), id, rec.FileIndex, true, "did not finish", err)
 	}
 	return err
+}
+
+type idleSince struct {
+	torrent.Idle
+	at time.Time
+}
+
+func (p *Prefetcher) idleOf(key string) torrent.Idle {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	maps.DeleteFunc(p.idle, func(_ string, i idleSince) bool { return time.Since(i.at) >= slowForget })
+	return p.idle[key].Idle
+}
+
+func (p *Prefetcher) keepIdle(key string, idle torrent.Idle, over bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if over {
+		delete(p.idle, key)
+		return
+	}
+	if p.idle == nil {
+		p.idle = map[string]idleSince{}
+	}
+	p.idle[key] = idleSince{idle, time.Now()}
 }
 
 func (p *Prefetcher) limitIsWhy(ctx context.Context, need float64) bool {

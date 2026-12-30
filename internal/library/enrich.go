@@ -295,6 +295,9 @@ func (e *Enricher) fetchEpisodes(ctx context.Context, animeID int) error {
 	if err != nil {
 		return err
 	}
+	if err := e.store.KeepKeyArt(ctx, animeID, mapping.KeyArt); err != nil {
+		e.log.Warn("keep the key art", "anime", animeID, "err", err)
+	}
 	var saved int
 	if len(mapping.Episodes) > 0 {
 		if err := e.store.EnsureAnime(ctx, animeID); err != nil {

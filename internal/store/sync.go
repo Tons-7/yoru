@@ -51,8 +51,8 @@ func (s *Store) MarkWatched(ctx context.Context, animeID, episode int) (bool, er
 
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO list_entry (id, anime_id, status, progress, started_at,
-		                        remote_updated_at, local_updated_at, dirty)
-		VALUES ((SELECT min(coalesce(min(id), 0), 0) - 1 FROM list_entry), ?, 'CURRENT', ?, ?, 0, ?, 1)
+		                        remote_updated_at, local_updated_at, dirty, added_at)
+		VALUES ((SELECT min(coalesce(min(id), 0), 0) - 1 FROM list_entry), ?, 'CURRENT', ?, ?, 0, ?, 1, unixepoch())
 		ON CONFLICT(anime_id) DO UPDATE SET
 		    progress = max(list_entry.progress, excluded.progress),
 		    status = CASE
@@ -228,8 +228,8 @@ func (s *Store) SetScore(ctx context.Context, animeID, score int) error {
 		return err
 	}
 	_, err := s.w.ExecContext(ctx, `
-		INSERT INTO list_entry (id, anime_id, status, progress, score, remote_updated_at, local_updated_at, dirty)
-		VALUES ((SELECT min(coalesce(min(id), 0), 0) - 1 FROM list_entry), ?, 'PLANNING', 0, ?, 0, ?, 1)
+		INSERT INTO list_entry (id, anime_id, status, progress, score, remote_updated_at, local_updated_at, dirty, added_at)
+		VALUES ((SELECT min(coalesce(min(id), 0), 0) - 1 FROM list_entry), ?, 'PLANNING', 0, ?, 0, ?, 1, unixepoch())
 		ON CONFLICT(anime_id) DO UPDATE SET
 		    score = excluded.score,
 		    score_cleared = CASE WHEN excluded.score = 0 THEN 1 ELSE 0 END,
@@ -359,9 +359,9 @@ func (s *Store) SetListStatus(ctx context.Context, animeID int, status string, s
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO list_entry (id, anime_id, status, progress, progress_before, score, completed_at,
-		                        remote_updated_at, local_updated_at, dirty)
+		                        remote_updated_at, local_updated_at, dirty, added_at)
 		VALUES ((SELECT min(coalesce(min(id), 0), 0) - 1 FROM list_entry), ?1, ?2, ?8, CASE WHEN ?8 > 0 THEN 0 END,
-		        CASE WHEN ?3 < 0 THEN 0 ELSE ?3 END, ?4, 0, ?5, 1)
+		        CASE WHEN ?3 < 0 THEN 0 ELSE ?3 END, ?4, 0, ?5, 1, unixepoch())
 		ON CONFLICT(anime_id) DO UPDATE SET
 		    status = excluded.status,
 		    progress = CASE

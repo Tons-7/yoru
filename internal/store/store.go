@@ -24,14 +24,19 @@ type Store struct {
 	onNotify func(Notification)
 	watched  func(animeID, episode int) bool
 
-	snapshot func(ctx context.Context, path string) error
+	snapshot  func(ctx context.Context, path string) error
+	nextWrite func() <-chan struct{}
 }
+
+func (s *Store) NextWrite() <-chan struct{} { return s.nextWrite() }
 
 func (s *Store) OnNotification(f func(Notification)) { s.onNotify = f }
 
 func (s *Store) SkipInUpNext(watched func(animeID, episode int) bool) { s.watched = watched }
 
-func New(d *db.DB) *Store { return &Store{r: d.R, w: d.W, snapshot: d.SnapshotTo} }
+func New(d *db.DB) *Store {
+	return &Store{r: d.R, w: d.W, snapshot: d.SnapshotTo, nextWrite: d.NextWrite}
+}
 
 func (s *Store) allSettings(ctx context.Context) (map[string]string, error) {
 	s.settingsMu.RLock()

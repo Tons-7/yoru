@@ -123,20 +123,10 @@ func (s *Store) DropFileCache(ctx context.Context, infoHash string, fileIndex in
 	return err
 }
 
-func (s *Store) FileEpisode(ctx context.Context, infoHash string, fileIndex int) (int, string, bool) {
-	var animeID int
-	var ep string
-	err := s.r.QueryRowContext(ctx, `
-		SELECT anime_id, ep_key FROM torrent_file
-		WHERE lower(info_hash) = lower(?) AND file_index = ? AND anime_id IS NOT NULL AND ep_key IS NOT NULL`,
-		infoHash, fileIndex).Scan(&animeID, &ep)
-	return animeID, ep, err == nil
-}
-
 func (s *Store) TorrentEpisodeCount(ctx context.Context, infoHash string) int {
 	var n int
 	err := s.r.QueryRowContext(ctx, `
-		SELECT count(DISTINCT anime_id || ':' || ep_key) FROM torrent_file
+		SELECT count(DISTINCT anime_id || ':' || ep_key) FROM episode_file
 		WHERE lower(info_hash) = lower(?) AND anime_id IS NOT NULL AND ep_key IS NOT NULL`, infoHash).Scan(&n)
 	if err != nil {
 		return 2

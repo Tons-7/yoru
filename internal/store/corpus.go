@@ -610,7 +610,7 @@ func (s *Store) KeptCopies(ctx context.Context, animeID int) ([]KeptCopy, error)
 		SELECT DISTINCT f.anime_id, f.ep_key, f.info_hash, coalesce(t.name, ''), coalesce(f.path, ''),
 		       coalesce(a.title_romaji, ''), a.title_english, a.cover_url, f.size_bytes
 		FROM cache_entry c
-		JOIN torrent_file f ON f.info_hash = c.info_hash AND f.selected = 1 AND (c.file_index = f.file_index OR c.file_index = ?)
+		JOIN episode_file f ON f.info_hash = c.info_hash AND f.selected = 1 AND (c.file_index = f.file_index OR c.file_index = ?)
 		JOIN torrent t ON t.info_hash = f.info_hash
 		LEFT JOIN anime a ON a.id = f.anime_id
 		WHERE c.kept = 1 AND `+which+` AND f.ep_key IS NOT NULL

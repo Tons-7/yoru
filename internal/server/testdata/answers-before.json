@@ -1,0 +1,2083 @@
+{
+ "/api/alerts": {
+  "body": {
+   "airingDue": false,
+   "enabled": true,
+   "shows": [
+    {
+     "animeId": 101,
+     "because": "followed",
+     "cover": "https://s4.anilist.co/xl/101.jpg",
+     "startDate": "2026-10-03",
+     "status": "RELEASING",
+     "title": "English 101"
+    }
+   ]
+  },
+  "status": 200
+ },
+ "/api/anime/101": {
+  "body": {
+   "anime": {
+    "averageScore": 80,
+    "bannerImage": "https://s4.anilist.co/banner/101.jpg",
+    "countryOfOrigin": null,
+    "coverImage": {
+     "color": "#123456",
+     "extraLarge": "https://s4.anilist.co/xl/101.jpg",
+     "large": "https://s4.anilist.co/l/101.jpg",
+     "medium": "https://s4.anilist.co/m/101.jpg"
+    },
+    "description": "About it.",
+    "duration": 24,
+    "endDate": {
+     "day": null,
+     "month": null,
+     "year": null
+    },
+    "episodes": 12,
+    "favourites": null,
+    "format": "TV",
+    "genres": [
+     "Action",
+     "Drama"
+    ],
+    "id": 101,
+    "idMal": 1010,
+    "isAdult": false,
+    "meanScore": null,
+    "nextAiringEpisode": null,
+    "popularity": 900,
+    "season": "clock",
+    "seasonYear": 2026,
+    "source": null,
+    "startDate": {
+     "day": 3,
+     "month": 10,
+     "year": 2026
+    },
+    "status": "RELEASING",
+    "studios": {
+     "nodes": [
+      {
+       "id": 5,
+       "name": "Studio Five"
+      }
+     ]
+    },
+    "synonyms": [
+     "Other 101"
+    ],
+    "tags": null,
+    "title": {
+     "english": "English 101",
+     "native": "ショー101",
+     "romaji": "Show 101",
+     "userPreferred": null
+    },
+    "trailer": null,
+    "trending": null
+   },
+   "bookmark": {
+    "favourite": false,
+    "hidden": false,
+    "note": ""
+   },
+   "cover": "https://s4.anilist.co/xl/101.jpg",
+   "delay": {
+    "episode": 7,
+    "nowAt": null,
+    "wasAt": "clock"
+   },
+   "episodeCount": 12,
+   "episodes": 12,
+   "id": 101,
+   "listStatus": "CURRENT",
+   "malId": 1010,
+   "notify": {
+    "because": "followed",
+    "on": true,
+    "tracked": true
+   },
+   "onList": true,
+   "progress": 4,
+   "repeat": 0,
+   "resume": {
+    "duration": 1400,
+    "episode": 5,
+    "position": 600
+   },
+   "score": 80,
+   "source": "anilist",
+   "status": "RELEASING",
+   "sync": {
+    "anilist": true,
+    "mal": true
+   },
+   "title": "English 101"
+  },
+  "status": 200
+ },
+ "/api/anime/101/card": {
+  "body": {
+   "Genres": [
+    "Action",
+    "Drama"
+   ],
+   "banner": "https://s4.anilist.co/banner/101.jpg",
+   "color": "#123456",
+   "cover": "https://s4.anilist.co/xl/101.jpg",
+   "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+   "description": "About it.",
+   "duration": 24,
+   "english": "English 101",
+   "episodes": 12,
+   "format": "TV",
+   "id": 101,
+   "listStatus": "CURRENT",
+   "malId": 1010,
+   "onList": true,
+   "popularity": 900,
+   "progress": 4,
+   "romaji": "Show 101",
+   "score": 80,
+   "season": "clock",
+   "seasonYear": 2026,
+   "startDate": "2026-10-03",
+   "status": "RELEASING",
+   "studios": [
+    {
+     "id": 0,
+     "name": "Studio Five"
+    }
+   ],
+   "thumb": "https://s4.anilist.co/m/101.jpg",
+   "title": "English 101"
+  },
+  "status": 200
+ },
+ "/api/anime/102/card": {
+  "body": {
+   "Genres": [
+    "Action",
+    "Drama"
+   ],
+   "banner": "https://s4.anilist.co/banner/102.jpg",
+   "color": "#abcdef",
+   "cover": "https://s4.anilist.co/l/102.jpg",
+   "coverLarge": "https://s4.anilist.co/l/102.jpg",
+   "duration": 24,
+   "endDate": "2026-12-20",
+   "english": "English 102",
+   "episodes": 24,
+   "format": "TV",
+   "id": 102,
+   "listStatus": "COMPLETED",
+   "malId": 1020,
+   "onList": true,
+   "popularity": 500,
+   "progress": 24,
+   "romaji": "Show 102",
+   "score": 77,
+   "season": "clock",
+   "seasonYear": 2020,
+   "startDate": "2026-10-03",
+   "status": "FINISHED",
+   "studios": [
+    {
+     "id": 0,
+     "name": "Studio Five"
+    }
+   ],
+   "thumb": "https://s4.anilist.co/m/102.jpg",
+   "title": "English 102"
+  },
+  "status": 200
+ },
+ "/api/browse?genre=Action": {
+  "body": {
+   "hasMore": false,
+   "items": [
+    {
+     "Genres": [
+      "Action",
+      "Drama"
+     ],
+     "banner": "https://s4.anilist.co/banner/101.jpg",
+     "color": "#123456",
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+     "description": "About it.",
+     "duration": 24,
+     "english": "English 101",
+     "episodes": 12,
+     "format": "TV",
+     "id": 101,
+     "listStatus": "CURRENT",
+     "malId": 1010,
+     "onList": true,
+     "popularity": 900,
+     "progress": 4,
+     "romaji": "Show 101",
+     "score": 80,
+     "season": "clock",
+     "seasonYear": 2026,
+     "startDate": "2026-10-03",
+     "status": "RELEASING",
+     "studios": [
+      {
+       "id": 5,
+       "name": "Studio Five"
+      }
+     ],
+     "thumb": "https://s4.anilist.co/m/101.jpg",
+     "title": "English 101"
+    },
+    {
+     "Genres": [
+      "Action",
+      "Drama"
+     ],
+     "banner": "https://s4.anilist.co/banner/104.jpg",
+     "color": "#123456",
+     "cover": "https://s4.anilist.co/l/104.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/104.jpg",
+     "description": "About it.",
+     "duration": 24,
+     "english": "English 104",
+     "episodes": 12,
+     "format": "TV",
+     "id": 104,
+     "malId": 1040,
+     "onList": false,
+     "popularity": 900,
+     "progress": 0,
+     "romaji": "Show 104",
+     "score": 80,
+     "season": "clock",
+     "seasonYear": 2026,
+     "startDate": "2026-10-03",
+     "status": "RELEASING",
+     "studios": [
+      {
+       "id": 5,
+       "name": "Studio Five"
+      }
+     ],
+     "thumb": "https://s4.anilist.co/m/104.jpg",
+     "title": "English 104"
+    },
+    {
+     "Genres": [
+      "Action",
+      "Drama"
+     ],
+     "banner": "https://s4.anilist.co/banner/105.jpg",
+     "color": "#123456",
+     "cover": "https://s4.anilist.co/l/105.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/105.jpg",
+     "description": "About it.",
+     "duration": 24,
+     "english": "English 105",
+     "episodes": 12,
+     "format": "TV",
+     "id": 105,
+     "malId": 1050,
+     "onList": false,
+     "popularity": 900,
+     "progress": 0,
+     "romaji": "Show 105",
+     "score": 80,
+     "season": "clock",
+     "seasonYear": 2026,
+     "startDate": "2026-10-03",
+     "status": "RELEASING",
+     "studios": [
+      {
+       "id": 5,
+       "name": "Studio Five"
+      }
+     ],
+     "thumb": "https://s4.anilist.co/m/105.jpg",
+     "title": "English 105"
+    }
+   ],
+   "japaneseOrder": false,
+   "page": 1
+  },
+  "status": 200
+ },
+ "/api/continue": {
+  "body": {
+   "hasMore": false,
+   "items": [
+    {
+     "airing": "RELEASING",
+     "color": "#abcdef",
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "english": "English 101",
+     "episodes": 12,
+     "favourite": false,
+     "format": "TV",
+     "id": 101,
+     "nextAiringAt": "clock",
+     "nextEpisode": 7,
+     "progress": 4,
+     "resume": {
+      "duration": 1400,
+      "epKey": "5",
+      "episode": 5,
+      "lastPlayed": 1700000400,
+      "percent": 42.857142857142854,
+      "position": 600,
+      "watched": false
+     },
+     "romaji": "Show 101",
+     "score": 80,
+     "status": "CURRENT",
+     "title": "English 101"
+    }
+   ],
+   "page": 1,
+   "perPage": 20,
+   "total": 1
+  },
+  "status": 200
+ },
+ "/api/discover?sort=trending": {
+  "body": {
+   "hasMore": false,
+   "items": [
+    {
+     "Genres": [
+      "Action",
+      "Drama"
+     ],
+     "banner": "https://s4.anilist.co/banner/101.jpg",
+     "color": "#123456",
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+     "description": "About it.",
+     "duration": 24,
+     "english": "English 101",
+     "episodes": 12,
+     "format": "TV",
+     "id": 101,
+     "listStatus": "CURRENT",
+     "malId": 1010,
+     "onList": true,
+     "popularity": 900,
+     "progress": 4,
+     "romaji": "Show 101",
+     "score": 80,
+     "season": "clock",
+     "seasonYear": 2026,
+     "startDate": "2026-10-03",
+     "status": "RELEASING",
+     "studios": [
+      {
+       "id": 5,
+       "name": "Studio Five"
+      }
+     ],
+     "thumb": "https://s4.anilist.co/m/101.jpg",
+     "title": "English 101"
+    },
+    {
+     "Genres": [
+      "Action",
+      "Drama"
+     ],
+     "banner": "https://s4.anilist.co/banner/104.jpg",
+     "color": "#123456",
+     "cover": "https://s4.anilist.co/l/104.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/104.jpg",
+     "description": "About it.",
+     "duration": 24,
+     "english": "English 104",
+     "episodes": 12,
+     "format": "TV",
+     "id": 104,
+     "malId": 1040,
+     "onList": false,
+     "popularity": 900,
+     "progress": 0,
+     "romaji": "Show 104",
+     "score": 80,
+     "season": "clock",
+     "seasonYear": 2026,
+     "startDate": "2026-10-03",
+     "status": "RELEASING",
+     "studios": [
+      {
+       "id": 5,
+       "name": "Studio Five"
+      }
+     ],
+     "thumb": "https://s4.anilist.co/m/104.jpg",
+     "title": "English 104"
+    },
+    {
+     "Genres": [
+      "Action",
+      "Drama"
+     ],
+     "banner": "https://s4.anilist.co/banner/105.jpg",
+     "color": "#123456",
+     "cover": "https://s4.anilist.co/l/105.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/105.jpg",
+     "description": "About it.",
+     "duration": 24,
+     "english": "English 105",
+     "episodes": 12,
+     "format": "TV",
+     "id": 105,
+     "malId": 1050,
+     "onList": false,
+     "popularity": 900,
+     "progress": 0,
+     "romaji": "Show 105",
+     "score": 80,
+     "season": "clock",
+     "seasonYear": 2026,
+     "startDate": "2026-10-03",
+     "status": "RELEASING",
+     "studios": [
+      {
+       "id": 5,
+       "name": "Studio Five"
+      }
+     ],
+     "thumb": "https://s4.anilist.co/m/105.jpg",
+     "title": "English 105"
+    }
+   ],
+   "page": 1,
+   "season": "clock",
+   "sort": "trending",
+   "sorts": [
+    "trending",
+    "week",
+    "month",
+    "popular",
+    "season",
+    "upcoming",
+    "top",
+    "favourites"
+   ]
+  },
+  "status": 200
+ },
+ "/api/download/queue": {
+  "body": {
+   "items": [
+    {
+     "animeId": 102,
+     "cover": "https://s4.anilist.co/l/102.jpg",
+     "epKey": "4",
+     "episode": 4,
+     "season": 1,
+     "state": "pending",
+     "title": "English 102"
+    }
+   ],
+   "paused": false,
+   "waiting": {
+    "102": 1
+   },
+   "watching": false
+  },
+  "status": 200
+ },
+ "/api/downloads": {
+  "body": {
+   "items": []
+  },
+  "status": 200
+ },
+ "/api/episodes?id=101": {
+  "body": {
+   "airingDue": false,
+   "count": 4,
+   "derivePending": false,
+   "items": [
+    {
+     "airDate": 1700000000,
+     "animeId": 101,
+     "display": 5,
+     "duration": 1400,
+     "epKey": "5",
+     "number": 5,
+     "onDisk": true,
+     "position": 600,
+     "recap": false,
+     "resumable": true,
+     "runtime": 24,
+     "still": "https://artworks.thetvdb.com/5.jpg",
+     "titleEn": "Five",
+     "watched": false
+    },
+    {
+     "airDate": 1700000000,
+     "animeId": 101,
+     "display": 6,
+     "epKey": "6",
+     "number": 6,
+     "onDisk": true,
+     "recap": false,
+     "runtime": 24,
+     "spoiler": true,
+     "titleEn": "Six",
+     "watched": false
+    },
+    {
+     "airDate": "clock",
+     "animeId": 101,
+     "display": 7,
+     "epKey": "7",
+     "number": 7,
+     "onDisk": false,
+     "recap": false,
+     "runtime": 24,
+     "spoiler": true,
+     "titleEn": "Seven",
+     "watched": false
+    },
+    {
+     "airDate": "clock",
+     "animeId": 101,
+     "display": 8,
+     "epKey": "8",
+     "filler": "filler",
+     "number": 8,
+     "onDisk": false,
+     "recap": false,
+     "runtime": 24,
+     "spoiler": true,
+     "titleEn": "Eight",
+     "watched": false
+    }
+   ],
+   "titlesPending": false
+  },
+  "status": 200
+ },
+ "/api/episodes?id=102": {
+  "body": {
+   "airingDue": false,
+   "count": 22,
+   "derivePending": false,
+   "items": [
+    {
+     "airDate": 1600000000,
+     "animeId": 102,
+     "display": 3,
+     "epKey": "3",
+     "local": true,
+     "number": 3,
+     "onDisk": false,
+     "recap": false,
+     "runtime": 24,
+     "titleEn": "Three",
+     "watched": true
+    },
+    {
+     "airDate": 1600000000,
+     "animeId": 102,
+     "display": 4,
+     "epKey": "4",
+     "number": 4,
+     "onDisk": false,
+     "recap": false,
+     "runtime": 24,
+     "titleEn": "Four",
+     "watched": true
+    },
+    {
+     "airDate": 1600000000,
+     "animeId": 102,
+     "display": 5,
+     "epKey": "5",
+     "number": 5,
+     "onDisk": false,
+     "recap": false,
+     "runtime": 24,
+     "titleEn": "Five",
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 6,
+     "epKey": "6",
+     "number": 6,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 7,
+     "epKey": "7",
+     "number": 7,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 8,
+     "epKey": "8",
+     "number": 8,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 9,
+     "epKey": "9",
+     "number": 9,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 10,
+     "epKey": "10",
+     "number": 10,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 11,
+     "epKey": "11",
+     "number": 11,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 12,
+     "epKey": "12",
+     "number": 12,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 13,
+     "epKey": "13",
+     "number": 13,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 14,
+     "epKey": "14",
+     "number": 14,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 15,
+     "epKey": "15",
+     "number": 15,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 16,
+     "epKey": "16",
+     "number": 16,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 17,
+     "epKey": "17",
+     "number": 17,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 18,
+     "epKey": "18",
+     "number": 18,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 19,
+     "epKey": "19",
+     "number": 19,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 20,
+     "epKey": "20",
+     "number": 20,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 21,
+     "epKey": "21",
+     "number": 21,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 22,
+     "epKey": "22",
+     "number": 22,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 23,
+     "epKey": "23",
+     "number": 23,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    },
+    {
+     "animeId": 102,
+     "display": 24,
+     "duration": 1400,
+     "epKey": "24",
+     "number": 24,
+     "onDisk": false,
+     "planned": true,
+     "recap": false,
+     "watched": true
+    }
+   ],
+   "titlesPending": false
+  },
+  "status": 200
+ },
+ "/api/history": {
+  "body": {
+   "hasMore": false,
+   "items": [
+    {
+     "airing": "RELEASING",
+     "animeId": 101,
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "dismissed": false,
+     "duration": 1400,
+     "english": "English 101",
+     "epKey": "5",
+     "episode": 5,
+     "episodes": 12,
+     "finished": false,
+     "lastPlayed": 1700000400,
+     "listStatus": "CURRENT",
+     "nextAiringAt": "clock",
+     "nextEpisode": 7,
+     "percent": 42.857142857142854,
+     "playCount": 0,
+     "position": 600,
+     "progress": 4,
+     "romaji": "Show 101",
+     "thumb": "https://s4.anilist.co/m/101.jpg",
+     "title": "English 101",
+     "watched": false
+    },
+    {
+     "airing": "FINISHED",
+     "animeId": 102,
+     "cover": "https://s4.anilist.co/l/102.jpg",
+     "dismissed": false,
+     "duration": 1400,
+     "english": "English 102",
+     "epKey": "24",
+     "episode": 24,
+     "episodes": 24,
+     "finished": false,
+     "lastPlayed": 1700000100,
+     "listStatus": "COMPLETED",
+     "percent": 0,
+     "playCount": 0,
+     "position": 0,
+     "progress": 24,
+     "romaji": "Show 102",
+     "thumb": "https://s4.anilist.co/m/102.jpg",
+     "title": "English 102",
+     "watched": true
+    }
+   ],
+   "page": 1,
+   "perPage": 40,
+   "total": 2
+  },
+  "status": 200
+ },
+ "/api/home/sequels": {
+  "body": {
+   "items": []
+  },
+  "status": 200
+ },
+ "/api/library/counts": {
+  "body": {
+   "favouriteStatuses": {
+    "COMPLETED": 1
+   },
+   "favourites": 2,
+   "statuses": {
+    "COMPLETED": 1,
+    "CURRENT": 1,
+    "PLANNING": 1
+   },
+   "total": 3
+  },
+  "status": 200
+ },
+ "/api/library?fav=1\u0026sort=title": {
+  "body": {
+   "hasMore": false,
+   "items": [
+    {
+     "airing": "FINISHED",
+     "color": "#abcdef",
+     "cover": "https://s4.anilist.co/l/102.jpg",
+     "english": "English 102",
+     "episodes": 24,
+     "favourite": true,
+     "format": "TV",
+     "id": 102,
+     "nextAiringAt": null,
+     "nextEpisode": null,
+     "progress": 24,
+     "resume": {
+      "duration": 1400,
+      "epKey": "24",
+      "episode": 24,
+      "lastPlayed": 1700000100,
+      "percent": 0,
+      "position": 0,
+      "watched": true
+     },
+     "romaji": "Show 102",
+     "score": 90,
+     "status": "COMPLETED",
+     "title": "English 102"
+    },
+    {
+     "airing": "FINISHED",
+     "color": "#abcdef",
+     "cover": "https://s4.anilist.co/l/104.jpg",
+     "english": "English 104",
+     "episodes": 1,
+     "favourite": true,
+     "format": "MOVIE",
+     "id": 104,
+     "nextAiringAt": null,
+     "nextEpisode": null,
+     "progress": 0,
+     "romaji": "Show 104",
+     "score": 0,
+     "status": null,
+     "title": "English 104"
+    }
+   ],
+   "page": 1,
+   "perPage": 60,
+   "total": 2
+  },
+  "status": 200
+ },
+ "/api/library?perPage=50": {
+  "body": {
+   "hasMore": false,
+   "items": [
+    {
+     "airing": "RELEASING",
+     "color": "#abcdef",
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "english": "English 101",
+     "episodes": 12,
+     "favourite": false,
+     "format": "TV",
+     "id": 101,
+     "nextAiringAt": "clock",
+     "nextEpisode": 7,
+     "progress": 4,
+     "resume": {
+      "duration": 1400,
+      "epKey": "5",
+      "episode": 5,
+      "lastPlayed": 1700000400,
+      "percent": 42.857142857142854,
+      "position": 600,
+      "watched": false
+     },
+     "romaji": "Show 101",
+     "score": 80,
+     "status": "CURRENT",
+     "title": "English 101"
+    },
+    {
+     "airing": "FINISHED",
+     "color": "#abcdef",
+     "cover": "https://s4.anilist.co/l/102.jpg",
+     "english": "English 102",
+     "episodes": 24,
+     "favourite": true,
+     "format": "TV",
+     "id": 102,
+     "nextAiringAt": null,
+     "nextEpisode": null,
+     "progress": 24,
+     "resume": {
+      "duration": 1400,
+      "epKey": "24",
+      "episode": 24,
+      "lastPlayed": 1700000100,
+      "percent": 0,
+      "position": 0,
+      "watched": true
+     },
+     "romaji": "Show 102",
+     "score": 90,
+     "status": "COMPLETED",
+     "title": "English 102"
+    },
+    {
+     "airing": "FINISHED",
+     "color": "#abcdef",
+     "cover": null,
+     "english": null,
+     "episodes": 2,
+     "favourite": false,
+     "format": "OVA",
+     "id": 103,
+     "nextAiringAt": null,
+     "nextEpisode": null,
+     "progress": 0,
+     "romaji": "Show 103",
+     "score": 0,
+     "status": "PLANNING",
+     "title": "Show 103"
+    }
+   ],
+   "page": 1,
+   "perPage": 50,
+   "total": 3
+  },
+  "status": 200
+ },
+ "/api/library?status=CURRENT\u0026sort=watched\u0026format=TV": {
+  "body": {
+   "hasMore": false,
+   "items": [
+    {
+     "airing": "RELEASING",
+     "color": "#abcdef",
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "english": "English 101",
+     "episodes": 12,
+     "favourite": false,
+     "format": "TV",
+     "id": 101,
+     "nextAiringAt": "clock",
+     "nextEpisode": 7,
+     "progress": 4,
+     "resume": {
+      "duration": 1400,
+      "epKey": "5",
+      "episode": 5,
+      "lastPlayed": 1700000400,
+      "percent": 42.857142857142854,
+      "position": 600,
+      "watched": false
+     },
+     "romaji": "Show 101",
+     "score": 80,
+     "status": "CURRENT",
+     "title": "English 101"
+    }
+   ],
+   "page": 1,
+   "perPage": 60,
+   "total": 1
+  },
+  "status": 200
+ },
+ "/api/notifications": {
+  "body": {
+   "alerts": "1-101-1700000000-0-0-0",
+   "checking": false,
+   "files": "1-1-0-1020003",
+   "items": [
+    {
+     "animeId": 101,
+     "cover": "https://s4.anilist.co/xl/101.jpg",
+     "createdAt": 1700000000,
+     "episode": 6,
+     "id": 1,
+     "kind": "release",
+     "read": false,
+     "show": "English 101",
+     "title": "Episode 6"
+    }
+   ],
+   "last": 1,
+   "list": "3-5100000600-5100000600-28-170-1-2-1700000001/4-3-31160-50-0-32",
+   "releases": "1-1700000000/2-2020011",
+   "unread": 1
+  },
+  "status": 200
+ },
+ "/api/prefs": {
+  "body": {
+   "defaults": {
+    "audio.prefer": "sub",
+    "autodownload.enabled": "false",
+    "autodownload.wait_hours": "0",
+    "autodownload.want": "",
+    "cache.autodelete": "off",
+    "cache.autodelete_downloads": "false",
+    "cache.budget_bytes": "5368709120",
+    "cache.prefetch_count": "1",
+    "cache.prefetch_full": "true",
+    "cache.prefetch_next": "false",
+    "cache.prefetch_sequel": "false",
+    "cast.burn_subtitles": "false",
+    "discord.enabled": "false",
+    "discord.everywhere": "false",
+    "display.accent": "",
+    "display.black": "false",
+    "display.speed": "mbps",
+    "display.spoilers": "after_next",
+    "display.theme": "blurple",
+    "display.titles": "english",
+    "downloads.adapter": "",
+    "downloads.limit_bytes": "0",
+    "downloads.parallel": "1",
+    "downloads.upload": "while_downloading",
+    "downloads.while_watching": "pause",
+    "home.adult_picks": "false",
+    "home.hidden": "[]",
+    "notify.enabled": "true",
+    "notify.releases": "sub",
+    "playback.anime4k": "false",
+    "playback.anime4k_mode": "A",
+    "playback.anime4k_size": "M",
+    "playback.ask_score": "true",
+    "playback.autonext": "false",
+    "playback.autoplay": "true",
+    "playback.autoskip_ed": "button",
+    "playback.autoskip_op": "button",
+    "playback.autoskip_preview": "false",
+    "playback.autoskip_recap": "false",
+    "playback.boost": "off",
+    "playback.gpu_hdr": "false",
+    "playback.gpu_upscale": "false",
+    "playback.headphones": "false",
+    "playback.mono": "false",
+    "playback.mpv_deband": "false",
+    "playback.mpv_hwdec": "true",
+    "playback.night": "false",
+    "playback.player": "browser",
+    "playback.prepare_next": "true",
+    "playback.ready_next": "true",
+    "playback.skip_chapters": "[]",
+    "playback.skip_filler": "false",
+    "playback.skip_keep_bookends": "true",
+    "playback.smooth": "false",
+    "playback.smooth_held": "false",
+    "playback.smooth_rate": "auto",
+    "playback.soften_flashing": "false",
+    "playback.still_watching": "3",
+    "playback.voice": "off",
+    "power.awake_downloading": "true",
+    "power.awake_watching": "true",
+    "quality.allow_hi10p": "false",
+    "quality.codec": "hevc",
+    "quality.max_auto_bytes": "3221225472",
+    "quality.prefer": "best",
+    "recent.mine": "false",
+    "release.avoid_groups": "[]",
+    "release.avoid_lq": "false",
+    "release.exclude_terms": "[]",
+    "release.prefer_groups": "[]",
+    "schedule.mine": "false",
+    "seadex.dismissed": "",
+    "settings.new_seen": "",
+    "skips.share": "false",
+    "subtitle.delay": "",
+    "subtitle.languages": "[\"en\"]",
+    "subtitle.look": "",
+    "subtitle.raise": "false",
+    "subtitle.with_dub": "signs",
+    "sync.auto": "true",
+    "sync.poll_seconds": "900",
+    "sync.progress_at": "0.9",
+    "update.auto": "true",
+    "window.mode": "fullscreen",
+    "window.on_close": "exit"
+   },
+   "effective": {
+    "audio.prefer": "sub",
+    "autodownload.enabled": "false",
+    "autodownload.wait_hours": "0",
+    "autodownload.want": "",
+    "cache.autodelete": "off",
+    "cache.autodelete_downloads": "false",
+    "cache.budget_bytes": "5368709120",
+    "cache.prefetch_count": "1",
+    "cache.prefetch_full": "true",
+    "cache.prefetch_next": "false",
+    "cache.prefetch_sequel": "false",
+    "cast.burn_subtitles": "false",
+    "discord.enabled": "false",
+    "discord.everywhere": "false",
+    "display.accent": "",
+    "display.black": "false",
+    "display.speed": "mbps",
+    "display.spoilers": "after_next",
+    "display.theme": "blurple",
+    "display.titles": "english",
+    "downloads.adapter": "",
+    "downloads.limit_bytes": "0",
+    "downloads.parallel": "1",
+    "downloads.upload": "while_downloading",
+    "downloads.while_watching": "pause",
+    "home.adult_picks": "false",
+    "home.hidden": "[]",
+    "notify.enabled": "true",
+    "notify.releases": "sub",
+    "playback.anime4k": "false",
+    "playback.anime4k_mode": "A",
+    "playback.anime4k_size": "M",
+    "playback.ask_score": "true",
+    "playback.autonext": "false",
+    "playback.autoplay": "true",
+    "playback.autoskip_ed": "false",
+    "playback.autoskip_op": "false",
+    "playback.autoskip_preview": "false",
+    "playback.autoskip_recap": "false",
+    "playback.boost": "off",
+    "playback.gpu_hdr": "false",
+    "playback.gpu_upscale": "false",
+    "playback.headphones": "false",
+    "playback.mono": "false",
+    "playback.mpv_deband": "false",
+    "playback.mpv_hwdec": "true",
+    "playback.night": "false",
+    "playback.player": "browser",
+    "playback.prepare_next": "true",
+    "playback.ready_next": "true",
+    "playback.skip_chapters": "[]",
+    "playback.skip_filler": "false",
+    "playback.skip_keep_bookends": "true",
+    "playback.smooth": "false",
+    "playback.smooth_held": "false",
+    "playback.smooth_rate": "auto",
+    "playback.soften_flashing": "false",
+    "playback.still_watching": "3",
+    "playback.voice": "off",
+    "power.awake_downloading": "true",
+    "power.awake_watching": "true",
+    "quality.allow_hi10p": "false",
+    "quality.codec": "hevc",
+    "quality.max_auto_bytes": "3221225472",
+    "quality.prefer": "best",
+    "recent.mine": "false",
+    "release.avoid_groups": "[]",
+    "release.avoid_lq": "false",
+    "release.exclude_terms": "[]",
+    "release.prefer_groups": "[]",
+    "schedule.mine": "false",
+    "seadex.dismissed": "",
+    "settings.new_seen": "",
+    "skips.share": "false",
+    "subtitle.delay": "",
+    "subtitle.languages": "[\"en\"]",
+    "subtitle.look": "",
+    "subtitle.raise": "false",
+    "subtitle.with_dub": "signs",
+    "sync.auto": "true",
+    "sync.poll_seconds": "900",
+    "sync.progress_at": "0.9",
+    "update.auto": "true",
+    "window.mode": "fullscreen",
+    "window.on_close": "exit"
+   },
+   "ranges": {
+    "cache.budget_bytes": {
+     "max": "clock",
+     "min": 1073741824
+    },
+    "downloads.limit_bytes": {
+     "max": 1250000000,
+     "min": 125000,
+     "off": true
+    },
+    "sync.poll_seconds": {
+     "max": 604800,
+     "min": 300
+    }
+   }
+  },
+  "status": 200
+ },
+ "/api/prefs?anime=101": {
+  "body": {
+   "defaults": {
+    "audio.prefer": "sub",
+    "autodownload.enabled": "false",
+    "autodownload.wait_hours": "0",
+    "autodownload.want": "",
+    "cache.autodelete": "off",
+    "cache.autodelete_downloads": "false",
+    "cache.budget_bytes": "5368709120",
+    "cache.prefetch_count": "1",
+    "cache.prefetch_full": "true",
+    "cache.prefetch_next": "false",
+    "cache.prefetch_sequel": "false",
+    "cast.burn_subtitles": "false",
+    "discord.enabled": "false",
+    "discord.everywhere": "false",
+    "display.accent": "",
+    "display.black": "false",
+    "display.speed": "mbps",
+    "display.spoilers": "after_next",
+    "display.theme": "blurple",
+    "display.titles": "english",
+    "downloads.adapter": "",
+    "downloads.limit_bytes": "0",
+    "downloads.parallel": "1",
+    "downloads.upload": "while_downloading",
+    "downloads.while_watching": "pause",
+    "home.adult_picks": "false",
+    "home.hidden": "[]",
+    "notify.enabled": "true",
+    "notify.releases": "sub",
+    "playback.anime4k": "false",
+    "playback.anime4k_mode": "A",
+    "playback.anime4k_size": "M",
+    "playback.ask_score": "true",
+    "playback.autonext": "false",
+    "playback.autoplay": "true",
+    "playback.autoskip_ed": "button",
+    "playback.autoskip_op": "button",
+    "playback.autoskip_preview": "false",
+    "playback.autoskip_recap": "false",
+    "playback.boost": "off",
+    "playback.gpu_hdr": "false",
+    "playback.gpu_upscale": "false",
+    "playback.headphones": "false",
+    "playback.mono": "false",
+    "playback.mpv_deband": "false",
+    "playback.mpv_hwdec": "true",
+    "playback.night": "false",
+    "playback.player": "browser",
+    "playback.prepare_next": "true",
+    "playback.ready_next": "true",
+    "playback.skip_chapters": "[]",
+    "playback.skip_filler": "false",
+    "playback.skip_keep_bookends": "true",
+    "playback.smooth": "false",
+    "playback.smooth_held": "false",
+    "playback.smooth_rate": "auto",
+    "playback.soften_flashing": "false",
+    "playback.still_watching": "3",
+    "playback.voice": "off",
+    "power.awake_downloading": "true",
+    "power.awake_watching": "true",
+    "quality.allow_hi10p": "false",
+    "quality.codec": "hevc",
+    "quality.max_auto_bytes": "3221225472",
+    "quality.prefer": "best",
+    "recent.mine": "false",
+    "release.avoid_groups": "[]",
+    "release.avoid_lq": "false",
+    "release.exclude_terms": "[]",
+    "release.prefer_groups": "[]",
+    "schedule.mine": "false",
+    "seadex.dismissed": "",
+    "settings.new_seen": "",
+    "skips.share": "false",
+    "subtitle.delay": "",
+    "subtitle.languages": "[\"en\"]",
+    "subtitle.look": "",
+    "subtitle.raise": "false",
+    "subtitle.with_dub": "signs",
+    "sync.auto": "true",
+    "sync.poll_seconds": "900",
+    "sync.progress_at": "0.9",
+    "update.auto": "true",
+    "window.mode": "fullscreen",
+    "window.on_close": "exit"
+   },
+   "effective": {
+    "audio.prefer": "sub",
+    "autodownload.enabled": "false",
+    "autodownload.wait_hours": "0",
+    "autodownload.want": "",
+    "cache.autodelete": "off",
+    "cache.autodelete_downloads": "false",
+    "cache.budget_bytes": "5368709120",
+    "cache.prefetch_count": "1",
+    "cache.prefetch_full": "true",
+    "cache.prefetch_next": "false",
+    "cache.prefetch_sequel": "false",
+    "cast.burn_subtitles": "false",
+    "discord.enabled": "false",
+    "discord.everywhere": "false",
+    "display.accent": "",
+    "display.black": "false",
+    "display.speed": "mbps",
+    "display.spoilers": "after_next",
+    "display.theme": "blurple",
+    "display.titles": "english",
+    "downloads.adapter": "",
+    "downloads.limit_bytes": "0",
+    "downloads.parallel": "1",
+    "downloads.upload": "while_downloading",
+    "downloads.while_watching": "pause",
+    "home.adult_picks": "false",
+    "home.hidden": "[]",
+    "notify.enabled": "true",
+    "notify.releases": "sub",
+    "playback.anime4k": "false",
+    "playback.anime4k_mode": "A",
+    "playback.anime4k_size": "M",
+    "playback.ask_score": "true",
+    "playback.autonext": "false",
+    "playback.autoplay": "true",
+    "playback.autoskip_ed": "false",
+    "playback.autoskip_op": "false",
+    "playback.autoskip_preview": "false",
+    "playback.autoskip_recap": "false",
+    "playback.boost": "off",
+    "playback.gpu_hdr": "false",
+    "playback.gpu_upscale": "false",
+    "playback.headphones": "false",
+    "playback.mono": "false",
+    "playback.mpv_deband": "false",
+    "playback.mpv_hwdec": "true",
+    "playback.night": "false",
+    "playback.player": "browser",
+    "playback.prepare_next": "true",
+    "playback.ready_next": "true",
+    "playback.skip_chapters": "[]",
+    "playback.skip_filler": "false",
+    "playback.skip_keep_bookends": "true",
+    "playback.smooth": "false",
+    "playback.smooth_held": "false",
+    "playback.smooth_rate": "auto",
+    "playback.soften_flashing": "false",
+    "playback.still_watching": "3",
+    "playback.voice": "off",
+    "power.awake_downloading": "true",
+    "power.awake_watching": "true",
+    "quality.allow_hi10p": "false",
+    "quality.codec": "hevc",
+    "quality.max_auto_bytes": "3221225472",
+    "quality.prefer": "best",
+    "recent.mine": "false",
+    "release.avoid_groups": "[]",
+    "release.avoid_lq": "false",
+    "release.exclude_terms": "[]",
+    "release.prefer_groups": "[]",
+    "schedule.mine": "false",
+    "seadex.dismissed": "",
+    "settings.new_seen": "",
+    "skips.share": "false",
+    "subtitle.delay": "",
+    "subtitle.languages": "[\"en\"]",
+    "subtitle.look": "",
+    "subtitle.raise": "false",
+    "subtitle.with_dub": "signs",
+    "sync.auto": "true",
+    "sync.poll_seconds": "900",
+    "sync.progress_at": "0.9",
+    "update.auto": "true",
+    "window.mode": "fullscreen",
+    "window.on_close": "exit"
+   },
+   "overrides": {},
+   "ranges": {
+    "cache.budget_bytes": {
+     "max": "clock",
+     "min": 1073741824
+    },
+    "downloads.limit_bytes": {
+     "max": 1250000000,
+     "min": 125000,
+     "off": true
+    },
+    "sync.poll_seconds": {
+     "max": 604800,
+     "min": 300
+    }
+   }
+  },
+  "status": 200
+ },
+ "/api/recommend?anime=101": {
+  "body": {
+   "genres": [
+    "Action",
+    "Drama"
+   ],
+   "items": [
+    {
+     "Genres": [
+      "Action",
+      "Drama"
+     ],
+     "banner": "https://s4.anilist.co/banner/104.jpg",
+     "color": "#123456",
+     "cover": "https://s4.anilist.co/l/104.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/104.jpg",
+     "description": "About it.",
+     "duration": 24,
+     "english": "English 104",
+     "episodes": 12,
+     "format": "TV",
+     "id": 104,
+     "malId": 1040,
+     "onList": false,
+     "popularity": 900,
+     "progress": 0,
+     "romaji": "Show 104",
+     "score": 80,
+     "season": "clock",
+     "seasonYear": 2026,
+     "startDate": "2026-10-03",
+     "status": "RELEASING",
+     "studios": [
+      {
+       "id": 5,
+       "name": "Studio Five"
+      }
+     ],
+     "thumb": "https://s4.anilist.co/m/104.jpg",
+     "title": "English 104"
+    },
+    {
+     "Genres": [
+      "Action",
+      "Drama"
+     ],
+     "banner": "https://s4.anilist.co/banner/105.jpg",
+     "color": "#123456",
+     "cover": "https://s4.anilist.co/l/105.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/105.jpg",
+     "description": "About it.",
+     "duration": 24,
+     "english": "English 105",
+     "episodes": 12,
+     "format": "TV",
+     "id": 105,
+     "malId": 1050,
+     "onList": false,
+     "popularity": 900,
+     "progress": 0,
+     "romaji": "Show 105",
+     "score": 80,
+     "season": "clock",
+     "seasonYear": 2026,
+     "startDate": "2026-10-03",
+     "status": "RELEASING",
+     "studios": [
+      {
+       "id": 5,
+       "name": "Studio Five"
+      }
+     ],
+     "thumb": "https://s4.anilist.co/m/105.jpg",
+     "title": "English 105"
+    }
+   ],
+   "source": "genre"
+  },
+  "status": 200
+ },
+ "/api/schedule?days=7": {
+  "body": {
+   "count": 2,
+   "end": "clock",
+   "items": [
+    {
+     "airingAt": "clock",
+     "alerts": false,
+     "animeId": 101,
+     "behind": 1,
+     "colour": "#123456",
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+     "english": "English 101",
+     "episode": 6,
+     "format": "TV",
+     "jstWeekday": "clock",
+     "onList": true,
+     "out": true,
+     "progress": 4,
+     "romaji": "Show 101",
+     "show": {
+      "Genres": [
+       "Action",
+       "Drama"
+      ],
+      "banner": "https://s4.anilist.co/banner/101.jpg",
+      "color": "#123456",
+      "cover": "https://s4.anilist.co/l/101.jpg",
+      "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+      "description": "About it.",
+      "duration": 24,
+      "english": "English 101",
+      "episodes": 12,
+      "format": "TV",
+      "id": 101,
+      "listStatus": "CURRENT",
+      "malId": 1010,
+      "onList": true,
+      "popularity": 900,
+      "progress": 4,
+      "romaji": "Show 101",
+      "score": 80,
+      "season": "clock",
+      "seasonYear": 2026,
+      "startDate": "2026-10-03",
+      "status": "RELEASING",
+      "studios": [
+       {
+        "id": 5,
+        "name": "Studio Five"
+       }
+      ],
+      "thumb": "https://s4.anilist.co/m/101.jpg",
+      "title": "English 101"
+     },
+     "thumb": "https://s4.anilist.co/m/101.jpg",
+     "title": "English 101",
+     "watched": false
+    },
+    {
+     "airingAt": "clock",
+     "alerts": false,
+     "animeId": 101,
+     "behind": 2,
+     "colour": "#123456",
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+     "delayedFrom": "clock",
+     "english": "English 101",
+     "episode": 7,
+     "format": "TV",
+     "jstWeekday": "clock",
+     "onList": true,
+     "out": false,
+     "progress": 4,
+     "romaji": "Show 101",
+     "show": {
+      "Genres": [
+       "Action",
+       "Drama"
+      ],
+      "banner": "https://s4.anilist.co/banner/101.jpg",
+      "color": "#123456",
+      "cover": "https://s4.anilist.co/l/101.jpg",
+      "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+      "description": "About it.",
+      "duration": 24,
+      "english": "English 101",
+      "episodes": 12,
+      "format": "TV",
+      "id": 101,
+      "listStatus": "CURRENT",
+      "malId": 1010,
+      "onList": true,
+      "popularity": 900,
+      "progress": 4,
+      "romaji": "Show 101",
+      "score": 80,
+      "season": "clock",
+      "seasonYear": 2026,
+      "startDate": "2026-10-03",
+      "status": "RELEASING",
+      "studios": [
+       {
+        "id": 5,
+        "name": "Studio Five"
+       }
+      ],
+      "thumb": "https://s4.anilist.co/m/101.jpg",
+      "title": "English 101"
+     },
+     "thumb": "https://s4.anilist.co/m/101.jpg",
+     "title": "English 101",
+     "watched": false
+    }
+   ],
+   "start": "clock"
+  },
+  "status": 200
+ },
+ "/api/schedule?tz=0\u0026days=7": {
+  "body": {
+   "count": 2,
+   "days": [
+    {
+     "date": "clock",
+     "items": [
+      {
+       "airingAt": "clock",
+       "alerts": true,
+       "animeId": 101,
+       "behind": 1,
+       "colour": "#123456",
+       "cover": "https://s4.anilist.co/l/101.jpg",
+       "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+       "english": "English 101",
+       "episode": 6,
+       "format": "TV",
+       "jstWeekday": "clock",
+       "onList": true,
+       "out": true,
+       "progress": 4,
+       "romaji": "Show 101",
+       "show": {
+        "Genres": [
+         "Action",
+         "Drama"
+        ],
+        "banner": "https://s4.anilist.co/banner/101.jpg",
+        "color": "#123456",
+        "cover": "https://s4.anilist.co/l/101.jpg",
+        "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+        "description": "About it.",
+        "duration": 24,
+        "english": "English 101",
+        "episodes": 12,
+        "format": "TV",
+        "id": 101,
+        "listStatus": "CURRENT",
+        "malId": 1010,
+        "onList": true,
+        "popularity": 900,
+        "progress": 4,
+        "romaji": "Show 101",
+        "score": 80,
+        "season": "clock",
+        "seasonYear": 2026,
+        "startDate": "2026-10-03",
+        "status": "RELEASING",
+        "studios": [
+         {
+          "id": 5,
+          "name": "Studio Five"
+         }
+        ],
+        "thumb": "https://s4.anilist.co/m/101.jpg",
+        "title": "English 101"
+       },
+       "thumb": "https://s4.anilist.co/m/101.jpg",
+       "title": "English 101",
+       "watched": false
+      }
+     ],
+     "today": "clock",
+     "weekday": "clock"
+    },
+    {
+     "date": "clock",
+     "items": [
+      {
+       "airingAt": "clock",
+       "alerts": true,
+       "animeId": 101,
+       "behind": 2,
+       "colour": "#123456",
+       "cover": "https://s4.anilist.co/l/101.jpg",
+       "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+       "delayedFrom": "clock",
+       "english": "English 101",
+       "episode": 7,
+       "format": "TV",
+       "jstWeekday": "clock",
+       "onList": true,
+       "out": false,
+       "progress": 4,
+       "romaji": "Show 101",
+       "show": {
+        "Genres": [
+         "Action",
+         "Drama"
+        ],
+        "banner": "https://s4.anilist.co/banner/101.jpg",
+        "color": "#123456",
+        "cover": "https://s4.anilist.co/l/101.jpg",
+        "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+        "description": "About it.",
+        "duration": 24,
+        "english": "English 101",
+        "episodes": 12,
+        "format": "TV",
+        "id": 101,
+        "listStatus": "CURRENT",
+        "malId": 1010,
+        "onList": true,
+        "popularity": 900,
+        "progress": 4,
+        "romaji": "Show 101",
+        "score": 80,
+        "season": "clock",
+        "seasonYear": 2026,
+        "startDate": "2026-10-03",
+        "status": "RELEASING",
+        "studios": [
+         {
+          "id": 5,
+          "name": "Studio Five"
+         }
+        ],
+        "thumb": "https://s4.anilist.co/m/101.jpg",
+        "title": "English 101"
+       },
+       "thumb": "https://s4.anilist.co/m/101.jpg",
+       "title": "English 101",
+       "watched": false
+      }
+     ],
+     "today": "clock",
+     "weekday": "clock"
+    },
+    {
+     "date": "clock",
+     "items": [],
+     "today": "clock",
+     "weekday": "clock"
+    },
+    {
+     "date": "clock",
+     "items": [],
+     "today": "clock",
+     "weekday": "clock"
+    },
+    {
+     "date": "clock",
+     "items": [],
+     "today": "clock",
+     "weekday": "clock"
+    },
+    {
+     "date": "clock",
+     "items": [],
+     "today": "clock",
+     "weekday": "clock"
+    },
+    {
+     "date": "clock",
+     "items": [],
+     "today": "clock",
+     "weekday": "clock"
+    }
+   ],
+   "end": "clock",
+   "items": [
+    {
+     "airingAt": "clock",
+     "alerts": true,
+     "animeId": 101,
+     "behind": 1,
+     "colour": "#123456",
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+     "english": "English 101",
+     "episode": 6,
+     "format": "TV",
+     "jstWeekday": "clock",
+     "onList": true,
+     "out": true,
+     "progress": 4,
+     "romaji": "Show 101",
+     "show": {
+      "Genres": [
+       "Action",
+       "Drama"
+      ],
+      "banner": "https://s4.anilist.co/banner/101.jpg",
+      "color": "#123456",
+      "cover": "https://s4.anilist.co/l/101.jpg",
+      "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+      "description": "About it.",
+      "duration": 24,
+      "english": "English 101",
+      "episodes": 12,
+      "format": "TV",
+      "id": 101,
+      "listStatus": "CURRENT",
+      "malId": 1010,
+      "onList": true,
+      "popularity": 900,
+      "progress": 4,
+      "romaji": "Show 101",
+      "score": 80,
+      "season": "clock",
+      "seasonYear": 2026,
+      "startDate": "2026-10-03",
+      "status": "RELEASING",
+      "studios": [
+       {
+        "id": 5,
+        "name": "Studio Five"
+       }
+      ],
+      "thumb": "https://s4.anilist.co/m/101.jpg",
+      "title": "English 101"
+     },
+     "thumb": "https://s4.anilist.co/m/101.jpg",
+     "title": "English 101",
+     "watched": false
+    },
+    {
+     "airingAt": "clock",
+     "alerts": true,
+     "animeId": 101,
+     "behind": 2,
+     "colour": "#123456",
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+     "delayedFrom": "clock",
+     "english": "English 101",
+     "episode": 7,
+     "format": "TV",
+     "jstWeekday": "clock",
+     "onList": true,
+     "out": false,
+     "progress": 4,
+     "romaji": "Show 101",
+     "show": {
+      "Genres": [
+       "Action",
+       "Drama"
+      ],
+      "banner": "https://s4.anilist.co/banner/101.jpg",
+      "color": "#123456",
+      "cover": "https://s4.anilist.co/l/101.jpg",
+      "coverLarge": "https://s4.anilist.co/xl/101.jpg",
+      "description": "About it.",
+      "duration": 24,
+      "english": "English 101",
+      "episodes": 12,
+      "format": "TV",
+      "id": 101,
+      "listStatus": "CURRENT",
+      "malId": 1010,
+      "onList": true,
+      "popularity": 900,
+      "progress": 4,
+      "romaji": "Show 101",
+      "score": 80,
+      "season": "clock",
+      "seasonYear": 2026,
+      "startDate": "2026-10-03",
+      "status": "RELEASING",
+      "studios": [
+       {
+        "id": 5,
+        "name": "Studio Five"
+       }
+      ],
+      "thumb": "https://s4.anilist.co/m/101.jpg",
+      "title": "English 101"
+     },
+     "thumb": "https://s4.anilist.co/m/101.jpg",
+     "title": "English 101",
+     "watched": false
+    }
+   ],
+   "start": "clock"
+  },
+  "status": 200
+ },
+ "/api/search/local?q=show": {
+  "body": {
+   "results": [
+    {
+     "airing": "FINISHED",
+     "color": null,
+     "cover": null,
+     "english": null,
+     "episodes": 2,
+     "favourite": false,
+     "format": "OVA",
+     "id": 103,
+     "nextAiringAt": null,
+     "nextEpisode": null,
+     "progress": 0,
+     "romaji": "Show 103",
+     "score": 0,
+     "seasonYear": 2019,
+     "status": "PLANNING",
+     "title": "Show 103"
+    },
+    {
+     "airing": "RELEASING",
+     "color": null,
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "english": "English 101",
+     "episodes": 12,
+     "favourite": false,
+     "format": "TV",
+     "id": 101,
+     "nextAiringAt": "clock",
+     "nextEpisode": 7,
+     "progress": 4,
+     "romaji": "Show 101",
+     "score": 80,
+     "seasonYear": 2026,
+     "status": "CURRENT",
+     "title": "English 101"
+    },
+    {
+     "airing": "FINISHED",
+     "color": null,
+     "cover": "https://s4.anilist.co/l/102.jpg",
+     "english": "English 102",
+     "episodes": 24,
+     "favourite": false,
+     "format": "TV",
+     "id": 102,
+     "nextAiringAt": null,
+     "nextEpisode": null,
+     "progress": 24,
+     "romaji": "Show 102",
+     "score": 90,
+     "seasonYear": 2020,
+     "status": "COMPLETED",
+     "title": "English 102"
+    },
+    {
+     "airing": "FINISHED",
+     "color": null,
+     "cover": "https://s4.anilist.co/l/104.jpg",
+     "english": "English 104",
+     "episodes": 1,
+     "favourite": false,
+     "format": "MOVIE",
+     "id": 104,
+     "nextAiringAt": null,
+     "nextEpisode": null,
+     "progress": 0,
+     "romaji": "Show 104",
+     "score": 0,
+     "seasonYear": 2021,
+     "status": null,
+     "title": "English 104"
+    }
+   ]
+  },
+  "status": 200
+ },
+ "/api/upnext": {
+  "body": {
+   "items": [
+    {
+     "animeId": 101,
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "downloaded": true,
+     "duration": 1400,
+     "episode": 5,
+     "episodeTitle": "Five",
+     "minutes": 24,
+     "position": 600,
+     "title": "English 101"
+    },
+    {
+     "animeId": 101,
+     "cover": "https://s4.anilist.co/l/101.jpg",
+     "episode": 6,
+     "episodeTitle": "Six",
+     "minutes": 24,
+     "spoiler": true,
+     "title": "English 101"
+    },
+    {
+     "animeId": 104,
+     "cover": "https://s4.anilist.co/l/104.jpg",
+     "episode": 1,
+     "film": true,
+     "minutes": 24,
+     "title": "English 104"
+    }
+   ]
+  },
+  "status": 200
+ },
+ "/api/upnext/after?id=101\u0026episode=5": {
+  "body": {
+   "fromList": true,
+   "next": {
+    "animeId": 101,
+    "cover": "https://s4.anilist.co/l/101.jpg",
+    "episode": 6,
+    "episodeTitle": "Six",
+    "minutes": 24,
+    "spoiler": true,
+    "title": "English 101"
+   },
+   "then": {
+    "animeId": 104,
+    "cover": "https://s4.anilist.co/l/104.jpg",
+    "episode": 1,
+    "film": true,
+    "minutes": 24,
+    "title": "English 104"
+   }
+  },
+  "status": 200
+ }
+}

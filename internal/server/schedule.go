@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -70,6 +71,9 @@ type scheduleItem struct {
 	JSTWeekday string `json:"jstWeekday"`
 
 	Show *discoverItem `json:"show,omitempty"`
+
+	State string     `json:"state"`
+	Art   *store.Art `json:"art,omitempty"`
 }
 
 type scheduleDay struct {
@@ -274,6 +278,14 @@ func (s *Server) schedule(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.log.Warn("resume points", "err", err)
 	}
+	refs := make([][2]int, len(entries))
+	for n, e := range entries {
+		refs[n] = [2]int{e.MediaID, e.Episode}
+	}
+	states, err := s.store.EpisodeStates(r.Context(), refs)
+	if err != nil {
+		s.log.Warn("episode states", "err", err)
+	}
 	now := time.Now().Unix()
 	upcoming := map[int]int{}
 	for _, e := range entries {
@@ -303,6 +315,8 @@ func (s *Server) schedule(w http.ResponseWriter, r *http.Request) {
 			Alerts:     alerts[e.MediaID],
 			Progress:   progress,
 			Show:       &shows[n],
+			State:      cmp.Or(states[refs[n]], store.StateNone),
+			Art:        shows[n].Art,
 		}
 		if e.Media.Title.Romaji != nil {
 			item.Romaji = *e.Media.Title.Romaji

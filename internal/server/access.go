@@ -236,7 +236,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			return
 		}
 		if safeMethod(r.Method) && (strings.HasPrefix(r.URL.Path, "/x/") || strings.HasPrefix(r.URL.Path, "/c/") ||
-			r.URL.Path == "/api/pair/wait") {
+			r.URL.Path == "/api/pair/wait") || r.Method == http.MethodPost && r.URL.Path == "/api/pair/ask" {
 			defer s.remote.track(w, r)()
 			next.ServeHTTP(w, r)
 			return

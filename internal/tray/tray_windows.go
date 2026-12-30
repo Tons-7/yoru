@@ -14,14 +14,6 @@ import (
 
 const Available = true
 
-type Options struct {
-	Tip    string
-	Hidden bool
-	Open   func()
-	Exit   func()
-	Ending func()
-}
-
 type Tray struct {
 	hwnd windows.HWND
 	done chan struct{}
@@ -88,8 +80,6 @@ const (
 	tpmReturnCmd   = 0x100
 	tpmNoNotify    = 0x80
 	idiApplication = 32512
-	menuOpen       = 1
-	menuExit       = 2
 )
 
 type wndClassEx struct {
@@ -344,12 +334,18 @@ func (r *running) menu(hwnd windows.HWND) {
 		return
 	}
 	defer destroyMenu.Call(h)
-	open, _ := windows.UTF16PtrFromString("Open Yoru")
-	exit, _ := windows.UTF16PtrFromString("Exit Yoru")
-	appendMenu.Call(h, mfString, menuOpen, uintptr(unsafe.Pointer(open)))
-	appendMenu.Call(h, mfSeparator, 0, 0)
-	appendMenu.Call(h, mfString, menuExit, uintptr(unsafe.Pointer(exit)))
-	setMenuDefaultItem.Call(h, menuOpen, 0)
+	items := r.opts.items()
+	for i, item := range items {
+		if item.Label == "" {
+			appendMenu.Call(h, mfSeparator, 0, 0)
+			continue
+		}
+		text, _ := windows.UTF16PtrFromString(item.Label)
+		appendMenu.Call(h, mfString, uintptr(i+1), uintptr(unsafe.Pointer(text)))
+		if item.Label == labelOpen {
+			setMenuDefaultItem.Call(h, uintptr(i+1), 0)
+		}
+	}
 
 	var pt point
 	getCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -357,11 +353,8 @@ func (r *running) menu(hwnd windows.HWND) {
 	cmd, _, _ := trackPopupMenu.Call(h, tpmRightButton|tpmReturnCmd|tpmNoNotify, uintptr(pt.X), uintptr(pt.Y), 0,
 		uintptr(hwnd), 0)
 	postMessage.Call(uintptr(hwnd), wmNull, 0, 0)
-	switch cmd {
-	case menuOpen:
-		go r.opts.Open()
-	case menuExit:
-		go r.opts.Exit()
+	if cmd > 0 && int(cmd) <= len(items) {
+		go items[cmd-1].Do()
 	}
 }
 

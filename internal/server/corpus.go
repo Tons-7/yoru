@@ -108,6 +108,10 @@ func (s *Server) episodes(w http.ResponseWriter, r *http.Request) {
 		s.deriveEpisodesAsync(id)
 	}
 	s.markFound(r.Context(), id, eps)
+	if err := s.markStates(r.Context(), id, eps); err != nil {
+		s.fail(w, "episode states", err)
+		return
+	}
 
 	send(w, http.StatusOK, map[string]any{"items": eps, "count": len(eps), "titlesPending": titlesPending, "airingDue": airingDue,
 		"derivePending": s.derivingNow(id)})

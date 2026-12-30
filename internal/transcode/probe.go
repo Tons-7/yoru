@@ -179,6 +179,23 @@ func chapterKind(title string) string {
 	return ""
 }
 
+func KnownChapters(chapters []Chapter) []Chapter {
+	var known []Chapter
+	for _, c := range chapters {
+		if c.End <= c.Start {
+			continue
+		}
+		c.Kind = chapterKind(c.Title)
+		if lo, hi := plausibleSpan(c.Kind); c.End-c.Start < lo || c.End-c.Start > hi {
+			c.Kind = ""
+		}
+		known = append(known, c)
+	}
+	dropLinked(known)
+	dropLookalikes(known)
+	return known
+}
+
 func plausibleSpan(kind string) (lo, hi float64) {
 	switch kind {
 	case "eyecatch":
@@ -381,20 +398,9 @@ func (p *Prober) Probe(ctx context.Context, url string) (*MediaInfo, error) {
 	for _, c := range raw.Chapters {
 		start, _ := strconv.ParseFloat(c.StartTime, 64)
 		end, _ := strconv.ParseFloat(c.EndTime, 64)
-		if end <= start {
-			continue
-		}
-		title := c.Tags["title"]
-		kind := chapterKind(title)
-		if lo, hi := plausibleSpan(kind); end-start < lo || end-start > hi {
-			kind = ""
-		}
-		info.Chapters = append(info.Chapters, Chapter{
-			Title: title, Start: start, End: end, Kind: kind,
-		})
+		info.Chapters = append(info.Chapters, Chapter{Title: c.Tags["title"], Start: start, End: end})
 	}
-	dropLinked(info.Chapters)
-	dropLookalikes(info.Chapters)
+	info.Chapters = KnownChapters(info.Chapters)
 
 	if info.Video == nil {
 		return nil, fmt.Errorf("%w: no picture in %s", ErrNotVideo, url)

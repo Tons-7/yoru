@@ -100,6 +100,10 @@ func (s *Sender) forget(ctx context.Context, endpoint string) {
 }
 
 func (s *Sender) Send(ctx context.Context, a Alert) {
+	s.SendWhere(ctx, a, func(store.PushSubscription) bool { return true })
+}
+
+func (s *Sender) SendWhere(ctx context.Context, a Alert, wanted func(store.PushSubscription) bool) {
 	subs, err := s.store.PushSubscriptions(ctx)
 	if err != nil {
 		s.log.Warn("push: read subscriptions", "err", err)
@@ -108,6 +112,9 @@ func (s *Sender) Send(ctx context.Context, a Alert) {
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, 4)
 	for _, sub := range subs {
+		if !wanted(sub) {
+			continue
+		}
 		wg.Go(func() {
 			attempt := func() error {
 				slots <- struct{}{}

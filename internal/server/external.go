@@ -213,17 +213,25 @@ func (s *Server) externalStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this link has expired; open the episode in the app again from Yoru", http.StatusForbidden)
 		return
 	}
+	file, engine, watching := s.linked(r.Context(), g.Source)
+	if watching && file == "" && engine == "" {
+		http.Error(w, "this watch session has ended; open the episode again", http.StatusGone)
+		return
+	}
 	w, done := s.serving(w)
 	defer done()
-	w, left := s.readingLink(w, g.Source)
-	defer left()
+	if !watching {
+		var left func()
+		w, left = s.readingLink(w, g.Source)
+		defer left()
+	}
 	save := func(h http.Header) {
 		if r.URL.Query().Get("download") == "1" {
 			h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": r.PathValue("name")}))
 		}
 	}
-	if p, ok := s.localSource(r.Context(), g.Source); ok {
-		f, err := os.Open(p)
+	if file != "" {
+		f, err := os.Open(file)
 		if err != nil {
 			http.Error(w, "file unavailable", http.StatusNotFound)
 			return
@@ -234,14 +242,14 @@ func (s *Server) externalStream(w http.ResponseWriter, r *http.Request) {
 			changed = info.ModTime()
 		}
 		save(w.Header())
-		http.ServeContent(w, r, filepath.Base(p), changed, f)
+		http.ServeContent(w, r, filepath.Base(file), changed, f)
 		return
 	}
-	if !s.engineSource(g.Source) {
+	if engine == "" {
 		http.Error(w, "file unavailable", http.StatusNotFound)
 		return
 	}
-	target, _ := url.Parse(g.Source)
+	target, _ := url.Parse(engine)
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL = target

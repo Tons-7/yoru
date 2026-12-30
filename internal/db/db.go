@@ -33,8 +33,9 @@ type DB struct {
 	W *sql.DB
 	R *sql.DB
 
-	dsn  string
-	path string
+	dsn    string
+	path   string
+	writes writes
 }
 
 func Open(path string) (*DB, error) {
@@ -71,7 +72,13 @@ func Open(path string) (*DB, error) {
 		return nil, fmt.Errorf("open %s for reading: %w", path, err)
 	}
 
-	return &DB{W: write, R: read, dsn: dsn, path: path}, nil
+	d := &DB{W: write, R: read, dsn: dsn, path: path}
+	if err := d.tellWrites(); err != nil {
+		write.Close()
+		read.Close()
+		return nil, fmt.Errorf("listen to %s: %w", path, err)
+	}
+	return d, nil
 }
 
 func Full(err error) bool {
@@ -158,7 +165,10 @@ func (d *DB) Migrate() error {
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return failed(err)
 	}
-	return nil
+	if from == 0 {
+		_, err = migrator.Exec(`UPDATE setting SET value = 'true' WHERE key = 'playback.autoplay'`)
+	}
+	return err
 }
 
 func (d *DB) migrator() (*sql.DB, error) {

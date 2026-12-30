@@ -91,6 +91,8 @@ type LibraryItem struct {
 	Favourite    bool    `json:"favourite"`
 
 	Resume *Resume `json:"resume,omitempty"`
+	Art    *Art    `json:"art,omitempty"`
+	State  string  `json:"state,omitempty"`
 }
 
 type Resume struct {
@@ -341,6 +343,7 @@ LEFT JOIN (
 LEFT JOIN episode ep ON ep.anime_id = a.id AND ep.ep_key = p.ep_key`
 
 const libraryColumns = `
+a.key_art, a.banner_url,
 a.id, a.title_romaji, a.title_english, a.cover_url, a.cover_color, a.episode_count,
 e.status, e.progress, e.score, a.next_episode, a.next_airing_at, a.status, a.format,
 coalesce((SELECT ua.favourite FROM user_anime ua WHERE ua.anime_id = a.id AND ua.hidden = 0), 0),
@@ -617,14 +620,25 @@ func (s *Store) ContinueWatching(ctx context.Context, p Paging) (Page[LibraryIte
 	if err != nil {
 		return page, err
 	}
+	refs := make([][2]int, len(page.Items))
 	for i := range page.Items {
 		it := &page.Items[i]
+		refs[i] = [2]int{it.ID, it.Progress + 1}
 		if it.Resume != nil {
+			refs[i][1] = deref(it.Resume.Episode)
 			continue
 		}
 		if next, err := s.NextEpisode(ctx, it.ID, it.Progress); err == nil && next > it.Progress+1 {
 			it.Resume = &Resume{EpKey: strconv.Itoa(next), Episode: &next}
+			refs[i][1] = next
 		}
+	}
+	states, err := s.EpisodeStates(ctx, refs)
+	if err != nil {
+		return page, err
+	}
+	for i := range page.Items {
+		page.Items[i].State = states[refs[i]]
 	}
 	return page, nil
 }
@@ -650,14 +664,17 @@ func libraryRows(ctx context.Context, tx *sql.Tx, mode string, query string, arg
 			watched *int
 			played  *int
 			fav     int
+			key     *string
+			banner  *string
 		)
-		if err := rows.Scan(&it.ID, &it.Romaji, &it.English, &it.Cover, &it.Color, &it.Episodes,
+		if err := rows.Scan(&key, &banner, &it.ID, &it.Romaji, &it.English, &it.Cover, &it.Color, &it.Episodes,
 			&status, &prog, &score, &it.NextEpisode, &it.NextAiringAt, &it.Airing, &it.Format, &fav,
 			&epKey, &epNum, &pos, &dur, &watched, &played); err != nil {
 			return nil, err
 		}
 
 		it.Title = PickTitle(mode, it.Romaji, it.English)
+		it.Art = ArtFor(it.ID, key, banner, it.Cover)
 		it.Status = status
 		it.Favourite = fav == 1
 		if prog != nil {

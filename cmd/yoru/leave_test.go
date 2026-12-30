@@ -67,6 +67,14 @@ func TestLeavingAsksOnceAtATime(t *testing.T) {
 	if asks != 2 {
 		t.Error("a later close no longer asks")
 	}
+	l.stops = func() []string { return nil }
+	l.leave(t.Context(), "window closed")
+	l.leave(t.Context(), "app closed")
+	if asks != 2 || exits != 1 {
+		t.Errorf("asked %d times and exited %d times, want one exit", asks, exits)
+	}
+	l.left.Store(false)
+	exits = 0
 	stopping, stop := context.WithCancel(t.Context())
 	stop()
 	l.leave(stopping, "window closed")

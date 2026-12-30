@@ -16,7 +16,14 @@ type FolderMatch struct {
 	Last   int    `json:"last"`
 	Left   int    `json:"left"`
 
-	Episodes map[int]int `json:"-"`
+	Before   []MatchBefore `json:"before"`
+	Episodes map[int]int   `json:"-"`
+}
+
+type MatchBefore struct {
+	ID      int `json:"id"`
+	AnimeID int `json:"animeId"`
+	Episode int `json:"episode"`
 }
 
 func MatchFolder(ctx context.Context, st *store.Store, id, animeID, episode int) (FolderMatch, error) {
@@ -34,7 +41,7 @@ func MatchFolder(ctx context.Context, st *store.Store, id, animeID, episode int)
 		shift = episode - n
 	}
 	last := st.LastEpisode(ctx, animeID)
-	out := FolderMatch{Folder: filepath.Base(filepath.Dir(picked.Path)), Episodes: map[int]int{}}
+	out := FolderMatch{Folder: filepath.Base(filepath.Dir(picked.Path)), Before: []MatchBefore{}, Episodes: map[int]int{}}
 	for _, f := range near {
 		n := episode
 		if f.ID != picked.ID {
@@ -45,6 +52,7 @@ func MatchFolder(ctx context.Context, st *store.Store, id, animeID, episode int)
 				continue
 			}
 		}
+		out.Before = append(out.Before, MatchBefore{ID: f.ID, AnimeID: f.AnimeID, Episode: f.Episode})
 		out.Episodes[f.ID] = n
 		if out.First == 0 || n < out.First {
 			out.First = n

@@ -129,6 +129,9 @@ func (s *Server) anime(w http.ResponseWriter, r *http.Request) {
 		body["repeat"] = entry.Repeat
 		body["score"] = entry.Score
 	}
+	if art := s.savedArt(r.Context(), id); art != nil {
+		body["art"] = art
+	}
 	if b, err := s.store.Bookmark(r.Context(), id); err == nil {
 		body["bookmark"] = b
 	}

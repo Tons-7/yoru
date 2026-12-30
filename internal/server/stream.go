@@ -104,11 +104,7 @@ func (s *Server) streamOpen(w http.ResponseWriter, r *http.Request) {
 	}
 	id = session.ID
 	if r.Context().Err() != nil {
-		s.letGo(id)
-		time.AfterFunc(openGrace, func() { s.leftWhileOpening(id, animeID, episode) })
-		if s.playback != nil {
-			s.playback.ResumeYielded(context.WithoutCancel(r.Context()))
-		}
+		s.goneWhileOpening(r.Context(), id, animeID, episode)
 		return
 	}
 
@@ -243,6 +239,14 @@ func (s *Server) gaveUpOpening(id string, animeID, episode int) {
 	defer cancel()
 	s.openFailed(ctx, id, animeID, episode)
 	s.playback.ResumeYielded(ctx)
+}
+
+func (s *Server) goneWhileOpening(ctx context.Context, id string, animeID, episode int) {
+	s.letGo(id)
+	time.AfterFunc(openGrace, func() { s.leftWhileOpening(id, animeID, episode) })
+	if s.playback != nil {
+		s.playback.ResumeYielded(context.WithoutCancel(ctx))
+	}
 }
 
 func (s *Server) leftWhileOpening(id string, animeID, episode int) {
@@ -636,7 +640,7 @@ func (s *Server) cachePath(rec store.TorrentRecord) string {
 }
 
 func (s *Server) streamPlaylist(w http.ResponseWriter, r *http.Request) {
-	session, ok := s.stream(w, r)
+	session, ok := s.converted(w, r)
 	if !ok {
 		return
 	}
@@ -646,7 +650,7 @@ func (s *Server) streamPlaylist(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamInit(w http.ResponseWriter, r *http.Request) {
-	session, ok := s.stream(w, r)
+	session, ok := s.converted(w, r)
 	if !ok {
 		return
 	}
@@ -680,7 +684,7 @@ func unconvertible(w http.ResponseWriter, err error) bool {
 }
 
 func (s *Server) streamSegment(w http.ResponseWriter, r *http.Request) {
-	session, ok := s.stream(w, r)
+	session, ok := s.converted(w, r)
 	if !ok {
 		return
 	}
@@ -753,6 +757,10 @@ func (s *Server) sendSubtitle(w http.ResponseWriter, r *http.Request, soon bool)
 			return
 		}
 		side := sides[index-sidecarOffset]
+		if session.Original() {
+			s.sendSidecar(w, side.path)
+			return
+		}
 		dir := filepath.Join(session.Dir(), fmt.Sprintf("side-%d", index-sidecarOffset))
 		path, err := s.decodedSidecar(side.path, dir)
 		if err == nil {
@@ -1106,11 +1114,14 @@ func (s *Server) streamLoaded(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusOK, map[string]any{"complete": true, "ranges": [][2]float64{{0, duration}}})
 		return
 	}
-	ranges := [][2]float64{}
+	body := map[string]any{"complete": false, "ranges": [][2]float64{}}
 	if loaded, ok := s.loadedBytes(ctx, session); ok {
-		ranges = loadedSeconds(loaded, duration)
+		body["ranges"] = loadedSeconds(loaded, duration)
+		if session.Original() {
+			body["bytes"], body["length"] = loaded.Ranges, loaded.Length
+		}
 	}
-	send(w, http.StatusOK, map[string]any{"complete": false, "ranges": ranges})
+	send(w, http.StatusOK, body)
 }
 
 func loadedSeconds(loaded torrent.FileRanges, duration float64) [][2]float64 {
@@ -1338,7 +1349,7 @@ func soundFromQuery(r *http.Request, current sound.Options) (sound.Options, bool
 }
 
 func (s *Server) streamSound(w http.ResponseWriter, r *http.Request) {
-	session, ok := s.stream(w, r)
+	session, ok := s.converted(w, r)
 	if !ok {
 		return
 	}

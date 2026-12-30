@@ -59,7 +59,17 @@ func TestAniListCallbackInstallsTheTokenOnlyOnceSaved(t *testing.T) {
 		t.Fatalf("a declined sign-in went to %q", to)
 	}
 
+	h.store.SetSettings(ctx, map[string]string{"anilist.state": "s", "auth.back": "app"})
+	res, _ = h.do(t, "GET", "/callback?state=s&error=access_denied")
+	if to := res.Header.Get("Location"); to != "/signed-in/anilist?why=declined" {
+		t.Fatalf("a declined sign-in from the app went to %q", to)
+	}
+
 	viewerFails = false
+	h.store.SetSetting(ctx, "auth.back", "app")
+	if to := callback(); to != "/signed-in/anilist" {
+		t.Fatalf("a sign-in from the app went to %q", to)
+	}
 	if to := callback(); to != "/settings?connected=anilist" {
 		t.Fatalf("sent to %q", to)
 	}
@@ -68,6 +78,21 @@ func TestAniListCallbackInstallsTheTokenOnlyOnceSaved(t *testing.T) {
 	}
 	if name, _ := h.store.Setting(ctx, "anilist.user_name"); name != "tony" {
 		t.Fatalf("user = %q", name)
+	}
+}
+
+func TestTheSignedInPageOnlyLeadsBackToYoru(t *testing.T) {
+	h := newHarness(t, config.Config{Addr: "127.0.0.1:4321"}, nil)
+	for path, link := range map[string]string{
+		"/signed-in/anilist":         `href="yoru://signed-in/anilist"`,
+		"/signed-in/mal?why=expired": `href="yoru://signed-in/mal?why=expired"`,
+		"/signed-in/other":           "",
+		"/signed-in/mal?why=%22%3E":  "",
+	} {
+		res := h.raw("127.0.0.1:1", path)
+		if ok := res.Code == http.StatusOK; ok != (link != "") || !strings.Contains(res.Body.String(), link) {
+			t.Errorf("%s answered %d without %q", path, res.Code, link)
+		}
 	}
 }
 

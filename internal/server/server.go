@@ -19,6 +19,7 @@ import (
 	"yoru/internal/certs"
 	"yoru/internal/config"
 	"yoru/internal/deps"
+	"yoru/internal/desktop"
 	"yoru/internal/indexer"
 	"yoru/internal/jimaku"
 	"yoru/internal/jobs"
@@ -133,6 +134,9 @@ type Server struct {
 	tunnelWatched bool
 	roomsOpening  int
 	avatars       trackerAvatars
+	arts          artCache
+	undos         undoList
+	changing      changeWatch
 
 	tvMu         sync.Mutex
 	tvHolds      map[*transcode.Session]bool
@@ -162,6 +166,9 @@ type Server struct {
 	rescan      atomic.Bool
 
 	notInstalled atomic.Value
+
+	desktop *desktop.App
+	appLeft func() bool
 }
 
 type Deps struct {
@@ -195,6 +202,8 @@ type Deps struct {
 	Relaunch   func()
 	Exit       func()
 	ShowWindow func()
+	Desktop    *desktop.App
+	AppLeft    func() bool
 	Token      string
 	Log        *slog.Logger
 }
@@ -228,6 +237,8 @@ func New(d Deps) *Server {
 		relaunch:     d.Relaunch,
 		exit:         d.Exit,
 		showWindow:   d.ShowWindow,
+		desktop:      d.Desktop,
+		appLeft:      d.AppLeft,
 		token:        d.Token,
 		grantSecret:  randomBytes(32),
 		fonts:        map[string][]transcode.FontFile{},
@@ -288,6 +299,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/search/local", s.searchLocal)
 	mux.HandleFunc("GET /api/library", s.library)
 	mux.HandleFunc("GET /api/library/counts", s.libraryCounts)
+	mux.HandleFunc("GET /api/library/all", s.wholeLibrary)
+	mux.HandleFunc("POST /api/library/many", s.changeMany)
+	mux.HandleFunc("GET /api/art/{id}", s.art)
+	mux.HandleFunc("GET /api/changes", s.changes)
+	mux.HandleFunc("GET /api/episodes/states", s.episodeStates)
 	mux.HandleFunc("GET /api/library/export", s.exportLibrary)
 	mux.HandleFunc("POST /api/library/import", s.importLibrary)
 	mux.HandleFunc("GET /api/episodes/downloads", s.downloadEpisodeFacts)
@@ -365,6 +381,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/logout", hostOnly(s.authLogout))
 	mux.HandleFunc("POST /api/auth/token", hostOnly(s.authToken))
 	mux.HandleFunc("GET /callback", hostOnly(s.authCallback))
+	mux.HandleFunc("GET /signed-in/{provider}", hostOnly(s.signedIn))
 	mux.HandleFunc("POST /api/sync", s.sync)
 	mux.HandleFunc("POST /api/play", s.play)
 	mux.HandleFunc("POST /api/play/automatic", s.playAutomatic)
@@ -378,6 +395,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/saved/place", s.savedPlace)
 	mux.HandleFunc("GET /api/app/files", s.appFiles)
 	mux.HandleFunc("POST /api/playback/note", s.playerNote)
+	mux.HandleFunc("GET /api/app", hostOnly(s.appPair))
+	mux.HandleFunc("POST /api/app/closed", hostOnly(s.appClosed))
 	mux.HandleFunc("POST /api/app/exit", hostOnly(s.appExit))
 	mux.HandleFunc("POST /api/app/show", hostOnly(s.appShow))
 	mux.HandleFunc("GET /api/app/activity", hostOnly(s.appActivity))
@@ -442,6 +461,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/cache/watched", s.watchedToGo)
 	mux.HandleFunc("POST /api/cache/watched/keep", s.keepWatched)
 
+	mux.HandleFunc("POST /api/watch/open", s.watchOpen)
+	mux.HandleFunc("PUT /api/watch/{id}/media", s.watchDescribe)
 	mux.HandleFunc("POST /api/stream/open", s.streamOpen)
 	mux.HandleFunc("GET /api/stream/{id}/playlist.m3u8", s.streamPlaylist)
 	mux.HandleFunc("GET /api/stream/{id}/init.mp4", s.streamInit)
@@ -503,6 +524,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/access/devices/{id}", hostOnly(s.removeDevice))
 	mux.HandleFunc("POST /api/access/approval", hostOnly(s.setApproval))
 	mux.HandleFunc("POST /api/pair", s.pairApprove)
+	mux.HandleFunc("POST /api/pair/ask", s.pairAsk)
 	mux.HandleFunc("GET /api/pair/wait", s.pairWait)
 	mux.HandleFunc("GET /api/access/https", hostOnly(s.accessHTTPS))
 	mux.HandleFunc("POST /api/access/https", hostOnly(s.setAccessHTTPS))
@@ -532,6 +554,9 @@ func (s *Server) Handler() http.Handler {
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		if s.opensRoomInApp(w, r) {
 			return
 		}
 		app.ServeHTTP(w, r)

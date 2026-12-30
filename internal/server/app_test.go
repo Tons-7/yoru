@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"yoru/internal/config"
+	"yoru/internal/desktop"
+	"yoru/internal/update"
 )
 
 func TestAppExitAndShow(t *testing.T) {
@@ -33,6 +35,53 @@ func TestAppExitAndShow(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Errorf("%s never reached its callback", name)
 		}
+	}
+}
+
+func TestTheAppBesideYoruIsNamed(t *testing.T) {
+	yoru := filepath.Join(t.TempDir(), config.ExeName(config.Name))
+	stays, asked := false, 0
+	h := newHarness(t, config.Config{}, nil, func(d *Deps) {
+		d.Desktop = desktop.Beside(yoru, d.Log)
+		d.AppLeft = func() bool { asked++; return stays }
+	})
+	h.server.token = "s3cret"
+	ask := func(method, path string) map[string]any {
+		t.Helper()
+		rec := h.host(t, method, path, "")
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body)
+		}
+		return out
+	}
+	native := func() string { return fmt.Sprint(ask("GET", "/api/app")["native"]) }
+	if got := native(); got != "map[here:false]" {
+		t.Errorf("without an app: %s", got)
+	}
+	if err := os.WriteFile(config.DesktopExe(yoru), []byte("not a program"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := native(); got != "map[here:true]" {
+		t.Errorf("with an app that doesn't start: %s", got)
+	}
+	if got := ask("GET", "/api/app")["version"]; got != update.Version {
+		t.Errorf("Yoru's version is %v", got)
+	}
+	for _, stays = range []bool{true, false} {
+		if got := ask("POST", "/api/app/closed")["stays"]; got != stays {
+			t.Errorf("stays %v, want %v", got, stays)
+		}
+	}
+	phone := newDevice(t, h)
+	phone.get("/?token=s3cret", false)
+	for path, method := range map[string]string{"/api/app": "GET", "/api/app/closed": "POST"} {
+		if code := phone.do(method, path, "", false).StatusCode; code != http.StatusForbidden {
+			t.Errorf("a phone asked %s: %d", path, code)
+		}
+	}
+	if asked != 2 {
+		t.Errorf("told %d times that the window closed, want 2", asked)
 	}
 }
 

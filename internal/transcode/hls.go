@@ -96,6 +96,7 @@ type Session struct {
 	segs         map[int]sliceSegment
 	room         int64
 	asked        map[int]time.Time
+	original     bool
 }
 
 var passes atomic.Int64
@@ -637,7 +638,7 @@ func converts(info *MediaInfo, caps *Caps, want Want, burned bool) bool {
 func (m *Manager) sibling(id, source string, stamp fileStamp) *Session {
 	base := BaseID(id)
 	for sid, s := range m.sessions {
-		if s.reads(source, stamp) && BaseID(sid) == base {
+		if !s.original && s.reads(source, stamp) && BaseID(sid) == base {
 			return s
 		}
 	}
@@ -675,7 +676,7 @@ func (m *Manager) changedFiles(id, source string, stamp fileStamp) []string {
 	base := BaseID(id)
 	var out []string
 	for sid, s := range m.sessions {
-		if s.Source == source && !s.reads(source, stamp) && BaseID(sid) == base {
+		if !s.original && s.Source == source && !s.reads(source, stamp) && BaseID(sid) == base {
 			out = append(out, sid)
 		}
 	}
@@ -688,12 +689,13 @@ func (m *Manager) Episode(id string) (*Session, bool) {
 	if s, ok := m.sessions[id]; ok {
 		return s, true
 	}
+	var some *Session
 	for sid, s := range m.sessions {
-		if BaseID(sid) == id {
-			return s, true
+		if BaseID(sid) == id && (some == nil || some.original) {
+			some = s
 		}
 	}
-	return nil, false
+	return some, some != nil
 }
 
 func (m *Manager) EpisodeOf(id string, length float64) (*Session, bool) {
@@ -702,21 +704,31 @@ func (m *Manager) EpisodeOf(id string, length float64) (*Session, bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var some *Session
+	some, near, sure := m.lastingLocked(id, length, false)
+	if near {
+		return some, true
+	}
+	if own, near, alone := m.lastingLocked(id, length, true); near || some == nil {
+		return own, alone
+	}
+	return some, sure
+}
+
+func (m *Manager) lastingLocked(id string, length float64, original bool) (some *Session, near, sure bool) {
 	several := false
 	for sid, s := range m.sessions {
-		if BaseID(sid) != id {
+		if BaseID(sid) != id || s.original != original {
 			continue
 		}
 		if s.Info != nil && math.Abs(s.Info.Duration-length) <= 1.5 {
-			return s, true
+			return s, true, true
 		}
 		several = several || some != nil && some.Source != s.Source
 		if some == nil || sid == id {
 			some = s
 		}
 	}
-	return some, some != nil && !several
+	return some, false, some != nil && !several
 }
 
 func (m *Manager) Get(id string) (*Session, bool) {
@@ -953,6 +965,9 @@ func (m *Manager) TVLeft(id string) {
 func (s *Session) IdleLimit() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.original {
+		return WatchIdle
+	}
 	if s.waits {
 		return tvIdle
 	}
@@ -1392,6 +1407,9 @@ func (s *Session) start(from int) error {
 }
 
 func (s *Session) startLocked(from int) error {
+	if s.original {
+		return errOriginal
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()

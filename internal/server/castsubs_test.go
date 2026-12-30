@@ -143,6 +143,7 @@ func TestTheTVsNextEpisodeGetsTheRightKindOfSubtitles(t *testing.T) {
 func TestOldSubtitleFilesAreRead(t *testing.T) {
 	western := "It’s the café’s “best” – isn’t it?"
 	japan := "今日はいい天気ですね"
+	short := "1\n00:00:01,000 --> 00:00:02,000\n全員集合！\n"
 	encode := func(out string, err error) string {
 		t.Helper()
 		if err != nil {
@@ -155,6 +156,9 @@ func TestOldSubtitleFilesAreRead(t *testing.T) {
 		"apostrophes":  {encode(charmap.Windows1252.NewEncoder().String("It’s fine, isn’t it")), "It’s fine, isn’t it"},
 		"Shift-JIS":    {encode(japanese.ShiftJIS.NewEncoder().String(japan)), japan},
 		"EUC-JP":       {encode(japanese.EUCJP.NewEncoder().String(japan)), japan},
+		"short EUC-JP": {encode(japanese.EUCJP.NewEncoder().String(short)), short},
+		"two kanji":    {encode(japanese.EUCJP.NewEncoder().String("了解")), "了解"},
+		"accent pairs": {encode(charmap.Windows1252.NewEncoder().String("créée CRÉÉE «À")), "créée CRÉÉE «À"},
 		"UTF-8":        {western + japan, western + japan},
 		"cut UTF-8":    {japan + "\xe3\x81\n" + western, japan + "\uFFFD\n" + western},
 	} {

@@ -84,6 +84,16 @@ var listSettings = map[string]bool{
 
 const listSettingMax = 4000
 
+var homeLists = map[string]bool{"home.order": true, "home.folded": true}
+
+func rowNames(value string) bool {
+	var names []string
+	if len(value) > listSettingMax || json.Unmarshal([]byte(value), &names) != nil || names == nil || len(names) > 60 {
+		return false
+	}
+	return !slices.ContainsFunc(names, func(name string) bool { return name == "" || len(name) > 60 })
+}
+
 func isBool(def string) bool { return def == "true" || def == "false" }
 
 func (s *Server) getPrefs(w http.ResponseWriter, r *http.Request) {
@@ -149,6 +159,9 @@ func (s *Server) setPref(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if body.Key == "display.accent" && body.Value != "" && !hexColour.MatchString(body.Value) {
 		send(w, http.StatusBadRequest, map[string]any{"error": "invalid value for " + body.Key + ": a colour like #5865f2"})
+		return
+	} else if homeLists[body.Key] && body.Value != "" && !rowNames(body.Value) {
+		send(w, http.StatusBadRequest, map[string]any{"error": "invalid value for " + body.Key + ": a list of row names"})
 		return
 	} else if listSettings[body.Key] && len(body.Value) > listSettingMax {
 		send(w, http.StatusBadRequest, map[string]any{"error": "That list is too long."})
@@ -275,7 +288,7 @@ func (s *Server) notifications(w http.ResponseWriter, r *http.Request) {
 	count, _ := s.store.UnreadCount(r.Context())
 	checking := s.jobs != nil && s.jobs.Busy("release-watch", "airing-refresh")
 	send(w, http.StatusOK, map[string]any{"items": s.withShows(r, items), "unread": count, "last": last, "checking": checking,
-		"releases": s.store.ReleasesStamp(r.Context()) + "/" + s.store.ReadyStamp(r.Context()), "list": s.store.ListStamp(r.Context()), "files": s.store.FilesStamp(r.Context()),
+		"releases": s.store.ReleasesStamp(r.Context()) + "/" + s.store.ReadyStamp(r.Context()), "list": s.listMark(r.Context()), "files": s.store.FilesStamp(r.Context()),
 		"alerts": s.store.AlertsStamp(r.Context())})
 }
 

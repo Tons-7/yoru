@@ -15,10 +15,11 @@ type leaving struct {
 	exit   func()
 	log    *slog.Logger
 	asking atomic.Bool
+	left   atomic.Bool
 }
 
 func (l *leaving) leave(ctx context.Context, how string) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || l.left.Load() {
 		return
 	}
 	if stops := l.stops(); len(stops) > 0 {
@@ -35,6 +36,9 @@ func (l *leaving) leave(ctx context.Context, how string) {
 			l.log.Info(how+"; Yoru keeps running, as answered", "playing", len(stops))
 			return
 		}
+	}
+	if !l.left.CompareAndSwap(false, true) {
+		return
 	}
 	l.log.Info(how + "; exiting")
 	l.exit()

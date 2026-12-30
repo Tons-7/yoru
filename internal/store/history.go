@@ -30,6 +30,7 @@ type HistoryEntry struct {
 	Airing       *string `json:"airing,omitempty"`
 	NextEpisode  *int    `json:"nextEpisode,omitempty"`
 	NextAiringAt *int    `json:"nextAiringAt,omitempty"`
+	Art          *Art    `json:"art,omitempty"`
 }
 
 const historyWhere = `
@@ -39,7 +40,8 @@ const historyQuery = `
 SELECT a.id, a.title_romaji, a.title_english, a.cover_url, a.cover_medium,
        p.ep_key, ep.number, p.position_s, p.duration_s, coalesce(p.done_s, 0),
        p.watched, p.dismissed, p.play_count, p.last_played_at,
-       coalesce(e.progress, 0), e.status, a.episode_count, a.status, a.next_episode, a.next_airing_at
+       coalesce(e.progress, 0), e.status, a.episode_count, a.status, a.next_episode, a.next_airing_at,
+       a.key_art, a.banner_url
 FROM playback p
 JOIN anime a ON a.id = p.anime_id
 LEFT JOIN episode ep ON ep.anime_id = p.anime_id AND ep.ep_key = p.ep_key
@@ -73,14 +75,17 @@ func (s *Store) History(ctx context.Context, p Paging) (Page[HistoryEntry], erro
 			watched, dismissed int
 			duration           *float64
 			doneAt             float64
+			key, banner        *string
 		)
 		err := rows.Scan(&e.AnimeID, &e.Romaji, &e.English, &e.Cover, &e.Thumb,
 			&e.EpKey, &number, &e.Position, &duration, &doneAt,
 			&watched, &dismissed, &e.PlayCount, &e.LastPlayed,
-			&e.Progress, &e.ListStatus, &e.Episodes, &e.Airing, &e.NextEpisode, &e.NextAiringAt)
+			&e.Progress, &e.ListStatus, &e.Episodes, &e.Airing, &e.NextEpisode, &e.NextAiringAt,
+			&key, &banner)
 		if err != nil {
 			return Page[HistoryEntry]{}, err
 		}
+		e.Art = ArtFor(e.AnimeID, key, banner, e.Cover)
 
 		e.Duration = duration
 		e.Watched, e.Dismissed = watched == 1, dismissed == 1
