@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="night">#0b0d12</color>
+    <color name="moon">#6f5cff</color>
+    <color name="light">#eef1f6</color>
+
+    <style name="Yoru" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">@color/moon</item>
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>
