@@ -1,0 +1,263 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    App, Bounds, Context, Div, MouseButton, Pixels, Role, SharedString, Window, WindowControlArea, canvas, div,
+};
+use gpui_kit::TestSupportExt as _;
+
+use super::Frame;
+use super::glow::glow;
+use crate::look::{self, Class, Look, Words, u};
+use crate::nav::{self, Top};
+use crate::pages;
+use crate::parts::button::icon_button;
+use crate::parts::caption::window_buttons;
+use crate::parts::layers::{self, At};
+use crate::parts::menu::Item;
+use crate::parts::{BAR, RAIL, Space, icon, rail, ring};
+use crate::state::places::Place;
+
+const CENTRED: f32 = 1240.;
+const LOGO: f32 = 24.;
+
+pub type Spot = Rc<Cell<Bounds<Pixels>>>;
+
+pub fn measured(place: &Spot) -> impl IntoElement + use<> {
+    let place = place.clone();
+    canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {}).absolute().inset_0()
+}
+
+fn logo(class: Class, look: &Look) -> Div {
+    let name = div().title_words().text_size(u(LOGO)).line_height(u(LOGO)).text_color(look.text);
+    let dot = div().mb(u(3.)).size(u(6.)).rounded_full().bg(look.accent);
+    div()
+        .h(u(BAR))
+        .flex()
+        .flex_none()
+        .items_center()
+        .map(|all| if rail() > 0. { all.w(u(RAIL)).justify_center() } else { all.pl(u(class.side())).pr(u(12.)) })
+        .child(div().flex().items_end().gap(u(3.)).child(name.child("Yoru")).child(dot))
+}
+
+fn steps(ahead: bool, window: &Window, cx: &App) -> Vec<Item> {
+    let yoru = nav::yoru(cx);
+    let yoru = yoru.read(cx);
+    let tab = yoru.tabs(yoru.window_of(window)).open();
+    let list: Vec<_> = if ahead { tab.ahead().collect() } else { tab.behind().collect() };
+    list.into_iter()
+        .take(crate::state::tabs::MENU_STEPS)
+        .map(|(by, entry)| {
+            Item::run(entry.title(), move |window, cx| nav::step(by, window, cx)).icon(entry.place.icon())
+        })
+        .collect()
+}
+
+impl Frame {
+    fn step_button(&self, ahead: bool, there: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (id, sign, name) =
+            if ahead { ("forward", "chevron-right", "Forward") } else { ("back", "chevron-left", "Back") };
+        let place = Spot::default();
+        let at = place.clone();
+        let _ = cx;
+        div()
+            .relative()
+            .child(measured(&place))
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                let items = steps(ahead, window, cx);
+                layers::menu("", items, At::Under(at.get()), window, cx);
+            })
+            .child(icon_button(id, sign, name).off((!there).then(SharedString::default)).on_click(
+                move |_, window, cx| {
+                    if ahead {
+                        nav::forward(window, cx);
+                    } else {
+                        nav::back(window, cx);
+                    }
+                },
+            ))
+    }
+
+    fn search_field(&self, class: Class, cx: &App) -> impl IntoElement + use<> {
+        let look = look::of(cx);
+        let wide = match class {
+            Class::S => 0.,
+            Class::M => 260.,
+            Class::L => 420.,
+            Class::XL => 520.,
+        };
+        let (fill, over, line) = (look.card.opacity(0.85), look.control, look.line);
+        div()
+            .id("search")
+            .role(Role::Button)
+            .aria_label("Search shows, episodes, settings")
+            .tab_index(0)
+            .occlude()
+            .w(u(wide))
+            .h(u(44.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .rounded(u(12.))
+            .cursor_pointer()
+            .focus_visible(|field| field.shadow(ring(look)))
+            .on_click(|_, window, cx| pages::search::open(window, cx))
+            .child(
+                div()
+                    .w_full()
+                    .h(u(36.))
+                    .px(u(12.))
+                    .flex()
+                    .items_center()
+                    .gap(u(10.))
+                    .rounded(u(10.))
+                    .bg(fill)
+                    .border_1()
+                    .border_color(line)
+                    .hover(move |field| field.bg(over))
+                    .child(icon("search").size(u(16.)).text_color(look.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .body_words()
+                            .text_color(look.muted)
+                            .child(if class == Class::M { "Search" } else { "Search shows, episodes, settings" }),
+                    )
+                    .child(div().flex_none().tiny_words().text_color(look.quiet).child("Ctrl K")),
+            )
+            .test_support()
+    }
+
+    fn person(&self, cx: &App) -> impl IntoElement + use<> {
+        let look = look::of(cx);
+        let place = Spot::default();
+        let at = place.clone();
+        let over = look.control_hover;
+        div().relative().child(measured(&place)).child(
+            div()
+                .id("person")
+                .role(Role::Button)
+                .aria_label(self.face.read(cx).spoken(cx))
+                .tab_index(0)
+                .occlude()
+                .size(u(44.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .focus_visible(|it| it.shadow(ring(look)))
+                .hover(move |it| it.bg(over))
+                .on_click(move |_, window, cx| {
+                    pages::people::menu(At::UnderRight(at.get()), window, cx);
+                })
+                .child(self.face.clone())
+                .test_support(),
+        )
+    }
+
+    fn window_buttons(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
+        let look = look::of(cx);
+        window_buttons(look.body, look.control, |window, _| crate::turn_full_screen(window), window, cx)
+    }
+
+    pub fn setup_bar(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
+        let look = look::of(cx);
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top_0()
+            .h(u(BAR))
+            .flex()
+            .items_center()
+            .child(logo(Space::of(window).class, look))
+            .child(div().h_full().flex_1().window_control_area(WindowControlArea::Drag))
+            .child(self.window_buttons(window, cx))
+    }
+
+    pub fn bar(&self, top: Top, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let look = look::of(cx).clone();
+        let room = Space::of(window);
+        let class = room.class;
+        let yoru = nav::yoru(cx);
+        let (count, back, ahead) = {
+            let tabs = yoru.read(cx).tabs(self.id);
+            let open = tabs.open();
+            (tabs.list().len(), open.behind().next().is_some(), open.ahead().next().is_some())
+        };
+        let clear = top.stage && !top.scrolled && !look.plain;
+        let small = class == Class::S || count > 1;
+        let search = if small {
+            icon_button("search", "search", "Search")
+                .on_click(|_, window, cx| pages::search::open(window, cx))
+                .into_any_element()
+        } else {
+            self.search_field(class, cx).into_any_element()
+        };
+        let space = || div().h_full().min_w(u(40.)).window_control_area(WindowControlArea::Drag);
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top_0()
+            .h(u(BAR))
+            .track_focus(&self.bar_focus)
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
+            .flex()
+            .items_center()
+            .when(!clear, |bar| {
+                bar.child(div().absolute().inset_0().left(u(rail())).bg(look.page).child(glow(&look, 1.)))
+            })
+            .child(
+                logo(class, &look)
+                    .id("yoru-home")
+                    .role(Role::Link)
+                    .aria_label("Yoru, home")
+                    .cursor_pointer()
+                    .occlude()
+                    .on_click(|_, window, cx| {
+                        nav::open(Place::Home, window, cx);
+                    }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .pl(u(4.))
+                    .occlude()
+                    .child(self.step_button(false, back, cx))
+                    .child(self.step_button(true, ahead, cx)),
+            )
+            .map(|bar| {
+                if count > 1 {
+                    bar.child(div().relative().flex_none().occlude().child(search))
+                        .child(self.tab_row(class, cx))
+                        .child(space().when(matches!(class, Class::S | Class::M), |space| space.flex_1()))
+                } else if room.page >= CENTRED {
+                    let middle = div().absolute().inset_0().flex().items_center().justify_center();
+                    bar.child(space().flex_1()).child(middle.child(search))
+                } else {
+                    bar.child(space().flex_1()).child(div().relative().child(search)).child(space().flex_1())
+                }
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(4.))
+                    .pr(u(8.))
+                    .child(self.attention.clone())
+                    .child(self.moving.clone())
+                    .child(self.bell.clone())
+                    .child(self.person(cx)),
+            )
+            .child(div().relative().child(self.window_buttons(window, cx)))
+    }
+}

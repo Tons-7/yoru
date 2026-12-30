@@ -1,0 +1,608 @@
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Context, Role, SharedString, Window, WindowControlArea, div, px, white};
+use gpui_kit::TestSupportExt as _;
+
+use super::Player;
+use super::bits::{control, glass, left_words, shade, volume_icon};
+use super::seek::Seek;
+use super::{Turned, filled};
+use crate::look::{self, Words, u};
+use crate::nav;
+use crate::parts::caption::window_buttons;
+use crate::parts::controls::slider;
+use crate::parts::layers::{self, At};
+use crate::parts::menu::Item;
+use crate::parts::{BAR, ring, tip};
+use crate::player::panels::{self, Which, keymap};
+use crate::rules::keys::Action;
+use crate::rules::library::clock_time;
+use crate::rules::watching::{By, Sleep};
+use crate::state::places::{Place, Settings, Tab};
+
+const TOP: f32 = 96.;
+const BOTTOM: f32 = 180.;
+const WORDS_FROM: f32 = 1200.;
+const VOLUME: f32 = 96.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Room {
+    pub wide: f32,
+    pub tall: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    Small,
+    Middle,
+    Large,
+}
+
+impl Room {
+    pub fn fit(self) -> Fit {
+        match self.wide {
+            wide if wide < 760. => Fit::Small,
+            wide if wide < 1100. => Fit::Middle,
+            _ => Fit::Large,
+        }
+    }
+
+    pub fn scale(self) -> f32 {
+        if self.wide > 1800. { 1.25 } else { 1. }
+    }
+
+    pub fn side(self) -> f32 {
+        match self.wide {
+            wide if wide < 1100. => 12.,
+            wide if wide > 1800. => 40.,
+            _ => 24.,
+        }
+    }
+
+    pub fn bar(self) -> f32 {
+        Seek::row_height() + 56. * self.scale() + 12.
+    }
+}
+
+fn with_key(words: &str, key: String) -> SharedString {
+    if key.is_empty() { words.to_string().into() } else { format!("{words} ({key})").into() }
+}
+
+impl Player {
+    fn window_buttons(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let player = cx.weak_entity();
+        let leave = move |window: &mut Window, cx: &mut App| {
+            player.update(cx, |player, cx| player.full_screen(window, cx)).ok();
+        };
+        window_buttons(white(), glass(0.16), leave, window, cx)
+    }
+
+    pub fn top_bar(&self, room: Room, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let strip = self.panels.read(cx).dock_open(cx) && !window.is_fullscreen();
+        let core = self.core.read(cx);
+        let facts = core.facts().clone();
+        let show = core.place().map(|place| place.show);
+        let look = look::of(cx).clone();
+        let ring = ring(&look);
+        let scale = room.scale();
+        let title = div()
+            .id("show-title")
+            .min_w_0()
+            .rounded(u(8.))
+            .px(u(8.))
+            .strong_words()
+            .text_size(u(18. * scale))
+            .line_height(u(24. * scale))
+            .text_color(white())
+            .truncate()
+            .child(facts.title.clone())
+            .when(show.is_some() && !facts.title.is_empty(), |it| {
+                it.role(Role::Link)
+                    .aria_label(format!("Open {}", facts.title))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .min_h(u(44.))
+                    .flex()
+                    .items_center()
+                    .hover(|it| it.text_decoration_1().underline())
+                    .focus_visible(move |it| it.shadow(ring))
+                    .tooltip(tip("Open the show, the episode goes on in the corner"))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(|player, _, window, cx| {
+                        cx.stop_propagation();
+                        player.to_show(window, cx);
+                    }))
+            });
+        let title = if show.is_some() { title.test_support().into_any_element() } else { title.into_any_element() };
+        let line = match facts.beside.is_empty() {
+            true => facts.line.clone(),
+            false => format!("{} · {}", facts.line, facts.beside).into(),
+        };
+        let back = control("back", "arrow-left", "Back")
+            .tip(with_key("Back", "Esc".into()))
+            .on_click(cx.listener(|player, _, window, cx| player.leave(window, cx)));
+        div()
+            .id("top-bar")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(u(TOP))
+            .when(!look.plain, |it| it.bg(shade(180., 0.7)))
+            .when(look.plain, |it| it.bg(look.page))
+            .flex()
+            .items_start()
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .pl(u(room.side()))
+                    .pt(u(8.))
+                    .gap(u(4.))
+                    .child(back)
+                    .child(
+                        div().flex_1().min_w_0().flex().flex_col().child(div().flex().min_w_0().child(title)).child(
+                            div()
+                                .px(u(8.))
+                                .mt(u(-8.))
+                                .body_words()
+                                .text_size(u(14. * scale))
+                                .text_color(glass(0.75))
+                                .truncate()
+                                .child(line),
+                        ),
+                    ),
+            )
+            .child(div().id("drag").h(u(BAR)).w(u(120.)).flex_none().window_control_area(WindowControlArea::Drag))
+            .when(!strip && !window.is_fullscreen(), |it| it.child(self.window_buttons(window, cx)))
+    }
+
+    fn times(&self, cx: &Context<Self>) -> (String, String) {
+        let status = self.core.read(cx).status();
+        let at = self.seek.read(cx).shown_part().map_or(status.seconds, |part| part * status.length);
+        let right = match status.length {
+            length if length <= 0. => "0:00".into(),
+            length if self.show_length => clock_time(length),
+            length => left_words(at, length),
+        };
+        (clock_time(at), right)
+    }
+
+    fn time_button(&self, words: String, scale: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let look = look::of(cx);
+        let ring = ring(look);
+        let name = if self.show_length { "Show the time left" } else { "Show the length" };
+        div()
+            .id("time")
+            .role(Role::Button)
+            .aria_label(name)
+            .aria_value(words.clone())
+            .tab_index(0)
+            .flex_none()
+            .h(u(44.))
+            .min_w(u(56. * scale))
+            .px(u(6.))
+            .flex()
+            .items_center()
+            .justify_end()
+            .rounded(u(8.))
+            .cursor_pointer()
+            .label_words()
+            .text_size(u(14. * scale))
+            .text_color(white())
+            .focus_visible(move |it| it.shadow(ring))
+            .tooltip(tip(name))
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(|player, _, _, cx| {
+                cx.stop_propagation();
+                player.show_length = !player.show_length;
+                cx.notify();
+            }))
+            .child(words)
+            .test_support()
+    }
+
+    fn loud(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (volume, muted) = self.core.read(cx).volume();
+        let shown = if muted { 0. } else { volume * 100. };
+        let view = cx.weak_entity();
+        slider("volume", "Volume", shown, 0. ..=100.)
+            .step(5.)
+            .bare()
+            .over_picture()
+            .width(width)
+            .words(|value| format!("{}%", value.round()).into())
+            .on_change(move |value, _, cx| {
+                view.update(cx, |player, cx| player.set_volume(value / 100., false, cx)).ok();
+            })
+    }
+
+    fn volume(&self, fit: Fit, scale: f32, cx: &mut Context<Self>) -> AnyElement {
+        let (volume, muted) = self.core.read(cx).volume();
+        let key = keymap(cx).hint(Action::Mute);
+        let sign = volume_icon(volume, muted);
+        let mute = |id: &'static str| {
+            control(id, sign, if muted { "Unmute" } else { "Mute" })
+                .tip(with_key(if muted { "Unmute" } else { "Mute" }, key.clone()))
+                .scale(scale)
+        };
+        if fit == Fit::Large {
+            return div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(u(4.))
+                .child(mute("mute").on_click(cx.listener(|player, _, _, cx| player.mute(cx))))
+                .child(self.loud(VOLUME * scale, cx))
+                .into_any_element();
+        }
+        let look = look::of(cx).clone();
+        let open = self.volume_open;
+        div()
+            .relative()
+            .flex_none()
+            .child(control("volume-button", sign, "Volume").opens(open).scale(scale).on_click(cx.listener(
+                |player, _, _, cx| {
+                    player.volume_open = !player.volume_open;
+                    cx.notify();
+                },
+            )))
+            .when(open, |it| {
+                it.child(
+                    div()
+                        .id("volume-box")
+                        .occlude()
+                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .absolute()
+                        .bottom(u(56.))
+                        .left(u(-8.))
+                        .flex()
+                        .items_center()
+                        .gap(u(4.))
+                        .pl(u(4.))
+                        .pr(u(16.))
+                        .h(u(56.))
+                        .rounded(u(12.))
+                        .bg(look.float)
+                        .border_1()
+                        .border_color(look.line)
+                        .child(mute("mute").on_click(cx.listener(|player, _, _, cx| player.mute(cx))))
+                        .child(self.loud(140., cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    pub fn bottom_bar(&self, room: Room, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let look = look::of(cx).clone();
+        let (fit, scale) = (room.fit(), room.scale());
+        let core = self.core.read(cx);
+        let playing = core.status().playing;
+        let facts = core.facts().clone();
+        let guest = core.room().guest();
+        let live = core.place().is_some();
+        let over = core.over();
+        let (at, right) = self.times(cx);
+        let keys = keymap(cx);
+        let hint = |words: &str, action| with_key(words, keys.hint(action));
+        let (sign, name) = match (over, playing) {
+            (true, false) => ("rotate-ccw", "Play again"),
+            (_, true) => ("pause", "Pause"),
+            _ => ("play", "Play"),
+        };
+        let play = control("play", sign, name)
+            .tip(hint(name, Action::Play))
+            .sized(56., 28.)
+            .scale(scale)
+            .focus(&self.first)
+            .on_click(cx.listener(|player, _, _, cx| player.play_pause(cx)));
+        let jump = |id: &'static str, sign: &'static str, name: &'static str, action, by: f64| {
+            control(id, sign, name)
+                .inside("10")
+                .tip(hint(name, action))
+                .scale(scale)
+                .on_click(cx.listener(move |player, _, _, cx| player.step(by, cx)))
+        };
+        let previous = (live && !guest && !facts.lone).then(|| {
+            let known = facts.previous.is_some();
+            let words = if known { facts.previous_words.clone() } else { "This is the first episode".into() };
+            control("previous", "skip-back", "Previous episode")
+                .tip(with_key(&words, if known { keys.hint(Action::Previous) } else { String::new() }))
+                .off(!known)
+                .scale(scale)
+                .on_click(cx.listener(|player, _, _, cx| player.previous(cx)))
+        });
+        let next = (live && !guest && (!facts.lone || facts.next.is_some())).then(|| {
+            let known = facts.next.is_some();
+            let words = if known { facts.next_words.clone() } else { self.no_next(cx) };
+            control("next", "skip-forward", "Next episode")
+                .tip(with_key(&words, if known { keys.hint(Action::Next) } else { String::new() }))
+                .off(!known)
+                .scale(scale)
+                .on_click(cx.listener(|player, _, _, cx| player.next(By::Button, cx)))
+        });
+        let panels = self.panels.read(cx);
+        let (docked, tracks, tune) = (panels.dock_open(cx), panels.shows(Which::Tracks), panels.shows(Which::Settings));
+        let words = |words: &'static str| (room.wide >= WORDS_FROM).then(|| SharedString::from(words));
+        let episodes = (live && fit != Fit::Small).then(|| {
+            let (sign, name) = facts.panel();
+            control("episodes", sign, name)
+                .tip(with_key(name, "E".into()))
+                .words(words(name))
+                .opens(docked)
+                .scale(scale)
+                .on_click(cx.listener(|player, _, window, cx| player.toggle_dock(window, cx)))
+        });
+        let sound = control("audio-subtitles", "captions", "Audio & subtitles")
+            .tip(with_key("Audio & subtitles", "A".into()))
+            .words(words("Audio & subtitles"))
+            .opens(tracks)
+            .scale(scale)
+            .on_click(cx.listener(|player, _, window, cx| player.toggle(Which::Tracks, window, cx)));
+        let left = self.core.read(cx).sleep(cx).minutes_left(crate::server::now_millis());
+        let named = left.map_or("Settings".into(), |left| format!("Settings, sleep timer {left} min left"));
+        let settings = control("player-settings", "sliders-horizontal", named.clone())
+            .tip(with_key(&named, "O".into()))
+            .words(left.map(|left| format!("{left}m").into()).or_else(|| words("Settings")))
+            .opens(tune)
+            .scale(scale)
+            .on_click(cx.listener(|player, _, window, cx| player.toggle(Which::Settings, window, cx)));
+        let together = (live && fit == Fit::Large).then(|| {
+            control("together", "users", "Watch together")
+                .on(panels.in_room(cx))
+                .scale(scale)
+                .on_click(cx.listener(|player, _, window, cx| player.watch_together(window, cx)))
+        });
+        let own = (live && fit != Fit::Small).then(|| {
+            control("own-window", "picture-in-picture-2", "Own window")
+                .tip(with_key("Own window", "W".into()))
+                .scale(scale)
+                .on_click(cx.listener(|player, _, window, cx| player.own_window(window, cx)))
+        });
+        let (sign, words) = match (filled(window, cx), self.turned) {
+            (false, _) => ("maximize", "Full screen"),
+            (true, Turned::FromWindow) => ("minimize", "Leave full screen"),
+            (true, _) => ("minimize", "Back to the page, the episode goes on in the corner"),
+        };
+        let full = control("full-screen", sign, words)
+            .tip(hint(words, Action::FullScreen))
+            .scale(scale)
+            .on_click(cx.listener(|player, _, window, cx| player.full_screen(window, cx)));
+        let more = div().relative().flex_none().child(super::bits::measure(&self.more)).child(
+            control("more", "ellipsis", "More")
+                .opens(false)
+                .scale(scale)
+                .on_click(cx.listener(move |player, _, window, cx| player.more_menu(fit, window, cx))),
+        );
+        let small = fit == Fit::Small;
+        let jumps = (!small).then(|| {
+            [
+                jump("back-ten", "rotate-ccw", "Back 10 seconds", Action::Back10, -10.),
+                jump("forward-ten", "rotate-cw", "Forward 10 seconds", Action::Forward10, 10.),
+            ]
+        });
+        let left_time = div()
+            .flex_none()
+            .min_w(u(48. * scale))
+            .label_words()
+            .text_size(u(14. * scale))
+            .text_color(white())
+            .child(at);
+        div()
+            .id("bottom-bar")
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(u(BOTTOM))
+            .when(!look.plain, |it| it.bg(shade(0., 0.8)))
+            .flex()
+            .flex_col()
+            .justify_end()
+            .child(
+                div()
+                    .occlude()
+                    .on_mouse_move(cx.listener(|player, event, _, cx| player.moved(event, cx)))
+                    .on_click_quiet()
+                    .when(look.plain, |it| it.bg(look.page))
+                    .px(u(room.side()))
+                    .pb(u(12.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(8.))
+                            .child(left_time)
+                            .child(self.seek.clone())
+                            .child(self.time_button(right, scale, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(4.))
+                            .child(play)
+                            .children(jumps.into_iter().flatten())
+                            .children(previous.filter(|_| fit == Fit::Large))
+                            .children(next)
+                            .child(self.volume(fit, scale, cx))
+                            .child(div().flex_1())
+                            .children(episodes)
+                            .child(sound)
+                            .child(settings)
+                            .children(together)
+                            .children(own)
+                            .child(full)
+                            .child(more),
+                    ),
+            )
+    }
+
+    pub fn sleeps(&self, cx: &App) -> Vec<Item> {
+        let (sleep, now) = (self.core.read(cx).sleep(cx), crate::server::now_millis());
+        let times = Sleep::MINUTES.map(|minutes| (Sleep::after(minutes, now), format!("{minutes} minutes")));
+        std::iter::once((Sleep::Off, "Off".to_string()))
+            .chain(times)
+            .chain([(Sleep::EndOfEpisode, "End of episode".to_string())])
+            .map(|(to, words)| {
+                let core = self.core.clone();
+                let chosen = match (sleep, to) {
+                    (Sleep::At { minutes: now, .. }, Sleep::At { minutes, .. }) => now == minutes,
+                    (now, to) => now == to,
+                };
+                Item::run(words, move |_, cx| core.update(cx, |core, cx| core.set_sleep(to, cx))).ticked(chosen)
+            })
+            .collect()
+    }
+
+    pub fn more_menu(&mut self, fit: Fit, window: &mut Window, cx: &mut Context<Self>) {
+        let player = cx.weak_entity();
+        let act = |words: &str, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            let player = player.clone();
+            Item::run(words.to_string(), move |window, cx| {
+                player.update(cx, |player, cx| run(player, window, cx)).ok();
+            })
+        };
+        let core = self.core.read(cx);
+        let (live, guest) = (core.place().is_some(), core.room().guest());
+        let facts = core.facts().clone();
+        let keys = keymap(cx);
+        let cannot = self.desk.read(cx).cannot.clone();
+        let now = crate::server::now_millis();
+        let (sleep, sleeps) = (core.sleep(cx), self.sleeps(cx));
+        let mut items = Vec::new();
+        if live && fit != Fit::Large {
+            if !guest && !facts.lone {
+                items.push(
+                    act("Previous episode", |player, _, cx| player.previous(cx))
+                        .icon("skip-back")
+                        .keys(keys.hint(Action::Previous))
+                        .off(facts.previous.is_none().then(|| SharedString::from("This is the first episode"))),
+                );
+            }
+            if fit == Fit::Small {
+                let (sign, name) = facts.panel();
+                items.push(act(name, |player, window, cx| player.toggle_dock(window, cx)).icon(sign));
+                items.push(
+                    act("Own window", |player, window, cx| player.own_window(window, cx))
+                        .icon("picture-in-picture-2")
+                        .keys("W"),
+                );
+            }
+            items.push(act("Watch together", |player, window, cx| player.watch_together(window, cx)).icon("users"));
+            items.push(Item::line());
+        }
+        if live {
+            items.push(
+                act(release_words(core.by_hand()), |player, window, cx| player.choose_release(window, cx))
+                    .icon("arrow-left-right")
+                    .keys("R")
+                    .off(cannot.release.clone()),
+            );
+        }
+        items.push(act("From the start", |player, _, cx| player.seek_to(0., cx)).icon("rotate-ccw"));
+        items.push(
+            act("Focus", |player, window, cx| player.focus_only(window, cx))
+                .icon("eye")
+                .note("Hides the title and the panel")
+                .keys(keys.hint(Action::Focus))
+                .ticked(self.panels.read(cx).alone()),
+        );
+        items.push(
+            act("Screenshot", |player, _, cx| player.screenshot(cx))
+                .icon("camera")
+                .keys(keys.hint(Action::Screenshot))
+                .off(cannot.screenshot.clone()),
+        );
+        items.push(Item::more("Sleep timer", sleeps).icon("timer").note(sleep.words(now)));
+        items.push(
+            act("Playback info", |player, window, cx| player.toggle(Which::Info, window, cx))
+                .icon("info")
+                .keys(keys.hint(Action::Info)),
+        );
+        if live {
+            items.push(Item::line());
+            items.push(
+                act("Cast to a TV", |player, window, cx| player.cast(window, cx))
+                    .icon("cast")
+                    .note("Opens in your browser")
+                    .off(self.cannot_cast(cx).map(SharedString::from)),
+            );
+            let chosen = core.prefs(cx).map(|prefs| prefs.word("playback.player").to_string()).unwrap_or_default();
+            let (words, inside) = outside_words(&chosen);
+            items.push(match inside {
+                true => act(words, |_, window, cx| outside_settings(window, cx)).icon("external-link"),
+                false => act(words, |player, _, cx| player.open_outside(cx)).icon("external-link"),
+            });
+        }
+        items.push(Item::line());
+        items
+            .push(act("Keyboard shortcuts", |_, window, cx| panels::keys::open(window, cx)).icon("keyboard").keys("?"));
+        layers::menu("", items, At::Above(self.more.get()), window, cx);
+    }
+
+    pub fn to_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(show) = self.core.read(cx).place().map(|place| place.show) else { return };
+        self.end_full_screen(window);
+        self.keep_going(cx);
+        nav::open(Place::Show(show), window, cx);
+    }
+}
+
+pub fn outside_words(player: &str) -> (&'static str, bool) {
+    match player {
+        "mpv" => ("Open in mpv", false),
+        "vlc" => ("Open in VLC", false),
+        _ => ("Use mpv or VLC instead…", true),
+    }
+}
+
+pub fn outside_settings(window: &mut Window, cx: &mut App) {
+    let settings = Settings { tab: Some(Tab::Playback), row: "playback.player".into(), ..Settings::default() };
+    nav::open(Place::Settings(settings), window, cx);
+}
+
+pub fn release_words(by_hand: bool) -> &'static str {
+    if by_hand { "Release chosen" } else { "Choose release" }
+}
+
+pub trait QuietClick {
+    fn on_click_quiet(self) -> gpui::Stateful<gpui::Div>;
+}
+
+impl QuietClick for gpui::Div {
+    fn on_click_quiet(self) -> gpui::Stateful<gpui::Div> {
+        self.id("controls")
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .min_h(px(1.))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room(wide: f32) -> Room {
+        Room { wide, tall: 700. }
+    }
+
+    #[test]
+    fn the_bar_fits_the_picture_and_not_the_window() {
+        assert_eq!([700., 900., 1360., 2560.].map(|wide| room(wide).fit()), {
+            [Fit::Small, Fit::Middle, Fit::Large, Fit::Large]
+        });
+        assert_eq!([900., 1360., 2560.].map(|wide| room(wide).side()), [12., 24., 40.]);
+        assert_eq!((room(1360.).scale(), room(2560.).scale()), (1., 1.25));
+    }
+
+    #[test]
+    fn tips_name_their_key_when_there_is_one() {
+        assert_eq!(with_key("Mute", "M".into()).as_ref(), "Mute (M)");
+        assert_eq!(with_key("Mute", String::new()).as_ref(), "Mute");
+    }
+}

@@ -1,0 +1,355 @@
+use std::path::PathBuf;
+
+use futures::StreamExt as _;
+use gpui::prelude::*;
+use gpui::{App, Context, Entity, Global, SharedString, Task, Window};
+
+use crate::images;
+use crate::pages;
+use crate::pages::settings::own;
+use crate::server::live::Stale;
+use crate::server::schedule::{Note, Which};
+use crate::server::shows::ListStatus;
+use crate::server::{Client, Place, Reply};
+use crate::state::{store, undo};
+use crate::system::link::Link;
+use crate::system::notify::{Alert, Button, Click, Notice, Notices, fresh, keep_picture};
+use crate::system::{News, post};
+
+const NEWEST: i64 = 100;
+const TEST: &str = "yoru-test";
+const NOTE: &str = "note=";
+
+struct Ready {
+    notice: Notice,
+    read: Vec<i64>,
+}
+
+fn folder() -> Option<PathBuf> {
+    crate::state::folder("alerts")
+}
+
+fn alert(note: &Note) -> Alert {
+    Alert {
+        id: note.id,
+        kind: note.kind.word().into(),
+        show: note.anime_id.unwrap_or_default(),
+        episode: note.episode.and_then(|episode| u32::try_from(episode).ok()).unwrap_or_default(),
+        title: note.title.clone(),
+        body: note.body.clone(),
+        name: note.show.clone(),
+        read: note.read,
+    }
+}
+
+fn chosen(notes: &[Note], ids: &[i64]) -> Vec<Ready> {
+    let alerts: Vec<Alert> = notes.iter().filter(|note| ids.contains(&note.id)).map(alert).collect();
+    let (notices, _) = fresh(&alerts, Some(0));
+    let read = |notice: &Notice| alerts.iter().find(|alert| alert.tag() == notice.tag).map(|alert| vec![alert.id]);
+    notices.into_iter().map(|notice| Ready { read: read(&notice).unwrap_or_default(), notice }).collect()
+}
+
+fn episode_of(link: &Link) -> Option<(i64, i64)> {
+    match link {
+        Link::Watch { show, episode } => Some((*show, i64::from(*episode))),
+        Link::Show(show) => Some((*show, 1)),
+        _ => None,
+    }
+}
+
+fn press(button: Button, show: i64, episode: i64, yoru: &Client) -> Reply<String> {
+    match button {
+        Button::Download => yoru.download(show, episode, 0).map(|()| format!("Episode {episode} is in your downloads")),
+        Button::UpNext => yoru.add_up_next(show, episode).map(|_| format!("Episode {episode} is in Up next")),
+        Button::Follow => yoru.set_alerts(show, true).map(|_| "Following: new episodes will alert you".into()),
+        Button::Plan => yoru.set_status(show, ListStatus::Planning, None, true).map(|told| {
+            let new = told.status == ListStatus::Planning;
+            if new { "Added to Plan to watch" } else { "Already on your list" }.into()
+        }),
+    }
+}
+
+fn changed(button: Button) -> Stale {
+    match button {
+        Button::Download => Stale::after_download_change(),
+        Button::UpNext => Stale::after_up_next(),
+        Button::Follow => Stale::after_alert_switch(),
+        Button::Plan => Stale::after_list_change(),
+    }
+}
+
+fn refused(button: Button, why: &str) -> String {
+    let what = match button {
+        Button::Download => "Couldn't download",
+        Button::UpNext => "Couldn't add it to Up next",
+        Button::Follow => "Couldn't follow",
+        Button::Plan => "Couldn't add it to Plan to watch",
+    };
+    if why.is_empty() { format!("{what}. Try again in a minute.") } else { format!("{what}: {why}") }
+}
+
+fn gather(yoru: &Client, place: &Place, ids: &[i64]) -> Vec<Ready> {
+    let notes = match yoru.notes(NEWEST, false) {
+        Ok(notes) => notes.items,
+        Err(fault) => {
+            eprintln!("alerts not read: {fault}");
+            return Vec::new();
+        }
+    };
+    let mut ready = chosen(&notes, ids);
+    let Some(folder) = folder() else { return ready };
+    for ready in &mut ready {
+        let id = ready.read.first();
+        let cover =
+            notes.iter().find(|note| Some(&note.id) == id).and_then(|note| Some((note.id, note.cover.clone()?)));
+        let Some((id, cover)) = cover else { continue };
+        let bytes = images::fetch_once(&place.base, &cover);
+        ready.notice.picture = bytes.and_then(|bytes| keep_picture(&folder, id, &bytes).ok());
+    }
+    ready
+}
+
+pub fn allowed() -> bool {
+    Notices::new(post().0, true).is_ok_and(|notices| notices.allowed())
+}
+
+pub fn show_without_window(place: &Place, ids: &[i64]) -> bool {
+    let (post, _clicks) = post();
+    let Ok(mut notices) = Notices::new(post, true) else { return false };
+    let mut ready = gather(&Client::new(place.clone()), place, ids);
+    for ready in &mut ready {
+        ready.notice.link = Link::Shared(marked(&ready.notice.link.address(), &ready.read));
+        ready.notice.buttons.clear();
+    }
+    !ready.is_empty()
+        && ready
+            .iter()
+            .all(|ready| notices.show(&ready.notice).inspect_err(|error| eprintln!("alert: {error}")).is_ok())
+}
+
+fn marked(link: &str, read: &[i64]) -> String {
+    let Some(id) = read.first() else { return link.into() };
+    format!("{link}{}{NOTE}{id}", if link.contains('?') { '&' } else { '?' })
+}
+
+fn unmarked(link: &str) -> (&str, Option<i64>) {
+    let split = link.rsplit_once(['?', '&']).and_then(|(link, last)| Some((link, last.strip_prefix(NOTE)?)));
+    split.map_or((link, None), |(link, id)| (link, id.parse().ok()))
+}
+
+fn signed_in(link: &str) -> Option<(&'static str, &str)> {
+    let (head, rest) = link.trim().split_once("://")?;
+    let place = rest.strip_prefix("signed-in/").filter(|_| head.eq_ignore_ascii_case("yoru"))?;
+    let (tracker, why) = place.split_once("?why=").unwrap_or((place, ""));
+    let name = match tracker.trim_end_matches('/') {
+        "anilist" => "AniList",
+        "mal" => "MyAnimeList",
+        _ => return None,
+    };
+    Some((name, why))
+}
+
+pub fn open(link: &str, window: &mut Window, cx: &mut App) {
+    if let Some((name, why)) = signed_in(link) {
+        if why.is_empty() {
+            undo::say(format!("Signed in to {name}"), cx);
+        } else {
+            undo::warn(pages::settings::sign_in_trouble(why, name), None, cx);
+        }
+        return store::make_old(Stale::everything(), cx);
+    }
+    let (link, id) = unmarked(link);
+    if let Some(id) = id {
+        pages::notices::read(Which::These(vec![id]), cx);
+    }
+    pages::search::open_link(link, window, cx);
+}
+
+pub struct Alerts {
+    notices: Notices,
+    shown: Vec<Shown>,
+    _clicks: Task<()>,
+}
+
+struct Shown {
+    notice: Notice,
+    read: Vec<i64>,
+}
+
+struct Held(Entity<Alerts>);
+
+impl Global for Held {}
+
+pub fn start(window: &mut Window, cx: &mut App) {
+    let (post, clicks) = post();
+    let notices = match Notices::new(post, false) {
+        Ok(notices) => notices,
+        Err(error) => return eprintln!("alerts can't show: {error}"),
+    };
+    let alerts = cx.new(|cx| Alerts { notices, shown: Vec::new(), _clicks: listen(clicks, window, cx) });
+    cx.set_global(Held(alerts));
+    pages::notices::test_with(test, cx);
+    pages::settings::test_alert_with(test, cx);
+}
+
+fn listen(mut clicks: News<Click>, window: &mut Window, cx: &mut Context<Alerts>) -> Task<()> {
+    cx.spawn_in(window, async move |alerts, cx| {
+        while let Some(click) = clicks.next().await {
+            let done = alerts.update_in(cx, |alerts, window, cx| {
+                let at = alerts.shown.iter().position(|shown| shown.notice.tag == click.tag);
+                let shown = at.map(|at| alerts.shown.remove(at));
+                if let Some(button) = click.button {
+                    return shown.into_iter().for_each(|shown| alerts.press(button, shown, cx));
+                }
+                window.activate_window();
+                let Some(shown) = shown else { return };
+                window.defer(cx, move |window, cx| {
+                    if !shown.read.is_empty() {
+                        pages::notices::read(Which::These(shown.read), cx);
+                    }
+                    pages::search::open_link(&shown.notice.link.address(), window, cx);
+                });
+            });
+            if done.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+pub fn show(ids: Vec<i64>, cx: &mut App) {
+    if !own::alerts(cx) {
+        return;
+    }
+    let Some(alerts) = cx.try_global::<Held>().map(|held| held.0.clone()) else { return };
+    let yoru = store::here(cx).read(cx).yoru().clone();
+    let place = Place::at(yoru.base());
+    cx.spawn(async move |cx| {
+        let ready = cx.background_spawn(async move { gather(&yoru, &place, &ids) }).await;
+        alerts.update(cx, |alerts, _| ready.into_iter().for_each(|ready| alerts.add(ready)));
+    })
+    .detach();
+}
+
+fn test(cx: &mut App) -> Result<(), SharedString> {
+    let alerts = cx.try_global::<Held>().map(|held| held.0.clone());
+    let alerts = alerts.ok_or("Alerts can't show on this computer")?;
+    alerts.update(cx, |alerts, _| {
+        if !alerts.notices.allowed() {
+            return Err("Notifications for Yoru are off in this computer's settings".into());
+        }
+        let notice = Notice {
+            tag: TEST.into(),
+            title: "Yoru".into(),
+            body: "Alerts work on this computer.".into(),
+            link: Link::Page { name: "notifications", query: String::new() },
+            buttons: Vec::new(),
+            picture: None,
+            quiet: false,
+        };
+        alerts.notices.show(&notice).map_err(|_| SharedString::from("This computer didn't show the alert"))
+    })
+}
+
+impl Alerts {
+    fn add(&mut self, ready: Ready) {
+        if let Err(error) = self.notices.show(&ready.notice) {
+            return eprintln!("alert: {error}");
+        }
+        self.shown.retain(|shown| shown.notice.tag != ready.notice.tag);
+        self.shown.push(Shown { notice: ready.notice, read: ready.read });
+    }
+
+    fn press(&mut self, button: Button, shown: Shown, cx: &mut Context<Self>) {
+        let Some((show, episode)) = episode_of(&shown.notice.link) else { return };
+        let yoru = store::here(cx).read(cx).yoru().clone();
+        cx.spawn(async move |alerts, cx| {
+            let told = cx.background_spawn(async move { press(button, show, episode, &yoru) }).await;
+            let ready = match told {
+                Ok(done) => {
+                    cx.update(|cx| {
+                        store::make_old(changed(button), cx);
+                        pages::notices::read(Which::These(shown.read), cx);
+                    });
+                    let link = match button {
+                        Button::Download => Link::Page { name: "downloads", query: String::new() },
+                        _ => Link::Show(show),
+                    };
+                    let (title, body) = (shown.notice.title, done);
+                    Ready {
+                        notice: Notice { title, body, link, buttons: Vec::new(), ..shown.notice },
+                        read: Vec::new(),
+                    }
+                }
+                Err(fault) => {
+                    let body = refused(button, &fault.words);
+                    Ready { notice: Notice { body, ..shown.notice }, read: shown.read }
+                }
+            };
+            alerts.update(cx, |alerts, _| alerts.add(ready)).ok();
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::schedule::Notice as Kind;
+
+    fn note(id: i64) -> Note {
+        Note {
+            id,
+            kind: Kind::Release,
+            anime_id: Some(21),
+            episode: Some(7),
+            title: "Episode 7 is out".into(),
+            show: "One Piece".into(),
+            ..Note::default()
+        }
+    }
+
+    #[test]
+    fn only_the_asked_alerts_show() {
+        let notes = [note(3), note(2), note(1)];
+        let ready = chosen(&notes, &[1, 3]);
+        assert_eq!(ready.iter().map(|ready| ready.read.clone()).collect::<Vec<_>>(), [vec![1], vec![3]]);
+        assert_eq!(ready[0].notice.link, Link::Watch { show: 21, episode: 7 });
+        assert_eq!((ready[0].notice.title.as_str(), ready[0].notice.body.as_str()), ("One Piece", "Episode 7 is out"));
+        assert_eq!(ready[0].notice.buttons, [Button::Download, Button::UpNext]);
+        assert_eq!(episode_of(&ready[0].notice.link), Some((21, 7)));
+        assert_eq!(episode_of(&Link::Page { name: "notifications", query: String::new() }), None);
+    }
+
+    #[test]
+    fn the_browser_tells_how_a_sign_in_went() {
+        assert_eq!(signed_in("yoru://signed-in/anilist"), Some(("AniList", "")));
+        assert_eq!(signed_in("YORU://signed-in/mal/?why=declined"), Some(("MyAnimeList", "declined")));
+        for other in ["yoru://signed-in/other", "yoru://anime/21", "https://signed-in/anilist", ""] {
+            assert_eq!(signed_in(other), None);
+        }
+    }
+
+    #[test]
+    fn a_button_that_failed_says_why() {
+        assert_eq!(refused(Button::Download, "The disk is full."), "Couldn't download: The disk is full.");
+        assert_eq!(refused(Button::UpNext, ""), "Couldn't add it to Up next. Try again in a minute.");
+    }
+
+    #[test]
+    fn an_alert_opened_later_still_knows_which_it_was() {
+        for link in ["yoru://watch/21/7", "yoru://settings?tab=About"] {
+            assert_eq!(unmarked(&marked(link, &[5])), (link, Some(5)));
+            assert_eq!(unmarked(&marked(link, &[])), (link, None));
+        }
+        assert_eq!(unmarked("https://anilist.co/anime/21"), ("https://anilist.co/anime/21", None));
+    }
+
+    #[test]
+    fn many_alerts_are_one_and_read_ones_none() {
+        let mut notes: Vec<Note> = (1..=5).map(note).collect();
+        assert_eq!(chosen(&notes, &[1, 2, 3, 4, 5]).len(), 1);
+        notes[0].read = true;
+        assert!(chosen(&notes, &[1]).is_empty());
+    }
+}

@@ -1,0 +1,589 @@
+use gpui::prelude::*;
+use gpui::{App, Axis, Context, Div, Entity, FocusHandle, Focusable, ScrollHandle, SharedString, Task, Window, div};
+
+use super::bits::{EPISODE, PC, SHOW, go, heading, line, note, pick, plain, segments, switch};
+use super::desk::{Desk, Own, QUALITY, SHARPER_HERE, SMOOTH_HERE, SPEEDS, Tune};
+use super::kept;
+use super::room::{self, Session};
+use super::skips::Skips;
+use crate::look::{self, Look, Words as _, u};
+use crate::parts::button::button;
+use crate::parts::glide::Glide;
+use crate::rules::room::NORMAL_SPEED;
+use crate::rules::skipping::{Choice, HOST_DECIDES, Mode, Part};
+use crate::rules::watching::Sleep;
+use crate::server::now_millis;
+use crate::video::motion_missing;
+
+const TAB: &str = "yoru.player.settingsTab";
+const CREDIT: &str = "Frame generation by FlyHigh Engine (Apache 2.0); model under CC BY-NC 4.0.";
+const NO_MOTION: &str = "Not on this PC yet. Get it in Settings, About, under Programs Yoru uses.";
+const STOPPED: &str = "Off for this episode: this device fell behind.";
+const SKIP_HINT: &str = "Button shows Skip while it plays. Auto skips by itself, with Undo.";
+const EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+
+const TABS: [(&str, &str); 3] = [("picture", "Picture"), ("sound", "Sound"), ("playback", "Playback")];
+const LEVELS: [(&str, &str); 3] = [("off", "Off"), ("medium", "Medium"), ("high", "High")];
+const HERE: [(&str, &str, &str); 5] = [
+    ("auto", "Auto", "Follows the switch and steps down if this PC falls behind."),
+    ("off", "Off", "Never on this device."),
+    ("light", "Light", "Sharpens, and enlarges on screens bigger than the video. Cheapest; for weak graphics."),
+    ("balanced", "Balanced", "The medium networks: about a quarter of the work of Full."),
+    ("full", "Full", "The very large networks. For a dedicated graphics card."),
+];
+const SMOOTH_ON: [(&str, &str, &str); 3] = [
+    ("auto", "Auto", "Follows the switch."),
+    ("off", "Off", "Never on this device."),
+    ("on", "On", "Always on this device."),
+];
+const RATES: [(&str, &str); 4] = [("auto", "Auto"), ("low", "Lowest"), ("mid", "Middle"), ("high", "Highest")];
+const QUALITIES: [(&str, &str); 5] =
+    [("auto", "Auto"), ("original", "Original"), ("1080", "1080p"), ("720", "720p"), ("480", "480p")];
+const MODES: [(&str, &str, &str); 6] = [
+    ("A", "A · Restore", "Sharpens soft, blurry lines. Safe default for most 1080p web releases."),
+    (
+        "B",
+        "B · Soft restore",
+        "Gentler. Better when the source is noisy rather than blurry, since it will not harden compression artefacts.",
+    ),
+    (
+        "C",
+        "C · Denoise only",
+        "Upscales and denoises without touching linework. Cheapest, and the right pick for clean Blu-ray sources.",
+    ),
+    ("A+A", "A+A · Restore twice", "Mode A run again. For heavily degraded or low-resolution sources like 480p."),
+    (
+        "B+B",
+        "B+B · Soft restore twice",
+        "Mode B run again, for low-resolution sources that are noisy rather than blurry.",
+    ),
+    (
+        "C+A",
+        "C+A · Denoise then restore",
+        "Cleans the noise first, then rebuilds lines. For sources that are both noisy and soft.",
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Main,
+    Sharper,
+    Smooth,
+    Skips,
+    Sleep,
+}
+
+pub struct TunePanel {
+    desk: Entity<Desk>,
+    session: Entity<Session>,
+    no_motion: bool,
+    focus: FocusHandle,
+    back: FocusHandle,
+    scroll: ScrollHandle,
+    glide: Glide,
+    tab: String,
+    page: Page,
+    skips: Skips,
+    _clock: Task<()>,
+}
+
+impl Focusable for TunePanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+fn mode_key(mode: &str) -> String {
+    mode.to_uppercase()
+}
+
+fn mode_name(mode: &str) -> &'static str {
+    MODES.iter().find(|(known, ..)| *known == mode_key(mode)).map_or(MODES[0].1, |(_, name, _)| name)
+}
+
+fn sharper_words(here: &str, mode: &str) -> String {
+    let name = |here: &str| HERE.iter().find(|(value, ..)| *value == here).map(|(_, name, _)| *name);
+    match here {
+        "off" => "Off on this PC".into(),
+        "light" => "Light".into(),
+        "auto" => mode_name(mode).into(),
+        here => match name(here) {
+            Some(name) => format!("{name} · {}", mode_key(mode)),
+            None => mode_name(mode).into(),
+        },
+    }
+}
+
+fn smooth_words(here: &str) -> &'static str {
+    match here {
+        "off" => "Off on this PC",
+        "on" => "Always on this PC",
+        _ => "Auto",
+    }
+}
+
+fn hint(list: &[(&str, &str, &'static str)], chosen: &str) -> &'static str {
+    list.iter().find(|(value, ..)| *value == chosen).map_or("", |(.., hint)| hint)
+}
+
+fn pairs<const N: usize>(list: [(&'static str, &'static str, &'static str); N]) -> [(&'static str, &'static str); N] {
+    list.map(|(value, label, _)| (value, label))
+}
+
+fn rate_facts(fps: f64, screen: f64) -> Option<String> {
+    let number = |value: f64| {
+        let text = format!("{value:.3}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    let episode = (fps > 0.).then(|| format!("Episode {} fps", number(fps)));
+    let screen = (screen > 0.).then(|| format!("Screen {screen:.0} Hz"));
+    let parts: Vec<String> = episode.into_iter().chain(screen).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+impl TunePanel {
+    pub fn new(desk: Entity<Desk>, cx: &mut Context<Self>) -> Self {
+        let scroll = ScrollHandle::new();
+        let session = room::session(cx);
+        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        cx.observe(&desk, |_, _, cx| cx.notify()).detach();
+        let clock = cx.spawn(async move |panel, cx| {
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                if panel.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        });
+        let tab = kept::word(TAB, cx);
+        let known = TABS.iter().any(|(value, _)| *value == tab);
+        Self {
+            desk,
+            session,
+            no_motion: motion_missing(),
+            focus: cx.focus_handle(),
+            back: cx.focus_handle(),
+            glide: Glide::new(scroll.clone(), Axis::Vertical),
+            scroll,
+            tab: if known { tab } else { TABS[0].0.into() },
+            page: Page::Main,
+            skips: Skips::default(),
+            _clock: clock,
+        }
+    }
+
+    fn turn(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.skips = Skips::default();
+        self.scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+        if page == Page::Main { &self.focus } else { &self.back }.focus(window, cx);
+        cx.notify();
+    }
+
+    fn turns(&self, page: Page, cx: &mut Context<Self>) -> impl Fn(&mut Window, &mut App) + 'static {
+        let panel = cx.weak_entity();
+        move |window, cx| {
+            panel.update(cx, |panel, cx| panel.turn(page, window, cx)).ok();
+        }
+    }
+
+    fn saves(&self, key: &'static str) -> impl Fn(&str, &mut Window, &mut App) + 'static {
+        let desk = self.desk.clone();
+        move |value, _, cx| desk.update(cx, |desk, cx| desk.save(key, value, cx))
+    }
+
+    fn flips(&self, key: &'static str, on: bool) -> impl Fn(&mut Window, &mut App) + 'static {
+        let desk = self.desk.clone();
+        move |_, cx| desk.update(cx, |desk, cx| desk.save(key, (!on).to_string(), cx))
+    }
+
+    fn owns(&self, change: impl Fn(&mut Own) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
+        let desk = self.desk.clone();
+        move |_, cx| desk.update(cx, |desk, cx| desk.own(&change, cx))
+    }
+
+    fn here(&self, key: &'static str) -> impl Fn(&str, &mut Window, &mut App) + 'static {
+        let desk = self.desk.clone();
+        move |value, _, cx| desk.update(cx, |desk, cx| desk.device(key, value, cx))
+    }
+
+    fn sharper(&self, tune: &Tune, cx: &mut Context<Self>) -> Div {
+        let desk = self.desk.read(cx);
+        let off = desk.cannot.sharper.clone();
+        let differs = desk.own.sharper_differs(&desk.prefs(cx));
+        let on = tune.sharper;
+        let default = self.desk.clone();
+        let (as_default, mode) = (tune.sharper, tune.mode.clone());
+        let running = desk.facts.sharper.clone();
+        let about = if on && !running.is_empty() { running } else { "Clearer lines, with Anime4K.".into() };
+        div()
+            .child(
+                switch("sharper", "Sharper picture", on)
+                    .under(about)
+                    .off(off.clone())
+                    .does(self.owns(move |own| own.sharper = Some(!on))),
+            )
+            .child(
+                go("sharper-options", "Sharper options", sharper_words(&tune.sharper_here, &tune.mode))
+                    .off(off.map(|_| SharedString::default()))
+                    .does(self.turns(Page::Sharper, cx)),
+            )
+            .when(differs, |all| {
+                all.child(plain("sharper-default", "Save as my default", Some("save")).does(move |_, cx| {
+                    default.update(cx, |desk, cx| {
+                        desk.save("playback.anime4k", as_default.to_string(), cx);
+                        desk.save("playback.anime4k_mode", mode.clone(), cx);
+                        desk.own(|own| (own.sharper, own.mode) = (None, None), cx);
+                    });
+                }))
+            })
+    }
+
+    fn sharper_options(&self, tune: &Tune, look: &Look, cx: &mut Context<Self>) -> Div {
+        let light = tune.sharper_here == "light" || self.desk.read(cx).facts.sharper.contains("light");
+        let chosen = mode_key(&tune.mode);
+        let rows = MODES.map(|(value, name, about)| {
+            pick(("mode", value.len() * 10 + usize::from(value.as_bytes()[0])), name, chosen == value)
+                .under(about)
+                .does(self.owns(move |own| own.mode = Some(value.into())))
+        });
+        div()
+            .child(
+                segments("sharper-here", "On this PC", pairs(HERE), tune.sharper_here.clone(), self.here(SHARPER_HERE))
+                    .under(hint(&HERE, &tune.sharper_here)),
+            )
+            .child(line(look))
+            .child(heading("Mode", EPISODE, look))
+            .when(light, |all| all.child(note("Modes need Balanced or Full.", look)))
+            .children(rows)
+    }
+
+    fn smooth_options(&self, tune: &Tune, look: &Look, cx: &mut Context<Self>) -> Div {
+        let desk = self.desk.read(cx);
+        let still = desk.cannot.smooth.clone().map(|_| SharedString::default());
+        let facts = desk.facts.clone();
+        let held = tune.held;
+        let rates = match facts.rates.is_empty() {
+            true => RATES.map(|(value, label)| (value.into(), label.into())).to_vec(),
+            false => facts.rates.clone(),
+        };
+        let listed = facts.rate.is_empty() || rates.iter().any(|(value, _)| *value == tune.rate);
+        let picked = if listed { tune.rate.clone() } else { facts.rate.to_string() };
+        let rate = self.desk.clone();
+        let both = tune.sharper && tune.smooth && tune.sharper_here != "off";
+        div()
+            .child(
+                segments("smooth-here", "On this PC", pairs(SMOOTH_ON), &tune.smooth_here, self.here(SMOOTH_HERE))
+                    .under(hint(&SMOOTH_ON, &tune.smooth_here))
+                    .off(still.clone()),
+            )
+            .child(
+                segments("rate", "Frame rate", rates, picked, move |value, _, cx| {
+                    let value = value.to_string();
+                    rate.update(cx, |desk, cx| desk.own(|own| own.rate = Some(value), cx));
+                })
+                .under(facts.rate_hint.clone())
+                .off(still.clone()),
+            )
+            .child(
+                switch("held", "Smooth held drawings", held)
+                    .under("Smooths characters too, not just the camera. Fast moves can look blurry.")
+                    .off(still)
+                    .does(self.owns(move |own| own.held = Some(!held))),
+            )
+            .child(line(look))
+            .when(both, |all| {
+                let words = format!("Anime4K ({}) runs too, before the frames are added.", mode_key(&tune.mode));
+                all.child(note(words, look))
+            })
+            .children(rate_facts(facts.fps, facts.screen).map(|facts| note(facts, look)))
+            .child(note(CREDIT, look))
+    }
+
+    fn smooth(&self, tune: &Tune, cx: &mut Context<Self>) -> Div {
+        let desk = self.desk.read(cx);
+        let off = desk.cannot.smooth.clone();
+        let facts = &desk.facts;
+        let differs = desk.own.smooth_differs(&desk.prefs(cx));
+        let on = tune.smooth;
+        let about: SharedString = match on {
+            _ if self.no_motion => NO_MOTION.into(),
+            true if facts.smooth_stopped => STOPPED.into(),
+            true if !facts.smooth.is_empty() => facts.smooth.clone(),
+            _ => "More frames, made on this PC.".into(),
+        };
+        let default = self.desk.clone();
+        let saved = (tune.smooth, tune.rate.clone(), tune.held);
+        div()
+            .child(
+                switch("smooth", "Smooth motion", on)
+                    .under(about)
+                    .off(off.clone())
+                    .does(self.owns(move |own| own.smooth = Some(!on))),
+            )
+            .child(
+                go("smooth-options", "Smooth options", smooth_words(&tune.smooth_here))
+                    .off(off.map(|_| SharedString::default()))
+                    .does(self.turns(Page::Smooth, cx)),
+            )
+            .when(differs, |all| {
+                all.child(plain("smooth-default", "Save as my default", Some("save")).does(move |_, cx| {
+                    let (on, rate, held) = saved.clone();
+                    default.update(cx, |desk, cx| {
+                        desk.save("playback.smooth", on.to_string(), cx);
+                        desk.save("playback.smooth_rate", rate, cx);
+                        desk.save("playback.smooth_held", held.to_string(), cx);
+                        desk.own(|own| (own.smooth, own.rate, own.held) = (None, None, None), cx);
+                    });
+                }))
+            })
+    }
+
+    fn picture(&self, tune: &Tune, look: &Look, cx: &mut Context<Self>) -> Div {
+        let desk = self.desk.read(cx);
+        let (soften, fill) = (tune.soften, tune.fill);
+        let (no_soften, no_fill, away) = (desk.cannot.soften.clone(), desk.cannot.fill.clone(), desk.playing.away);
+        div()
+            .child(self.sharper(tune, cx))
+            .child(line(look))
+            .child(self.smooth(tune, cx))
+            .child(line(look))
+            .child(
+                switch("soften", "Soften flashing", soften)
+                    .under("Dims sudden bright flashes. Not a guarantee against photosensitive epilepsy.")
+                    .off(no_soften)
+                    .does(self.flips("playback.soften_flashing", soften)),
+            )
+            .child(
+                switch("fill", "Fill the screen", fill)
+                    .under("This episode. Cuts off at most 12% of the picture.")
+                    .off(no_fill)
+                    .does(self.owns(move |own| own.fill = !fill)),
+            )
+            .when(away, |all| {
+                all.child(line(look))
+                    .child(heading("Quality", PC, look))
+                    .child(div().px(u(12.)).child(
+                        segments("quality", "Quality", QUALITIES, tune.quality.clone(), self.here(QUALITY)).bare(),
+                    ))
+                    .child(note(
+                        "Auto changes nothing at home. Away from home, it lowers a connection that can't keep up.",
+                        look,
+                    ))
+            })
+    }
+
+    fn sound(&self, tune: &Tune, look: &Look, cx: &mut Context<Self>) -> Div {
+        let off = self.desk.read(cx).cannot.sound.clone();
+        let flip = |id: &'static str, label: &'static str, under: &'static str, key: &'static str, on: bool| {
+            switch(id, label, on).under(under).off(off.clone()).does(self.flips(key, on))
+        };
+        div()
+            .child(
+                segments("voice", "Voice boost", LEVELS, tune.voice.clone(), self.saves("playback.voice"))
+                    .under("Clearer dialogue")
+                    .off(off.clone()),
+            )
+            .child(
+                segments("boost", "Volume boost", LEVELS, tune.boost.clone(), self.saves("playback.boost"))
+                    .under("Louder overall")
+                    .off(off.clone()),
+            )
+            .child(flip("night", "Night mode", "Evens out loud and quiet", "playback.night", tune.night))
+            .child(flip(
+                "headphones",
+                "Headphones",
+                "Softer stereo for headphones",
+                "playback.headphones",
+                tune.headphones,
+            ))
+            .child(flip("mono", "Mono", "Both sides in both ears", "playback.mono", tune.mono))
+            .child(note("Counts for everything you watch.", look))
+    }
+
+    fn playback(&self, look: &Look, cx: &mut Context<Self>) -> Div {
+        let desk = self.desk.read(cx);
+        let session = self.session.read(cx);
+        let (inside, guest) = (session.inside(), session.inside() && !session.hosting());
+        let prefs = desk.prefs(cx);
+        let reach = |key: &str| if prefs.overridden(key) { SHOW } else { "" };
+        let speed_off = if inside { Some(NORMAL_SPEED.into()) } else { desk.cannot.speed.clone() };
+        let speed = if inside { 1. } else { desk.speed };
+        let speeds = SPEEDS.map(|speed| (speed.to_string(), format!("{speed}×")));
+        let set_speed = self.desk.clone();
+        let mode = |key: &str| Mode::read(prefs.word(key)).word();
+        let modes = Mode::ALL.map(|mode| (mode.word(), mode.label()));
+        let (filler, next, auto) =
+            (prefs.on("playback.skip_filler"), prefs.on("playback.autonext"), prefs.on("playback.autoplay"));
+        let host = guest.then(|| SharedString::from(HOST_DECIDES));
+        let found = desk.skips().and_then(|skips| skips.data(cx));
+        let (choice, edge) = (Choice::read(&prefs), desk.playing.first_or_last);
+        let why = |part: Part| choice.why(part, edge, guest, found.as_deref()).unwrap_or_default();
+        div()
+            .child(
+                segments("speed", "Speed", speeds, speed.to_string(), move |value, _, cx| {
+                    let Ok(speed) = value.parse() else { return };
+                    set_speed.update(cx, |desk, cx| desk.set_speed(speed, cx));
+                })
+                .under(PC)
+                .off(speed_off),
+            )
+            .child(go("sleep", "Sleep timer", desk.sleep.words(now_millis())).does(self.turns(Page::Sleep, cx)))
+            .child(line(look))
+            .child(heading("Skipping", SHOW, look))
+            .child(
+                segments(
+                    "openings",
+                    "Openings",
+                    modes,
+                    mode("playback.autoskip_op"),
+                    self.saves("playback.autoskip_op"),
+                )
+                .under(why(Part::Opening)),
+            )
+            .child(
+                segments("endings", "Endings", modes, mode("playback.autoskip_ed"), self.saves("playback.autoskip_ed"))
+                    .under(why(Part::Ending)),
+            )
+            .child(note(SKIP_HINT, look))
+            .child(switch("filler", "Skip filler episodes", filler).does(self.flips("playback.skip_filler", filler)))
+            .child(go("skip-times", "Skip times", "").under(EPISODE).does(self.turns(Page::Skips, cx)))
+            .child(line(look))
+            .child(
+                switch("autonext", "Play next by itself", next)
+                    .under(host.unwrap_or_else(|| reach("playback.autonext").into()))
+                    .does(self.flips("playback.autonext", next)),
+            )
+            .child(
+                switch("autoplay", "Start playing when opened", auto)
+                    .under(reach("playback.autoplay"))
+                    .does(self.flips("playback.autoplay", auto)),
+            )
+    }
+
+    fn sleep(&self, look: &Look, cx: &mut Context<Self>) -> Div {
+        let (sleep, now) = (self.desk.read(cx).sleep, now_millis());
+        let all = std::iter::once((Sleep::Off, "Off".to_string()))
+            .chain(Sleep::MINUTES.map(|minutes| (Sleep::after(minutes, now), format!("{minutes} minutes"))))
+            .chain([(Sleep::EndOfEpisode, "End of this episode".to_string())]);
+        let rows = all.enumerate().map(|(at, (to, words))| {
+            let chosen = match (sleep, to) {
+                (Sleep::At { minutes, .. }, Sleep::At { minutes: other, .. }) => minutes == other,
+                (Sleep::Fired, Sleep::Off) => true,
+                (now, to) => now == to,
+            };
+            let desk = self.desk.clone();
+            pick(("sleep", at), words, chosen).does(move |_, cx| desk.update(cx, |desk, cx| desk.set_sleep(to, cx)))
+        });
+        div().children(sleep.note(now).map(|words| note(words, look))).children(rows)
+    }
+}
+
+impl Render for TunePanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = look::of(cx).clone();
+        let tune = self.desk.read(cx).tune(cx);
+        let top = match self.page {
+            Page::Main => {
+                let panel = cx.weak_entity();
+                let tabs = segments("settings", "Settings", TABS, self.tab.clone(), move |value, _, cx| {
+                    let value = value.to_string();
+                    kept::keep(TAB, &value, cx);
+                    panel
+                        .update(cx, |panel, cx| {
+                            panel.tab = value;
+                            panel.scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+                            cx.notify();
+                        })
+                        .ok();
+                });
+                div().p(u(8.)).child(tabs.bare())
+            }
+            page => {
+                let back = self.turns(Page::Main, cx);
+                let title = match page {
+                    Page::Sharper => "Sharper picture",
+                    Page::Smooth => "Smooth motion",
+                    Page::Sleep => "Sleep timer",
+                    _ => "Skip times",
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .p(u(8.))
+                    .child(
+                        button("panel-back", "Back")
+                            .plain()
+                            .icon("arrow-left")
+                            .focus(&self.back)
+                            .on_click(move |_, window, cx| back(window, cx)),
+                    )
+                    .child(div().strong_words().child(title))
+            }
+        };
+        let desk = self.desk.clone();
+        let content = match (self.page, self.tab.as_str()) {
+            (Page::Sharper, _) => self.sharper_options(&tune, &look, cx),
+            (Page::Smooth, _) => self.smooth_options(&tune, &look, cx),
+            (Page::Sleep, _) => self.sleep(&look, cx),
+            (Page::Skips, _) => div().child(self.skips.view(&desk, &look, |panel: &mut Self| &mut panel.skips, cx)),
+            (_, "sound") => self.sound(&tune, &look, cx),
+            (_, "playback") => self.playback(&look, cx),
+            _ => self.picture(&tune, &look, cx),
+        };
+        div()
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(top.flex_none().border_b_1().border_color(look.line))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("tune")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .p(u(8.))
+                            .child(content),
+                    )
+                    .child(self.glide.wheel()),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modes_read_todays_and_plain_words() {
+        let names = [("A", "A · Restore"), ("C+A", "C+A · Denoise then restore"), ("b+b", "B+B · Soft restore twice")];
+        for (saved, name) in names {
+            assert_eq!(mode_name(saved), name);
+        }
+        assert_eq!(mode_name("?"), "A · Restore");
+    }
+
+    #[test]
+    fn the_options_row_says_what_this_pc_does() {
+        assert_eq!(sharper_words("auto", "C"), "C · Denoise only");
+        assert_eq!(sharper_words("full", "a+a"), "Full · A+A");
+        assert_eq!(sharper_words("light", "A"), "Light");
+        assert_eq!((sharper_words("off", "A").as_str(), smooth_words("off")), ("Off on this PC", "Off on this PC"));
+        assert_eq!((smooth_words("auto"), smooth_words("on")), ("Auto", "Always on this PC"));
+    }
+
+    #[test]
+    fn frame_rates_read_like_numbers() {
+        assert_eq!(rate_facts(24000. / 1001., 240.).as_deref(), Some("Episode 23.976 fps · Screen 240 Hz"));
+        assert_eq!(rate_facts(25., 0.).as_deref(), Some("Episode 25 fps"));
+        assert_eq!(rate_facts(0., 0.), None);
+    }
+}

@@ -1,0 +1,873 @@
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, AnyWindowHandle, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, KeyBinding,
+    MouseButton, NavigationDirection, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Subscription, Task,
+    WeakEntity, Window, actions, black, canvas, deferred, div, point, white,
+};
+
+pub mod core;
+pub mod device;
+pub mod facts;
+pub mod panels;
+
+mod bars;
+mod bits;
+mod ending;
+mod errands;
+mod hands;
+mod link;
+pub mod media;
+mod over;
+mod own;
+mod peeks;
+mod rate;
+mod seek;
+pub mod small;
+pub mod trailer;
+mod when_out;
+mod wires;
+
+use self::bars::Room;
+use self::bits::{Spot, quiet};
+use self::core::{Core, Said, Step, What};
+use self::ending::Answers;
+use self::hands::Hands;
+use self::media::Media;
+use self::own::Own;
+use self::panels::{Desk, Did, Do, Panels, Playing, Which, keymap};
+use self::seek::{Moved, Seek};
+use self::small::Small;
+use self::wires::Keeping;
+use crate::look::{Words as _, u};
+use crate::nav;
+use crate::parts::layers::{self, At};
+use crate::parts::motion;
+use crate::rules::keys::Action;
+use crate::rules::skipping::Mark;
+use crate::state::fetching::LikeThis;
+use crate::state::places::{Place, Watch};
+use crate::state::store;
+use crate::state::tabs::Shape;
+use crate::video::{Pointer, Source};
+
+const TICK: Duration = Duration::from_millis(250);
+const HIDE_AFTER: Duration = Duration::from_millis(2600);
+const NOTICE: Duration = Duration::from_millis(1200);
+const KEPT_DELAY: Duration = Duration::from_millis(2500);
+const LONG_NOTICE: Duration = Duration::from_secs(6);
+const DIM: f32 = 0.7;
+const EDGE: f32 = 24.;
+const RISE: f32 = 16.;
+const RISES: Duration = Duration::from_millis(260);
+const UNDER_TITLE: f32 = 80.;
+const FIRST: &str = "This is the first episode";
+
+actions!(player, [Back, StopAll, PlayAny]);
+
+pub struct Closed;
+
+const ALMOST: f32 = 4.;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Turned {
+    #[default]
+    Not,
+    FromWindow,
+    FromBig,
+}
+
+fn turn_full(window: &Window) -> Turned {
+    let from = if window.is_maximized() { Turned::FromBig } else { Turned::FromWindow };
+    crate::turn_full_screen(window);
+    from
+}
+
+fn covers((wide, tall): (f32, f32), (screen_wide, screen_tall): (f32, f32)) -> bool {
+    wide >= screen_wide - ALMOST && tall >= screen_tall - ALMOST
+}
+
+fn filled(window: &Window, cx: &App) -> bool {
+    let size = |size: gpui::Size<Pixels>| (f32::from(size.width), f32::from(size.height));
+    let screen = window.display(cx).map(|display| size(display.bounds().size));
+    window.is_fullscreen() || screen.is_some_and(|screen| covers(size(window.viewport_size()), screen))
+}
+
+struct Here(WeakEntity<Player>);
+
+impl Global for Here {}
+
+pub struct Player {
+    turned: Turned,
+    core: Entity<Core>,
+    desk: Entity<Desk>,
+    panels: Entity<Panels>,
+    seek: Entity<Seek>,
+    focus: FocusHandle,
+    first: FocusHandle,
+    keep: FocusHandle,
+    bars: FocusHandle,
+    more: Spot,
+    volume_open: bool,
+    show_length: bool,
+    notice: Option<SharedString>,
+    noticing: Task<()>,
+    answers: Answers,
+    pictured: Option<(i64, i64)>,
+    alike: Option<store::Watch<LikeThis>>,
+    controls: bool,
+    woke: Instant,
+    pointer: Pointer,
+    stands: bool,
+    troubled: bool,
+    plays: Option<Watch>,
+    was: Shape,
+    hands: Hands,
+    small: Small,
+    own: Own,
+    media: Media,
+    keeping: Keeping,
+    rating: u64,
+    behind_trailer: bool,
+    pointers: [Option<Point<Pixels>>; 2],
+    window: AnyWindowHandle,
+    _seen: Vec<Subscription>,
+    _tick: Task<()>,
+}
+
+impl EventEmitter<Closed> for Player {}
+
+impl Focusable for Player {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+pub fn bind_keys(cx: &mut App) {
+    device::start(cx);
+    cx.bind_keys([
+        KeyBinding::new("escape", Back, Some("Player")),
+        KeyBinding::new("shift-escape", StopAll, None),
+        KeyBinding::new("ctrl-space", PlayAny, None),
+    ]);
+    cx.on_action(|_: &PlayAny, cx| {
+        if let Some(player) = here(cx) {
+            player.update(cx, |player, cx| player.play_pause(cx));
+        }
+    });
+    cx.on_action(|_: &StopAll, cx| {
+        let Some(player) = here(cx) else { return };
+        let window = player.read(cx).window;
+        cx.defer(move |cx| {
+            window.update(cx, |_, window, cx| player.update(cx, |player, cx| player.stop(window, cx))).ok();
+        });
+    });
+}
+
+fn pointer_moved(was: [Option<Point<Pixels>>; 2], now: [Option<Point<Pixels>>; 2]) -> bool {
+    was.into_iter().zip(now).any(|(was, now)| was.zip(now).is_some_and(|(was, now)| was != now))
+}
+
+fn here(cx: &App) -> Option<Entity<Player>> {
+    cx.try_global::<Here>()?.0.upgrade()
+}
+
+pub fn pause(cx: &mut App) {
+    let Some(player) = here(cx) else { return };
+    let core = player.read(cx).core.read(cx);
+    if core.plays() && !core.room().on {
+        player.update(cx, |player, cx| {
+            player.set_playing(false, cx);
+            player.behind_trailer = true;
+        });
+    }
+}
+
+pub fn plays(cx: &App) -> bool {
+    here(cx).is_some_and(|player| player.read(cx).core.read(cx).place().is_some())
+}
+
+pub fn choose_sleep(window: &mut Window, cx: &mut App) {
+    let Some(player) = here(cx) else { return };
+    let items = player.read(cx).sleeps(cx);
+    let size = window.viewport_size();
+    let at = At::Point(point(size.width * 0.4, size.height * 0.2));
+    window.defer(cx, move |window, cx| layers::menu("Sleep timer", items, at, window, cx));
+}
+
+pub fn watch_together(cx: &mut App) {
+    let Some(player) = here(cx) else { return };
+    let window = player.read(cx).window;
+    cx.defer(move |cx| {
+        let shown = window.update(cx, |_, window, cx| {
+            player.update(cx, |player, cx| {
+                if nav::yoru(cx).read(cx).desk.video().is_some_and(|video| video.shape == Shape::Small) {
+                    player.enlarge(window, cx);
+                }
+                player.watch_together(window, cx);
+            });
+        });
+        if let Err(error) = shown {
+            eprintln!("watch together: {error}");
+        }
+    });
+}
+
+impl Player {
+    pub fn new(title: SharedString, from: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let player = Self::build(What::Address { title, url: from.url }, window, cx);
+        player.core.update(cx, |core, cx| core.set_playing(true, cx));
+        player
+    }
+
+    pub fn watch(place: Watch, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let player = Self::build(What::Episode(place.clone()), window, cx);
+        player.arrive(&place, window, cx);
+        player
+    }
+
+    fn build(what: What, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let core = cx.new(|cx| Core::new(what, cx));
+        let place = core.read(cx).place().cloned();
+        let (show, episode) = place.as_ref().map_or((0, 0), |place| (place.show, place.episode));
+        let desk = cx.new(|cx| Desk::new(Playing { show, episode, ..Playing::default() }, cx));
+        let panels = cx.new(|cx| Panels::new(desk.clone(), window, cx));
+        let seek = cx.new(|cx| Seek::new(core.clone(), cx));
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let typed = core.downgrade();
+        let seen = vec![
+            cx.intercept_keystrokes(move |_, _, cx| {
+                typed.update(cx, |core, cx| core.touched(cx)).ok();
+            }),
+            cx.observe(&core, |player, _, cx| {
+                player.settle_place(cx);
+                cx.notify();
+            }),
+            cx.observe(&panels, |_, _, cx| cx.notify()),
+            cx.observe(&nav::yoru(cx), |player, yoru, cx| {
+                if player.behind_trailer && yoru.read(cx).trailer.is_none() {
+                    player.behind_trailer = false;
+                    if !player.core.read(cx).plays() {
+                        player.set_playing(true, cx);
+                    }
+                }
+                if player.was != player.shape(cx) {
+                    player.at_home(Self::settle_shape, cx);
+                }
+            }),
+            cx.subscribe(&core, |player, _, said: &Said, cx| match said {
+                Said::Opened => player.at_home(Self::has_opened, cx),
+                Said::Ended => player.at_home(Self::has_ended, cx),
+                Said::Notice(words) => player.say_for(words.clone(), LONG_NOTICE, cx),
+                Said::Sought(to) => player.did(Did::Sought(*to), cx),
+                Said::Paused => player.did(Did::Paused, cx),
+            }),
+            cx.subscribe(&desk, |player, _, order: &Do, cx| {
+                let order = order.clone();
+                player.at_home(move |player, window, cx| player.obey(&order, window, cx), cx);
+            }),
+            cx.subscribe(&seek, |player, _, moved: &Moved, cx| match moved {
+                Moved::To(to) => player.seek_to(*to, cx),
+                Moved::Drag => player.wake(cx),
+                Moved::Mark { at, ending } => player.mark_from(*at, *ending, cx),
+            }),
+        ];
+        let tick = cx.spawn(async move |player, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let Ok(shown_in) = player.read_with(cx, |player, _| player.own.handle.unwrap_or(player.window)) else {
+                    return;
+                };
+                shown_in.update(cx, |_, window, cx| player.update(cx, |player, cx| player.tick(window, cx)).ok()).ok();
+            }
+        });
+        cx.set_global(Here(cx.weak_entity()));
+        cx.on_release(|player, cx| player.close_own(cx)).detach();
+        let opens_full = device::of(cx).opens_full() && !window.is_fullscreen();
+        Self {
+            turned: if opens_full { turn_full(window) } else { Turned::Not },
+            core,
+            desk,
+            panels,
+            seek,
+            focus,
+            first: cx.focus_handle(),
+            keep: cx.focus_handle(),
+            bars: cx.focus_handle(),
+            more: Spot::default(),
+            volume_open: false,
+            show_length: false,
+            notice: None,
+            noticing: Task::ready(()),
+            answers: Answers::default(),
+            pictured: None,
+            alike: None,
+            controls: true,
+            woke: Instant::now(),
+            pointer: Pointer::default(),
+            stands: false,
+            troubled: false,
+            plays: place,
+            was: Shape::Full,
+            hands: Hands::default(),
+            small: Small::default(),
+            own: Own::new(),
+            media: Media::new(window, cx),
+            keeping: Keeping::default(),
+            rating: 0,
+            behind_trailer: false,
+            pointers: [None; 2],
+            window: window.window_handle(),
+            _seen: seen,
+            _tick: tick,
+        }
+    }
+
+    pub fn open(&mut self, place: Watch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plays.as_ref() != Some(&place) {
+            self.arrive(&place, window, cx);
+            self.core.update(cx, |core, cx| core.open(place, cx));
+        }
+    }
+
+    fn arrive(&self, place: &Watch, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(link) = place.room.clone() {
+            self.panels.update(cx, |panels, cx| panels.arrive(&link, window, cx));
+        }
+    }
+
+    fn at_home(&self, act: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
+        let (player, home) = (cx.weak_entity(), self.window);
+        cx.defer(move |cx| {
+            home.update(cx, |_, window, cx| player.update(cx, |player, cx| act(player, window, cx)).ok()).ok();
+        });
+    }
+
+    pub fn shape(&self, cx: &App) -> Shape {
+        nav::yoru(cx).read(cx).desk.video().map_or(Shape::Full, |video| video.shape)
+    }
+
+    fn settle_place(&mut self, cx: &mut Context<Self>) {
+        let place = self.core.read(cx).place().cloned();
+        if self.plays == place {
+            return;
+        }
+        self.plays = place;
+        (self.stands, self.troubled, self.alike) = (false, false, None);
+        self.answers = Answers::default();
+        self.hands.steps.forget();
+        self.behind_trailer = false;
+        let rating = std::mem::take(&mut self.rating);
+        if rating != 0 {
+            let close = move |player: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                if layers::close_one(rating, window, cx) && player.shape(cx) == Shape::Full {
+                    player.focus.focus(window, cx);
+                }
+            };
+            self.at_home(close, cx);
+        }
+        self.wake(cx);
+    }
+
+    fn settle_shape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shape = self.shape(cx);
+        if self.was == shape {
+            return;
+        }
+        let was = std::mem::replace(&mut self.was, shape);
+        if was == Shape::Full {
+            self.volume_open = false;
+            self.panels.update(cx, |panels, cx| {
+                panels.close(window, cx);
+                panels.set_alone(false, cx);
+            });
+        }
+        match shape {
+            Shape::Own => self.open_own(cx),
+            _ => self.close_own(cx),
+        }
+        if shape == Shape::Full {
+            self.focus.focus(window, cx);
+            self.ask_rating(window, cx);
+        }
+        self.wake(cx);
+        cx.notify();
+    }
+
+    fn has_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stands = !self.core.read(cx).wants_play();
+        if self.stands {
+            self.focus_card(window, cx);
+        }
+        if let Some(delay) = self.core.update(cx, |core, _| core.told_delay()) {
+            let words = format!("Subtitle delay {} (kept for this show)", panels::desk::delay_words(delay));
+            self.say_for(words, KEPT_DELAY, cx);
+        }
+        self.wake(cx);
+    }
+
+    fn focus_card(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let busy = self.panels.read(cx).typing(window, cx) || layers::any(window, cx);
+        let elsewhere = window.focused(cx).is_some() && !self.focus.is_focused(window);
+        if self.shape(cx) == Shape::Full && !busy && !elsewhere {
+            self.keep.focus(window, cx);
+        }
+    }
+
+    pub fn touched(&self, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.touched(cx));
+    }
+
+    fn follow_pointer(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let main = self.window;
+        let home = match window.window_handle() == main {
+            true => None,
+            false => main.update(cx, |_, window, _| window.mouse_position()).ok(),
+        };
+        let now = [Some(window.mouse_position()), home];
+        if pointer_moved(std::mem::replace(&mut self.pointers, now), now) {
+            self.touched(cx);
+        }
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_pointer(window, cx);
+        let shape = self.shape(cx);
+        let layer = layers::any(window, cx);
+        self.core.update(cx, |core, cx| core.tick(layer, shape == Shape::Small, cx));
+        self.feed(window, cx);
+        self.next_picture(window, cx);
+        if !window.is_window_active() && !crate::hidden() {
+            self.lets_go(cx);
+        }
+        let cover = self.core.read(cx).facts().cover.clone();
+        self.media.follow_cover(cover, cx);
+        let core = self.core.read(cx);
+        self.media.beat(core);
+        let (status, moving) = (core.status(), core.goes_on());
+        let troubled = matches!(core.step(), Step::Broken { .. } | Step::Refused(_) | Step::Outside(_));
+        nav::yoru(cx).update(cx, |yoru, _| yoru.desk.goes_on(moving));
+        if self.stands && status.playing {
+            self.stands = false;
+            cx.notify();
+        }
+        if std::mem::replace(&mut self.troubled, troubled) != troubled {
+            if troubled {
+                self.focus_card(window, cx);
+            }
+            cx.notify();
+        }
+        if self.controls && self.woke.elapsed() >= HIDE_AFTER && !self.keeps_controls(window, cx) {
+            self.hide_controls(cx);
+        }
+    }
+
+    fn keeps_controls(&self, window: &Window, cx: &Context<Self>) -> bool {
+        let core = self.core.read(cx);
+        let panels = self.panels.read(cx);
+        let by_keys = window.last_input_was_keyboard() && self.bars.contains_focused(window, cx);
+        !core.status().playing
+            || core.ended()
+            || self.seek.read(cx).holding()
+            || self.volume_open
+            || panels.holds_controls()
+            || panels.typing(window, cx)
+            || layers::any(window, cx)
+            || by_keys
+    }
+
+    fn hide_controls(&mut self, cx: &mut Context<Self>) {
+        self.controls = false;
+        self.pointer.set_hidden(self.shape(cx) == Shape::Full);
+        self.core.update(cx, |core, _| core.set_lively(false));
+        cx.notify();
+    }
+
+    pub fn wake(&mut self, cx: &mut Context<Self>) {
+        self.woke = Instant::now();
+        self.pointer.set_hidden(false);
+        if !self.controls {
+            self.controls = true;
+            cx.notify();
+        }
+        let lively = self.shape(cx) == Shape::Full;
+        self.core.update(cx, |core, _| core.set_lively(lively));
+    }
+
+    fn turn_controls(&mut self, cx: &mut Context<Self>) {
+        if self.controls && self.core.read(cx).status().playing {
+            self.hide_controls(cx);
+        } else {
+            self.wake(cx);
+        }
+    }
+
+    pub fn say(&mut self, words: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.say_for(words, NOTICE, cx);
+    }
+
+    pub fn say_for(&mut self, words: impl Into<SharedString>, lasts: Duration, cx: &mut Context<Self>) {
+        self.notice = Some(words.into());
+        self.noticing = cx.spawn(async move |player, cx| {
+            cx.background_executor().timer(lasts).await;
+            player
+                .update(cx, |player, cx| {
+                    player.notice = None;
+                    cx.notify();
+                })
+                .ok();
+        });
+        cx.notify();
+    }
+
+    pub fn set_playing(&mut self, playing: bool, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.set_playing(playing, cx));
+        self.wake(cx);
+    }
+
+    pub fn press_play(&mut self, playing: bool, cx: &mut Context<Self>) {
+        if self.core.read(cx).plays() != playing {
+            self.play_pause(cx);
+        }
+    }
+
+    pub fn play_pause(&mut self, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.play_pause(cx));
+        let plays = self.core.read(cx).wants_play();
+        self.did(if plays { Did::Played } else { Did::Paused }, cx);
+        self.wake(cx);
+    }
+
+    pub fn set_volume(&mut self, volume: f32, muted: bool, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.set_volume(volume, muted, cx));
+    }
+
+    pub fn previous(&mut self, cx: &mut Context<Self>) {
+        if self.core.read(cx).room().guest() {
+            return self.say(wires::HOST_CHANGES, cx);
+        }
+        if !self.core.update(cx, |core, cx| core.previous(cx)) {
+            self.say(FIRST, cx);
+        }
+    }
+
+    pub fn toggle(&mut self, which: Which, window: &mut Window, cx: &mut Context<Self>) {
+        self.volume_open = false;
+        self.panels.update(cx, |panels, cx| panels.toggle(which, window, cx));
+        self.wake(cx);
+    }
+
+    pub fn toggle_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panels.update(cx, |panels, cx| panels.toggle_dock(window, cx));
+        self.wake(cx);
+    }
+
+    pub fn focus_only(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.panels.update(cx, |panels, cx| panels.set_alone(!panels.alone(), cx));
+        self.wake(cx);
+    }
+
+    pub fn full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let filled = filled(window, cx);
+        device::keep_full(!filled, cx);
+        if !filled {
+            self.turned = turn_full(window);
+            self.say("Full screen", cx);
+            return self.wake(cx);
+        }
+        if self.turned == Turned::FromWindow {
+            self.end_full_screen(window);
+            self.say("Left full screen", cx);
+            return self.wake(cx);
+        }
+        self.step_out(true, window, cx);
+    }
+
+    fn end_full_screen(&mut self, window: &Window) {
+        if std::mem::take(&mut self.turned) != Turned::Not && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+    }
+
+    pub fn fill_again(&mut self, window: &Window, cx: &App) {
+        if device::of(cx).opens_full() && !window.is_fullscreen() {
+            self.turned = turn_full(window);
+        }
+    }
+
+    pub fn keep_going(&self, cx: &mut Context<Self>) {
+        nav::yoru(cx).update(cx, |yoru, _| yoru.desk.goes_on(true));
+    }
+
+    pub fn go_to(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_full_screen(window);
+        nav::open(place, window, cx);
+    }
+
+    pub fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let moving = self.core.read(cx).goes_on();
+        self.step_out(moving, window, cx);
+    }
+
+    fn step_out(&mut self, moving: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_full_screen(window);
+        nav::yoru(cx).update(cx, |yoru, cx| {
+            let id = yoru.window_of(window);
+            yoru.desk.goes_on(moving);
+            yoru.desk.leave(id);
+            cx.notify();
+        });
+    }
+
+    pub fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_full_screen(window);
+        cx.emit(Closed);
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if layers::close(window, cx) || self.seek.update(cx, |seek, cx| seek.give_up(cx)) {
+            return;
+        }
+        if std::mem::take(&mut self.volume_open) {
+            return cx.notify();
+        }
+        if self.panels.update(cx, |panels, cx| panels.escape(window, cx)) {
+            return self.wake(cx);
+        }
+        if self.core.read(cx).ended() {
+            return self.dismiss("key", window, cx);
+        }
+        if window.is_fullscreen() && self.turned == Turned::FromWindow {
+            return self.full_screen(window, cx);
+        }
+        if self.panels.read(cx).alone() {
+            return self.focus_only(window, cx);
+        }
+        self.leave(window, cx);
+    }
+
+    fn answer_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.end_words(cx).map(|end| end.kind).filter(|kind| kind.yes().is_some()) {
+            Some(kind) => self.go_on(kind, cx),
+            None => self.dismiss("key", window, cx),
+        }
+    }
+
+    fn mark_from(&mut self, at: f64, ending: bool, cx: &mut Context<Self>) {
+        let mark = Mark { ending, at };
+        self.desk.update(cx, |desk, cx| {
+            desk.mark = Some(mark);
+            cx.notify();
+        });
+        self.say(mark.started(&keymap(cx).hint(Action::MarkEnd)), cx);
+    }
+
+    fn middle(&self, room: Room, cx: &mut Context<Self>) -> Option<(&'static str, AnyElement)> {
+        if let Some(card) = self.ending(room.wide, room.tall, cx) {
+            return Some(("end-place", card));
+        }
+        if let Some(card) = self.troubled(cx) {
+            return Some(("trouble-place", card));
+        }
+        if let Some(steps) = self.starts(cx) {
+            return Some(("start-place", steps));
+        }
+        let ready = *self.core.read(cx).step() == Step::Ready;
+        (ready && self.stands).then(|| ("play-place", self.big_play(cx)))
+    }
+
+    fn glass(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id("glass")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_move(cx.listener(|player, event, window, cx| player.glass_move(event, window, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|player, event, window, cx| {
+                    window.prevent_default();
+                    player.glass_down(event, window, cx);
+                }),
+            )
+            .capture_any_mouse_up(cx.listener(|player, _, window, cx| player.glass_up(window, cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|player, _, window, cx| player.glass_up(window, cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|player, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    let at = event.position;
+                    player.panels.update(cx, |panels, cx| panels.picture_menu(at, window, cx));
+                }),
+            )
+            .on_scroll(cx.listener(|player, event: &ScrollEvent, _, cx| {
+                let up = match event.delta {
+                    ScrollDelta::Pixels(by) => f32::from(by.y),
+                    ScrollDelta::Lines(by) | ScrollDelta::Pages(by) => by.y,
+                };
+                if up != 0. {
+                    player.wheel(up > 0., cx);
+                }
+            }))
+            .on_click(cx.listener(|player, event, window, cx| player.glass_click(event, window, cx)))
+    }
+
+    fn over_picture(&mut self, room: Room, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let core = self.core.read(cx);
+        let (ready, ended) = (*core.step() == Step::Ready, core.ended());
+        let last = !ready && core.keeps_last();
+        let shown = self.controls || !ready && !last;
+        let alone = self.panels.read(cx).alone();
+        let taken = self.panels.read(cx).takes_the_bar();
+        let poster = if ready || last { None } else { self.poster(cx) };
+        let middle = self.middle(room, cx);
+        let risen = motion::here("end-rise", ended && middle.is_some(), RISES, window, cx);
+        let risen = if ended { risen } else { 1. };
+        let ring = if (ready || last) && middle.is_none() { self.waiting(cx) } else { None };
+        let corner = if ended || !ready { None } else { self.corner(cx) };
+        let above = EDGE + if shown && ready { room.bar() } else { 0. };
+        let resumed = if ready { self.resumed_line(cx) } else { None };
+        let notice = self.notice_line(cx);
+        let bars = div()
+            .absolute()
+            .inset_0()
+            .track_focus(&self.bars.clone().tab_stop(false))
+            .when(!alone || !ready, |it| it.child(self.top_bar(room, window, cx)))
+            .when(ready && !taken, |it| it.child(self.bottom_bar(room, window, cx)));
+        let centre = || div().absolute().inset_0().flex().items_center().justify_center();
+        div()
+            .absolute()
+            .inset_0()
+            .child(self.glass(cx))
+            .children(poster)
+            .when(ended, |it| it.child(div().absolute().inset_0().bg(black().opacity(DIM))))
+            .children(ring.map(|ring| centre().child(ring)))
+            .children(middle.map(|(id, card)| {
+                let place = quiet(id).max_w_full().relative().top(u((1. - risen) * RISE)).opacity(risen);
+                centre().p(u(EDGE)).child(place.child(card))
+            }))
+            .children(corner.map(|box_| div().absolute().right(u(EDGE)).bottom(u(above)).child(box_)))
+            .child(
+                div()
+                    .absolute()
+                    .top(u(UNDER_TITLE))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(u(8.))
+                    .children(notice)
+                    .children(resumed),
+            )
+            .when(shown, |it| it.child(bars))
+    }
+
+    fn full(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let one = f32::from(window.rem_size()) / 16.;
+        let beside = self.panels.read(cx).beside(window, cx);
+        let size = window.viewport_size();
+        let room = Room { wide: f32::from(size.width) / one - beside, tall: f32::from(size.height) / one };
+        let ready = *self.core.read(cx).step() == Step::Ready;
+        let covered = if self.controls && ready { room.bar() } else { 0. };
+        self.panels.update(cx, |panels, cx| panels.set_below(covered, cx));
+        self.seek.update(cx, |seek, _| seek.scale = room.scale());
+        let core = self.core.clone();
+        let over = self.over_picture(room, window, cx);
+        let ([left, top, wide, tall], landed) = self.fly(Shape::Full, [0., 0., room.wide, room.tall], window, cx);
+        let moving = landed < 1.;
+        div()
+            .key_context("Player")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|player, _: &Back, window, cx| player.back(window, cx)))
+            .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(|player, event, _, cx| player.key_up(event, cx)))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|player, _, window, cx| {
+                    cx.stop_propagation();
+                    player.leave(window, cx);
+                }),
+            )
+            .absolute()
+            .inset_0()
+            .bg(black().opacity(landed))
+            .when(moving, |it| it.occlude())
+            .text_color(white())
+            .text_face()
+            .child(
+                div()
+                    .absolute()
+                    .left(u(left))
+                    .top(u(top))
+                    .w(u(wide))
+                    .h(u(tall))
+                    .when(wide < room.wide, |it| it.bg(black()))
+                    .child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                core.update(cx, |core, cx| {
+                                    if core.attached(window) {
+                                        core.lay(bounds, covered * one, moving, window, cx);
+                                    }
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            )
+            .child(deferred(div().absolute().top_0().left_0().bottom_0().right(u(beside)).opacity(landed).child(over)))
+            .child(self.panels.clone())
+            .into_any_element()
+    }
+}
+
+impl Render for Player {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shape = self.shape(cx);
+        if shape != Shape::Own && !self.core.read(cx).attached(window) {
+            self.at_home(
+                |player, window, cx| {
+                    if player.shape(cx) != Shape::Own {
+                        player.core.update(cx, |core, cx| core.attach(window, cx));
+                    }
+                },
+                cx,
+            );
+        }
+        match shape {
+            Shape::Full => self.full(window, cx),
+            Shape::Small => self.small_player(window, cx),
+            Shape::Own => {
+                self.forget_place();
+                div().into_any_element()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::px;
+
+    use super::*;
+
+    #[test]
+    fn a_window_over_the_whole_screen_is_already_full() {
+        assert!(covers((1707., 1067.), (1706.7, 1066.7)) && covers((2560., 1438.), (2560., 1440.)));
+        assert!(!covers((1707., 1019.), (1706.7, 1066.7)) && !covers((1360., 860.), (1706.7, 1066.7)));
+    }
+
+    #[test]
+    fn only_a_pointer_that_moved_counts_as_someone_there() {
+        let at = |x: f32| Some(point(px(x), px(5.)));
+        assert!(!pointer_moved([None, None], [at(1.), None]));
+        assert!(!pointer_moved([at(1.), at(2.)], [at(1.), at(2.)]));
+        assert!(!pointer_moved([at(1.), at(2.)], [at(1.), None]));
+        assert!(pointer_moved([at(1.), at(2.)], [at(1.), at(3.)]));
+    }
+}

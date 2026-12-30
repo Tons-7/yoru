@@ -1,0 +1,611 @@
+use std::time::Duration;
+
+use gpui::{
+    ClickEvent, Context, Focusable as _, KeyDownEvent, KeyUpEvent, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    SharedString, Task, Window,
+};
+
+use super::Player;
+use super::core::clock;
+use crate::pages;
+use crate::parts::layers;
+use crate::player::panels::{Answer, Did, Words, keymap};
+use crate::rules::keys::{Action, Heard, Modifiers, Press};
+use crate::rules::library::clock_time;
+use crate::rules::watching::By;
+use crate::state::places::{Downloads, Place};
+
+const HOLD: Duration = Duration::from_millis(450);
+const LONGEST_HOLD: Duration = Duration::from_secs(60);
+const SLOP: f32 = 12.;
+const SWIPE: f32 = 70.;
+const ACROSS: f32 = 120.;
+const TAP_AGAIN: i64 = 300;
+const RUN: i64 = 700;
+const ADDS_UP: i64 = 900;
+const MINUTE: f64 = 60.;
+const LAST: f64 = 1.;
+const LOUDER: f32 = 0.1;
+const WHEEL: f32 = 0.05;
+const QUIET: f32 = 0.1;
+const UNMUTED: f32 = 0.5;
+const FAST_WORDS: &str = "2× while held";
+
+type Spot = (f32, f32);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Does {
+    #[default]
+    Nothing,
+    Fast,
+    Scrub(f64),
+    Swipe,
+    Spent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lift {
+    Tap,
+    Scrub(f64),
+    Swipe { down: bool },
+    Fast,
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Finger {
+    from: Spot,
+    at: Spot,
+    touch: bool,
+    does: Does,
+}
+
+impl Finger {
+    pub fn new(at: Spot, touch: bool) -> Self {
+        Self { from: at, at, touch, does: Does::Nothing }
+    }
+
+    pub fn moves(&mut self, at: Spot, wide: f32) -> Option<f64> {
+        self.at = at;
+        let (across, down) = (at.0 - self.from.0, at.1 - self.from.1);
+        if self.does == Does::Nothing && across.hypot(down) > SLOP {
+            self.does = match self.touch {
+                true if across.abs() > down.abs() * 1.5 => Does::Scrub(0.),
+                true if down.abs() > across.abs() * 1.5 => Does::Swipe,
+                _ => Does::Spent,
+            };
+        }
+        let Does::Scrub(by) = &mut self.does else { return None };
+        *by = f64::from(across / wide.max(1.) * ACROSS);
+        Some(*by)
+    }
+
+    pub fn is_held(&mut self) -> bool {
+        let still = self.does == Does::Nothing;
+        if still {
+            self.does = Does::Fast;
+        }
+        still
+    }
+
+    pub fn lifts(self) -> Lift {
+        let down = self.at.1 - self.from.1;
+        match self.does {
+            Does::Nothing => Lift::Tap,
+            Does::Fast => Lift::Fast,
+            Does::Scrub(by) => Lift::Scrub(by),
+            Does::Swipe if down.abs() > SWIPE => Lift::Swipe { down: down > 0. },
+            Does::Spent if !self.touch => Lift::Tap,
+            _ => Lift::Nothing,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tapped {
+    Once,
+    MaybeTwice,
+    Jump { back: bool, total: i64 },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Taps {
+    last: Option<(i64, f32)>,
+    run: Option<(i64, bool, i64)>,
+}
+
+impl Taps {
+    pub fn tap(&mut self, part: f32, now: i64) -> Tapped {
+        let back = part < 0.35;
+        if !back && part <= 0.65 {
+            *self = Self::default();
+            return Tapped::Once;
+        }
+        let going = self.run.filter(|(at, was, _)| *was == back && now - at < RUN);
+        let twice = self.last.is_some_and(|(at, x)| now - at < TAP_AGAIN && (x - part).abs() < 0.2);
+        if going.is_none() && !twice {
+            self.last = Some((now, part));
+            return Tapped::MaybeTwice;
+        }
+        let total = going.map_or(0, |(.., total)| total) + 10;
+        *self = Self { last: None, run: Some((now, back, total)) };
+        Tapped::Jump { back, total }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Steps {
+    at: i64,
+    sum: f64,
+    to: f64,
+}
+
+impl Steps {
+    pub fn add(&mut self, by: f64, from: f64, length: f64, now: i64) -> f64 {
+        let goes_on = self.at != 0 && now - self.at < ADDS_UP;
+        let (sum, from) = if goes_on { (self.sum, self.to) } else { (0., from) };
+        let turned = sum != 0. && (sum > 0.) != (by > 0.);
+        let to = (from + by).max(0.);
+        let to = if length > 0. { to.min(length) } else { to };
+        *self = Self { at: now.max(1), sum: if turned { by } else { sum + by }, to };
+        to
+    }
+
+    pub fn forget(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn words(&self) -> String {
+        moved_words(self.sum, self.to)
+    }
+}
+
+pub fn moved_words(by: f64, to: f64) -> String {
+    let sign = if by < 0. { '−' } else { '+' };
+    format!("{sign}{} s · {}", by.abs().round(), clock_time(to))
+}
+
+pub fn volume_after(volume: f32, muted: bool, by: f32) -> f32 {
+    let from = if muted { 0. } else { volume };
+    (((from + by) * 100.).round() / 100.).clamp(0., 1.)
+}
+
+pub fn unmuted(volume: f32, muted: bool) -> (f32, bool) {
+    let silent = muted || volume == 0.;
+    (if silent && volume < QUIET { UNMUTED } else { volume }, !silent)
+}
+
+pub fn frame_after(at: f64, length: f64, fps: f64, forward: bool) -> f64 {
+    let one = if fps > 0. { 1. / fps } else { 0. };
+    let to = (at + if forward { one } else { -one }).max(0.);
+    if length > 0. { to.min(length) } else { to }
+}
+
+pub fn turned(volume: f32, muted: bool, by: f32) -> (f32, bool) {
+    let stays = muted && by < 0.;
+    (volume_after(volume, muted && !stays, by), stays)
+}
+
+fn volume_words(volume: f32, muted: bool) -> String {
+    if muted { "Muted".into() } else { format!("Volume {}%", (volume * 100.).round()) }
+}
+
+pub fn next_words(all: &[(Words, SharedString)], shown: Words) -> Option<&(Words, SharedString)> {
+    let at = all.iter().position(|(words, _)| *words == shown);
+    all.get(at.map_or(0, |at| at + 1))
+}
+
+#[cfg(windows)]
+fn by_touch() -> bool {
+    const TOUCH: isize = 0xFF51_5780;
+    let told = unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo() };
+    told.0 & 0xFFFF_FF80 == TOUCH
+}
+
+#[cfg(not(windows))]
+fn by_touch() -> bool {
+    false
+}
+
+#[derive(Default)]
+pub struct Hands {
+    finger: Option<Finger>,
+    holding: Option<Task<()>>,
+    tapping: Option<Task<()>>,
+    taps: Taps,
+    pub steps: Steps,
+    pointer: Option<Point<Pixels>>,
+    swallows: bool,
+    fast: bool,
+}
+
+pub fn press_of(event: &KeyDownEvent) -> Press {
+    let held = &event.keystroke.modifiers;
+    let modifiers = Modifiers { shift: held.shift, ctrl: held.control, alt: held.alt, win: held.platform };
+    Press::new(&event.keystroke.key, event.keystroke.key_char.as_deref(), modifiers, event.is_held)
+}
+
+impl Player {
+    fn go_there(&mut self, to: f64, cx: &mut Context<Self>) {
+        let was_over = self.core.read(cx).over();
+        self.core.update(cx, |core, cx| core.seek(to, cx));
+        self.did(Did::Sought(to), cx);
+        let core = self.core.read(cx);
+        if was_over && !core.over() && !core.room().follows() {
+            self.did(Did::Played, cx);
+        }
+    }
+
+    pub fn seek_to(&mut self, to: f64, cx: &mut Context<Self>) {
+        self.hands.steps.forget();
+        self.go_there(to, cx);
+        self.wake(cx);
+    }
+
+    pub fn step(&mut self, by: f64, cx: &mut Context<Self>) {
+        let status = self.core.read(cx).status();
+        if status.length <= 0. {
+            return;
+        }
+        let to = self.hands.steps.add(by, status.seconds, status.length, clock());
+        self.go_there(to, cx);
+        self.seek.update(cx, |seek, cx| seek.by_keys(to, cx));
+        self.say(self.hands.steps.words(), cx);
+        self.wake(cx);
+    }
+
+    fn step_frame(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.press_play(false, cx);
+        let core = self.core.read(cx);
+        core.with_screen(|screen| screen.step_frame(forward));
+        let (status, fps) = (core.status(), self.desk.read(cx).facts.fps);
+        let to = frame_after(status.seconds, status.length, fps, forward);
+        self.did(Did::Sought(to), cx);
+        self.wake(cx);
+    }
+
+    fn louder(&mut self, by: f32, cx: &mut Context<Self>) {
+        let (volume, muted) = self.core.read(cx).volume();
+        let (volume, muted) = turned(volume, muted, by);
+        self.set_volume(volume, muted, cx);
+        self.say(volume_words(volume, muted), cx);
+    }
+
+    pub fn mute(&mut self, cx: &mut Context<Self>) {
+        let (volume, muted) = self.core.read(cx).volume();
+        let (volume, muted) = unmuted(volume, muted);
+        self.set_volume(volume, muted, cx);
+        self.say(volume_words(volume, muted), cx);
+        self.wake(cx);
+    }
+
+    fn turn_words(&mut self, cx: &mut Context<Self>) {
+        let desk = self.desk.read(cx);
+        let all = desk.all_words();
+        if all.is_empty() {
+            return;
+        }
+        let next = next_words(&all, desk.tracks.shown);
+        let shown = next.map_or(Words::Off, |(words, _)| *words);
+        let words = next.map_or("Subtitles off".into(), |(_, name)| format!("Subtitles: {name}"));
+        self.desk.update(cx, |desk, cx| desk.show_words(shown, cx));
+        self.say(words, cx);
+    }
+
+    fn fast(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.hands.fast == on {
+            return;
+        }
+        if !self.core.update(cx, |core, _| core.set_fast(on)) {
+            return;
+        }
+        self.hands.fast = on;
+        if on {
+            self.say_for(FAST_WORDS, LONGEST_HOLD, cx);
+        } else if self.notice.as_deref() == Some(FAST_WORDS) {
+            self.notice = None;
+            cx.notify();
+        }
+    }
+
+    pub fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Action::Play => self.play_pause(cx),
+            Action::Back5 => self.step(-5., cx),
+            Action::Forward5 => self.step(5., cx),
+            Action::Back10 => self.step(-10., cx),
+            Action::Forward10 => self.step(10., cx),
+            Action::FrameBack => self.step_frame(false, cx),
+            Action::FrameForward => self.step_frame(true, cx),
+            Action::VolumeUp => self.louder(LOUDER, cx),
+            Action::VolumeDown => self.louder(-LOUDER, cx),
+            Action::Mute => self.mute(cx),
+            Action::Skip => {
+                self.skip(cx);
+            }
+            Action::Next => self.next(By::Key, cx),
+            Action::Previous => self.previous(cx),
+            Action::FullScreen => self.full_screen(window, cx),
+            Action::Focus => self.focus_only(window, cx),
+            Action::Subtitles => self.turn_words(cx),
+            Action::Screenshot => self.screenshot(cx),
+            other => match self.panels.update(cx, |panels, cx| panels.key(other, window, cx)) {
+                Answer::Said(words) => self.say(words, cx),
+                Answer::Done | Answer::NotMine => {}
+            },
+        }
+        self.wake(cx);
+    }
+
+    fn on_a_control(&self, window: &Window, cx: &Context<Self>) -> bool {
+        !self.focus.is_focused(window) && !self.seek.focus_handle(cx).is_focused(window) && window.focused(cx).is_some()
+    }
+
+    fn named_key(&mut self, press: &Press, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let length = self.core.read(cx).status().length;
+        match press.key.as_str() {
+            "PageUp" => self.step(MINUTE, cx),
+            "PageDown" => self.step(-MINUTE, cx),
+            "Home" => self.seek_to(0., cx),
+            "End" => self.seek_to((length - LAST).max(0.), cx),
+            "Backspace" => self.leave(window, cx),
+            "Enter" if self.core.read(cx).ended() => self.answer_end(window, cx),
+            "Enter" => return self.skip(cx),
+            "/" => pages::search::open(window, cx),
+            "d" | "D" => self.go_to(Place::Downloads(Downloads::default()), window, cx),
+            letter if !press.command => {
+                let letter = letter.to_lowercase();
+                if letter == "w" {
+                    self.own_window(window, cx);
+                    return true;
+                }
+                return self.panels.update(cx, |panels, cx| panels.letter(&letter, window, cx));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panels.read(cx).typing(window, cx) || layers::any(window, cx) {
+            return;
+        }
+        let press = press_of(event);
+        let presses = matches!(press.key.as_str(), " " | "Enter");
+        if presses && self.on_a_control(window, cx) {
+            self.wake(cx);
+            return;
+        }
+        let keys = keymap(cx);
+        if keys.player_only() && self.panels.read(cx).focused(window, cx) {
+            return;
+        }
+        match keys.hear(&press) {
+            Some(Heard::Do(action)) => self.act(action, window, cx),
+            Some(Heard::HoldFast) => self.fast(true, cx),
+            Some(Heard::Tenth(tenth)) => {
+                let length = self.core.read(cx).status().length;
+                if length > 0. {
+                    self.seek_to(length * f64::from(tenth) / 10., cx);
+                }
+            }
+            None if press.held || press.command => return,
+            None if self.named_key(&press, window, cx) => self.wake(cx),
+            None => return,
+        }
+        cx.stop_propagation();
+    }
+
+    pub fn key_up(&mut self, _: &KeyUpEvent, cx: &mut Context<Self>) {
+        self.fast(false, cx);
+    }
+
+    pub fn lets_go(&mut self, cx: &mut Context<Self>) {
+        self.hands.holding = None;
+        self.fast(false, cx);
+    }
+
+    pub fn moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        self.seek.update(cx, |seek, cx| seek.drag(event.position.x, cx));
+        let before = self.hands.pointer.replace(event.position);
+        if before != Some(event.position) {
+            self.wake(cx);
+        }
+    }
+
+    pub fn glass_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        self.touched(cx);
+        let volume = std::mem::take(&mut self.volume_open);
+        self.hands.swallows = self.panels.update(cx, |panels, cx| panels.close(window, cx)) || volume;
+        self.hands.finger = Some(Finger::new(spot(event.position), by_touch()));
+        self.hands.holding = Some(cx.spawn(async move |player, cx| {
+            cx.background_executor().timer(HOLD).await;
+            player
+                .update(cx, |player, cx| {
+                    let can = player.core.read(cx).can_go_fast();
+                    if can && player.hands.finger.as_mut().is_some_and(Finger::is_held) {
+                        player.fast(true, cx);
+                    }
+                })
+                .ok();
+        }));
+        cx.notify();
+    }
+
+    pub fn glass_move(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        self.seek.update(cx, |seek, cx| seek.drag(event.position.x, cx));
+        let touched = self.hands.finger.is_some_and(|finger| finger.touch);
+        if !touched {
+            self.moved(event, cx);
+        }
+        let wide = f32::from(window.viewport_size().width);
+        let Some(by) = self.hands.finger.as_mut().and_then(|finger| finger.moves(spot(event.position), wide)) else {
+            return;
+        };
+        let status = self.core.read(cx).status();
+        if status.length > 1. {
+            let to = (status.seconds + by).clamp(0., status.length - 1.);
+            self.say(moved_words(by, to), cx);
+        }
+    }
+
+    pub fn glass_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.seek.update(cx, |seek, cx| seek.let_go(cx));
+        self.hands.holding = None;
+        let Some(finger) = self.hands.finger.take() else { return };
+        self.fast(false, cx);
+        let lift = finger.lifts();
+        self.hands.swallows |= finger.touch || lift != Lift::Tap;
+        if !finger.touch {
+            return;
+        }
+        match lift {
+            Lift::Scrub(by) => {
+                let status = self.core.read(cx).status();
+                if status.length > 1. {
+                    self.seek_to((status.seconds + by).clamp(0., status.length - 1.), cx);
+                }
+            }
+            Lift::Swipe { down } => match (super::filled(window, cx), down) {
+                (true, true) | (false, false) => self.full_screen(window, cx),
+                (false, true) => self.leave(window, cx),
+                (true, false) => {}
+            },
+            Lift::Tap => self.tap(finger.at.0 / f32::from(window.viewport_size().width).max(1.), cx),
+            Lift::Fast | Lift::Nothing => {}
+        }
+    }
+
+    fn tap(&mut self, part: f32, cx: &mut Context<Self>) {
+        match self.hands.taps.tap(part, clock()) {
+            Tapped::Once => self.turn_controls(cx),
+            Tapped::MaybeTwice => {
+                self.hands.tapping = Some(cx.spawn(async move |player, cx| {
+                    cx.background_executor().timer(Duration::from_millis(TAP_AGAIN as u64)).await;
+                    player.update(cx, |player, cx| player.turn_controls(cx)).ok();
+                }));
+            }
+            Tapped::Jump { back, .. } => {
+                self.hands.tapping = None;
+                self.step(if back { -10. } else { 10. }, cx);
+            }
+        }
+    }
+
+    pub fn glass_click(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let swallowed = std::mem::take(&mut self.hands.swallows);
+        if swallowed || self.core.read(cx).ended() || !event.standard_click() {
+            return;
+        }
+        self.play_pause(cx);
+        if event.click_count() == 2 {
+            self.full_screen(window, cx);
+        }
+    }
+
+    pub fn wheel(&mut self, up: bool, cx: &mut Context<Self>) {
+        self.touched(cx);
+        self.louder(if up { WHEEL } else { -WHEEL }, cx);
+        self.wake(cx);
+    }
+}
+
+fn spot(at: Point<Pixels>) -> Spot {
+    (at.x.into(), at.y.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dragged(touch: bool, to: Spot) -> (Option<f64>, Lift) {
+        let mut finger = Finger::new((500., 300.), touch);
+        let scrubbed = finger.moves(to, 1200.);
+        (scrubbed, finger.lifts())
+    }
+
+    #[test]
+    fn a_finger_scrubs_two_minutes_across() {
+        assert_eq!(dragged(true, (620., 305.)), (Some(12.), Lift::Scrub(12.)));
+        assert_eq!(dragged(true, (380., 305.)), (Some(-12.), Lift::Scrub(-12.)));
+        assert_eq!(dragged(true, (508., 303.)), (None, Lift::Tap));
+    }
+
+    #[test]
+    fn a_swipe_needs_its_length() {
+        assert_eq!(dragged(true, (505., 400.)).1, Lift::Swipe { down: true });
+        assert_eq!(dragged(true, (505., 200.)).1, Lift::Swipe { down: false });
+        assert_eq!(dragged(true, (505., 340.)).1, Lift::Nothing);
+    }
+
+    #[test]
+    fn a_mouse_never_scrubs_and_still_clicks_after_a_small_slide() {
+        assert_eq!(dragged(false, (620., 305.)), (None, Lift::Tap));
+        let mut finger = Finger::new((0., 0.), false);
+        finger.moves((30., 0.), 1000.);
+        assert!(!finger.is_held());
+        let mut finger = Finger::new((0., 0.), false);
+        assert!(finger.is_held());
+        assert_eq!(finger.lifts(), Lift::Fast);
+    }
+
+    #[test]
+    fn taps_on_a_side_add_up() {
+        let mut taps = Taps::default();
+        assert_eq!(taps.tap(0.5, 1000), Tapped::Once);
+        assert_eq!(taps.tap(0.9, 2000), Tapped::MaybeTwice);
+        assert_eq!(taps.tap(0.88, 2200), Tapped::Jump { back: false, total: 10 });
+        assert_eq!(taps.tap(0.9, 2800), Tapped::Jump { back: false, total: 20 });
+        assert_eq!(taps.tap(0.1, 3000), Tapped::MaybeTwice);
+        assert_eq!(taps.tap(0.1, 3900), Tapped::MaybeTwice);
+    }
+
+    #[test]
+    fn steps_add_up_until_there_is_a_pause() {
+        let mut steps = Steps::default();
+        assert_eq!(steps.add(5., 100., 1440., 1000), 105.);
+        assert_eq!(steps.add(5., 100., 1440., 1300), 110.);
+        assert_eq!(steps.words(), "+10 s · 1:50");
+        assert_eq!(steps.add(-5., 100., 1440., 1500), 105.);
+        assert_eq!(steps.words(), "−5 s · 1:45");
+        assert_eq!(steps.add(5., 200., 1440., 9000), 205.);
+        assert_eq!(steps.add(5., 1439., 1440., 99000), 1440.);
+    }
+
+    #[test]
+    fn the_volume_steps_from_silence_when_muted() {
+        assert_eq!(volume_after(0.8, false, 0.1), 0.9);
+        assert_eq!(volume_after(0.8, true, 0.1), 0.1);
+        assert_eq!(volume_after(0.02, false, -0.05), 0.);
+        assert_eq!(unmuted(0.8, false), (0.8, true));
+        assert_eq!(unmuted(0.05, true), (0.5, false));
+        assert_eq!(unmuted(0., false), (0.5, false));
+    }
+
+    #[test]
+    fn subtitles_turn_to_the_next_track_and_then_off() {
+        let all = [Words::Track(2), Words::Track(5), Words::Own, Words::Jimaku(3)];
+        let named = all.map(|words| (words, SharedString::default()));
+        let next = |shown| next_words(&named, shown).map(|(words, _)| *words);
+        assert_eq!(next(Words::Off), Some(Words::Track(2)));
+        assert_eq!(next(Words::Track(2)), Some(Words::Track(5)));
+        assert_eq!(next(Words::Track(5)), Some(Words::Own));
+        assert_eq!(next(Words::Jimaku(3)), None);
+    }
+
+    #[test]
+    fn turning_down_while_muted_stays_silent() {
+        assert_eq!(turned(0.8, true, -0.1), (0.7, true));
+        assert_eq!(turned(0.8, true, 0.1), (0.1, false));
+        assert_eq!(turned(0.8, false, -0.1), (0.7, false));
+        assert_eq!((volume_words(0.7, true), volume_words(0.7, false)), ("Muted".into(), "Volume 70%".into()));
+    }
+
+    #[test]
+    fn a_frame_step_is_one_picture_long() {
+        assert_eq!(frame_after(10., 100., 4., true), 10.25);
+        assert_eq!(frame_after(0.01, 100., 25., false), 0.);
+        assert_eq!((frame_after(100., 100., 25., true), frame_after(10., 100., 0., true)), (100., 10.));
+    }
+}

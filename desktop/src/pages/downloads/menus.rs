@@ -1,0 +1,183 @@
+use gpui::{App, Bounds, ClipboardItem, Context, Pixels, Point, SharedString, Window};
+
+use super::board::Body;
+use super::row::show_of;
+use super::{Downloads, SORT, clock, unit};
+use crate::actions::{self, Action, Thing};
+use crate::nav;
+use crate::pages::settings::own;
+use crate::parts::layers::{self, At, Question};
+use crate::parts::menu::Item;
+use crate::rules::downloads::{PACES, Row, Sections, Sort, all_stopped, episodes_in, pick_bar, report, size_in};
+use crate::server::downloads::Queue;
+use crate::server::settings::Prefs;
+use crate::state::places::{Place, Settings, Tab};
+use crate::state::undo;
+
+const NETWORK: &str = "downloads.adapter";
+
+pub fn network(window: &mut Window, cx: &mut App) {
+    let settings = Settings { tab: Some(Tab::Downloads), row: NETWORK.into(), ..Settings::default() };
+    nav::open(Place::Settings(settings), window, cx);
+}
+
+pub fn copy(sections: &Sections, queue: &Queue, prefs: Option<&Prefs>, cx: &mut App) {
+    let words = report(sections, unit(prefs), all_stopped(queue), clock());
+    cx.write_to_clipboard(ClipboardItem::new_string(words));
+    undo::say("Copied the details", cx);
+}
+
+pub fn paces(now: i64) -> Vec<(i64, SharedString)> {
+    let mut all: Vec<(i64, SharedString)> = PACES.iter().map(|(count, words)| (*count, (*words).into())).collect();
+    if all.iter().all(|(count, _)| *count != now) {
+        all.push((now, now.to_string().into()));
+        all.sort_by_key(|(count, _)| *count);
+    }
+    all
+}
+
+fn ask_to_remove(rows: Vec<Row>, hidden: usize, window: &mut Window, cx: &mut App) {
+    let (title, yes) = pick_bar(episodes_in(&rows), hidden, size_in(&rows), "the PC", true);
+    let question = Question {
+        title: title.into(),
+        words: "The files are deleted from the drive.".into(),
+        yes: yes.into(),
+        no: "Cancel".into(),
+        red: true,
+    };
+    layers::ask(question, move |_, cx| actions::remove_downloads(&rows, cx), window, cx);
+}
+
+fn page_items(
+    copied: impl Fn(&mut Window, &mut App) + 'static,
+    find: impl Fn(&mut Window, &mut App) + 'static,
+) -> Vec<Item> {
+    vec![
+        Item::run("Copy details", copied).icon("copy"),
+        Item::run("Search downloads", find).icon("search").keys("Ctrl+F"),
+        Item::line(),
+        Item::run("Network setting", network).icon("settings"),
+    ]
+}
+
+impl Downloads {
+    pub(super) fn row_menu(
+        &mut self,
+        key: &str,
+        point: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(line) = self.line_at(key) else { return };
+        if point.is_some() {
+            (self.at, self.stop) = (Some(key.to_string()), None);
+            self.focus.focus(window, cx);
+        }
+        let at = match point {
+            Some(point) => At::Point(point),
+            None => {
+                let own = self.places.borrow().get(key).copied();
+                At::UnderRight(own.unwrap_or_else(Bounds::default))
+            }
+        };
+        let rows = self.picked_rows();
+        if self.picked.on && !rows.is_empty() {
+            let hidden = self.picked.hidden(&self.pickable());
+            let asked = rows.clone();
+            let own = move |action: Action| {
+                let rows = asked.clone();
+                (action == Action::Remove && hidden > 0).then(|| {
+                    Item::run("Remove", move |window, cx| ask_to_remove(rows.clone(), hidden, window, cx))
+                        .icon("trash")
+                        .keys("Delete")
+                        .red()
+                })
+            };
+            actions::menu_with(&Thing::Downloads(rows), at, true, own, window, cx);
+            return;
+        }
+        let Some(thing) = self.thing_at(key, cx) else { return };
+        if let Body::Pack(pack) = &line.body {
+            let mut items = Vec::new();
+            let show = show_of(&line);
+            if show != 0 {
+                items.push(
+                    Item::run("Go to show", move |window, cx| {
+                        nav::open(Place::Show(show), window, cx);
+                    })
+                    .icon("arrow-right"),
+                );
+                items.push(Item::line());
+            }
+            items.extend(actions::menu_for(&thing, window, cx));
+            layers::menu(pack.title.clone(), items, at, window, cx);
+        } else {
+            actions::open_menu(&thing, at, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        self.sort = sort;
+        self.spot.keep("sort", sort.word(), cx);
+        if let Err(words) = own::set(SORT, sort.word(), cx) {
+            undo::warn(words, None, cx);
+        }
+        self.rebuild(cx);
+    }
+
+    pub(super) fn page_menu(&mut self, at: At, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.weak_entity();
+        let sections = self.sections.clone();
+        let (queue, prefs) = (self.told.queue().cloned().unwrap_or_default(), self.told.prefs.clone());
+        let items = page_items(
+            move |_, cx| copy(&sections, &queue, prefs.as_deref(), cx),
+            move |window, cx| {
+                page.update(cx, |page, cx| page.find_words(window, cx)).ok();
+            },
+        );
+        layers::menu("Downloads", items, at, window, cx);
+    }
+
+    pub(super) fn picked_rows(&self) -> Vec<Row> {
+        self.sections.finished.iter().filter(|row| self.picked.has(&row.key)).cloned().collect()
+    }
+
+    pub(super) fn do_with_picked(
+        &mut self,
+        action: Action,
+        rows: Vec<Row>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let hidden = self.picked.hidden(&self.pickable());
+        if action == Action::Remove && hidden > 0 {
+            return ask_to_remove(rows, hidden, window, cx);
+        }
+        actions::run(action, &Thing::Downloads(rows), window, cx);
+        self.rebuild(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pace_set_elsewhere_is_offered_too() {
+        assert_eq!(paces(1).len(), PACES.len());
+        let odd = paces(7);
+        assert_eq!(odd.len(), PACES.len() + 1);
+        assert!(odd.iter().any(|(count, words)| *count == 7 && words == "7"));
+    }
+
+    #[test]
+    fn the_menu_does_not_repeat_what_the_page_shows() {
+        let items = page_items(|_, _| {}, |_, _| {});
+        let words: Vec<String> = items.iter().map(|item| item.words().to_string()).collect();
+        assert_eq!(words, ["Copy details", "Search downloads", "", "Network setting"]);
+    }
+}

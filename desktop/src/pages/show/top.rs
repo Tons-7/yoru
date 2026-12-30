@@ -1,0 +1,451 @@
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, SharedString, Window, div, linear_color_stop,
+    linear_gradient,
+};
+
+use super::acts;
+use super::bits::{Letters, Where, held, link};
+use super::download::{Choose, Download, Shape};
+use super::jump::Part;
+use super::links;
+use super::more;
+use super::plan::{self, Fits, Plan, Told};
+use super::play::PlayButton;
+use super::whole::{Whole, clock};
+use crate::actions::Focus;
+use crate::images::picture;
+use crate::look::{self, Class, Look, Words, u};
+use crate::pages::home::room::faded;
+use crate::parts::button::{button, icon_button};
+use crate::parts::card::CORNER;
+use crate::parts::controls::skeleton;
+use crate::parts::flight::landing;
+use crate::parts::layers::At;
+use crate::parts::stage::{Art, Kind, Scene, chip};
+use crate::parts::{Space, tip};
+use crate::rules::show::{
+    Fact, ThisShow, delay_hint, facts_line, list_label, list_spoken, other_titles, score_button, score_spoken, synopsis,
+};
+use crate::server::episodes::Episode;
+use crate::server::shows::Page;
+use crate::state::fetching::PrefsOf;
+use crate::state::store::{Watch, watch};
+
+const NARROW: f32 = 1200.;
+const MORE: f32 = 56.;
+const LETTER: f32 = 7.6;
+const BETWEEN: f32 = 8.;
+const DOT: f32 = 12.;
+const CHIP: f32 = 16.;
+const GLOW: f32 = 0.22;
+const GLOW_END: f32 = 0.45;
+
+fn glow(written: Option<&str>, tall: f32, from: f32, cx: &App) -> Option<Div> {
+    let look = look::of(cx);
+    let colour = look::cover_colour(written).filter(|_| !look.plain)?;
+    let across = linear_gradient(
+        90.,
+        linear_color_stop(colour.opacity(0.), from.clamp(0., 0.95)),
+        linear_color_stop(colour.opacity(GLOW), 1.),
+    );
+    let up = linear_gradient(0., linear_color_stop(look.page, 0.), linear_color_stop(look.page.opacity(0.), GLOW_END));
+    let shade = div().absolute().inset_0().bg(up);
+    Some(div().absolute().left_0().top_0().w_full().h(u(tall)).bg(across).child(shade))
+}
+
+pub type GoTo = Rc<dyn Fn(Part, &mut Window, &mut App)>;
+
+pub struct Top {
+    whole: Entity<Whole>,
+    scene: Entity<Scene>,
+    play: Entity<PlayButton>,
+    download: Entity<Download>,
+    usual: Watch<PrefsOf>,
+    list_at: Where,
+    score_at: Where,
+    more_at: Where,
+    go: GoTo,
+}
+
+impl Focusable for Top {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.play.focus_handle(cx)
+    }
+}
+
+impl Top {
+    pub fn new(whole: Entity<Whole>, choose: Choose, go: GoTo, cx: &mut Context<Self>) -> Self {
+        cx.observe(&whole, |_, _, cx| cx.notify()).detach();
+        let (own, get) = (whole.clone(), whole.clone());
+        Self {
+            whole,
+            scene: cx.new(|_| Scene::new()),
+            play: cx.new(|cx| PlayButton::new(own, cx)),
+            download: cx.new(|cx| Download::new(get, choose, cx)),
+            usual: watch(PrefsOf(0), cx),
+            list_at: Where::default(),
+            score_at: Where::default(),
+            more_at: Where::default(),
+            go,
+        }
+    }
+
+    pub fn getter(&self) -> Entity<Download> {
+        self.download.clone()
+    }
+
+    pub fn list(&self, focus: Focus, window: &mut Window, cx: &mut App) {
+        let small = Space::of(window).class == Class::S;
+        let at = if focus == Focus::Score && !small { &self.score_at } else { &self.list_at };
+        acts::list(&self.whole, focus, At::Under(at.get()), window, cx);
+    }
+
+    pub fn more(&self, window: &mut Window, cx: &mut App) {
+        let class = Space::of(window).class;
+        let summary = self.whole.read(cx).page(cx).map(|page| self.summary(&page, cx)).unwrap_or_default();
+        more::open(&self.whole, &self.download, class, summary, At::UnderRight(self.more_at.get()), window, cx);
+    }
+
+    pub fn download(&self, window: &mut Window, cx: &mut App) {
+        let small = Space::of(window).class == Class::S;
+        self.download.update(cx, |download, cx| {
+            if small {
+                download.stand_at(self.more_at.get());
+            }
+            download.press(window, cx);
+        });
+    }
+
+    fn summary(&self, page: &Page, cx: &App) -> String {
+        let prefs = self.whole.read(cx).prefs(cx);
+        let alerts_off = self.usual.data(cx).is_some_and(|prefs| prefs.word("notify.enabled") == "false");
+        ThisShow { follow: &page.notify, status: page.list_status, prefs: prefs.as_deref(), alerts_off }.summary()
+    }
+
+    fn buttons(&self, page: &Page, space: Space, cx: &mut Context<Self>) -> Div {
+        let class = space.class;
+        let show = acts::show_of(page).now(cx);
+        let tight = class == Class::L && space.page < NARROW;
+        let gets = !self.download.read(cx).nothing_out(cx);
+        let score = show.score.unwrap_or(0);
+        let status = button("show-list", list_label(show.status))
+            .icon(if show.status.is_some() { "bookmark-fill" } else { "bookmark" })
+            .after("chevron-down")
+            .name(list_spoken(show.status, &page.title))
+            .on_click(cx.listener(|top, _, window, cx| top.list(Focus::Status, window, cx)));
+        let rate = button("score", score_button(score))
+            .icon(if score > 0 { "star-fill" } else { "star" })
+            .name(format!("Your score: {}", score_spoken(score)))
+            .on_click(cx.listener(|top, _, window, cx| top.list(Focus::Score, window, cx)));
+        let shape = if class >= Class::L && !tight { Shape::Words } else { Shape::Icon };
+        self.download.update(cx, |download, cx| download.shape(shape, cx));
+        let more = icon_button("show-more", "ellipsis", "More")
+            .backed()
+            .on_click(cx.listener(|top, _, window, cx| top.more(window, cx)));
+        div()
+            .flex()
+            .items_center()
+            .gap(u(8.))
+            .children(self.trailer(cx).filter(|_| class > Class::S))
+            .child(held(&self.list_at, status))
+            .when(class > Class::S, |all| {
+                all.child(held(&self.score_at, rate)).when(gets, |all| all.child(self.download.clone()))
+            })
+            .child(held(&self.more_at, more))
+    }
+
+    fn trailer(&self, cx: &App) -> Option<Div> {
+        let whole = self.whole.clone();
+        let trailer =
+            button("trailer", "Trailer").icon("film").on_click(move |_, window, cx| acts::trailer(&whole, window, cx));
+        (!acts::videos(&self.whole, cx).is_empty()).then(|| div().flex_none().child(trailer))
+    }
+}
+
+fn fact(kind: Fact, words: String, page: &Page, look: &Look, cx: &App) -> AnyElement {
+    let place = links::season(&page.facts);
+    match (kind, place) {
+        (Fact::Score, _) => chip(words, look.wait, cx).into_any_element(),
+        (Fact::Status, _) if matches!(page.facts.status.as_str(), "RELEASING" | "NOT_YET_RELEASED") => {
+            chip(words, look.air, cx).into_any_element()
+        }
+        (Fact::Delay, _) => {
+            let hint = page.delay.as_ref().map(|delay| delay_hint(delay, &clock())).unwrap_or_default();
+            div().id("delay").tooltip(tip(hint)).child(chip(words, look.wait, cx)).into_any_element()
+        }
+        (Fact::Season, Some(place)) => link("season", words, place, cx).into_any_element(),
+        _ => div().child(words).into_any_element(),
+    }
+}
+
+fn plain(kind: Fact, page: &Page) -> bool {
+    let airing = matches!(page.facts.status.as_str(), "RELEASING" | "NOT_YET_RELEASED");
+    !matches!(kind, Fact::Score | Fact::Delay) && !(kind == Fact::Status && airing)
+}
+
+fn facts_that_fit(line: Vec<(Fact, String)>, bare: impl Fn(Fact) -> bool, free: f32) -> Vec<(Fact, String)> {
+    let wide = |(kind, words): &(Fact, String)| {
+        let beside = if bare(*kind) { DOT } else { CHIP };
+        words.chars().count() as f32 * LETTER + BETWEEN + beside
+    };
+    let mut kept = line;
+    for least in [Fact::Season, Fact::Rewatched, Fact::Format, Fact::Episodes, Fact::Score] {
+        if kept.iter().map(wide).sum::<f32>() > free {
+            kept.retain(|(kind, _)| *kind != least);
+        }
+    }
+    kept
+}
+
+fn line_of(page: &Page, episodes: &[Episode], free: f32) -> Vec<(Fact, String)> {
+    facts_that_fit(facts_line(page, episodes, &clock()), |kind| plain(kind, page), free)
+}
+
+fn laid(title: &str, others: bool, genres: bool, plan: Plan, window: &Window) -> (Plan, usize, Fits) {
+    let lines = |plan: Plan| Letters::title(plan.title.0).lines(title, plan.title_width, window);
+    let plan = if lines(plan) > plan.lines { plan.long() } else { plan };
+    let title_lines = lines(plan);
+    (plan, title_lines, plan.fits(Told { title_lines, others, genres }))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub genres: bool,
+    pub season: bool,
+    pub length: bool,
+}
+
+impl Shown {
+    pub fn of(page: &Page, episodes: &[Episode], window: &Window) -> Self {
+        let space = Space::of(window);
+        let plan = Plan::new(space, plan::room(space));
+        let others = !other_titles(&page.facts, &page.title).is_empty();
+        let (plan, _, fits) = laid(&page.title, others, !page.facts.genres.is_empty(), plan, window);
+        let line = line_of(page, episodes, plan.free);
+        let has = |wanted: Fact| line.iter().any(|(kind, _)| *kind == wanted);
+        let names = page.facts.genres.iter().map(|name| name.chars().count() as f32 * LETTER + 2. * BETWEEN + DOT);
+        Self {
+            genres: fits.genres && names.sum::<f32>() <= plan.title_width,
+            season: has(Fact::Season),
+            length: has(Fact::Length),
+        }
+    }
+}
+
+fn facts(page: &Page, episodes: &[Episode], free: f32, cx: &App) -> Div {
+    let look = look::of(cx).clone();
+    let line = line_of(page, episodes, free);
+    let mut all: Vec<AnyElement> = Vec::new();
+    let mut before = false;
+    for (kind, words) in line {
+        let bare = plain(kind, page);
+        if before && bare {
+            all.push(div().child("·").into_any_element());
+        }
+        before = bare;
+        all.push(fact(kind, words, page, &look, cx));
+    }
+    div()
+        .mt(u(8.))
+        .h(u(24.))
+        .flex()
+        .items_center()
+        .gap(u(BETWEEN))
+        .label_words()
+        .whitespace_nowrap()
+        .text_color(look.text)
+        .children(all)
+}
+
+fn genres(page: &Page, cx: &App) -> Div {
+    let look = look::of(cx);
+    let mut all: Vec<AnyElement> = Vec::new();
+    for (at, name) in page.facts.genres.iter().enumerate() {
+        if at > 0 {
+            all.push(div().child("·").into_any_element());
+        }
+        all.push(link(("top-genre", at), name.clone(), links::genre(name), cx).into_any_element());
+    }
+    div()
+        .mt(u(8.))
+        .h(u(20.))
+        .flex()
+        .items_center()
+        .gap(u(8.))
+        .body_words()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_color(look.body)
+        .children(all)
+}
+
+impl Top {
+    fn story(&self, page: &Page, lines: usize, plan: Plan, window: &Window, cx: &App) -> Option<Div> {
+        let look = look::of(cx);
+        let text = synopsis(&page.facts.description);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() || lines == 0 {
+            return None;
+        }
+        let long = Letters::BODY.lines(&text, plan.about_width - MORE, window) > lines;
+        let go = self.go.clone();
+        let more = long.then(|| {
+            button("read-more", "More")
+                .plain()
+                .name("Read the whole description")
+                .on_click(move |_, window, cx| go(Part::About, window, cx))
+        });
+        Some(
+            div()
+                .mt(u(8.))
+                .w(u(plan.about_width))
+                .flex()
+                .items_end()
+                .body_words()
+                .text_color(look.body)
+                .child(div().flex_1().min_w_0().line_clamp(lines).text_ellipsis().child(text))
+                .children(more.map(|more| div().flex_none().my(u(-12.)).child(more))),
+        )
+    }
+
+    fn words(&self, plan: Plan, window: &Window, cx: &mut Context<Self>) -> Div {
+        let look = look::of(cx).clone();
+        let own = self.whole.read(cx);
+        let (page, title) = (own.page(cx), own.known(cx).title);
+        let others = page.as_ref().map(|page| other_titles(&page.facts, &page.title)).unwrap_or_default();
+        let genred = page.as_ref().is_some_and(|page| !page.facts.genres.is_empty());
+        let (plan, title_lines, fits) = laid(&title, !others.is_empty(), genred, plan, window);
+        let Fits { genres: with_genres, synopsis: lines } = fits;
+        let (size, line) = plan.title;
+        let column =
+            div().absolute().left(u(plan.left)).top(u(plan.top)).w(u(plan.title_width)).text_color(look.text).child(
+                if title.is_empty() {
+                    skeleton("title-grey").block(280., line).into_any_element()
+                } else {
+                    div()
+                        .id("title")
+                        .role(gpui::Role::Heading)
+                        .aria_label(SharedString::from(title.clone()))
+                        .title_words()
+                        .text_size(u(size))
+                        .line_height(u(line))
+                        .line_clamp(plan.lines)
+                        .text_ellipsis()
+                        .when(title_lines > plan.lines, |it| it.tooltip(tip(title.clone())))
+                        .child(title)
+                        .into_any_element()
+                },
+            );
+        let Some(page) = page else {
+            return column.child(div().pt(u(12.)).child(skeleton("facts-grey").block(320., 20.)));
+        };
+        let episodes = self.whole.read(cx).episodes(cx);
+        let episodes: &[Episode] = episodes.as_ref().map_or(&[], |list| &list.items);
+        column
+            .when(!others.is_empty(), |it| {
+                let others = others.join(" · ");
+                it.child(
+                    div()
+                        .id("other-titles")
+                        .h(u(20.))
+                        .small_words()
+                        .text_color(look.body)
+                        .truncate()
+                        .tooltip(tip(others.clone()))
+                        .child(others),
+                )
+            })
+            .child(facts(&page, episodes, plan.free, cx))
+            .when(with_genres, |it| it.child(genres(&page, cx)))
+            .children(self.story(&page, lines, plan, window, cx))
+    }
+}
+
+impl Render for Top {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let space = Space::of(window);
+        let room = plan::room(space);
+        let plan = Plan::new(space, room);
+        let (page, card) = (self.whole.read(cx).page(cx), self.whole.read(cx).card(cx));
+        let known = self.whole.read(cx).known(cx);
+        let art = match (&page, &card) {
+            (Some(page), _) => Art::of_page(page),
+            (None, Some(card)) => Art::of_card(card),
+            _ => None,
+        };
+        let only_cover = art.as_ref().is_some_and(|art| art.kind == Kind::Cover);
+        let art = art.filter(|_| !only_cover);
+        let narrow = plan.title_width.min(plan.about_width.max(plan.title_width * 0.8));
+        let wide = Letters::title(plan.title.0).lines(&known.title, narrow, window) > 1;
+        let text_right = plan.left + if wide { plan.title_width } else { narrow };
+        let behind = faded(room.text_to(text_right), art.as_ref().map(|art| art.kind));
+        self.scene.update(cx, |scene, cx| scene.show(art, behind, cx));
+        let part = text_right / room.width;
+        let light = only_cover.then(|| glow(known.colour.as_deref(), room.height, part, cx)).flatten();
+        let cover = picture(known.cover.map(SharedString::from))
+            .colour(known.colour.map(SharedString::from))
+            .bg(look::of(cx).card)
+            .absolute()
+            .left(u(space.left()))
+            .top(u(plan.top))
+            .w(u(plan.cover.0))
+            .h(u(plan.cover.1))
+            .rounded(u(CORNER))
+            .shadow(look::of(cx).lifted());
+        let words = self.words(plan, window, cx);
+        let rest = page.as_ref().map(|page| self.buttons(page, space, cx));
+        let buttons = div()
+            .absolute()
+            .left(u(plan.buttons_left))
+            .top(u(room.buttons))
+            .h(u(48.))
+            .flex()
+            .items_center()
+            .gap(u(8.))
+            .child(self.play.clone())
+            .children(rest);
+        div()
+            .relative()
+            .w_full()
+            .h(u(room.after))
+            .child(self.scene.clone())
+            .children(light)
+            .child(landing(self.whole.read(cx).id, cover))
+            .child(words)
+            .child(buttons)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_narrow_window_keeps_the_facts_that_matter_most() {
+        let line = |delayed: bool| {
+            let mut line = vec![
+                (Fact::Score, "★ 8.5"),
+                (Fact::Format, "TV"),
+                (Fact::Season, "Spring 2026"),
+                (Fact::Episodes, "12 of 24 out"),
+                (Fact::Rewatched, "Rewatched ×1"),
+                (Fact::Status, "Airing · Ep 13 Wed, Dec 31"),
+            ];
+            if delayed {
+                line.push((Fact::Delay, "Ep 13 delayed"));
+            }
+            line.into_iter().map(|(kind, words)| (kind, words.to_string())).collect::<Vec<_>>()
+        };
+        let bare = |kind: Fact| !matches!(kind, Fact::Score | Fact::Status | Fact::Delay);
+        let kept = |delayed: bool, free: f32| {
+            facts_that_fit(line(delayed), bare, free).into_iter().map(|(kind, _)| kind).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(false, 1355.).len(), 6);
+        assert_eq!(kept(false, 628.), [Fact::Score, Fact::Format, Fact::Episodes, Fact::Rewatched, Fact::Status]);
+        assert_eq!(kept(false, 436.), [Fact::Score, Fact::Format, Fact::Episodes, Fact::Status]);
+        assert_eq!(kept(true, 436.), [Fact::Score, Fact::Status, Fact::Delay]);
+    }
+}

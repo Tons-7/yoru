@@ -1,0 +1,668 @@
+use std::sync::Arc;
+
+use futures::channel::oneshot;
+use gpui::{App, Context, SharedString, Window};
+
+use super::core::{Core, Room, converted};
+use super::{FIRST, LONG_NOTICE, Player};
+use crate::actions::{Choose, Show, choose_release};
+use crate::nav;
+use crate::player::panels::desk::Tune;
+use crate::player::panels::{Cannot, Did, Do, Facts, Moment, Playing, Track, Tracks, Words, room};
+use crate::rules::watching::By;
+use crate::server::Client;
+use crate::server::episodes::Audio;
+use crate::server::stream::Stream;
+use crate::state::places::Watch as Place;
+use crate::state::store::{Change, here};
+use crate::state::undo;
+use crate::system::browser;
+use crate::video::sharper::{self, Level, Mode, Stage as Sharp};
+use crate::video::smooth::{self, Here, Rate, Stage as Motion};
+use crate::video::voice::{Boost, Settings};
+use crate::video::{AnyTrack, Own, Softening, Stage, Status, files, titles_name};
+
+const PICTURES: [&str; 4] = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
+const NO_LIST: &str = "Only episodes have releases";
+pub const HOST_CHANGES: &str = "The host changes what's playing.";
+const NO_SCREENSHOT: &str = "Couldn't take a screenshot";
+const NO_BROWSER: &str = "Casting needs Chrome or Edge on this PC. Your phone can cast from Yoru too.";
+const NOT_IN_A_ROOM: &str = "Leave the room to cast";
+const NOT_SAFE: &str = "Needs Yoru's HTTPS address when it runs on another PC";
+const METHOD: &str = "Played as it is, by Yoru's own player";
+const TITLE_MOST: usize = 60;
+pub const OWN_FILE: i32 = 900_000;
+const JIMAKU: i32 = 1_000_000;
+const RATES: [(&str, Rate); 4] =
+    [("auto", Rate::Auto), ("low", Rate::Lowest), ("mid", Rate::Middle), ("high", Rate::Highest)];
+
+const LANGUAGES: [(&str, &[&str]); 14] = [
+    ("English", &["en", "eng", "english"]),
+    ("Spanish", &["es", "spa", "spanish"]),
+    ("Portuguese", &["pt", "por", "portuguese"]),
+    ("French", &["fr", "fre", "fra", "french"]),
+    ("German", &["de", "ger", "deu", "german"]),
+    ("Italian", &["it", "ita", "italian"]),
+    ("Russian", &["ru", "rus", "russian"]),
+    ("Arabic", &["ar", "ara", "arabic"]),
+    ("Chinese", &["zh", "chi", "zho", "chinese"]),
+    ("Korean", &["ko", "kor", "korean"]),
+    ("Indonesian", &["id", "ind", "indonesian"]),
+    ("Vietnamese", &["vi", "vie", "vietnamese"]),
+    ("Thai", &["th", "tha", "thai"]),
+    ("Japanese", &["ja", "jpn", "jap", "japanese"]),
+];
+
+pub fn language(tag: &str) -> Option<String> {
+    let main = tag.trim().split(['-', '_']).next().unwrap_or_default().to_lowercase();
+    if main.is_empty() || main == "und" {
+        return None;
+    }
+    let known = LANGUAGES.iter().find(|(_, tags)| tags.contains(&main.as_str()));
+    Some(known.map_or_else(|| main.to_uppercase(), |(name, _)| (*name).to_string()))
+}
+
+pub fn track_name(tag: &str, title: &str, at: usize, shared: bool) -> String {
+    let title: String = title.trim().chars().take(TITLE_MOST).collect();
+    match language(tag) {
+        Some(name) if title.is_empty() || !shared => name,
+        Some(name) => format!("{name} · {title}"),
+        None if title.is_empty() => format!("Track {at}"),
+        None => title,
+    }
+}
+
+fn number_of(words: Words) -> Option<i32> {
+    match words {
+        Words::Off => None,
+        Words::Track(track) => Some(track),
+        Words::Own => Some(OWN_FILE),
+        Words::Jimaku(file) => Some(JIMAKU.saturating_add(i32::try_from(file).unwrap_or(i32::MAX))),
+    }
+}
+
+fn words_of(track: Option<i32>) -> Words {
+    match track {
+        None => Words::Off,
+        Some(OWN_FILE) => Words::Own,
+        Some(track) if track >= JIMAKU => Words::Jimaku(i64::from(track - JIMAKU)),
+        Some(track) => Words::Track(track),
+    }
+}
+
+fn rate_of(word: &str) -> Rate {
+    RATES.into_iter().find(|(known, _)| *known == word).map(|(_, rate)| rate).unwrap_or_default()
+}
+
+fn boost(word: &str) -> Boost {
+    match word {
+        "medium" => Boost::Medium,
+        "high" => Boost::High,
+        _ => Boost::Off,
+    }
+}
+
+fn sound(tune: &Tune) -> Settings {
+    Settings {
+        dialogue: boost(&tune.voice),
+        volume: boost(&tune.boost),
+        night: tune.night,
+        headphones: tune.headphones,
+        mono: tune.mono,
+        ..Settings::default()
+    }
+}
+
+fn motion(tune: &Tune, screen: f64) -> smooth::Wish {
+    let here = match tune.smooth_here.as_str() {
+        "off" => Here::Off,
+        "on" => Here::On,
+        _ => Here::Auto,
+    };
+    let (on, rate) = (here.runs(tune.smooth), rate_of(&tune.rate));
+    smooth::Wish { on, rate, held: tune.held, screen, ..smooth::Wish::default() }
+}
+
+fn sharpened(tune: &Tune) -> sharper::Wish {
+    let mode = match tune.mode.as_str() {
+        "B" => Mode::B,
+        "C" => Mode::C,
+        "A+A" => Mode::AA,
+        "B+B" => Mode::BB,
+        "C+A" => Mode::CA,
+        _ => Mode::A,
+    };
+    let level = match tune.sharper_here.as_str() {
+        "light" => Some(Level::Light),
+        "balanced" => Some(Level::Balanced),
+        "full" => Some(Level::Full),
+        _ => None,
+    };
+    let on = tune.sharper_here != "off" && (level.is_some() || tune.sharper);
+    sharper::Wish { on, mode, level }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Keeping {
+    file: String,
+    smooth: Motion,
+    sharper: Sharp,
+    level: Option<Level>,
+}
+
+impl Keeping {
+    fn fell(&self, now: &Self) -> Option<String> {
+        if self.file != now.file {
+            return None;
+        }
+        if self.smooth == Motion::On && now.smooth == Motion::Slow {
+            return Some(smooth::TOO_SLOW.into());
+        }
+        if self.sharper == Sharp::On && now.sharper == Sharp::Slow {
+            return Some("The sharper picture turned itself off: this PC was falling behind.".into());
+        }
+        let level = now.level.filter(|level| self.level.is_some_and(|was| *level < was))?;
+        Some(format!("The sharper picture went down to {}: this PC was falling behind.", level_word(Some(level))))
+    }
+}
+
+fn level_word(level: Option<Level>) -> &'static str {
+    match level {
+        Some(Level::Light) => "light",
+        Some(Level::Balanced) => "balanced",
+        Some(Level::Full) | None => "full",
+    }
+}
+
+fn sharper_words(status: &sharper::Status, mode: &str) -> SharedString {
+    let level = level_word(status.level);
+    let mode = if level == "light" { "A" } else { mode };
+    match &status.stage {
+        Sharp::Off => "".into(),
+        Sharp::Starting => "Starting".into(),
+        Sharp::On => format!("On · {level} · mode {mode}").into(),
+        Sharp::Slow => "Off, too slow on this PC".into(),
+        Sharp::Failed(_) => "Stopped, it couldn't run here".into(),
+    }
+}
+
+fn softened_words(status: &Softening) -> SharedString {
+    match status {
+        Softening { trouble: Some(_), .. } => "Flashing can't be softened here".into(),
+        Softening { on: true, .. } => "Flashing softened".into(),
+        _ => "".into(),
+    }
+}
+
+fn hertz(window: &Window, cx: &App) -> f64 {
+    let each = window.display(cx).and_then(|display| display.refresh_interval());
+    each.map(|each| each.as_secs_f64()).filter(|each| *each > 0.).map_or(0., |each| 1. / each)
+}
+
+fn some_of(status: &Status, kind: &str) -> Vec<Track> {
+    let mine: Vec<_> = status.tracks.iter().filter(|track| format!("{:?}", track.kind) == kind).collect();
+    let shared = |tag: &str| mine.iter().filter(|other| language(&other.language) == language(tag)).nth(1).is_some();
+    let named = |at: usize, track: &AnyTrack| match kind {
+        "Subtitles" => titles_name(track, &status.tracks, at + 1),
+        _ => track_name(&track.language, &track.title, at + 1, shared(&track.language)),
+    };
+    let made = mine.iter().enumerate().map(|(at, track)| Track {
+        id: track.index,
+        name: named(at, track).into(),
+        language: track.language.clone(),
+        pictures: PICTURES.contains(&track.codec.as_str()),
+    });
+    made.collect()
+}
+
+fn lacks_dub(sounds: &[Track], sound: Option<i32>) -> bool {
+    let english = |track: &Track| language(&track.language).as_deref() == Some("English");
+    let heard = sounds.iter().find(|track| Some(track.id) == sound);
+    !sounds.iter().any(english) && heard.is_some_and(|track| language(&track.language).is_some())
+}
+
+fn tracks(status: &Status, chosen: Audio, shown: Option<i32>, made: Option<&Stream>) -> Tracks {
+    let heard = |made: &Stream| {
+        let track = made.audio.get(usize::try_from(made.audio_track).ok()?)?;
+        i32::try_from(track.index).ok()
+    };
+    let sounds = made.map_or_else(|| some_of(status, "Sound"), converted::sounds);
+    let sound = made.map_or(status.picked.1, heard);
+    let ready = status.stage == Stage::Ready;
+    Tracks {
+        ready,
+        no_dub: ready && chosen == Audio::Dub && lacks_dub(&sounds, sound),
+        sounds,
+        sound,
+        words: made.map_or_else(|| some_of(status, "Subtitles"), converted::words),
+        shown: words_of(shown),
+        unshown: made.map(converted::unshown).unwrap_or_default(),
+    }
+}
+
+fn codec_name(codec: &str) -> String {
+    if codec == "h264" { "H.264".into() } else { codec.to_uppercase() }
+}
+
+fn source_words(status: &Status) -> String {
+    let picture = status.tracks.iter().find(|track| track.size.1 > 0);
+    let sound = status.tracks.iter().find(|track| Some(track.index) == status.picked.1);
+    let mut words = Vec::new();
+    if let Some(track) = picture {
+        words.extend([codec_name(&track.codec), format!("{}×{}", track.size.0, track.size.1)]);
+    }
+    if let Some(track) = sound {
+        words.push(codec_name(&track.codec));
+        words.extend((track.channels > 0).then(|| format!("{} ch", track.channels)));
+    }
+    words.retain(|word| !word.is_empty());
+    words.join(" · ")
+}
+
+fn facts(core: &Core, status: &Status, wish: smooth::Wish, mode: &str) -> Facts {
+    let picture = status.tracks.iter().find(|track| track.size.1 > 0);
+    let fps = picture.map_or(0., |track| track.rate);
+    let motion = core.screen().map(|screen| screen.motion()).unwrap_or_default();
+    let running = (motion.stage == Motion::On).then_some(motion.fps);
+    let known = fps > 0. && wish.screen > 0.;
+    let rates = if known { smooth::choices(wish.screen, fps) } else { Vec::new() };
+    let word = |rate: Rate| RATES.into_iter().find(|(_, known)| *known == rate).map_or("auto", |(word, _)| word);
+    Facts {
+        height: picture.map_or(0, |track| i64::from(track.size.1)),
+        fps,
+        shown_fps: (motion.shown > 0).then_some(f64::from(motion.shown)),
+        screen: wish.screen,
+        method: core.made().map_or_else(|| METHOD.into(), |made| converted::method(&made.plan, core.asked()).into()),
+        source: source_words(status).into(),
+        picture: core.screen().map(|screen| softened_words(&screen.softening())).unwrap_or_default(),
+        smooth: if wish.on { motion.text() } else { String::new() }.into(),
+        sharper: core.screen().map(|screen| sharper_words(&screen.sharper(), mode)).unwrap_or_default(),
+        smooth_stopped: motion.stage == Motion::Slow,
+        rates: rates.into_iter().map(|(rate, words)| (word(rate).into(), words.into())).collect(),
+        rate: if known { word(smooth::chosen(wish.rate, wish.screen, fps)) } else { "" }.into(),
+        rate_hint: if known { smooth::hint(wish.rate, wish.screen, fps, running) } else { String::new() }.into(),
+        drawn: core.screen().map_or(0, |screen| screen.shown()),
+        dropped: status.dropped,
+        ..Facts::default()
+    }
+}
+
+fn playing(core: &Core, away: bool) -> Playing {
+    let facts = core.facts();
+    let Some(place) = core.place() else {
+        return Playing { title: facts.title.clone(), local: true, ..Playing::default() };
+    };
+    let session = core.session().cloned().unwrap_or_default();
+    Playing {
+        show: place.show,
+        episode: place.episode,
+        title: facts.title.clone(),
+        stream: core.opened().map(|opened| opened.id.clone()).unwrap_or_default(),
+        local: session.source == "local",
+        source: session.stream_url,
+        hash: session.info_hash,
+        release: session.title.into(),
+        size: session.size,
+        away,
+        first_or_last: facts.first_or_last,
+        film: facts.film,
+        lone: facts.lone,
+    }
+}
+
+fn moment(status: &Status, seeking: bool) -> Moment {
+    Moment {
+        position: status.seconds,
+        length: status.length,
+        ahead: (status.read_to - status.seconds).max(0.),
+        playing: status.playing,
+        waiting: status.waiting,
+        seeking,
+        ended: status.ended,
+    }
+}
+
+impl Player {
+    pub fn feed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let session = room::session(cx);
+        let session = session.read(cx);
+        let room = Room { on: session.inside(), host: session.can_pick(), leads: session.hosting() };
+        let desk = self.desk.read(cx);
+        let (marking, tune) = (desk.mark.is_some(), desk.tune(cx));
+        let wish = motion(&tune, hertz(window, cx));
+        self.core.update(cx, |core, cx| {
+            if core.room() != room {
+                core.set_room(room, cx);
+            }
+            core.set_marking(marking, cx);
+            core.set_tune(sound(&tune), wish);
+            core.set_sharper(sharpened(&tune));
+            core.set_picture(tune.fill, tune.soften);
+        });
+        if let Some(words) = self.core.update(cx, |core, cx| core.question(cx)) {
+            let core = self.core.downgrade();
+            window.defer(cx, move |window, cx| converted::ask(words, core, window, cx));
+        }
+        let away = !here(cx).read(cx).yoru().is_here();
+        let core = self.core.read(cx);
+        let status = core.status();
+        let facts_now = core.facts().clone();
+        let (playing, mut moment) = (playing(core, away), moment(&status, self.seek.read(cx).holding()));
+        if moment.length <= 0. {
+            moment.position = core.starts_at();
+        }
+        let tracks = tracks(&status, core.chosen_audio(cx), core.titles(), core.made());
+        let facts = facts(core, &status, wish, &tune.mode);
+        let keeping = core.screen().map(|screen| {
+            let sharper = screen.sharper();
+            Keeping {
+                file: core.opened().map(|opened| opened.id.clone()).unwrap_or_default(),
+                smooth: screen.motion().stage,
+                level: sharper.level.or(self.keeping.level).filter(|_| sharpened(&tune).level.is_none()),
+                sharper: sharper.stage,
+            }
+        });
+        let (sleep, delay, live) = (core.sleep(cx), core.delay(), core.place().is_some());
+        let host = room.guest().then(|| SharedString::from(HOST_CHANGES));
+        let cannot = Cannot {
+            speed: None,
+            sharper: None,
+            smooth: None,
+            sound: None,
+            files: None,
+            screenshot: None,
+            own_window: None,
+            release: (!live).then(|| SharedString::from(NO_LIST)).or(host.clone()),
+            next: host.clone().or_else(|| facts_now.next.is_none().then(|| self.no_next(cx))),
+            previous: host.or(facts_now.previous.is_none().then(|| FIRST.into())),
+            ..Cannot::nothing_yet()
+        };
+        self.desk.update(cx, |desk, cx| {
+            desk.plays(playing, cx);
+            desk.tell(tracks, facts, cx);
+            desk.moves(moment, cx);
+            desk.together = room.on;
+            if (desk.sleep, desk.delay) != (sleep, delay) || desk.cannot != cannot {
+                (desk.sleep, desk.delay, desk.cannot) = (sleep, delay, cannot);
+                cx.notify();
+            }
+        });
+        let Some(keeping) = keeping.filter(|now| *now != self.keeping) else { return };
+        let fell = self.keeping.fell(&keeping);
+        self.keeping = keeping;
+        if let Some(words) = fell {
+            self.say_for(words, LONG_NOTICE, cx);
+        }
+    }
+
+    pub fn obey(&mut self, order: &Do, window: &mut Window, cx: &mut Context<Self>) {
+        match order {
+            Do::Play => self.set_playing(true, cx),
+            Do::Pause => self.set_playing(false, cx),
+            Do::Seek(to) => {
+                let to = *to;
+                self.core.update(cx, |core, cx| core.seek(to, cx));
+                self.wake(cx);
+            }
+            Do::Speed(speed) => {
+                let speed = *speed;
+                self.core.update(cx, |core, cx| core.set_speed(speed, cx));
+            }
+            Do::Pull(pull) => {
+                let pull = *pull;
+                self.core.update(cx, |core, _| core.set_pull(pull));
+            }
+            Do::Sound(track) => {
+                let track = *track;
+                self.core.update(cx, |core, cx| core.pick_sound(track, cx));
+            }
+            Do::Words(words) => {
+                let track = number_of(*words);
+                self.core.update(cx, |core, cx| core.pick_titles(track, cx));
+            }
+            Do::Script { shown, name, ass } => match files::read(name, ass.as_bytes()) {
+                Ok(script) => {
+                    let track = number_of(*shown).unwrap_or(OWN_FILE);
+                    let own = Own { track, script: Arc::new(script) };
+                    self.core.update(cx, |core, cx| {
+                        core.add_script(own);
+                        core.pick_titles(Some(track), cx);
+                    });
+                }
+                Err(why) => {
+                    self.desk.update(cx, |desk, _| desk.loaded.retain(|(words, _)| words != shown));
+                    undo::warn(why.to_string(), None, cx);
+                }
+            },
+            Do::Delay(delay) => {
+                let delay = *delay;
+                self.core.update(cx, |core, cx| core.set_delay(delay, cx));
+            }
+            Do::Tune(_) => self.core.read(cx).wish_changed(cx),
+            Do::Sleep(sleep) => {
+                let sleep = *sleep;
+                self.core.update(cx, |core, cx| core.set_sleep(sleep, cx));
+            }
+            Do::Open { pick, release, from } => {
+                let old = self.core.read(cx).place().and_then(|place| place.room.clone());
+                let place = Place { release: release.clone(), room: old, ..Place::new(pick.anime_id, pick.episode) };
+                let from = from.unwrap_or_default();
+                self.core.update(cx, |core, cx| core.go_from(place, from, cx));
+            }
+            Do::Next => self.next(By::Button, cx),
+            Do::Previous => self.previous(cx),
+            Do::ChooseRelease => self.choose_release(window, cx),
+            Do::AskAudio(word) | Do::PickAudio(word) => {
+                let audio = match word.as_str() {
+                    "dub" => Audio::Dub,
+                    "either" => Audio::Either,
+                    _ => Audio::Sub,
+                };
+                let by_hand = matches!(order, Do::PickAudio(_));
+                self.core.update(cx, |core, cx| core.choose_audio(audio, by_hand, cx));
+            }
+            Do::Screenshot => self.screenshot(cx),
+            Do::OwnWindow => self.own_window(window, cx),
+            Do::HideDock => {
+                if self.panels.read(cx).dock_open(cx) {
+                    self.toggle_dock(window, cx);
+                }
+            }
+            Do::Outside => self.open_outside(cx),
+            Do::ToShow => self.to_show(window, cx),
+            Do::Say(words) => self.say_for(words.clone(), super::LONG_NOTICE, cx),
+        }
+    }
+
+    pub fn did(&mut self, did: Did, cx: &mut Context<Self>) {
+        self.desk.update(cx, |desk, cx| desk.did(did, cx));
+    }
+
+    pub fn screenshot(&mut self, cx: &mut Context<Self>) {
+        if crate::hidden() {
+            return self.say("No screenshots in a hidden run", cx);
+        }
+        let (tell, told) = oneshot::channel();
+        let core = self.core.read(cx);
+        let (title, line) = (core.facts().title.to_string(), core.facts().line.to_string());
+        core.with_screen(|screen| {
+            screen.take_screenshot(title, line, move |saved| drop(tell.send(saved)));
+        });
+        cx.spawn(async move |player, cx| {
+            let words = match told.await {
+                Ok(Ok(saved)) if saved.copied => "Screenshot saved and copied",
+                Ok(Ok(_)) => "Screenshot saved",
+                Ok(Err(why)) => {
+                    eprintln!("screenshot: {why:#}");
+                    NO_SCREENSHOT
+                }
+                Err(_) => NO_SCREENSHOT,
+            };
+            player.update(cx, |player, cx| player.say(words, cx)).ok();
+        })
+        .detach();
+    }
+
+    pub fn open_outside(&mut self, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.play_outside(cx));
+    }
+
+    pub fn cannot_cast(&self, cx: &Context<Self>) -> Option<&'static str> {
+        let yoru = here(cx).read(cx).yoru().clone();
+        why_not_cast(self.core.read(cx).room().on, yoru.is_here(), yoru.base())
+    }
+
+    pub fn cast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.core.read(cx).place().map(|place| (place.show, place.episode));
+        let Some((show, episode)) = place.filter(|_| self.cannot_cast(cx).is_none()) else { return };
+        if crate::hidden() {
+            return self.say("No casting in a hidden run", cx);
+        }
+        let address = format!("{}/watch/{show}/{episode}", here(cx).read(cx).yoru().base().trim_end_matches('/'));
+        let Some((browser, program)) = browser::that_casts() else {
+            undo::warn(NO_BROWSER, None, cx);
+            return;
+        };
+        self.core.update(cx, |core, cx| core.set_playing(false, cx));
+        if let Err(why) = browser::open(&program, &address) {
+            eprintln!("cast: {why}");
+            undo::warn(format!("Couldn't open {}", browser.name()), None, cx);
+            return;
+        }
+        self.end_full_screen(window);
+        nav::stop(window, cx);
+        undo::say(format!("Opened in {}. Press Cast there to choose the TV.", browser.name()), cx);
+    }
+
+    pub fn can_choose_release(&self, cx: &Context<Self>) -> bool {
+        self.core.read(cx).place().is_some() && self.desk.read(cx).cannot.release.is_none()
+    }
+
+    pub fn choose_release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_choose_release(cx) {
+            return;
+        }
+        let core = self.core.read(cx);
+        let facts = core.facts().clone();
+        let current = core.session().map(|session| session.info_hash.clone()).unwrap_or_default();
+        let by_hand = core.by_hand();
+        let cover = Some(facts.cover.to_string()).filter(|cover| !cover.is_empty());
+        let show = Show { id: facts.show, title: facts.title.to_string(), cover, ..Show::default() };
+        let choose = Choose::play(&show, facts.episode, 0).current(current, by_hand);
+        let player = cx.weak_entity();
+        let automatic = move |_: &mut Window, cx: &mut App| {
+            player.update(cx, |player, cx| player.back_to_automatic(cx)).ok();
+        };
+        choose_release(if by_hand { choose.on_automatic(automatic) } else { choose }, window, cx);
+    }
+
+    fn back_to_automatic(&mut self, cx: &mut Context<Self>) {
+        let Some((show, episode)) = self.core.read(cx).place().map(|place| (place.show, place.episode)) else { return };
+        let core = self.core.downgrade();
+        Change::new(move |yoru: &Client| yoru.play_automatic(show, episode))
+            .failing("Couldn't go back to automatic")
+            .then(move |(), cx| {
+                core.update(cx, |core, cx| {
+                    if core.place().is_some_and(|place| (place.show, place.episode) == (show, episode)) {
+                        core.back_to_automatic(cx);
+                    }
+                })
+                .ok();
+            })
+            .send(cx);
+    }
+
+    pub fn watch_together(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panels.update(cx, |panels, cx| panels.watch_together(window, cx));
+        self.wake(cx);
+    }
+}
+
+fn why_not_cast(in_a_room: bool, here: bool, base: &str) -> Option<&'static str> {
+    match (in_a_room, here || base.starts_with("https://")) {
+        (true, _) => Some(NOT_IN_A_ROOM),
+        (false, false) => Some(NOT_SAFE),
+        (false, true) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn casting_needs_a_safe_address_and_no_room() {
+        assert_eq!(why_not_cast(false, true, "http://127.0.0.1:4321"), None);
+        assert_eq!(why_not_cast(false, false, "https://name.duckdns.org"), None);
+        assert_eq!(why_not_cast(false, false, "http://192.168.1.5:4321"), Some(NOT_SAFE));
+        assert_eq!(why_not_cast(true, true, "http://127.0.0.1:4321"), Some(NOT_IN_A_ROOM));
+    }
+
+    #[test]
+    fn tracks_are_named_by_language_and_by_title_when_there_are_two() {
+        assert_eq!(track_name("eng", "Dialogue", 1, false), "English");
+        assert_eq!(track_name("eng", "Signs", 2, true), "English · Signs");
+        assert_eq!(track_name("und", "Commentary", 2, true), "Commentary");
+        assert_eq!(track_name("", " ", 3, false), "Track 3");
+        assert_eq!(track_name("pol", "", 1, false), "POL");
+    }
+
+    #[test]
+    fn what_was_read_ahead_never_goes_below_nothing() {
+        let status = Status { seconds: 20., read_to: 5., length: 100., ..Status::default() };
+        assert_eq!(moment(&status, false).ahead, 0.);
+        assert_eq!(moment(&Status { read_to: 50., ..status }, false).ahead, 30.);
+    }
+
+    #[test]
+    fn every_kind_of_subtitles_finds_its_way_back() {
+        for words in [Words::Off, Words::Own, Words::Track(4), Words::Jimaku(0), Words::Jimaku(12)] {
+            assert_eq!(words_of(number_of(words)), words);
+        }
+    }
+
+    #[test]
+    fn this_pc_decides_before_the_shared_switch() {
+        let tune = |smooth, here: &str| Tune { smooth, smooth_here: here.into(), ..Tune::default() };
+        assert!(motion(&tune(true, "auto"), 120.).on && motion(&tune(false, "on"), 120.).on);
+        assert!(!motion(&tune(true, "off"), 120.).on && !motion(&tune(false, "auto"), 120.).on);
+        assert_eq!((rate_of("mid"), rate_of("nonsense")), (Rate::Middle, Rate::Auto));
+    }
+
+    #[test]
+    fn stepping_down_is_said_once_and_only_when_yoru_did_it() {
+        let at = |smooth: Motion, sharper: Sharp, level| Keeping { file: "a".into(), smooth, sharper, level };
+        let full = at(Motion::On, Sharp::On, Some(Level::Full));
+        let said = |now: &Keeping| full.fell(now).unwrap_or_default();
+        assert_eq!(said(&at(Motion::Slow, Sharp::On, Some(Level::Full))), smooth::TOO_SLOW);
+        assert!(said(&at(Motion::On, Sharp::Starting, Some(Level::Light))).contains("down to light"));
+        assert!(said(&at(Motion::On, Sharp::Slow, Some(Level::Full))).contains("turned itself off"));
+        assert_eq!(said(&full) + &said(&at(Motion::Off, Sharp::Off, None)), "");
+        assert_eq!(said(&Keeping { file: "b".into(), ..at(Motion::Slow, Sharp::Slow, None) }), "");
+        assert_eq!(at(Motion::On, Sharp::On, Some(Level::Light)).fell(&full), None);
+    }
+
+    #[test]
+    fn the_sharper_picture_follows_this_pc() {
+        let tune = |on, here: &str| Tune { sharper: on, sharper_here: here.into(), ..Tune::default() };
+        assert!(!sharpened(&tune(true, "off")).on && !sharpened(&tune(false, "auto")).on);
+        assert!(sharpened(&tune(true, "auto")).on && sharpened(&tune(false, "light")).on);
+        assert_eq!(sharpened(&tune(true, "auto")).level, None);
+        let status = sharper::Status { stage: Sharp::On, level: Some(Level::Balanced), cost: None };
+        assert_eq!(sharper_words(&status, "B").as_ref(), "On · balanced · mode B");
+    }
+
+    #[test]
+    fn a_missing_dub_is_told_only_when_the_languages_are_known() {
+        let track = |id, language: &str| Track { id, language: language.into(), ..Track::default() };
+        assert!(lacks_dub(&[track(1, "jpn")], Some(1)));
+        assert!(!lacks_dub(&[track(1, "jpn"), track(2, "eng")], Some(1)));
+        assert!(!lacks_dub(&[track(1, "")], Some(1)) && !lacks_dub(&[], None));
+    }
+
+    #[test]
+    fn sound_settings_keep_their_words() {
+        let told = sound(&Tune { voice: "high".into(), boost: "medium".into(), night: true, ..Tune::default() });
+        assert_eq!((told.dialogue, told.volume, told.night, told.mono), (Boost::High, Boost::Medium, true, false));
+    }
+}
