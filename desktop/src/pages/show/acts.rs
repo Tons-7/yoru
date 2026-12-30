@@ -133,7 +133,9 @@ pub fn trailer(whole: &Entity<Whole>, window: &mut Window, cx: &mut App) {
     let ids = videos(whole, cx);
     let Some(first) = ids.first() else { return };
     if !plays_here() {
-        return cx.open_url(&on_youtube(first));
+        cx.open_url(&on_youtube(first));
+        crate::state::undo::say("The trailer opened in your browser.", cx);
+        return;
     }
     let title = whole.read(cx).known(cx).title;
     nav::trailer(Some(Clip { title: title.into(), ids }), window, cx);

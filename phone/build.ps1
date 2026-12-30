@@ -1,13 +1,14 @@
 param(
+    [ValidateSet('arm64', 'x86_64')]
+    [string[]]$For = @('arm64'),
     [switch]$Film,
-    [string]$Ffmpeg = $env:YORU_FFMPEG,
+    [string]$Ffmpeg = (Join-Path $PSScriptRoot 'target/ffmpeg'),
     [switch]$KeepServer,
     [string]$Sdk = 'D:/android-sdk',
     [string]$Ndk = 'D:/android-sdk/ndk/30.0.16248370'
 )
 
 $ErrorActionPreference = 'Stop'
-(Get-Process -Id $PID).PriorityClass = 'BelowNormal'
 
 $phone = $PSScriptRoot
 $yoru = Split-Path $phone -Parent
@@ -15,12 +16,14 @@ $target = Join-Path $phone 'target'
 $stage = Join-Path $target 'apk'
 $tools = Join-Path $Sdk 'build-tools/36.1.0'
 $android = Join-Path $Sdk 'platforms/android-36/android.jar'
-$llvm = Join-Path $Ndk 'toolchains/llvm/prebuilt/windows-x86_64'
+$llvm = "$Ndk/toolchains/llvm/prebuilt/windows-x86_64" -replace '\\', '/'
 $readelf = Join-Path $llvm 'bin/llvm-readelf.exe'
-$server = Join-Path $target 'server/libyoru.so'
-$library = Join-Path $target 'aarch64-linux-android/release/libyoruphone.so'
 $key = Join-Path $target 'debug.keystore'
-$apk = Join-Path $target 'yoru-phone.apk'
+$apk = Join-Path $target ($(if ($For -contains 'arm64') { 'yoru-phone.apk' } else { 'yoru-emulator.apk' }))
+$processors = @{
+    arm64  = @{ Go = 'arm64'; Rust = 'aarch64-linux-android'; Folder = 'arm64-v8a' }
+    x86_64 = @{ Go = 'amd64'; Rust = 'x86_64-linux-android'; Folder = 'x86_64' }
+}
 $systemLibraries = 'libc.so', 'libm.so', 'libdl.so', 'liblog.so', 'libandroid.so', 'libmediandk.so', 'libaaudio.so',
     'libnativewindow.so', 'libvulkan.so', 'libEGL.so', 'libGLESv2.so', 'libGLESv3.so', 'libz.so', 'libOpenSLES.so',
     'libjnigraphics.so', 'libsync.so'
@@ -36,25 +39,46 @@ function New-Folder([string]$Path) {
     $Path
 }
 
-function Build-Server {
+function Get-Server([string]$Name) { Join-Path $target "server/$Name/libyoru.so" }
+
+function Get-Ffmpeg([string]$Name) { Join-Path $Ffmpeg $Name }
+
+function Build-Server([string]$Name) {
+    $server = Get-Server $Name
     New-Folder (Split-Path $server -Parent) | Out-Null
-    $before = $env:CGO_ENABLED, $env:GOOS, $env:GOARCH, $env:GOFLAGS, $env:GOPROXY
+    $clang = "--target=$($processors[$Name].Rust)31"
+    $wanted = @{
+        CGO_ENABLED = '1'; GOOS = 'android'; GOARCH = $processors[$Name].Go; GOFLAGS = ''; GOPROXY = 'off'
+        CC = "$llvm/bin/clang.exe $clang"; CXX = "$llvm/bin/clang++.exe $clang"
+    }
+    $before = @{}
+    foreach ($setting in $wanted.Keys) {
+        $before[$setting] = [Environment]::GetEnvironmentVariable($setting)
+        [Environment]::SetEnvironmentVariable($setting, $wanted[$setting])
+    }
+    $arguments = @('build', '-trimpath', '-ldflags', '-s -w', '-o', $server)
+    if ($Name -eq 'x86_64') {
+        $added = @{ Replace = @{ (Join-Path $yoru 'cmd/yoru/emulator_calls.go') = (Join-Path $phone 'emulator/calls.go') } }
+        $overlay = Join-Path $target 'server/overlay.json'
+        [IO.File]::WriteAllText($overlay, ($added | ConvertTo-Json))
+        $arguments += '-overlay', $overlay
+    }
     Push-Location $yoru
     try {
-        $env:CGO_ENABLED, $env:GOOS, $env:GOARCH, $env:GOFLAGS, $env:GOPROXY = '0', 'android', 'arm64', '-p=6', 'off'
-        Invoke-Tool 'go' @('build', '-trimpath', '-ldflags', '-s -w', '-o', $server, './cmd/yoru')
+        Invoke-Tool 'go' ($arguments + './cmd/yoru')
     } finally {
-        $env:CGO_ENABLED, $env:GOOS, $env:GOARCH, $env:GOFLAGS, $env:GOPROXY = $before
+        foreach ($setting in $before.Keys) { [Environment]::SetEnvironmentVariable($setting, $before[$setting]) }
         Pop-Location
     }
 }
 
-function Build-Library {
+function Build-Library([string]$Name) {
     $before = $env:YORU_FFMPEG
-    $arguments = 'build', '--release', '--offline', '-j', '6'
+    $arguments = 'build', '--release', '--offline', '--target', $processors[$Name].Rust
     if ($Film) {
-        if (-not $Ffmpeg) { throw 'The film feature needs -Ffmpeg with the Android build of FFmpeg.' }
-        $env:YORU_FFMPEG = $Ffmpeg
+        $folder = Get-Ffmpeg $Name
+        if (-not (Test-Path (Join-Path $folder 'lib'))) { throw "FFmpeg for $Name is missing. Make it with ffmpeg.sh." }
+        $env:YORU_FFMPEG = $folder
         $arguments += '--features', 'film'
     }
     Push-Location $phone
@@ -68,11 +92,12 @@ function Get-Needed([string]$File) {
     & $readelf -d $File | ForEach-Object { if ($_ -match 'NEEDED.*\[(.+)\]') { $Matches[1] } }
 }
 
-function Copy-Libraries([string]$Folder) {
-    Copy-Item $server, $library $Folder
-    if ($Film) { Copy-Item (Join-Path $Ffmpeg 'lib/*.so') $Folder }
+function Copy-Libraries([string]$Name, [string]$Folder) {
+    $rust = $processors[$Name].Rust
+    Copy-Item (Get-Server $Name), (Join-Path $target "$rust/release/libyoruphone.so") $Folder
+    if ($Film) { Copy-Item (Join-Path (Get-Ffmpeg $Name) 'lib/*.so') $Folder }
     if (Get-ChildItem $Folder | ForEach-Object { Get-Needed $_.FullName } | Where-Object { $_ -eq 'libc++_shared.so' }) {
-        Copy-Item (Join-Path $llvm 'sysroot/usr/lib/aarch64-linux-android/libc++_shared.so') $Folder
+        Copy-Item (Join-Path $llvm "sysroot/usr/lib/$rust/libc++_shared.so") $Folder
     }
 }
 
@@ -105,8 +130,10 @@ function Build-Classes {
 function Build-Package {
     $assets = New-Folder (Join-Path $pack 'assets')
     $fonts = Join-Path $yoru 'desktop/assets/fonts'
+    $licenses = New-Folder (Join-Path $assets 'licenses')
     Copy-Item (Join-Path $fonts '*.ttf') (New-Folder (Join-Path $assets 'fonts'))
-    Copy-Item (Join-Path $fonts '*.txt') (New-Folder (Join-Path $assets 'licenses'))
+    Copy-Item (Join-Path $fonts '*.txt') $licenses
+    if ($Film) { Copy-Item (Join-Path (Get-Ffmpeg $For[0]) 'licenses/*') $licenses }
 
     $aapt = Join-Path $tools 'aapt2.exe'
     $resources = Join-Path $stage 'resources.zip'
@@ -130,8 +157,12 @@ function Test-Package {
     $names = & jar --list --file $apk
     $wrong = $names | Where-Object { $_.Contains('\') }
     if ($wrong) { throw "The app has file names with a backslash: $($wrong -join ', ')" }
-    foreach ($name in 'classes.dex', 'assets/fonts/inter-latin.ttf', 'lib/arm64-v8a/libyoru.so',
-        'lib/arm64-v8a/libyoruphone.so') {
+    $needed = @('classes.dex', 'assets/fonts/inter-latin.ttf')
+    foreach ($name in $For) {
+        $folder = $processors[$name].Folder
+        $needed += "lib/$folder/libyoru.so", "lib/$folder/libyoruphone.so"
+    }
+    foreach ($name in $needed) {
         if ($names -notcontains $name) { throw "The app has no $name." }
     }
     Invoke-Tool (Join-Path $tools 'zipalign.exe') @('-c', '-P', '16', '4', $apk)
@@ -140,12 +171,14 @@ function Test-Package {
 
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 $pack = New-Folder (Join-Path $stage 'pack')
-$libraries = New-Folder (Join-Path $pack 'lib/arm64-v8a')
 
-if (-not ($KeepServer -and (Test-Path $server))) { Build-Server }
-Build-Library
-Copy-Libraries $libraries
-Test-Libraries $libraries
+foreach ($name in $For) {
+    if (-not ($KeepServer -and (Test-Path (Get-Server $name)))) { Build-Server $name }
+    Build-Library $name
+    $libraries = New-Folder (Join-Path $pack "lib/$($processors[$name].Folder)")
+    Copy-Libraries $name $libraries
+    Test-Libraries $libraries
+}
 Build-Classes
 Build-Package
 Test-Package

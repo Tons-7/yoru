@@ -260,28 +260,13 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
-mod platform {
-    use std::io;
+#[cfg(target_os = "macos")]
+#[path = "motion/mac.rs"]
+mod platform;
 
-    use super::super::{News, Post, post};
-    use super::Comfort;
-
-    pub struct Follower(#[allow(dead_code)] Post<Comfort>);
-
-    pub fn minimised(_: isize) -> bool {
-        false
-    }
-
-    pub fn now() -> Comfort {
-        Comfort::default()
-    }
-
-    pub fn follow(_: fn() -> Comfort) -> io::Result<(Follower, News<Comfort>)> {
-        let (post, news) = post();
-        Ok((Follower(post), news))
-    }
-}
+#[cfg(target_os = "linux")]
+#[path = "motion/linux.rs"]
+mod platform;
 
 #[cfg(test)]
 mod tests {

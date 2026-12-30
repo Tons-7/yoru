@@ -1,9 +1,12 @@
 use std::env;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const LIBRARIES: [&str; 5] = ["avutil", "swresample", "swscale", "avcodec", "avformat"];
+const CODEC_SERIES: &str = "63";
 
+const CHECK_ONLY: &str = "YORU_CHECK_ONLY";
 const ICONS: &str = "assets/icons";
 const ICON: &str = "assets/yoru.ico";
 const VENDOR: &str = "native/vendor";
@@ -52,16 +55,59 @@ fn has_headers(folder: &Path) -> bool {
     folder.join("include/libavcodec/avcodec.h").is_file()
 }
 
-fn ffmpeg() -> PathBuf {
+struct Ffmpeg {
+    headers: PathBuf,
+    libraries: PathBuf,
+    programs: PathBuf,
+}
+
+impl Ffmpeg {
+    fn inside(folder: &Path) -> Self {
+        Self { headers: folder.join("include"), libraries: folder.join("lib"), programs: folder.join("bin") }
+    }
+}
+
+fn ffmpeg() -> Ffmpeg {
     if let Some(folder) = env::var_os("YORU_FFMPEG").map(PathBuf::from) {
         assert!(has_headers(&folder), "YORU_FFMPEG has no FFmpeg headers: {}", folder.display());
-        return folder;
+        return Ffmpeg::inside(&folder);
+    }
+    if !target_is("CARGO_CFG_TARGET_OS", "windows") {
+        return installed_ffmpeg();
     }
     let path = env::var_os("PATH").unwrap_or_default();
-    env::split_paths(&path)
+    let folder = env::split_paths(&path)
         .filter_map(|bin| bin.parent().map(Path::to_path_buf))
         .find(|folder| has_headers(folder))
-        .expect("FFmpeg with libraries is missing. Install it (winget install Gyan.FFmpeg.Shared) or set YORU_FFMPEG")
+        .expect("FFmpeg with libraries is missing. Install it (winget install Gyan.FFmpeg.Shared) or set YORU_FFMPEG");
+    Ffmpeg::inside(&folder)
+}
+
+fn package_config(ask: &str) -> Option<String> {
+    let tool = env::var_os("PKG_CONFIG").unwrap_or_else(|| "pkg-config".into());
+    let told = Command::new(tool).args([ask, "libavcodec"]).output().ok().filter(|told| told.status.success())?;
+    String::from_utf8(told.stdout).ok().map(|text| text.trim().to_string())
+}
+
+fn installed_ffmpeg() -> Ffmpeg {
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    let missing = "FFmpeg 9.1 is missing. Build it with desktop/pack/ffmpeg.sh and set YORU_FFMPEG to its folder";
+    let version = package_config("--modversion").expect(missing);
+    let series = version.split('.').next().unwrap_or_default();
+    assert!(series == CODEC_SERIES, "{missing}. The installed libavcodec is {version}, not {CODEC_SERIES}");
+    let folder = |name| package_config(name).filter(|folder| !folder.is_empty()).map(PathBuf::from).expect(missing);
+    let libraries = folder("--variable=libdir");
+    Ffmpeg { headers: folder("--variable=includedir"), programs: libraries.clone(), libraries }
+}
+
+fn find_at_run_time(libraries: &Path) {
+    let apple = target_is("CARGO_CFG_TARGET_VENDOR", "apple");
+    let packed = if apple { "@executable_path/../Frameworks" } else { "$ORIGIN/lib" };
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{packed}");
+    if target_is("PROFILE", "debug") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", libraries.display());
+    }
 }
 
 fn library_file(bin: &Path, name: &str) -> String {
@@ -247,6 +293,7 @@ fn titles(made: &Path) {
     } else if target_is("CARGO_CFG_TARGET_VENDOR", "apple") {
         println!("cargo:rustc-link-lib=framework=CoreText");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
+        println!("cargo:rustc-link-lib=dylib=c++");
     } else {
         println!("cargo:rustc-link-lib=dylib=fontconfig");
         println!("cargo:rustc-link-lib=dylib=m");
@@ -267,6 +314,141 @@ fn icons(made: &Path) {
         .collect();
     std::fs::write(made.join("icons.rs"), format!("const ICONS: &[(&str, &[u8])] = &[\n{lines}];\n"))
         .expect("the icon list in OUT_DIR");
+}
+
+fn sharp_shaders() -> Vec<(String, String)> {
+    let shader = |entry: &str, wide: usize, layers: usize, weights: usize, calm: usize| {
+        let colors = if wide == 2 { 3 } else { 1 };
+        let settings = [("WIDE", wide), ("LAYERS", layers), ("WEIGHTS", weights), ("COLORS", colors), ("CALM", calm)];
+        let text = settings.map(|(name, value)| format!("#define {name} {value}\n")).concat();
+        (format!("{entry}/{wide}/{layers}/{weights}/{calm}"), text)
+    };
+    let mut all: Vec<_> = ["resize", "shrink", "brightest_across", "brightest_down", "lines_across", "lines_down"]
+        .map(|entry| shader(entry, 1, 1, 1, 0))
+        .into();
+    for wide in [1, 2] {
+        let colors = if wide == 2 { 3 } else { 1 };
+        all.push(shader("begin", wide, 1, 28 * wide, 0));
+        all.push(shader("think", wide, wide, 72 * wide * wide + wide, 0));
+        for calm in [0, 1] {
+            all.push(shader("restore", wide, 7 * wide, 7 * wide * 8 + 1, calm));
+            all.push(shader("grow", wide, 7 * wide, 7 * wide * colors * 8 + colors, calm));
+        }
+    }
+    all
+}
+
+#[cfg(windows)]
+fn shader(name: &str, text: &str, entry: &str, model: &str) -> Vec<u8> {
+    use std::ffi::{CString, c_char, c_void};
+    use std::ptr::null;
+
+    #[repr(C)]
+    struct Blob {
+        calls: *const BlobCalls,
+    }
+
+    #[repr(C)]
+    struct BlobCalls {
+        base: [usize; 3],
+        start: unsafe extern "system" fn(*mut Blob) -> *const u8,
+        length: unsafe extern "system" fn(*mut Blob) -> usize,
+    }
+
+    #[link(name = "d3dcompiler_47", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn D3DCompile(
+            text: *const c_void,
+            length: usize,
+            name: *const c_char,
+            defines: *const c_void,
+            include: *const c_void,
+            entry: *const c_char,
+            model: *const c_char,
+            flags: u32,
+            effects: u32,
+            code: *mut *mut Blob,
+            trouble: *mut *mut Blob,
+        ) -> i32;
+    }
+
+    const BEST: u32 = 1 << 15;
+    let [entry, model] = [entry, model].map(|word| CString::new(word).expect("a plain word"));
+    let (mut code, mut trouble) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let bytes = |blob: *mut Blob| unsafe {
+        if blob.is_null() {
+            return Vec::new();
+        }
+        let calls = &*(*blob).calls;
+        std::slice::from_raw_parts((calls.start)(blob), (calls.length)(blob)).to_vec()
+    };
+    let told = unsafe {
+        D3DCompile(
+            text.as_ptr().cast(),
+            text.len(),
+            null(),
+            null(),
+            null(),
+            entry.as_ptr(),
+            model.as_ptr(),
+            BEST,
+            0,
+            &mut code,
+            &mut trouble,
+        )
+    };
+    assert!(told >= 0, "the shader {name}: {}", String::from_utf8_lossy(&bytes(trouble)));
+    bytes(code)
+}
+
+#[cfg(not(windows))]
+fn shader(_: &str, _: &str, _: &str, _: &str) -> Vec<u8> {
+    Vec::new()
+}
+
+fn shaders(made: &Path) {
+    if !target_is("CARGO_CFG_TARGET_OS", "windows") || env::var_os("CARGO_FEATURE_CROSS").is_some() {
+        return;
+    }
+    let read = |name: &str| {
+        let file = format!("src/video/{name}.hlsl");
+        println!("cargo:rerun-if-changed={file}");
+        std::fs::read_to_string(&file).unwrap_or_else(|why| panic!("{file}: {why}"))
+    };
+    let [film, light, brighter, caption, soften, sharp] =
+        ["film", "light", "brighter", "caption", "soften", "sharp"].map(read);
+    let light = film.clone() + &light;
+    let brighter = light.clone() + &brighter;
+    let (corner, color, sum) = ("vs_5_0", "ps_5_0", "cs_5_0");
+    let groups: [(&str, &str, &[(&str, &str)]); 5] = [
+        ("film", &film, &[("cover", corner), ("color", color), ("fit", color)]),
+        ("light", &light, &[("glow", color), ("wide", color), ("finish", color), ("count", sum), ("judge", sum)]),
+        ("brighter", &brighter, &[("plain", color), ("compare", color), ("lift", color)]),
+        ("caption", &caption, &[("stamp", corner), ("ink", color), ("lay", corner), ("stretch", color)]),
+        ("soften", &soften, &[("cover", corner), ("average", color), ("blend", color)]),
+    ];
+    let mut wanted = Vec::new();
+    for (group, text, entries) in groups {
+        wanted.extend(entries.iter().map(|(entry, model)| (format!("{group}/{entry}"), text.to_string(), *model)));
+    }
+    wanted.extend(sharp_shaders().into_iter().map(|(name, start)| (format!("sharp/{name}"), start + &sharp, sum)));
+    let folder = made.join("shaders");
+    std::fs::create_dir_all(&folder).expect("a shader folder in OUT_DIR");
+    let lines: Vec<String> = std::thread::scope(|scope| {
+        let running: Vec<_> = wanted
+            .iter()
+            .map(|(name, text, model)| {
+                let file = folder.join(name.replace('/', "-")).with_extension("bin");
+                scope.spawn(move || {
+                    let entry = name.split('/').nth(1).expect("a shader's entry");
+                    std::fs::write(&file, shader(name, text, entry, model)).expect("a shader in OUT_DIR");
+                    format!("({name:?}, include_bytes!({file:?})),\n")
+                })
+            })
+            .collect();
+        running.into_iter().map(|one| one.join().expect("a finished shader")).collect()
+    });
+    std::fs::write(made.join("shaders.rs"), format!("&[\n{}]\n", lines.concat())).expect("the shader list in OUT_DIR");
 }
 
 fn version() -> String {
@@ -309,28 +491,49 @@ fn about_the_file(made: &Path, version: &str) {
     embed_resource::compile(&file, embed_resource::NONE).manifest_required().expect("Yoru's icon in the program");
 }
 
+fn only_checking() -> bool {
+    println!("cargo:rerun-if-env-changed={CHECK_ONLY}");
+    let on = target_is(CHECK_ONLY, "1");
+    assert!(
+        !on || target_is("PROFILE", "debug"),
+        "{CHECK_ONLY} leaves out the player, so it is only for cargo check. Unset it to build a release"
+    );
+    on
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=native");
     println!("cargo:rerun-if-env-changed=YORU_FFMPEG");
-    let folder = ffmpeg();
     let made = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     icons(&made);
-    about_the_file(&made, &version());
-    cc::Build::new().file("native/av.c").include(folder.join("include")).std("c17").warnings(false).compile("yoru_av");
+    shaders(&made);
+    let version = version();
+    if only_checking() {
+        println!("cargo:rustc-env=YORU_FFMPEG_FILES=");
+        return;
+    }
+    let ffmpeg = ffmpeg();
+    about_the_file(&made, &version);
+    let mut player = cc::Build::new();
+    if env::var_os("CARGO_FEATURE_CROSS").is_some() {
+        player.define("YORU_CROSS", "1");
+    }
+    player.file("native/av.c").include(&ffmpeg.headers).std("c17").warnings(false).compile("yoru_av");
     titles(&made);
     let msvc = target_is("CARGO_CFG_TARGET_ENV", "msvc");
     if !msvc {
-        println!("cargo:rustc-link-search=native={}", folder.join("lib").display());
+        println!("cargo:rustc-link-search=native={}", ffmpeg.libraries.display());
+        find_at_run_time(&ffmpeg.libraries);
     }
     for name in LIBRARIES {
         println!("cargo:rustc-link-lib=dylib={name}");
     }
     if msvc {
         println!("cargo:rustc-link-search=native={}", made.display());
-        let files = LIBRARIES.map(|name| library_file(&folder.join("bin"), name));
+        let files = LIBRARIES.map(|name| library_file(&ffmpeg.programs, name));
         for (name, file) in LIBRARIES.iter().zip(&files) {
-            link_file(&folder.join("lib"), &made, name, file);
+            link_file(&ffmpeg.libraries, &made, name, file);
             println!("cargo:rustc-link-arg=/DELAYLOAD:{file}");
         }
         println!("cargo:rustc-link-lib=dylib=delayimp");

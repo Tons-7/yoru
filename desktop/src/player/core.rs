@@ -223,6 +223,7 @@ pub struct Core {
     tune: voice::Settings,
     motion: smooth::Wish,
     sharper: sharper::Wish,
+    brighter: bool,
     fill: bool,
     soften: bool,
     scripts: Vec<Own>,
@@ -377,6 +378,7 @@ impl Core {
             tune: voice::Settings::default(),
             motion: smooth::Wish::default(),
             sharper: sharper::Wish::default(),
+            brighter: false,
             fill: false,
             soften: false,
             scripts: Vec::new(),
@@ -876,6 +878,7 @@ impl Core {
                 screen.set_tune(voice::Settings { speed: self.running_speed(), ..self.tune });
                 screen.set_motion(smooth::Wish { speed: self.running_speed(), ..self.motion });
                 screen.set_sharper(self.sharper);
+                screen.set_brighter(self.brighter);
                 screen.set_fill(self.fill);
                 screen.set_soften(self.soften);
                 if !self.scripts.is_empty() {
@@ -921,6 +924,8 @@ impl Core {
             cx.notify();
         }
         let Some((screen, _)) = &self.screen else { return };
+        #[cfg(target_os = "linux")]
+        screen.follow(window, cx);
         if let Err(error) = screen.place(room, (covered * scale).round() as u32, moving) {
             let error = format!("{error:#}");
             self.broken("This video can't be shown.", &error, cx);
@@ -1252,6 +1257,13 @@ impl Core {
         if self.sharper != wish {
             self.sharper = wish;
             self.with_screen(|screen| screen.set_sharper(wish));
+        }
+    }
+
+    pub fn set_brighter(&mut self, on: bool) {
+        if self.brighter != on {
+            self.brighter = on;
+            self.with_screen(|screen| screen.set_brighter(on));
         }
     }
 

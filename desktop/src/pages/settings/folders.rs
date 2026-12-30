@@ -6,7 +6,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 
 use super::act;
 use super::bits::{
-    answer, breaks, count, ear, gone, input, item, line, pick, save_as, small, stack, told, typed, write,
+    Below, answer, breaks, count, ear, gone, input, item, line, pick, save_as, silent, small, stack, told, typed, write,
 };
 use super::facts::{Entry, Ground, clock};
 use super::follow::Follow;
@@ -297,7 +297,7 @@ impl Render for Places {
                 let own = spot.is_none();
                 let (usual, now) = (setup.default_data_dir.clone(), setup.data_dir.clone());
                 let used = folder.id == "cache" && !away;
-                let about = if used { String::new() } else { breaks(&folder.about) };
+                let (about, path) = if used { (path, String::new()) } else { (breaks(&folder.about), path) };
                 item(id.clone(), folder.title.clone(), about, cx)
                     .children(spot.filter(|_| host).map(|spot| {
                         button((id.clone(), 0usize), "Open")
@@ -584,6 +584,12 @@ impl Leftovers {
             });
         };
         act::send(ORPHANS, change, took, cx);
+    }
+}
+
+impl Below for Leftovers {
+    fn empty(&self, cx: &App) -> bool {
+        self.found.is_none() && silent(ORPHANS, cx)
     }
 }
 

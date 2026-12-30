@@ -1,14 +1,15 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-const WAITS: Duration = Duration::from_millis(450);
+pub const WAITS: Duration = Duration::from_millis(450);
+pub const WAITS_FOR_A_SEASON: Duration = Duration::from_secs(4);
 const LASTS: Duration = Duration::from_millis(240);
 const COMES: f32 = 0.6;
 const LEAVES: f32 = 0.3;
 
 pub struct Swap {
     pub old: u64,
-    born: Instant,
+    until: Instant,
     since: Cell<Option<Instant>>,
 }
 
@@ -22,8 +23,8 @@ fn mix(part: f32) -> (f32, f32) {
 }
 
 impl Swap {
-    pub fn new(old: u64) -> Self {
-        Self { old, born: Instant::now(), since: Cell::new(None) }
+    pub fn new(old: u64, waits: Duration) -> Self {
+        Self { old, until: Instant::now() + waits, since: Cell::new(None) }
     }
 
     pub fn waits(&self) -> bool {
@@ -31,7 +32,7 @@ impl Swap {
     }
 
     pub fn look(&self, ready: bool) {
-        if self.waits() && (ready || self.born.elapsed() >= WAITS) {
+        if self.waits() && (ready || Instant::now() >= self.until) {
             self.since.set(Some(Instant::now()));
         }
     }
@@ -66,11 +67,14 @@ mod tests {
 
     #[test]
     fn it_starts_as_soon_as_the_new_page_is_ready() {
-        let swap = Swap::new(4);
+        let swap = Swap::new(4, WAITS_FOR_A_SEASON);
         swap.look(false);
         assert!(swap.waits() && !swap.done());
         assert_eq!(swap.shown(), (1., 0.));
         swap.look(true);
         assert!(!swap.waits() && !swap.done());
+        let late = Swap::new(4, Duration::ZERO);
+        late.look(false);
+        assert!(!late.waits());
     }
 }

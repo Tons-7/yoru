@@ -1,9 +1,7 @@
-use std::cmp::Reverse;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use anyhow::{Context as _, Result, bail};
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob};
+use anyhow::{Context as _, Result};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
     D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BOX, D3D11_BUFFER_DESC,
@@ -16,22 +14,13 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
-use windows::core::{PCSTR, s};
 
+use super::caption_math::{
+    Group, LARGEST, MOST_PAGES, Ready, Spare, Stamp, groups, grown, packed, room, rows, stamp, visible,
+};
 use super::gpu::Gpu;
 use super::piece::{Picture, Piece};
-
-const CODE: &str = include_str!("caption.hlsl");
-const LARGEST: u32 = 16384;
-const SMALLEST: u32 = 1024;
-const MOST_PAGES: usize = 4;
-const MOST_PIECES: usize = 1 << 20;
-const MOST_PICTURES: usize = 1024;
-const MOST_PIXELS: usize = 1 << 26;
-const WIDEST_CANVAS: u32 = 65535;
-const REACH: u32 = 4;
-const SPARE: u64 = 8;
-const PATIENCE: Duration = Duration::from_secs(5);
+use super::shade::made;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -42,34 +31,6 @@ struct Place {
     ratio: [f32; 2],
     corner: [f32; 2],
     size: [f32; 2],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Stamp {
-    at: [i32; 2],
-    size: [u32; 2],
-    from: [u32; 2],
-    page: u32,
-    color: [u8; 4],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Cut {
-    at: (u32, u32),
-    skip: (u32, u32),
-    size: (u32, u32),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Spot {
-    page: u32,
-    at: (u32, u32),
-}
-
-struct Packed {
-    spots: Vec<Option<Spot>>,
-    pages: Vec<(u32, u32)>,
 }
 
 struct Page {
@@ -83,13 +44,6 @@ struct Stamps {
     buffer: ID3D11Buffer,
     view: ID3D11ShaderResourceView,
     room: usize,
-}
-
-struct Group<'a> {
-    canvas: (u32, u32),
-    from: (u32, u32),
-    to: (u32, u32),
-    members: Vec<(usize, &'a Picture, Cut)>,
 }
 
 struct Layer {
@@ -113,178 +67,7 @@ pub struct Captions {
     count: u32,
     layers: Vec<Layer>,
     largest: u32,
-    loose: Option<Instant>,
-}
-
-fn cut_side(at: i32, size: u32, room: u32) -> Option<(u32, u32, u32)> {
-    let first = (at as i64).max(0);
-    let last = (at as i64 + size as i64).min(room as i64);
-    (last > first).then(|| (first as u32, (first - at as i64) as u32, (last - first) as u32))
-}
-
-fn cut(at: (i32, i32), size: (u32, u32), room: (u32, u32)) -> Option<Cut> {
-    let (x, left, width) = cut_side(at.0, size.0, room.0)?;
-    let (y, top, height) = cut_side(at.1, size.1, room.1)?;
-    Some(Cut { at: (x, y), skip: (left, top), size: (width, height) })
-}
-
-fn whole(size: (u32, u32), depth: usize, length: usize) -> bool {
-    let bytes = (size.0 as usize).checked_mul(size.1 as usize).and_then(|all| all.checked_mul(depth));
-    length > 0 && bytes == Some(length)
-}
-
-fn shelve(order: &[usize], sizes: &[(u32, u32)], side: u32) -> Packed {
-    let mut spots = vec![None; sizes.len()];
-    let mut pages = vec![(0, 0)];
-    let (mut left, mut top, mut tall) = (0, 0, 0);
-    for &at in order {
-        let (width, height) = sizes[at];
-        if left + width > side {
-            (left, top, tall) = (0, top + tall, 0);
-        }
-        if top + height > side {
-            if pages.len() == MOST_PAGES {
-                break;
-            }
-            pages.push((0, 0));
-            (left, top, tall) = (0, 0, 0);
-        }
-        let page = pages.len() - 1;
-        spots[at] = Some(Spot { page: page as u32, at: (left, top) });
-        left += width;
-        tall = tall.max(height);
-        pages[page] = (pages[page].0.max(left), pages[page].1.max(top + height));
-    }
-    Packed { spots, pages }
-}
-
-fn pack(sizes: &[(u32, u32)], largest: u32) -> Packed {
-    let mut order: Vec<usize> = (0..sizes.len()).collect();
-    order.sort_unstable_by_key(|&at| (Reverse(sizes[at].1), at));
-    let total: u64 = sizes.iter().map(|size| size.0 as u64 * size.1 as u64).sum();
-    let widest = sizes.iter().map(|size| size.0.max(size.1)).max().unwrap_or(0);
-    let square = (total as f64).sqrt().ceil().min(largest as f64) as u32;
-    let mut side = widest.max(square).max(SMALLEST).next_power_of_two().min(largest);
-    loop {
-        let packed = shelve(&order, sizes, side);
-        if packed.pages.len() == 1 || side == largest {
-            return packed;
-        }
-        side = (side * 2).min(largest);
-    }
-}
-
-fn room(area: (f32, f32, f32, f32)) -> Option<[f32; 4]> {
-    let (left, top) = (area.0.round(), area.1.round());
-    let (width, height) = ((area.0 + area.2).round() - left, (area.1 + area.3).round() - top);
-    let sane = [left, top, width, height].iter().all(|side| side.abs() <= LARGEST as f32);
-    (sane && width >= 1. && height >= 1.).then_some([left, top, width, height])
-}
-
-impl Group<'_> {
-    fn near(&self, other: &Self) -> bool {
-        self.canvas == other.canvas
-            && self.from.0 <= other.to.0 + REACH
-            && other.from.0 <= self.to.0 + REACH
-            && self.from.1 <= other.to.1 + REACH
-            && other.from.1 <= self.to.1 + REACH
-    }
-
-    fn join(&mut self, other: Self) {
-        self.from = (self.from.0.min(other.from.0), self.from.1.min(other.from.1));
-        self.to = (self.to.0.max(other.to.0), self.to.1.max(other.to.1));
-        self.members.extend(other.members);
-    }
-
-    fn size(&self) -> (u32, u32) {
-        (self.to.0 - self.from.0, self.to.1 - self.from.1)
-    }
-
-    fn pixels(&self) -> usize {
-        self.size().0 as usize * self.size().1 as usize
-    }
-
-    fn blend(&self) -> Vec<u8> {
-        let row = self.size().0 as usize * 4;
-        let mut sheet = vec![0; self.pixels() * 4];
-        for (_, picture, cut) in &self.members {
-            let left = (cut.at.0 - self.from.0) as usize * 4;
-            let top = (cut.at.1 - self.from.1) as usize;
-            let wide = cut.size.0 as usize * 4;
-            for y in 0..cut.size.1 as usize {
-                let start = first_byte(picture, cut) + y * picture.width as usize * 4;
-                let into = (top + y) * row + left;
-                over(&mut sheet[into..into + wide], &picture.pixels[start..start + wide]);
-            }
-        }
-        sheet
-    }
-}
-
-fn first_byte(picture: &Picture, cut: &Cut) -> usize {
-    (cut.skip.1 as usize * picture.width as usize + cut.skip.0 as usize) * 4
-}
-
-fn over(below: &mut [u8], above: &[u8]) {
-    for (below, above) in below.as_chunks_mut::<4>().0.iter_mut().zip(above.as_chunks::<4>().0) {
-        let rest = 255 - above[3] as u32;
-        for (old, new) in below.iter_mut().zip(above) {
-            *old = (*new as u32 + (*old as u32 * rest + 127) / 255).min(255) as u8;
-        }
-    }
-}
-
-fn groups(pictures: &[Picture]) -> Vec<Group<'_>> {
-    let mut groups: Vec<Group> = Vec::new();
-    for (index, picture) in pictures.iter().take(MOST_PICTURES).enumerate() {
-        let size = (picture.width, picture.height);
-        let sound = whole(size, 4, picture.pixels.len()) && picture.canvas.0.max(picture.canvas.1) <= WIDEST_CANVAS;
-        let Some(cut) = cut((picture.x, picture.y), size, picture.canvas).filter(|_| sound) else {
-            continue;
-        };
-        let to = (cut.at.0 + cut.size.0, cut.at.1 + cut.size.1);
-        let mut now = Group { canvas: picture.canvas, from: cut.at, to, members: vec![(index, picture, cut)] };
-        while let Some(at) = groups.iter().position(|group| group.near(&now)) {
-            now.join(groups.swap_remove(at));
-        }
-        now.members.sort_unstable_by_key(|member| member.0);
-        groups.push(now);
-    }
-    let mut left = MOST_PIXELS;
-    groups.sort_unstable_by_key(|group| group.members[0].0);
-    groups.retain(|group| {
-        let fits = group.pixels() <= left && group.size().0.max(group.size().1) <= LARGEST;
-        left -= if fits { group.pixels() } else { 0 };
-        fits
-    });
-    groups
-}
-
-fn compile(entry: PCSTR, model: PCSTR) -> Result<Vec<u8>> {
-    let (mut code, mut trouble): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
-    let bytes = |blob: &ID3DBlob| unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
-    };
-    let made = unsafe {
-        D3DCompile(
-            CODE.as_ptr().cast(),
-            CODE.len(),
-            None,
-            None,
-            None,
-            entry,
-            model,
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut trouble),
-        )
-    };
-    if let Err(error) = made {
-        let why = trouble.as_ref().map(bytes).unwrap_or_default();
-        bail!("preparing the subtitles: {error} {}", String::from_utf8_lossy(&why));
-    }
-    Ok(bytes(&code.context("no subtitle code")?))
+    spare: Spare,
 }
 
 fn blending(gpu: &Gpu, source: D3D11_BLEND) -> Result<ID3D11BlendState> {
@@ -361,16 +144,10 @@ impl Page {
         Ok(Self { upload, texture, view, size })
     }
 
-    fn write(&self, gpu: &Gpu, used: (u32, u32), covers: &[(Spot, Cut, &Piece)]) -> Result<()> {
+    fn write(&self, gpu: &Gpu, used: (u32, u32), covers: &[Ready]) -> Result<()> {
         fill(gpu, &self.upload, |sheet, pitch| {
-            for (spot, cut, piece) in covers {
-                let (width, height) = (cut.size.0 as usize, cut.size.1 as usize);
-                let rows = piece.cover.chunks_exact(piece.width as usize).skip(cut.skip.1 as usize).take(height);
-                for (y, row) in rows.enumerate() {
-                    let row = &row[cut.skip.0 as usize..][..width];
-                    let into = (spot.at.1 as usize + y) * pitch + spot.at.0 as usize;
-                    unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), sheet.add(into), width) };
-                }
+            for ((left, top), row) in covers.iter().flat_map(rows) {
+                unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), sheet.add(top * pitch + left), row.len()) };
             }
         })?;
         let part = D3D11_BOX { left: 0, top: 0, front: 0, right: used.0, bottom: used.1, back: 1 };
@@ -405,13 +182,9 @@ impl Layer {
     }
 
     fn write(&mut self, gpu: &Gpu, group: &Group) {
-        let send = |pixels: &[u8], row: u32| unsafe {
-            gpu.context.UpdateSubresource(&self.texture, 0, None, pixels.as_ptr().cast(), row * 4, 0);
-        };
-        match group.members.as_slice() {
-            [(_, picture, cut)] => send(&picture.pixels[first_byte(picture, cut)..], picture.width),
-            _ => send(&group.blend(), self.size.0),
-        }
+        group.send(|pixels, row| unsafe {
+            gpu.context.UpdateSubresource(&self.texture, 0, None, pixels.as_ptr().cast(), row, 0);
+        });
         self.at = group.from;
         self.canvas = group.canvas;
     }
@@ -421,10 +194,10 @@ impl Captions {
     pub fn new(gpu: &Gpu) -> Result<Self> {
         let (mut stamp, mut ink, mut lay, mut stretch) = (None, None, None, None);
         unsafe {
-            gpu.device.CreateVertexShader(&compile(s!("stamp"), s!("vs_5_0"))?, None, Some(&mut stamp))?;
-            gpu.device.CreatePixelShader(&compile(s!("ink"), s!("ps_5_0"))?, None, Some(&mut ink))?;
-            gpu.device.CreateVertexShader(&compile(s!("lay"), s!("vs_5_0"))?, None, Some(&mut lay))?;
-            gpu.device.CreatePixelShader(&compile(s!("stretch"), s!("ps_5_0"))?, None, Some(&mut stretch))?;
+            gpu.device.CreateVertexShader(made("caption/stamp")?, None, Some(&mut stamp))?;
+            gpu.device.CreatePixelShader(made("caption/ink")?, None, Some(&mut ink))?;
+            gpu.device.CreateVertexShader(made("caption/lay")?, None, Some(&mut lay))?;
+            gpu.device.CreatePixelShader(made("caption/stretch")?, None, Some(&mut stretch))?;
         }
         Ok(Self {
             stamp: stamp.context("no shader")?,
@@ -439,28 +212,20 @@ impl Captions {
             count: 0,
             layers: Vec::new(),
             largest: LARGEST,
-            loose: None,
+            spare: Spare::default(),
         })
     }
 
     pub fn set_pieces(&mut self, gpu: &Gpu, pieces: &[Piece]) -> Result<()> {
         self.count = 0;
         self.layers.clear();
-        let room = (self.largest, self.largest);
-        let shown: Vec<(Cut, &Piece)> = pieces
-            .iter()
-            .filter(|piece| piece.color[3] > 0 && whole((piece.width, piece.height), 1, piece.cover.len()))
-            .filter_map(|piece| Some((cut((piece.x, piece.y), (piece.width, piece.height), room)?, piece)))
-            .take(MOST_PIECES)
-            .collect();
-        let sizes: Vec<_> = shown.iter().map(|(cut, _)| cut.size).collect();
-        let packed = pack(&sizes, self.largest);
+        let shown = visible(pieces, self.largest);
+        let packed = packed(&shown, self.largest);
         self.loosen(&packed.pages, Instant::now());
         if shown.is_empty() {
             return Ok(());
         }
-        let ready: Vec<(Spot, Cut, &Piece)> =
-            packed.spots.iter().zip(&shown).filter_map(|(spot, (cut, piece))| Some(((*spot)?, *cut, *piece))).collect();
+        let ready = packed.ready(&shown);
         for (at, used) in packed.pages.iter().enumerate() {
             self.make_page(gpu, at, *used)?;
             if packed.pages.len() == 1 {
@@ -477,11 +242,10 @@ impl Captions {
 
     fn make_page(&mut self, gpu: &Gpu, at: usize, used: (u32, u32)) -> Result<()> {
         let held = self.pages.get(at).map_or((0, 0), |page| page.size);
-        if held.0 >= used.0 && held.1 >= used.1 {
+        let Some(size) = grown(held, used, self.largest) else {
             return Ok(());
-        }
-        let grown = |held: u32, used: u32| used.max(SMALLEST).next_power_of_two().min(self.largest).max(held);
-        let page = Page::new(gpu, (grown(held.0, used.0), grown(held.1, used.1)))?;
+        };
+        let page = Page::new(gpu, size)?;
         match self.pages.get_mut(at) {
             Some(old) => *old = page,
             None => self.pages.push(page),
@@ -489,33 +253,20 @@ impl Captions {
         Ok(())
     }
 
-    fn list(&mut self, gpu: &Gpu, ready: &[(Spot, Cut, &Piece)]) -> Result<()> {
+    fn list(&mut self, gpu: &Gpu, ready: &[Ready]) -> Result<()> {
         if self.stamps.as_ref().is_none_or(|stamps| stamps.room < ready.len()) {
             self.stamps = Some(Stamps::new(gpu, ready.len().next_power_of_two().max(64))?);
         }
         let stamps = self.stamps.as_ref().context("no subtitle list")?;
         fill(gpu, &stamps.buffer, |list, _| {
-            for (at, (spot, cut, piece)) in ready.iter().enumerate() {
-                let stamp = Stamp {
-                    at: [cut.at.0 as i32, cut.at.1 as i32],
-                    size: [cut.size.0, cut.size.1],
-                    from: [spot.at.0, spot.at.1],
-                    page: spot.page,
-                    color: piece.color,
-                };
-                unsafe { list.cast::<Stamp>().add(at).write(stamp) };
+            for (at, ready) in ready.iter().enumerate() {
+                unsafe { list.cast::<Stamp>().add(at).write(stamp(ready)) };
             }
         })
     }
 
     fn loosen(&mut self, used: &[(u32, u32)], now: Instant) {
-        let area = |size: (u32, u32)| size.0 as u64 * size.1 as u64;
-        let used: u64 = used.iter().copied().map(area).sum();
-        let held: u64 = self.pages.iter().map(|page| area(page.size)).sum();
-        if held <= used.max((SMALLEST as u64).pow(2)) * SPARE {
-            self.loose = None;
-        } else if now.duration_since(*self.loose.get_or_insert(now)) >= PATIENCE {
-            self.loose = None;
+        if self.spare.is_old(self.pages.iter().map(|page| page.size), used.iter().copied(), now) {
             self.pages.clear();
             self.stamps = None;
         }
@@ -526,7 +277,7 @@ impl Captions {
         self.loosen(&[], Instant::now());
         let mut old = std::mem::take(&mut self.layers);
         let mut layers = Vec::new();
-        for group in groups(pictures) {
+        for group in groups(pictures, LARGEST) {
             let mut layer = match old.iter().position(|layer| layer.size == group.size()) {
                 Some(at) => old.swap_remove(at),
                 None => Layer::new(gpu, group.size())?,
@@ -618,6 +369,8 @@ impl Captions {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
@@ -627,52 +380,11 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
+    use super::super::caption_math::slow::{
+        Area, backdrop, broken_pictures, broken_pieces, crowded_scene, picture_scenes, piece_scenes, rounded, same,
+        slow_pictures, slow_pieces, solid, wide_scenes,
+    };
     use super::*;
-
-    type Area = (f32, f32, f32, f32);
-
-    struct Dice(u64);
-
-    impl Dice {
-        fn roll(&mut self, sides: u32) -> u32 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 >> 20) as u32 % sides.max(1)
-        }
-
-        fn between(&mut self, low: i32, high: i32) -> i32 {
-            low + self.roll((high - low) as u32) as i32
-        }
-
-        fn color(&mut self) -> [u8; 4] {
-            [0; 4].map(|_: u8| self.roll(256) as u8)
-        }
-
-        fn piece(&mut self, x: (i32, i32), y: (i32, i32), size: (u32, u32)) -> Piece {
-            let (width, height) = (1 + self.roll(size.0), 1 + self.roll(size.1));
-            let cover = (0..width * height).map(|_| self.cover()).collect();
-            Piece { x: self.between(x.0, x.1), y: self.between(y.0, y.1), width, height, color: self.color(), cover }
-        }
-
-        fn cover(&mut self) -> u8 {
-            match self.roll(4) {
-                0 => 0,
-                1 => 255,
-                _ => self.roll(256) as u8,
-            }
-        }
-
-        fn picture(&mut self, at: (i32, i32), size: (u32, u32), canvas: (u32, u32)) -> Picture {
-            let mut pixels = Vec::new();
-            for _ in 0..size.0 * size.1 {
-                let alpha = self.cover();
-                pixels.extend([0; 3].map(|_: u8| self.roll(alpha as u32 + 1) as u8));
-                pixels.push(alpha);
-            }
-            Picture { x: at.0, y: at.1, width: size.0, height: size.1, canvas, pixels }
-        }
-    }
 
     fn software() -> Gpu {
         let (mut device, mut context) = (None, None);
@@ -695,11 +407,6 @@ mod tests {
 
     fn cards() -> Vec<Gpu> {
         std::iter::once(software()).chain(Gpu::open().ok()).collect()
-    }
-
-    fn backdrop(size: (u32, u32)) -> Vec<u8> {
-        let pixel = |x: u32, y: u32| [(x * 3 + y) as u8, (x + y * 5) as u8, (x / 2 + 90) as u8, 255];
-        (0..size.1).flat_map(|y| (0..size.0).flat_map(move |x| pixel(x, y))).collect()
     }
 
     fn board(gpu: &Gpu, size: (u32, u32)) -> (ID3D11Texture2D, ID3D11RenderTargetView) {
@@ -753,183 +460,18 @@ mod tests {
         read(gpu, &texture)
     }
 
-    fn mix(pixel: &mut [u8], color: [f64; 3], alpha: f64) {
-        for (old, new) in pixel.iter_mut().zip([color[2], color[1], color[0]]) {
-            *old = (new + *old as f64 * (1. - alpha)).round().clamp(0., 255.) as u8;
-        }
-    }
-
-    fn inside(at: (i64, i64), size: (u32, u32), area: Area) -> Option<usize> {
-        let (x, y) = (at.0 + area.0.round() as i64, at.1 + area.1.round() as i64);
-        let within = at.0 >= 0 && at.1 >= 0 && at.0 < area.2 as i64 && at.1 < area.3 as i64;
-        let shown = x >= 0 && y >= 0 && x < size.0 as i64 && y < size.1 as i64;
-        (within && shown).then(|| (y as usize * size.0 as usize + x as usize) * 4)
-    }
-
-    fn slow_pieces(pieces: &[Piece], size: (u32, u32), area: Area) -> Vec<u8> {
-        let mut pixels = backdrop(size);
-        for piece in pieces {
-            for (at, cover) in piece.cover.iter().enumerate() {
-                let (x, y) = (at as i64 % piece.width as i64, at as i64 / piece.width as i64);
-                if let Some(at) = inside((piece.x as i64 + x, piece.y as i64 + y), size, area) {
-                    let alpha = piece.color[3] as f64 / 255. * *cover as f64 / 255.;
-                    let color = [0, 1, 2].map(|at| piece.color[at] as f64 * alpha);
-                    mix(&mut pixels[at..at + 3], color, alpha);
-                }
-            }
-        }
-        pixels
-    }
-
-    fn cubic(far: f64) -> f64 {
-        match far.abs() {
-            far if far < 1. => 1.5 * far.powi(3) - 2.5 * far.powi(2) + 1.,
-            far if far < 2. => -0.5 * far.powi(3) + 2.5 * far.powi(2) - 4. * far + 2.,
-            _ => 0.,
-        }
-    }
-
-    fn pulls(at: usize, canvas: u32, shown: f32) -> Vec<(usize, f64)> {
-        let ratio = canvas as f64 / shown as f64;
-        let place = (at as f64 + 0.5) * ratio - 0.5;
-        let pulls: Vec<_> = (0..canvas as usize).map(|at| (at, cubic((at as f64 - place) / ratio.max(1.)))).collect();
-        let total: f64 = pulls.iter().map(|pull| pull.1).sum();
-        pulls.into_iter().filter(|pull| pull.1 != 0.).map(|(at, pull)| (at, pull / total)).collect()
-    }
-
-    fn slow_pictures(pictures: &[Picture], size: (u32, u32), area: Area) -> Vec<u8> {
-        let canvas = pictures[0].canvas;
-        let mut sheet = vec![[0f64; 4]; (canvas.0 * canvas.1) as usize];
-        for picture in pictures {
-            for (at, pixel) in picture.pixels.as_chunks::<4>().0.iter().enumerate() {
-                let x = picture.x as i64 + at as i64 % picture.width as i64;
-                let y = picture.y as i64 + at as i64 / picture.width as i64;
-                if x >= 0 && y >= 0 && x < canvas.0 as i64 && y < canvas.1 as i64 {
-                    let below = &mut sheet[(y * canvas.0 as i64 + x) as usize];
-                    let rest = 1. - pixel[3] as f64 / 255.;
-                    *below = [0, 1, 2, 3].map(|at| (pixel[at] as f64 + below[at] * rest).round());
-                }
-            }
-        }
-        let mut pixels = backdrop(size);
-        let across: Vec<_> = (0..area.2 as usize).map(|x| pulls(x, canvas.0, area.2)).collect();
-        for y in 0..area.3 as usize {
-            let down = pulls(y, canvas.1, area.3);
-            for (x, across) in across.iter().enumerate() {
-                let Some(into) = inside((x as i64, y as i64), size, area) else {
-                    continue;
-                };
-                let mut sum = [0f64; 4];
-                for (row, high) in &down {
-                    for (column, wide) in across {
-                        let pixel = sheet[row * canvas.0 as usize + column];
-                        (0..4).for_each(|at| sum[at] += pixel[at] * high * wide);
-                    }
-                }
-                let alpha = sum[3].clamp(0., 255.);
-                mix(&mut pixels[into..into + 3], [0, 1, 2].map(|at| sum[at].clamp(0., alpha)), alpha / 255.);
-            }
-        }
-        pixels
-    }
-
-    fn same(got: &[u8], want: &[u8], width: u32) {
-        assert_eq!(got.len(), want.len());
-        let far = got.iter().zip(want).enumerate().max_by_key(|(_, (got, want))| got.abs_diff(**want));
-        let (at, (got, want)) = far.expect("pixels");
-        let (x, y) = (at as u32 / 4 % width, at as u32 / 4 / width);
-        assert!(got.abs_diff(*want) <= 1, "{got} instead of {want} at {x},{y} channel {}", at % 4);
-    }
-
     fn rounds_every_blend(gpu: &Gpu) -> bool {
         unsafe { gpu.device.GetCreationFlags() & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 != 0 }
-    }
-
-    fn nearly_same(got: &[u8], want: &[u8]) {
-        assert_eq!(got.len(), want.len());
-        let far = |most: u8| got.iter().zip(want).filter(|(got, want)| got.abs_diff(**want) > most).count();
-        assert_eq!(far(4), 0);
-        assert!(far(1) < got.len() / 1000, "{} of {} values are off", far(1), got.len());
     }
 
     fn check(captions: &mut Captions, gpu: &Gpu, pieces: &[Piece], size: (u32, u32), area: Area) {
         captions.set_pieces(gpu, pieces).expect("pieces");
         assert!(!captions.is_empty());
-        let (got, want) = (drawn(gpu, captions, size, area), slow_pieces(pieces, size, area));
+        let got = drawn(gpu, captions, size, area);
         if pieces.len() > 5 && rounds_every_blend(gpu) {
-            nearly_same(&got, &want);
+            rounded(&got, (pieces, size, area), 1000);
         } else {
-            same(&got, &want, size.0);
-        }
-    }
-
-    fn check_pictures(captions: &mut Captions, gpu: &Gpu, pictures: &[Picture], size: (u32, u32), area: Area) {
-        captions.set_pictures(gpu, pictures).expect("pictures");
-        assert!(!captions.is_empty());
-        same(&drawn(gpu, captions, size, area), &slow_pictures(pictures, size, area), size.0);
-    }
-
-    fn solid(x: i32, y: i32, size: (u32, u32), color: [u8; 4]) -> Piece {
-        Piece { x, y, width: size.0, height: size.1, color, cover: vec![255; (size.0 * size.1) as usize] }
-    }
-
-    #[test]
-    fn packed_covers_never_touch_each_other() {
-        let mut dice = Dice(7);
-        for (count, most, largest) in [(1, 9, 64), (300, 90, 4096), (900, 60, 1024), (200, 256, 512)] {
-            let sizes: Vec<_> = (0..count).map(|_| (1 + dice.roll(most), 1 + dice.roll(most))).collect();
-            let packed = pack(&sizes, largest);
-            assert!(packed.pages.len() <= MOST_PAGES);
-            let mut taken = vec![vec![false; (largest * largest) as usize]; packed.pages.len()];
-            for (spot, size) in packed.spots.iter().zip(&sizes) {
-                let Some(spot) = spot else {
-                    assert_eq!(packed.pages.len(), MOST_PAGES);
-                    continue;
-                };
-                let page = packed.pages[spot.page as usize];
-                assert!(spot.at.0 + size.0 <= page.0 && spot.at.1 + size.1 <= page.1);
-                assert!(page.0 <= largest && page.1 <= largest);
-                for y in spot.at.1..spot.at.1 + size.1 {
-                    for x in spot.at.0..spot.at.0 + size.0 {
-                        let seat = &mut taken[spot.page as usize][(y * largest + x) as usize];
-                        assert!(!*seat);
-                        *seat = true;
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_page_grows_before_a_second_one_starts() {
-        assert_eq!(pack(&[(1000, 1000); 4], LARGEST).pages, [(2000, 2000)]);
-        assert_eq!(pack(&[(3840, 2160); 28], LARGEST).pages.len(), 1);
-        assert_eq!(pack(&[(9000, 9000); 2], LARGEST).pages.len(), 2);
-        let crowded = pack(&[(9000, 9000); 6], LARGEST);
-        assert_eq!(crowded.pages.len(), MOST_PAGES);
-        assert_eq!(crowded.spots.iter().flatten().count(), MOST_PAGES);
-    }
-
-    #[test]
-    fn cutting_keeps_only_what_can_be_seen() {
-        let room = (100, 50);
-        let kept = |x, y, width, height| cut((x, y), (width, height), room);
-        assert_eq!(kept(-3, 2, 10, 5), Some(Cut { at: (0, 2), skip: (3, 0), size: (7, 5) }));
-        assert_eq!(kept(95, 48, 10, 5), Some(Cut { at: (95, 48), skip: (0, 0), size: (5, 2) }));
-        assert_eq!(kept(-10, 0, 10, 5), None);
-        assert_eq!(kept(100, 0, 10, 5), None);
-        assert_eq!(kept(5, 5, 0, 5), None);
-        assert_eq!(kept(i32::MAX, i32::MAX, u32::MAX, u32::MAX), None);
-        assert_eq!(kept(i32::MIN, i32::MIN, u32::MAX, u32::MAX).map(|cut| cut.size), Some(room));
-        assert!(!whole((u32::MAX, u32::MAX), 4, 4));
-        assert!(!whole((0, 10), 1, 0));
-    }
-
-    #[test]
-    fn broken_places_are_refused() {
-        assert_eq!(room((10.4, 0.6, 100., 50.)), Some([10., 1., 100., 50.]));
-        for area in [(0., 0., 0., 9.), (0., 0., -5., 9.), (f32::NAN, 0., 9., 9.), (0., 0., f32::INFINITY, 9.)] {
-            assert_eq!(room(area), None);
+            same(&got, &slow_pieces(pieces, size, area), size.0);
         }
     }
 
@@ -937,25 +479,9 @@ mod tests {
     fn pieces_match_a_slow_exact_blend() {
         for gpu in cards() {
             let mut captions = Captions::new(&gpu).expect("captions");
-            let mut dice = Dice(11);
-            let half = [
-                solid(20, 20, (100, 80), [255, 0, 0, 255]),
-                solid(60, 50, (100, 80), [0, 255, 0, 128]),
-                solid(100, 80, (100, 80), [0, 0, 255, 77]),
-                solid(120, 20, (1, 200), [255, 255, 255, 200]),
-                solid(121, 20, (1, 200), [0, 0, 0, 200]),
-            ];
-            let size = (400, 260);
-            check(&mut captions, &gpu, &half, size, (0., 0., 400., 260.));
-            let turned: Vec<_> = half.iter().rev().cloned().collect();
-            check(&mut captions, &gpu, &turned, size, (0., 0., 400., 260.));
-            let edges: Vec<_> = (0..80).map(|_| dice.piece((-60, 340), (-60, 230), (120, 90))).collect();
-            check(&mut captions, &gpu, &edges, size, (0., 0., 400., 260.));
-            check(&mut captions, &gpu, &edges, size, (37., 21., 300., 200.));
-            check(&mut captions, &gpu, &edges, size, (36.7, 21.2, 300., 200.));
-            check(&mut captions, &gpu, &edges, size, (-25., -13., 500., 330.));
-            let many: Vec<_> = (0..1000).map(|_| dice.piece((-20, 400), (-20, 260), (40, 30))).collect();
-            check(&mut captions, &gpu, &many, size, (0., 0., 400., 260.));
+            for (pieces, size, area) in piece_scenes() {
+                check(&mut captions, &gpu, &pieces, size, area);
+            }
         }
     }
 
@@ -963,13 +489,9 @@ mod tests {
     fn a_very_wide_piece_is_drawn_whole() {
         for gpu in cards() {
             let mut captions = Captions::new(&gpu).expect("captions");
-            let mut dice = Dice(5);
-            let cover = (0..9000 * 40).map(|_| dice.cover()).collect();
-            let wide = Piece { x: -700, y: 3, width: 9000, height: 40, color: [250, 200, 20, 210], cover };
-            let pieces = [wide, dice.piece((0, 9), (0, 9), (90, 40))];
-            check(&mut captions, &gpu, &pieces, (8400, 50), (0., 0., 8400., 50.));
-            let endless = solid(-5, 0, (20000, 2), [9, 200, 90, 255]);
-            check(&mut captions, &gpu, &[endless], (16384, 4), (0., 0., 16384., 4.));
+            for (pieces, size, area) in wide_scenes() {
+                check(&mut captions, &gpu, &pieces, size, area);
+            }
         }
     }
 
@@ -978,9 +500,8 @@ mod tests {
         for gpu in cards() {
             let mut captions = Captions::new(&gpu).expect("captions");
             captions.largest = 512;
-            let mut dice = Dice(23);
-            let pieces: Vec<_> = (0..60).map(|_| dice.piece((0, 300), (0, 180), (200, 200))).collect();
-            check(&mut captions, &gpu, &pieces, (480, 360), (0., 0., 480., 360.));
+            let (pieces, size, area) = crowded_scene();
+            check(&mut captions, &gpu, &pieces, size, area);
             assert!(captions.pages.len() > 1);
         }
     }
@@ -990,17 +511,9 @@ mod tests {
         for gpu in cards() {
             let mut captions = Captions::new(&gpu).expect("captions");
             let good = solid(5, 5, (30, 10), [10, 220, 30, 180]);
-            let broken = [
-                Piece { width: 0, ..good.clone() },
-                Piece { height: 11, ..good.clone() },
-                Piece { width: u32::MAX, height: u32::MAX, ..good.clone() },
-                Piece { cover: Vec::new(), ..good.clone() },
-                Piece { x: i32::MIN, ..good.clone() },
-                Piece { y: i32::MAX, ..good.clone() },
-            ];
-            captions.set_pieces(&gpu, &broken).expect("broken pieces");
+            let mut mixed = broken_pieces(&good);
+            captions.set_pieces(&gpu, &mixed).expect("broken pieces");
             assert!(captions.is_empty());
-            let mut mixed = broken.to_vec();
             mixed.insert(3, good.clone());
             captions.set_pieces(&gpu, &mixed).expect("mixed pieces");
             let area = (0., 0., 64., 32.);
@@ -1015,41 +528,14 @@ mod tests {
     fn pictures_match_a_slow_exact_stretch() {
         for gpu in cards() {
             let mut captions = Captions::new(&gpu).expect("captions");
-            let mut dice = Dice(41);
-            let canvas = (160, 90);
-            let pictures = [
-                dice.picture((10, 60), (60, 20), canvas),
-                dice.picture((70, 60), (50, 20), canvas),
-                dice.picture((40, 5), (30, 12), canvas),
-                dice.picture((60, 10), (30, 60), canvas),
-                dice.picture((150, 80), (40, 40), canvas),
-                dice.picture((-6, -4), (20, 12), canvas),
-            ];
-            check_pictures(&mut captions, &gpu, &pictures, (160, 90), (0., 0., 160., 90.));
-            check_pictures(&mut captions, &gpu, &pictures, (480, 300), (0., 15., 480., 270.));
-            check_pictures(&mut captions, &gpu, &pictures, (250, 160), (11., 7., 213., 131.));
-            check_pictures(&mut captions, &gpu, &pictures, (100, 60), (3., 2., 71., 40.));
-            check_pictures(&mut captions, &gpu, &pictures[..1], (160, 90), (0., 0., 160., 90.));
-            let mut broken = dice.picture((0, 0), (8, 8), canvas);
-            broken.pixels.pop();
-            let nowhere = dice.picture((0, 0), (8, 8), (0, 0));
-            captions.set_pictures(&gpu, &[broken, nowhere]).expect("broken pictures");
+            for (pictures, size, area) in picture_scenes() {
+                captions.set_pictures(&gpu, &pictures).expect("pictures");
+                assert!(!captions.is_empty());
+                same(&drawn(&gpu, &captions, size, area), &slow_pictures(&pictures, size, area), size.0);
+            }
+            captions.set_pictures(&gpu, &broken_pictures()).expect("broken pictures");
             assert!(captions.is_empty());
         }
-    }
-
-    #[test]
-    fn pictures_apart_are_drawn_apart() {
-        let mut dice = Dice(3);
-        let canvas = (400, 400);
-        let first = dice.picture((0, 0), (10, 10), canvas);
-        let far = dice.picture((300, 300), (10, 10), canvas);
-        let touching = dice.picture((10, 0), (10, 10), canvas);
-        let pictures = [first, far, touching];
-        let groups = groups(&pictures);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].size(), (20, 10));
-        assert_eq!(groups[1].size(), (10, 10));
     }
 
     #[test]
@@ -1060,12 +546,8 @@ mod tests {
         assert_eq!(captions.pages[0].size, (4096, 4096));
         let start = Instant::now();
         captions.loosen(&[(200, 50)], start);
-        captions.loosen(&[(200, 50)], start + PATIENCE / 2);
         assert_eq!(captions.pages.len(), 1);
-        captions.loosen(&[(4000, 3000)], start + PATIENCE / 2);
-        captions.loosen(&[(200, 50)], start + PATIENCE);
-        assert_eq!(captions.pages.len(), 1);
-        captions.loosen(&[(200, 50)], start + PATIENCE * 2);
+        captions.loosen(&[(200, 50)], start + Duration::from_secs(9));
         assert!(captions.pages.is_empty());
         check(&mut captions, &gpu, &[solid(3, 3, (20, 20), [9, 8, 7, 200])], (64, 32), (0., 0., 64., 32.));
     }

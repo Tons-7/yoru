@@ -1,53 +1,95 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Role, Subscription, Task, WeakEntity, Window, WindowBounds, WindowControlArea, WindowKind,
-    WindowOptions, black, canvas, deferred, div, point, px, size, white,
+    AnyWindowHandle, App, Bounds, Context, DispatchPhase, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ResizeEdge, Role, Subscription, Task, WeakEntity,
+    Window, WindowBounds, WindowKind, WindowOptions, black, canvas, deferred, div, point, px, size, white,
 };
+use gpui_kit::TestSupportExt as _;
 
 use super::Player;
-use super::bits::{control, glass, shade};
+use super::bits::{Control, control, glass, shade, volume_icon};
 use super::core::{Core, RING_AFTER, Step};
 use super::device;
 use super::ending::STAYED;
-use super::small::End;
+use super::float::{self, EDGES, GLIDES, Grab, NARROW};
+use super::media::number_of;
+use super::rate::{self, Rate};
+use super::small::{End, eased};
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::button::{button, spinner};
 use crate::rules::keys::Action;
 use crate::rules::watching::By;
 use crate::state::tabs::Shape;
+use crate::system::afloat::{self, Spot};
 
 const WIDTH: f32 = 480.;
-const NARROW: f32 = 320.;
-const WIDEST: f32 = 1920.;
-const EDGE: f32 = 32.;
+const EDGE: f32 = 12.;
+const LOWEST: f32 = 112.;
 const SHOWN_FOR: Duration = Duration::from_millis(2600);
 const TOP: f32 = 52.;
-const BOTTOM: f32 = 64.;
+const BOTTOM: f32 = 48.;
+const CARD: f32 = 136.;
+const RATE: f32 = 156.;
+const BUTTON: f32 = 44.;
+const PLAY: f32 = 52.;
+const ROOMY: f32 = 440.;
+const APART: f32 = 1100.;
+const NOTE: f32 = 48.;
+const SIDE: f32 = 8.;
+const CORNER: f32 = 16.;
+const GRIP: f32 = 44.;
+const STEP: f32 = 80.;
+const USUAL: f32 = 16. / 9.;
+const SHAPES: std::ops::RangeInclusive<f32> = 1. ..=2.7;
 
 type Area = [f32; 4];
 
-pub fn tall(wide: f32) -> f32 {
-    (wide * 9. / 16.).round()
+pub fn settled(kept: Option<[f32; 3]>, shape: f32, screens: &[Area]) -> Spot {
+    let of = |[left, top, wide, tall]: Area| Spot { left, top, wide, tall };
+    let [x, y, wide] = kept.unwrap_or([f32::MAX, f32::MAX, WIDTH]);
+    let holds = |screen: &Spot| {
+        let (across, down) = (x + wide / 2., y + wide / shape / 2.);
+        across >= screen.left && across < screen.right() && down >= screen.top && down < screen.bottom()
+    };
+    let known = screens.iter().copied().map(of).find(holds);
+    let room = known.unwrap_or_else(|| of(screens.first().copied().unwrap_or([0., 0., 1920., 1080.])));
+    let (wide, tall) = float::fitted(wide, shape, NARROW, room);
+    if known.is_some() {
+        return float::inside(Spot { left: x, top: y, wide, tall }, room);
+    }
+    Spot { left: room.right() - wide - EDGE, top: room.bottom() - tall - EDGE, wide, tall }
 }
 
-pub fn settled(kept: Option<[f32; 3]>, screens: &[Area]) -> (f32, f32, f32) {
-    let first = screens.first().copied().unwrap_or([0., 0., 1920., 1080.]);
-    let wide = kept.map_or(WIDTH, |[.., wide]| wide.clamp(NARROW, WIDEST));
-    let fits = |[left, top, width, height]: &Area, x: f32, y: f32| {
-        x >= *left && y >= *top && x + wide <= left + width && y + tall(wide) <= top + height
-    };
-    if let Some([x, y, _]) = kept
-        && screens.iter().any(|screen| fits(screen, x, y))
-    {
-        return (x, y, wide);
+fn scale(window: &Window) -> f32 {
+    if cfg!(target_os = "macos") { 1. } else { window.scale_factor() }
+}
+
+fn here(window: &Window) -> Option<(isize, Spot)> {
+    let number = number_of(window)?;
+    Some((number, afloat::spot(number)?))
+}
+
+fn place_of(window: &Window) -> [f32; 3] {
+    match here(window).filter(|_| cfg!(not(windows))) {
+        Some((_, spot)) => [spot.left, spot.top, spot.wide],
+        None => {
+            let bounds = window.bounds();
+            [bounds.origin.x, bounds.origin.y, bounds.size.width].map(f32::from)
+        }
     }
-    let [left, top, width, height] = first;
-    let wide = wide.min(width.max(NARROW));
-    (left + width - wide - EDGE, top + height - tall(wide) - EDGE, wide)
+}
+
+fn put(number: isize, spot: Spot, cx: &mut Context<OwnView>) {
+    cx.spawn(async move |_, _| afloat::put(number, spot)).detach();
+}
+
+struct Glide {
+    from: Spot,
+    to: Spot,
+    since: Instant,
 }
 
 pub struct Own {
@@ -71,8 +113,12 @@ struct OwnView {
     focus: FocusHandle,
     shown: bool,
     hiding: Task<()>,
-    grip: Option<(f32, f32)>,
+    grab: Option<Grab>,
+    glide: Option<Glide>,
+    shape: f32,
     leaves: bool,
+    settled: bool,
+    rate: Option<Entity<Rate>>,
     _seen: [Subscription; 3],
 }
 
@@ -94,23 +140,26 @@ impl Player {
             [bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height].map(f32::from)
         };
         let screens: Vec<Area> = cx.displays().iter().map(|display| area(display.visible_bounds())).collect();
-        let (left, top, wide) = settled(device::of(cx).own_window(), &screens);
-        let bounds = Bounds::new(point(px(left), px(top)), size(px(wide), px(tall(wide))));
+        let shape = shape_of(self.core.read(cx)).unwrap_or(USUAL);
+        let spot = settled(device::of(cx).own_window(), shape, &screens);
+        let bounds = Bounds::new(point(px(spot.left), px(spot.top)), size(px(spot.wide), px(spot.tall)));
         let hidden = crate::hidden();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(NARROW), px(tall(NARROW)))),
+            window_min_size: Some(size(px(NARROW), px(LOWEST))),
             titlebar: None,
             kind: WindowKind::PopUp,
             is_resizable: false,
             is_minimizable: false,
             show: !hidden,
             focus: !hidden,
+            app_id: Some(crate::system::APP_ID.into()),
             ..WindowOptions::default()
         };
         let (player, core) = (cx.weak_entity(), self.core.clone());
-        let opening =
-            gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| OwnView::new(player, core, window, cx)));
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| OwnView::new(player, core, shape, window, cx))
+        });
         self.own.opening = Some(cx.spawn(async move |player, cx| {
             let opened = opening.await;
             player
@@ -159,17 +208,30 @@ impl Player {
     }
 }
 
+fn shape_of(core: &Core) -> Option<f32> {
+    let shape = core.screen()?.shape()? as f32;
+    Some(shape.clamp(*SHAPES.start(), *SHAPES.end()))
+}
+
 impl OwnView {
-    fn new(player: WeakEntity<Player>, core: Entity<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        player: WeakEntity<Player>,
+        core: Entity<Core>,
+        shape: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         window.set_window_title("Yoru");
         let seen = cx.observe(&core, |_, _, cx| cx.notify());
-        let moved = cx.observe_window_bounds(window, |_, window, cx| {
-            let bounds = window.bounds();
-            let kept = [bounds.origin.x, bounds.origin.y, bounds.size.width].map(f32::from);
-            if !crate::hidden() {
-                device::keep_own_window(kept, cx);
+        let kept = device::of(cx).own_window();
+        if cfg!(not(windows)) {
+            cx.on_next_frame(window, move |view, window, cx| view.settle(kept, window, cx));
+        }
+        let moved = cx.observe_window_bounds(window, |view, window, cx| {
+            if !crate::hidden() && view.settled {
+                device::keep_own_window(place_of(window), cx);
             }
         });
         let gone = match player.upgrade() {
@@ -196,12 +258,28 @@ impl OwnView {
             focus,
             shown: true,
             hiding: Task::ready(()),
-            grip: None,
+            grab: None,
+            glide: None,
+            shape,
             leaves: false,
+            settled: cfg!(windows),
+            rate: None,
             _seen: [seen, moved, gone],
         };
         view.wake(cx);
         view
+    }
+
+    fn settle(&mut self, kept: Option<[f32; 3]>, window: &mut Window, cx: &mut Context<Self>) {
+        self.settled = true;
+        let Some((number, spot)) = here(window) else { return };
+        let wish = kept.map_or(spot, |[left, top, wide]| Spot { left, top, wide, tall: wide / self.shape });
+        let Some(room) = afloat::room(wish.middle()) else { return };
+        let one = scale(window);
+        let to = float::landing(float::reshaped(wish, self.shape, NARROW * one, room), (0., 0.), room, one);
+        if to != spot {
+            put(number, to, cx);
+        }
     }
 
     fn wake(&mut self, cx: &mut Context<Self>) {
@@ -209,11 +287,13 @@ impl OwnView {
             self.shown = true;
             cx.notify();
         }
+        self.core.update(cx, |core, _| core.set_lively(true));
         self.hiding = cx.spawn(async move |view, cx| {
             cx.background_executor().timer(SHOWN_FOR).await;
             view.update(cx, |view, cx| {
-                if view.core.read(cx).status().playing && view.grip.is_none() {
+                if view.core.read(cx).status().playing && view.grab.is_none() {
                     view.shown = false;
+                    view.core.update(cx, |core, _| core.set_lively(false));
                     cx.notify();
                 }
             })
@@ -223,6 +303,13 @@ impl OwnView {
 
     fn act(&mut self, run: impl FnOnce(&mut Player, &mut Context<Player>), cx: &mut App) {
         self.player.update(cx, run).ok();
+    }
+
+    fn back_from_the_bar(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(player) = self.player.upgrade() else { return };
+        if player.read(cx).seek.focus_handle(cx).is_focused(window) {
+            self.focus.focus(window, cx);
+        }
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
@@ -237,8 +324,12 @@ impl OwnView {
             return;
         }
         match press.key.as_str() {
+            "Escape" if self.rate.is_some() => return self.core.update(cx, |core, cx| core.rated(cx)),
             "Escape" | "w" | "f" if !press.command => return self.back(cx),
             _ => {}
+        }
+        if press.command && self.place_by_key(&press.key, window, cx) {
+            return cx.stop_propagation();
         }
         if let Some(crate::rules::keys::Heard::Do(action)) = panels_keymap(cx).hear(&press)
             && reaches(action)
@@ -248,30 +339,250 @@ impl OwnView {
         }
     }
 
-    fn pull(&mut self, event: &MouseMoveEvent, window: &mut Window) {
-        let Some((from, wide)) = self.grip else { return };
-        let wide = (wide + f32::from(event.position.x) - from).clamp(NARROW, WIDEST);
-        window.resize(size(px(wide), px(tall(wide))));
+    fn place_by_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((number, spot)) = here(window) else { return false };
+        let Some(room) = afloat::room(spot.middle()) else { return false };
+        let one = scale(window);
+        let sized = |by: f32| float::sized(spot, by * STEP * one, self.shape, NARROW * one, room);
+        let to = match key {
+            "ArrowLeft" => float::sent(spot, (-1., 0.), room, one),
+            "ArrowRight" => float::sent(spot, (1., 0.), room, one),
+            "ArrowUp" => float::sent(spot, (0., -1.), room, one),
+            "ArrowDown" => float::sent(spot, (0., 1.), room, one),
+            "=" | "+" => sized(1.),
+            "-" => sized(-1.),
+            _ => return false,
+        };
+        self.glide_to(number, spot, to, window, cx);
+        true
     }
 
-    fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let core = self.core.read(cx);
-        let playing = core.status().playing;
-        let next = core.facts().next.is_some() && !core.room().guest();
-        let title = core.facts().title.clone();
-        let (sign, name) = if playing { ("pause", "Pause") } else { ("play", "Play") };
-        type Run = fn(&mut Player, &mut Context<Player>);
-        let act = |id: &'static str, sign: &'static str, name: &'static str, run: Run| {
-            control(id, sign, name).on_click(cx.listener(move |view, _, _, cx| {
-                view.act(run, cx);
-                view.wake(cx);
-            }))
+    fn pointer_at(position: Point<Pixels>, spot: Spot, window: &Window) -> (f32, f32) {
+        let one = scale(window);
+        let within = (spot.left + f32::from(position.x) * one, spot.top + f32::from(position.y) * one);
+        afloat::pointer().filter(|_| !crate::hidden()).unwrap_or(within)
+    }
+
+    fn hold(&mut self, edge: Option<ResizeEdge>, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.prevent_default();
+        self.glide = None;
+        if let Some(number) = number_of(window).filter(|_| !crate::hidden()) {
+            afloat::take_keys(number);
+        }
+        let placed = here(window);
+        if let (None, Some(edge)) = (placed, edge) {
+            return window.start_window_resize(edge);
+        }
+        let spot = placed.map(|(_, spot)| spot).unwrap_or_default();
+        let from = Self::pointer_at(event.position, spot, window);
+        self.grab = Some(Grab::new(edge, spot, from, Instant::now()));
+        cx.notify();
+    }
+
+    fn pull(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.grab.is_some() && event.pressed_button != Some(MouseButton::Left) {
+            self.let_go(window, cx);
+        }
+        let Some(grab) = &mut self.grab else { return };
+        let one = scale(window);
+        let placed = here(window);
+        let at = Self::pointer_at(event.position, placed.map(|(_, spot)| spot).unwrap_or_default(), window);
+        let Some(by) = grab.pull(at, Instant::now(), one) else { return };
+        let Some((number, now)) = placed else {
+            self.grab = None;
+            return window.start_window_move();
         };
-        let back = act("own-back-ten", "rotate-ccw", "Back 10 seconds", |player, cx| player.step(-10., cx));
-        let forward = act("own-forward-ten", "rotate-cw", "Forward 10 seconds", |player, cx| player.step(10., cx));
-        let onward = act("own-next", "skip-forward", "Next episode", |player, cx| player.next(By::Button, cx));
+        let was = grab.spot;
+        let to = match grab.edge {
+            Some(edge) => {
+                let Some(room) = afloat::room(was.middle()) else { return };
+                float::stretched(was, edge, by, self.shape, NARROW * one, room)
+            }
+            None => {
+                let Some(room) = afloat::room(at) else { return };
+                let (across, down) = ((grab.from.0 - was.left) / was.wide, (grab.from.1 - was.top) / was.tall);
+                let (left, top) = (at.0 - across * now.wide, at.1 - down * now.tall);
+                float::inside(Spot { left, top, ..now }, room)
+            }
+        };
+        put(number, to, cx);
+        cx.notify();
+    }
+
+    fn let_go(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(grab) = self.grab.take() else { return false };
+        cx.notify();
+        if grab.moved
+            && grab.edge.is_none()
+            && let Some((number, spot)) = here(window)
+            && let Some(room) = afloat::room(spot.middle())
+        {
+            let to = float::landing(spot, grab.speed(Instant::now()), room, scale(window));
+            self.glide_to(number, spot, to, window, cx);
+        }
+        grab.moved
+    }
+
+    fn glide_to(&mut self, number: isize, from: Spot, to: Spot, window: &mut Window, cx: &mut Context<Self>) {
+        self.glide = None;
+        if cx.reduce_motion() {
+            return put(number, to, cx);
+        }
+        if from != to {
+            self.glide = Some(Glide { from, to, since: Instant::now() });
+            self.slide(window, cx);
+        }
+    }
+
+    fn slide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(glide) = &self.glide else { return };
+        let Some(number) = number_of(window) else { return };
+        let part = glide.since.elapsed().as_secs_f32() / GLIDES.as_secs_f32();
+        if part >= 1. {
+            put(number, glide.to, cx);
+            self.glide = None;
+            return;
+        }
+        put(number, float::between(glide.from, glide.to, eased(part)), cx);
+        cx.on_next_frame(window, Self::slide);
+    }
+
+    fn take_shape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shape) = shape_of(self.core.read(cx)) else { return };
+        if (shape - self.shape).abs() < 0.02 || self.grab.is_some() || self.glide.is_some() {
+            return;
+        }
+        self.shape = shape;
+        cx.on_next_frame(window, |view, window, cx| {
+            let Some((number, spot)) = here(window) else { return };
+            let Some(room) = afloat::room(spot.middle()) else { return };
+            put(number, float::reshaped(spot, view.shape, NARROW * scale(window), room), cx);
+        });
+    }
+
+    fn edges(&self, shown: bool, cx: &mut Context<Self>) -> impl Iterator<Item = gpui::AnyElement> + use<> {
+        let strips = EDGES.map(|edge| {
+            let (across, down) = float::sides(edge);
+            let corner = across != 0. && down != 0.;
+            let grip = edge == ResizeEdge::BottomRight && shown;
+            let long = if grip { GRIP } else { CORNER };
+            let name = match (down < 0., down > 0., across < 0., across > 0.) {
+                (true, _, true, _) => "own-top-left",
+                (true, _, _, true) => "own-top-right",
+                (_, true, true, _) => "own-bottom-left",
+                (_, true, _, true) => "own-bottom-right",
+                (true, ..) => "own-top",
+                (_, true, ..) => "own-bottom",
+                (_, _, true, _) => "own-left",
+                _ => "own-right",
+            };
+            div()
+                .id(name)
+                .role(Role::Splitter)
+                .aria_label("Size of the window")
+                .absolute()
+                .occlude()
+                .map(|it| match (across, down) {
+                    (0., _) => it.left(u(CORNER)).right(u(CORNER)).h(u(SIDE)).cursor_ns_resize(),
+                    (_, 0.) => it.top(u(CORNER)).bottom(u(CORNER)).w(u(SIDE)).cursor_ew_resize(),
+                    _ if across == down => it.size(u(long)).cursor_nwse_resize(),
+                    _ => it.size(u(long)).cursor_nesw_resize(),
+                })
+                .when(across < 0., |it| it.left_0())
+                .when(across > 0., |it| it.right_0())
+                .when(down < 0., |it| it.top_0())
+                .when(down > 0., |it| it.bottom_0())
+                .when(corner && grip, |it| {
+                    let mark = div().absolute().right(u(8.)).bottom(u(8.)).size(u(10.));
+                    it.child(mark.border_r_2().border_b_2().border_color(glass(0.7)))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        view.hold(Some(edge), event, window, cx);
+                    }),
+                )
+                .test_support()
+                .into_any_element()
+        });
+        strips.into_iter()
+    }
+
+    fn act_on(
+        &self,
+        id: &'static str,
+        (sign, name): (&'static str, &'static str),
+        run: fn(&mut Player, &mut Context<Player>),
+        cx: &Context<Self>,
+    ) -> Control {
+        control(id, sign, name).on_click(cx.listener(move |view, _, _, cx| {
+            view.act(run, cx);
+            view.wake(cx);
+        }))
+    }
+
+    fn buttons(&self, waits: bool, cx: &Context<Self>) -> gpui::AnyElement {
+        let core = self.core.read(cx);
+        let next = core.facts().next.is_some() && !core.room().guest();
+        let play = if core.status().playing { ("pause", "Pause") } else { ("play", "Play") };
+        let back = ("rotate-ccw", "Back 10 seconds");
+        let forward = ("rotate-cw", "Forward 10 seconds");
+        let onward = ("skip-forward", "Next episode");
+        let main = self.act_on("own-play", play, |player, cx| player.play_pause(cx), cx).sized(PLAY, 28.);
+        div()
+            .flex()
+            .items_center()
+            .gap(u(8.))
+            .child(div().size(u(BUTTON)))
+            .child(self.act_on("own-back-ten", back, |player, cx| player.step(-10., cx), cx).inside("10"))
+            .child(
+                div()
+                    .relative()
+                    .rounded_full()
+                    .bg(black().opacity(0.45))
+                    .child(main)
+                    .when(waits, |it| it.child(div().absolute().inset_0().child(spinner("own-ring", PLAY, white())))),
+            )
+            .child(self.act_on("own-forward-ten", forward, |player, cx| player.step(10., cx), cx).inside("10"))
+            .child(self.act_on("own-next", onward, |player, cx| player.next(By::Button, cx), cx).off(!next))
+            .into_any_element()
+    }
+
+    fn bottom(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let player = self.player.upgrade()?;
+        let wide = f32::from(window.viewport_size().width) / f32::from(window.rem_size()) * 16.;
+        let seek = player.read(cx).seek.clone();
+        seek.update(cx, |seek, _| seek.scale = if wide < ROOMY { 0.75 } else { 1. });
+        let (at, left) = player.update(cx, |player, cx| player.times(cx));
+        let (volume, muted) = self.core.read(cx).volume();
+        let mute = (volume_icon(volume, muted), if muted { "Unmute" } else { "Mute" });
+        let time = |words: String| div().flex_none().small_words().text_color(white()).child(words);
+        Some(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(u(BOTTOM))
+                .bg(shade(0., 0.8))
+                .flex()
+                .items_center()
+                .gap(u(12.))
+                .pl(u(4.))
+                .pr(u(GRIP))
+                .child(self.act_on("own-mute", mute, |player, cx| player.mute(cx), cx))
+                .child(time(at))
+                .child(seek)
+                .child(time(left))
+                .into_any_element(),
+        )
+    }
+
+    fn top(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let title = self.core.read(cx).facts().title.clone();
         let home = control("own-back", "maximize", "Back to Yoru");
-        let top = div()
+        div()
             .absolute()
             .top_0()
             .left_0()
@@ -284,66 +595,31 @@ impl OwnView {
             .child(home.on_click(cx.listener(|view, _, _, cx| view.back(cx))))
             .child(
                 div()
-                    .id("own-drag")
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .px(u(8.))
                     .flex()
                     .items_center()
-                    .window_control_area(WindowControlArea::Drag)
                     .child(div().label_words().text_color(white()).truncate().child(title)),
             )
-            .child(control("own-close", "x", "Close").on_click(|_, window, _| window.remove_window()));
-        let bottom = div()
-            .absolute()
-            .bottom_0()
-            .left_0()
-            .right_0()
-            .h(u(BOTTOM))
-            .bg(shade(0., 0.8))
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(u(4.))
-            .child(back.inside("10"))
-            .child(act("own-play", sign, name, |player, cx| player.play_pause(cx)))
-            .child(forward.inside("10"))
-            .child(onward.off(!next))
-            .child(
-                div()
-                    .id("own-grip")
-                    .role(Role::Splitter)
-                    .aria_label("Size of the window")
-                    .absolute()
-                    .right_0()
-                    .bottom_0()
-                    .size(u(44.))
-                    .cursor_nwse_resize()
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            window.prevent_default();
-                            view.grip = Some((event.position.x.into(), window.viewport_size().width.into()));
-                        }),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .right(u(8.))
-                            .bottom(u(8.))
-                            .size(u(10.))
-                            .border_r_2()
-                            .border_b_2()
-                            .border_color(glass(0.7)),
-                    ),
-            );
-        div().absolute().inset_0().child(top).child(bottom)
+            .child(control("own-close", "x", "Close").on_click(|_, window, _| window.remove_window()))
     }
 
-    fn middle(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn asks_score(&mut self, cx: &mut Context<Self>) -> bool {
+        let asks = self.core.read(cx).end().is_some_and(|ended| ended.rating);
+        if !asks {
+            self.rate = None;
+        } else if self.rate.is_none() {
+            self.rate = Some(rate::small(&self.core, cx));
+        }
+        asks
+    }
+
+    fn card(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if let Some(rate) = &self.rate {
+            return Some(rate.clone().into_any_element());
+        }
         let end = self.player.upgrade().and_then(|player| player.update(cx, |player, cx| player.end_words(cx)));
         let look = look::of(cx).clone();
         if let Some(end) = end {
@@ -390,8 +666,21 @@ impl OwnView {
                     .into_any_element(),
             );
         }
-        let waits = core.waits(cx).is_some_and(|(passed, _)| passed >= RING_AFTER) || core.starting(cx).is_some();
-        waits.then(|| spinner("own-ring", 40., white()).into_any_element())
+        None
+    }
+
+    fn waits(&self, cx: &Context<Self>) -> bool {
+        let core = self.core.read(cx);
+        core.waits(cx).is_some_and(|(passed, _)| passed >= RING_AFTER) || core.starting(cx).is_some()
+    }
+
+    fn corner(&self, wide: f32, above: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let player = self.player.upgrade()?;
+        if self.core.read(cx).skip_offered(cx).is_none() && wide < ROOMY {
+            return None;
+        }
+        let corner = player.update(cx, |player, cx| player.corner(cx))?;
+        Some(div().absolute().right(u(12.)).bottom(u(above)).child(corner).into_any_element())
     }
 }
 
@@ -433,10 +722,34 @@ impl Render for OwnView {
                 }
             });
         }
+        self.take_shape(window, cx);
         let one = f32::from(window.rem_size()) / 16.;
         let shown = self.shown || !self.core.read(cx).status().playing;
-        let covered = if shown { BOTTOM * one } else { 0. };
-        let core = self.core.clone();
+        let moves = self.grab.as_ref().is_some_and(|grab| grab.moved && grab.edge.is_none());
+        let view = cx.entity();
+        let asks = self.asks_score(cx);
+        let card = self.card(cx);
+        let carded = card.is_some();
+        let (wide, tall) = (window.viewport_size().width, window.viewport_size().height);
+        let (wide, tall) = (f32::from(wide) / one, f32::from(tall) / one);
+        let bare = asks && tall < TOP + RATE;
+        let crowded = carded && tall < TOP + BOTTOM + CARD;
+        let waits = !carded && self.waits(cx);
+        let middle = match card {
+            Some(card) => Some(card),
+            None if shown => Some(self.buttons(waits, cx)),
+            None => waits.then(|| spinner("own-ring", 40., white()).into_any_element()),
+        };
+        let bottom = if shown && !crowded { self.bottom(window, cx) } else { None };
+        let above = if bottom.is_some() { BOTTOM + 4. } else { 12. };
+        let corner = if carded { None } else { self.corner(wide, above, cx) };
+        let covered = match corner.is_some() && wide < APART {
+            true => above + NOTE,
+            false if shown => BOTTOM,
+            false => 0.,
+        };
+        let covered = covered * one;
+        let (core, moving) = (self.core.clone(), self.player.clone());
         let notice = self.player.upgrade().and_then(|player| player.read(cx).told_words(cx));
         div()
             .key_context("PlayerWindow")
@@ -455,7 +768,37 @@ impl Render for OwnView {
                             }
                         });
                     },
-                    |_, _, _, _| {},
+                    move |_, _, window, _| {
+                        window.on_mouse_event({
+                            let (view, moving) = (view.clone(), moving.clone());
+                            move |event: &MouseMoveEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let at = event.position.x;
+                                    let held = event.pressed_button == Some(MouseButton::Left);
+                                    let _ = moving.update(cx, |player, cx| {
+                                        player.seek.update(cx, |seek, cx| match held {
+                                            true => seek.drag(at, cx),
+                                            false => seek.let_go(cx),
+                                        });
+                                    });
+                                    view.update(cx, |view, cx| view.pull(event, window, cx));
+                                }
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                                return;
+                            }
+                            let _ = moving.update(cx, |player, cx| player.seek.update(cx, |seek, cx| seek.let_go(cx)));
+                            let pulled = view.update(cx, |view, cx| {
+                                view.back_from_the_bar(window, cx);
+                                view.let_go(window, cx)
+                            });
+                            if pulled {
+                                cx.stop_propagation();
+                            }
+                        });
+                    },
                 )
                 .absolute()
                 .inset_0(),
@@ -466,13 +809,12 @@ impl Render for OwnView {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, cx| {
-                        view.pull(event, window);
-                        view.wake(cx);
-                    }))
-                    .capture_any_mouse_up(cx.listener(|view, _, _, _| view.grip = None))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(|view, _, _, _| view.grip = None))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .when(moves, |it| it.cursor_grabbing())
+                    .on_mouse_move(cx.listener(|view, _: &MouseMoveEvent, _, cx| view.wake(cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, event: &MouseDownEvent, window, cx| view.hold(None, event, window, cx)),
+                    )
                     .on_click(cx.listener(|view, event: &gpui::ClickEvent, _, cx| {
                         if event.click_count() == 2 {
                             view.back(cx);
@@ -483,8 +825,13 @@ impl Render for OwnView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .children(self.middle(cx))
-                    .when(shown, |it| it.child(self.controls(cx)))
+                    .when(crowded && !bare, |it| it.pt(u(TOP)))
+                    .children(bottom)
+                    .children(middle)
+                    .when(shown && !bare, |it| it.child(self.top(cx)))
+                    .children(corner)
+                    .children(self.edges(shown, cx))
+                    .test_support()
                     .children(notice.map(|words| {
                         div().absolute().top(u(TOP)).left_0().right_0().flex().justify_center().child(
                             div()
@@ -507,23 +854,25 @@ mod tests {
 
     const SCREEN: Area = [0., 0., 1920., 1040.];
 
+    fn opened(kept: Option<[f32; 3]>, screens: &[Area]) -> (f32, f32, f32) {
+        let spot = settled(kept, USUAL, screens);
+        (spot.left, spot.top, spot.wide)
+    }
+
     #[test]
     fn it_opens_at_the_lower_right_at_first() {
-        assert_eq!(settled(None, &[SCREEN]), (1408., 738., 480.));
-        assert_eq!(settled(None, &[]).2, 480.);
+        assert_eq!(opened(None, &[SCREEN]), (1428., 758., 480.));
+        assert_eq!(opened(None, &[]).2, 480.);
     }
 
     #[test]
-    fn it_opens_where_it_was_left_only_while_that_is_on_a_screen() {
-        assert_eq!(settled(Some([100., 50., 640.]), &[SCREEN]), (100., 50., 640.));
-        assert_eq!(settled(Some([-1000., 50., 640.]), &[SCREEN]), (1248., 648., 640.));
+    fn it_opens_where_it_was_left_and_whole_on_the_screen() {
+        assert_eq!(opened(Some([100., 50., 640.]), &[SCREEN]), (100., 50., 640.));
+        assert_eq!(opened(Some([-1000., 50., 640.]), &[SCREEN]), (1268., 668., 640.));
+        assert_eq!(opened(Some([1500., 800., 640.]), &[SCREEN]), (1280., 680., 640.));
         let second = [-1920., 0., 1920., 1040.];
-        assert_eq!(settled(Some([-1000., 50., 640.]), &[SCREEN, second]), (-1000., 50., 640.));
-        assert_eq!(settled(Some([10., 10., 90.]), &[SCREEN]), (10., 10., 320.));
-    }
-
-    #[test]
-    fn it_keeps_the_shape_of_a_screen() {
-        assert_eq!((tall(480.), tall(320.)), (270., 180.));
+        assert_eq!(opened(Some([-1000., 50., 640.]), &[SCREEN, second]), (-1000., 50., 640.));
+        assert_eq!(opened(Some([10., 10., 90.]), &[SCREEN]), (10., 10., 320.));
+        assert_eq!(opened(Some([10., 10., 9000.]), &[SCREEN]).2.round(), 1849.);
     }
 }

@@ -22,6 +22,7 @@ import (
 
 	"yoru/internal/certs"
 	"yoru/internal/firewall"
+	"yoru/internal/netlist"
 )
 
 const (
@@ -102,7 +103,7 @@ func relayed(r *http.Request) bool {
 }
 
 func fromHost(r *http.Request) bool {
-	return isLoopback(r.RemoteAddr) && loopbackHost(r.Host) && !relayed(r)
+	return isLoopback(r.RemoteAddr) && loopbackHost(r.Host) && !relayed(r) && !stranger(r)
 }
 
 func clientAddr(r *http.Request) string {
@@ -227,7 +228,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		if proxied {
 			s.noteProxy(r, false)
 		}
-		if !isLoopback(r.RemoteAddr) && s.rebind != nil && !s.bound() {
+		if (!isLoopback(r.RemoteAddr) || stranger(r)) && s.rebind != nil && !s.bound() {
 			send(w, http.StatusForbidden, map[string]any{"error": "network access is off"})
 			return
 		}
@@ -361,7 +362,7 @@ func topLevelNavigation(r *http.Request) bool {
 }
 
 func lanAddrs() []string {
-	ifaces, err := net.Interfaces()
+	ifaces, err := netlist.Cards()
 	if err != nil {
 		return nil
 	}
@@ -512,7 +513,7 @@ func awayFromHome(addr string) bool {
 }
 
 func onOwnNetwork(ip net.IP) bool {
-	addrs, err := net.InterfaceAddrs()
+	addrs, err := netlist.Addrs()
 	if err != nil {
 		return false
 	}

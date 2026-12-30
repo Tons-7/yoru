@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::time::Instant;
 
+use futures::FutureExt as _;
 use futures::channel::oneshot;
 use gpui::prelude::*;
 use gpui::{
@@ -12,6 +14,7 @@ use gpui_kit::base::input::{MoveDown, MoveUp};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::Scrollbar;
 
+use super::searched;
 use super::things::Show;
 use crate::look::{self, Look, Words, u};
 use crate::nav;
@@ -109,6 +112,10 @@ impl Choose {
             .send(cx);
     }
 
+    fn asked(&self) -> searched::Asked {
+        searched::Asked { show: self.show.id, episode: self.episode, season: self.season, audio: self.audio }
+    }
+
     fn verb(&self) -> &'static str {
         if self.download { "Download" } else { "Use this" }
     }
@@ -160,6 +167,7 @@ struct Picker {
     lines: ListState,
     seen: Option<usize>,
     search: Option<Task<()>>,
+    since: Instant,
 }
 
 impl Focusable for Picker {
@@ -196,8 +204,9 @@ impl Picker {
             lines: ListState::new(0, ListAlignment::Top, px(600.)),
             seen: None,
             search: None,
+            since: Instant::now(),
         };
-        picker.look_up(cx);
+        picker.look_up(false, cx);
         picker
     }
 
@@ -205,9 +214,18 @@ impl Picker {
         self.answer.as_ref()?.as_ref().ok()
     }
 
-    fn look_up(&mut self, cx: &mut Context<Self>) {
+    fn look_up(&mut self, fresh: bool, cx: &mut Context<Self>) {
         let yoru = store::here(cx).read(cx).yoru().clone();
-        let told = ask_sites(yoru, &self.choose, self.asked.clone());
+        let ask = || ask_sites(yoru, &self.choose, self.asked.clone());
+        let search = match self.asked {
+            Search::Usual => searched::search(self.choose.asked(), fresh, ask, cx),
+            _ => searched::Search { told: ask().shared(), at: Instant::now() },
+        };
+        self.since = search.at;
+        if let Some(reply) = search.answer() {
+            return self.told(reply, cx);
+        }
+        let told = search.told;
         self.search = Some(cx.spawn(async move |picker, cx| {
             let nothing = || Err(Fault::words(Trouble::Failed, "The search did not start."));
             let reply = told.await.unwrap_or_else(|_| nothing());
@@ -218,6 +236,10 @@ impl Picker {
 
     fn told(&mut self, reply: Reply<Releases>, cx: &mut Context<Self>) {
         self.search = None;
+        if let (Err(fault), Some(_)) = (&reply, self.found()) {
+            undo::say(fault.words.clone(), cx);
+            return cx.notify();
+        }
         if let (Search::Usual, Ok(found)) = (&self.asked, &reply) {
             self.usual = Some(found.clone());
         }
@@ -249,12 +271,12 @@ impl Picker {
             self.asked = next;
             self.show(None, cx);
         }
-        self.look_up(cx);
+        self.look_up(true, cx);
     }
 
     fn again(&mut self, cx: &mut Context<Self>) {
         if self.search.is_none() {
-            self.look_up(cx);
+            self.look_up(true, cx);
         }
     }
 
@@ -265,7 +287,7 @@ impl Picker {
         let missing = known.is_none();
         self.show(known.map(Ok), cx);
         if missing {
-            self.look_up(cx);
+            self.look_up(false, cx);
         }
     }
 
@@ -393,7 +415,9 @@ impl Picker {
     fn state_line(&self, look: &Look) -> Option<impl IntoElement + use<>> {
         let words: SharedString = match (&self.search, self.found()) {
             (Some(_), _) => searching_words(&self.asked).into(),
-            (None, Some(found)) if !found.results.is_empty() => found_words(found).into(),
+            (None, Some(found)) if !found.results.is_empty() => {
+                found_words(found, self.since.elapsed().as_secs() / 60).into()
+            }
             _ => return None,
         };
         let turning = self.search.is_some().then(|| spinner("searching", 16., look.muted));
@@ -416,7 +440,7 @@ impl Picker {
     }
 
     fn body(&self, look: &Look, cx: &Context<Self>) -> AnyElement {
-        let waiting = || skeleton("waiting").rows(72., (0., 0.), 5).into_any_element();
+        let waiting = || skeleton("waiting").rows(72., (0., 0.), 9).cards(64.).into_any_element();
         match &self.answer {
             None => waiting(),
             Some(Err(_)) if self.search.is_some() => waiting(),

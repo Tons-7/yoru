@@ -7,6 +7,7 @@ mod on_device;
 pub mod pc;
 mod picked;
 mod releases;
+mod searched;
 mod send;
 mod table;
 mod things;

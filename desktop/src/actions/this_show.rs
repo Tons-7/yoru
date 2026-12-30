@@ -656,7 +656,7 @@ impl Render for Sheet {
                     .icon("circle-alert")
                     .button(button("try-again", "Try again").on_click(again))
                     .into_any_element(),
-                _ => skeleton("waiting").rows(56., (0., 0.), 4).into_any_element(),
+                _ => skeleton("waiting").rows(56., (0., 0.), 6).cards(44.).into_any_element(),
             });
         };
         let prefs = self.prefs.data(cx);

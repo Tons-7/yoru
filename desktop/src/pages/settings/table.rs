@@ -67,7 +67,7 @@ const fn own_switch(id: &'static str, key: &'static str, title: &'static str, ab
 pub const LEFT_LIST: [(&str, &[Tab]); 3] = [
     ("Watching", &[Tab::Playback, Tab::Language, Tab::Sound, Tab::Quality]),
     ("You", &[Tab::Appearance, Tab::Accounts, Tab::Library, Tab::Notifications]),
-    ("This PC", &[Tab::Downloads, Tab::Storage, Tab::Devices, Tab::Computer, Tab::About]),
+    (here!(This), &[Tab::Downloads, Tab::Storage, Tab::Devices, Tab::Computer, Tab::About]),
 ];
 
 pub fn icon(tab: Tab) -> &'static str {
@@ -151,7 +151,7 @@ pub const SAID: [(&str, &str); 23] = [
     ("Needs Auto next episode.", "Needs Play next by itself."),
     (
         "mpv and VLC play on this computer only; phones and TVs use the browser.",
-        "mpv and VLC play on this PC only. Phones and TVs play in the browser.",
+        concat!("mpv and VLC play on ", here!(), " only. Phones and TVs play in the browser."),
     ),
     ("Change the player's keys on this device.", "Change the player's keys."),
     (
@@ -173,7 +173,7 @@ pub const SAID: [(&str, &str); 23] = [
     (
         "Your profile shows the show, episode and time left. Needs the Discord desktop app here; adult titles and \
          shows marked private on AniList never show.",
-        "Needs the Discord app on this PC. Adult titles and shows private on AniList never show.",
+        concat!("Needs the Discord app on ", here!(), ". Adult titles and shows private on AniList never show."),
     ),
     ("On every device. Reorder them with Edit Home, at the top of Home.", "Reorder them with Edit Home."),
     ("Yoru ships with no torrent sites. Add one below: its feed type and address.", ""),
@@ -255,6 +255,7 @@ pub static GROUPS: [Group; 44] = [
             it("playback.smooth"),
             called("playback.smooth_rate", "Smooth motion frame rate", "60fps"),
             it("playback.smooth_held"),
+            it("playback.gpu_hdr"),
             it("playback.soften_flashing"),
         ],
     },
@@ -274,13 +275,7 @@ pub static GROUPS: [Group; 44] = [
         Tab::Sound,
         "Only in mpv and VLC",
         "Yoru's own player doesn't use these.",
-        &[
-            it("playback.gpu_upscale"),
-            it("playback.gpu_hdr"),
-            it("playback.anime4k_size"),
-            it("playback.mpv_hwdec"),
-            it("playback.mpv_deband"),
-        ],
+        &[it("playback.gpu_upscale"), it("playback.anime4k_size"), it("playback.mpv_hwdec"), it("playback.mpv_deband")],
     ),
     group(
         Tab::Quality,
@@ -334,7 +329,7 @@ pub static GROUPS: [Group; 44] = [
         &[
             it("notify.enabled"),
             it("notify.releases"),
-            called("alerts-here", "Alerts on this PC", "windows notification test"),
+            called("alerts-here", concat!("Alerts on ", here!()), "windows notification test"),
         ],
     ),
     group(

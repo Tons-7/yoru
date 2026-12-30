@@ -4,10 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use anyhow::{Result, anyhow, bail};
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
-use windows::core::Interface;
 
 use super::facts::{self, Chapter, FileFacts};
+use super::gpu::{self, Device};
 use super::piece::Picture;
 
 const MOST_LOOKED_AT: c_int = 2000;
@@ -363,10 +362,10 @@ impl Media {
         }
     }
 
-    pub fn decoder(&mut self, track: i32, device: Option<&ID3D11Device>) -> Result<Decoder> {
+    pub fn decoder(&mut self, track: i32, device: Option<&Device>) -> Result<Decoder> {
         let mut why = Words::new();
         let mut raw = null_mut();
-        let device = device.map_or(null_mut(), Interface::as_raw);
+        let device = device.map_or(null_mut(), gpu::decoding);
         let code =
             unsafe { yv_decoder_new(&mut raw, self.raw.as_ptr(), track, device, why.0.as_mut_ptr(), WORDS as c_int) };
         match NonNull::new(raw) {

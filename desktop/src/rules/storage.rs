@@ -518,7 +518,7 @@ pub fn search_button(text: &str, asked: &Search) -> (&'static str, bool) {
     match (read_search(text), asked) {
         (Search::Magnet(_), _) => ("Add", true),
         (Search::Words(_), _) => ("Search", true),
-        (Search::Usual, Search::Usual) => ("Search", false),
+        (Search::Usual, Search::Usual) => ("Search again", true),
         (Search::Usual, _) => ("Show all", true),
     }
 }
@@ -531,9 +531,10 @@ pub fn searching_words(asked: &Search) -> &'static str {
     }
 }
 
-pub fn found_words(releases: &Releases) -> String {
+pub fn found_words(releases: &Releases, minutes: u64) -> String {
     let count = releases.results.len();
-    if count == 1 { "1 release found".into() } else { format!("{count} releases found") }
+    let found = if count == 1 { "1 release found".into() } else { format!("{count} releases found") };
+    if minutes == 0 { found } else { format!("{found} · {minutes} min ago") }
 }
 
 pub fn nothing_words(asked: &Search, answer: &Releases) -> (String, String) {
@@ -768,7 +769,9 @@ mod tests {
     fn a_search_box_knows_a_magnet() {
         assert_eq!(read_search(" magnet:?xt=1 "), Search::Magnet(text("magnet:?xt=1")));
         assert_eq!(search_button("", &Search::Words(text("a"))), ("Show all", true));
-        assert_eq!(search_button(" ", &Search::Usual), ("Search", false));
+        assert_eq!(search_button(" ", &Search::Usual), ("Search again", true));
+        assert_eq!(found_words(&Releases::default(), 0), "0 releases found");
+        assert_eq!(found_words(&Releases::default(), 4), "0 releases found · 4 min ago");
     }
 
     #[test]

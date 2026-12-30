@@ -2,9 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{
-    App, Bounds, Context, Div, MouseButton, Pixels, Role, SharedString, Window, WindowControlArea, canvas, div,
-};
+use gpui::{App, Bounds, Context, Div, MouseButton, Pixels, Role, SharedString, Window, canvas, div, px};
 use gpui_kit::TestSupportExt as _;
 
 use super::Frame;
@@ -13,10 +11,11 @@ use crate::look::{self, Class, Look, Words, u};
 use crate::nav::{self, Top};
 use crate::pages;
 use crate::parts::button::icon_button;
-use crate::parts::caption::window_buttons;
+use crate::parts::caption::{lights_room, moves_window, window_buttons};
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::{BAR, RAIL, Space, icon, rail, ring};
+use crate::rules::keys::as_written_here;
 use crate::state::places::Place;
 
 const CENTRED: f32 = 1240.;
@@ -29,7 +28,7 @@ pub fn measured(place: &Spot) -> impl IntoElement + use<> {
     canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {}).absolute().inset_0()
 }
 
-fn logo(class: Class, look: &Look) -> Div {
+fn logo(class: Class, look: &Look, window: &Window) -> Div {
     let name = div().title_words().text_size(u(LOGO)).line_height(u(LOGO)).text_color(look.text);
     let dot = div().mb(u(3.)).size(u(6.)).rounded_full().bg(look.accent);
     div()
@@ -37,7 +36,11 @@ fn logo(class: Class, look: &Look) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .map(|all| if rail() > 0. { all.w(u(RAIL)).justify_center() } else { all.pl(u(class.side())).pr(u(12.)) })
+        .map(|all| match lights_room(window) {
+            room if room > px(0.) => all.pl(room).pr(u(12.)),
+            _ if rail() > 0. => all.w(u(RAIL)).justify_center(),
+            _ => all.pl(u(class.side())).pr(u(12.)),
+        })
         .child(div().flex().items_end().gap(u(3.)).child(name.child("Yoru")).child(dot))
 }
 
@@ -126,7 +129,7 @@ impl Frame {
                             .text_color(look.muted)
                             .child(if class == Class::M { "Search" } else { "Search shows, episodes, settings" }),
                     )
-                    .child(div().flex_none().tiny_words().text_color(look.quiet).child("Ctrl K")),
+                    .child(div().flex_none().tiny_words().text_color(look.quiet).child(as_written_here("Ctrl K"))),
             )
             .test_support()
     }
@@ -174,8 +177,8 @@ impl Frame {
             .h(u(BAR))
             .flex()
             .items_center()
-            .child(logo(Space::of(window).class, look))
-            .child(div().h_full().flex_1().window_control_area(WindowControlArea::Drag))
+            .child(logo(Space::of(window).class, look, window))
+            .child(moves_window(div().h_full().flex_1()))
             .child(self.window_buttons(window, cx))
     }
 
@@ -198,7 +201,7 @@ impl Frame {
         } else {
             self.search_field(class, cx).into_any_element()
         };
-        let space = || div().h_full().min_w(u(40.)).window_control_area(WindowControlArea::Drag);
+        let space = || moves_window(div().h_full().min_w(u(40.)));
         div()
             .absolute()
             .left_0()
@@ -213,7 +216,7 @@ impl Frame {
                 bar.child(div().absolute().inset_0().left(u(rail())).bg(look.page).child(glow(&look, 1.)))
             })
             .child(
-                logo(class, &look)
+                logo(class, &look, window)
                     .id("yoru-home")
                     .role(Role::Link)
                     .aria_label("Yoru, home")

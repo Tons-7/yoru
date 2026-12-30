@@ -29,6 +29,12 @@ pub fn give(show: i64, what: Carried, window: &Window, cx: &mut App) {
     cx.default_global::<Hands>().0 = Some(Under { window, show, at: Instant::now(), what });
 }
 
+pub fn waits(show: i64, window: &Window, cx: &App) -> bool {
+    let here = window.window_handle().window_id();
+    let under = cx.try_global::<Hands>().and_then(|hands| hands.0.as_ref());
+    under.is_some_and(|under| under.show == show && under.window == here && under.at.elapsed() < FRESH)
+}
+
 pub fn take(show: i64, window: &Window, cx: &mut App) -> Option<Carried> {
     let here = window.window_handle().window_id();
     let under = cx.default_global::<Hands>().0.take()?;

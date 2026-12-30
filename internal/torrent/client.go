@@ -100,6 +100,12 @@ func (c *Client) WithSecret(secret string) *Client {
 	return c
 }
 
+func (c *Client) Sign(req *http.Request) {
+	if c != nil && c.secret != "" && req.URL.Host == c.Addr() {
+		req.Header.Set(SecretHeader, c.secret)
+	}
+}
+
 func (c *Client) WithTransport(rt http.RoundTripper) *Client {
 	c.http.Transport = rt
 	c.stream.Transport = rt

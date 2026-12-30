@@ -1,15 +1,25 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Axis, DispatchPhase, EntityId, HitboxBehavior, Pixels, ScrollDelta, ScrollEvent, ScrollHandle, Window, canvas,
+    App, Axis, CursorStyle, DispatchPhase, EntityId, Hitbox, HitboxBehavior, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, TouchPhase, Window, canvas,
     point, px,
 };
 
 const SPEED: f32 = 16.;
 const LONGEST: f32 = 0.05;
+const SIDEWAYS: f32 = 2.;
+const GRIP: f32 = 6.;
+const THROW: f32 = 0.25;
+const FARTHEST: f32 = 1200.;
+const RESTED: Duration = Duration::from_millis(80);
+const PAUSE: Duration = Duration::from_millis(150);
+const FADE: f32 = 0.9;
+const SURE: f32 = 3.;
+const TURN: f32 = 2.;
 
 struct Trip {
     from: f32,
@@ -22,6 +32,69 @@ pub struct Glide {
     handle: ScrollHandle,
     axis: Axis,
     trip: Rc<RefCell<Option<Trip>>>,
+    grab: Rc<RefCell<Option<Grab>>>,
+    swipe: Rc<RefCell<Swipe>>,
+}
+
+#[derive(Default)]
+struct Swipe {
+    recent: (f32, f32),
+    way: Option<Axis>,
+    last: Option<Instant>,
+}
+
+impl Swipe {
+    fn way(&mut self, by: Point<Pixels>, phase: TouchPhase, now: Instant) -> Option<Axis> {
+        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            *self = Self::default();
+            return None;
+        }
+        if phase == TouchPhase::Started || self.last.is_none_or(|last| now.duration_since(last) > PAUSE) {
+            *self = Self::default();
+        }
+        self.last = Some(now);
+        self.recent.0 = self.recent.0 * FADE + f32::from(by.x);
+        self.recent.1 = self.recent.1 * FADE + f32::from(by.y);
+        let (x, y) = (self.recent.0.abs(), self.recent.1.abs());
+        if x.max(y) >= SURE {
+            self.way = match self.way {
+                None if x > y => Some(Axis::Horizontal),
+                None => Some(Axis::Vertical),
+                Some(Axis::Vertical) if x > y * TURN => Some(Axis::Horizontal),
+                Some(Axis::Horizontal) if y > x * TURN => Some(Axis::Vertical),
+                same => same,
+            };
+        }
+        self.way
+    }
+}
+
+struct Grab {
+    at: Point<Pixels>,
+    from: f32,
+    moving: bool,
+    last: (f32, Instant),
+    speed: f32,
+}
+
+impl Grab {
+    fn new(at: Point<Pixels>, from: f32) -> Self {
+        Self { at, from, moving: false, last: (0., Instant::now()), speed: 0. }
+    }
+
+    fn follow(&mut self, along: f32, now: Instant) {
+        let (before, at) = self.last;
+        let passed = now.duration_since(at).as_secs_f32();
+        if passed > 0.004 {
+            self.speed = self.speed * 0.4 + (along - before) / passed * 0.6;
+            self.last = (along, now);
+        }
+    }
+
+    fn throw(&self, now: Instant) -> f32 {
+        let rested = now.duration_since(self.last.1) > RESTED;
+        if rested { 0. } else { (self.speed * THROW).clamp(-FARTHEST, FARTHEST) }
+    }
 }
 
 fn near(from: f32, to: f32, most: f32) -> f32 {
@@ -30,7 +103,7 @@ fn near(from: f32, to: f32, most: f32) -> f32 {
 
 impl Glide {
     pub fn new(handle: ScrollHandle, axis: Axis) -> Self {
-        Self { handle, axis, trip: Rc::default() }
+        Self { handle, axis, trip: Rc::default(), grab: Rc::default(), swipe: Rc::default() }
     }
 
     fn along(&self, x: Pixels, y: Pixels) -> f32 {
@@ -134,19 +207,106 @@ impl Glide {
         }
     }
 
-    pub fn wheel(&self) -> impl IntoElement + use<> {
+    fn swiped(&self, by: Point<Pixels>, phase: TouchPhase, view: EntityId, cx: &mut App) {
+        let way = self.swipe.borrow_mut().way(by, phase, Instant::now());
+        if way != Some(self.axis) {
+            return;
+        }
+        let now = self.offset();
+        let to = (now + self.along(by.x, by.y)).clamp(self.furthest().min(0.), 0.);
+        let sideways = self.axis == Axis::Horizontal && self.room() > 0.;
+        if to == now && !sideways {
+            return;
+        }
+        self.trip.borrow_mut().take();
+        self.place(to);
+        cx.stop_propagation();
+        cx.notify(view);
+    }
+
+    fn dragged(&self) -> bool {
+        self.grab.borrow().as_ref().is_some_and(|grab| grab.moving)
+    }
+
+    fn drag(&self, event: &MouseMoveEvent, view: EntityId, cx: &mut App) {
+        let mut held = self.grab.borrow_mut();
+        let Some(grab) = held.as_mut() else { return };
+        let by = event.position - grab.at;
+        let (along, across) = (f32::from(by.x), f32::from(by.y));
+        let still = !grab.moving && along.abs().max(across.abs()) < GRIP;
+        if still && event.pressed_button == Some(MouseButton::Left) {
+            return;
+        }
+        let ours = grab.moving || along.abs() > across.abs();
+        if event.pressed_button != Some(MouseButton::Left) || !ours || cx.has_active_drag() {
+            *held = None;
+            return cx.notify(view);
+        }
+        grab.moving = true;
+        grab.follow(along, Instant::now());
+        let place = (grab.from + along).clamp(self.furthest(), 0.);
+        drop(held);
+        self.trip.borrow_mut().take();
+        self.place(place);
+        cx.stop_propagation();
+        cx.notify(view);
+    }
+
+    fn let_go(&self, view: EntityId, window: &mut Window, cx: &mut App) {
+        let Some(grab) = self.grab.borrow_mut().take().filter(|grab| grab.moving) else { return };
+        cx.stop_propagation();
+        window.refresh();
+        self.go(self.offset() + grab.throw(Instant::now()), view, window, cx);
+    }
+
+    fn hands(&self, hitbox: &Hitbox, view: EntityId, window: &mut Window) {
+        if self.dragged() {
+            window.set_cursor_style(CursorStyle::ClosedHand, hitbox);
+        }
+        let (glide, own) = (self.clone(), hitbox.clone());
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                let held = own.is_hovered(window) && glide.room() > 0.;
+                *glide.grab.borrow_mut() = held.then(|| Grab::new(event.position, glide.offset()));
+            }
+        });
         let glide = self.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                glide.drag(event, view, cx);
+            }
+        });
+        let glide = self.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                glide.let_go(view, window, cx);
+            }
+        });
+    }
+
+    pub fn wheel(&self) -> impl IntoElement + use<> {
+        let (glide, held) = (self.clone(), self.clone());
         canvas(
-            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, window, _| {
+                let kind = if held.dragged() { HitboxBehavior::BlockMouse } else { HitboxBehavior::Normal };
+                window.insert_hitbox(bounds, kind)
+            },
             move |_, hitbox, window, _| {
                 let view = window.current_view();
+                if glide.axis == Axis::Horizontal {
+                    glide.hands(&hitbox, view, window);
+                }
                 window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                    let ScrollDelta::Lines(lines) = event.delta else { return };
                     if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                         return;
                     }
+                    let lines = match event.delta {
+                        ScrollDelta::Lines(lines) => lines,
+                        ScrollDelta::Pixels(by) => return glide.swiped(by, event.touch_phase, view, cx),
+                        ScrollDelta::Pages(_) => return,
+                    };
                     let line = f32::from(window.line_height()).max(20.);
-                    let by = glide.along(px(lines.x * line), px(lines.y * line));
+                    let by = glide.along(px(lines.x * line * SIDEWAYS), px(lines.y * line));
                     if by == 0. {
                         return;
                     }
@@ -156,6 +316,8 @@ impl Glide {
             },
         )
         .absolute()
+        .top_0()
+        .left_0()
         .size_full()
     }
 }
@@ -169,5 +331,40 @@ mod tests {
         assert_eq!(near(0., -90_000., 1500.), -88_500.);
         assert_eq!(near(-90_000., 0., 1500.), -1500.);
         assert_eq!(near(-900., 0., 1500.), -900.);
+    }
+
+    #[test]
+    fn a_slow_swipe_goes_where_most_of_it_goes() {
+        let start = Instant::now();
+        let mut swipe = Swipe::default();
+        let mut step = |x: f32, y: f32, phase, at: u32| {
+            swipe.way(point(px(x), px(y)), phase, start + Duration::from_millis(4) * at)
+        };
+        assert_eq!(step(0.2, 0.6, TouchPhase::Started, 0), None);
+        let mut way = None;
+        for at in 1..12 {
+            way = step(1.2, 0.3, TouchPhase::Moved, at);
+        }
+        assert_eq!(way, Some(Axis::Horizontal));
+        assert_eq!(step(0.4, 1.5, TouchPhase::Moved, 12), Some(Axis::Horizontal));
+        assert_eq!(step(0., 0., TouchPhase::Ended, 13), None);
+        assert_eq!(step(1., 5., TouchPhase::Started, 14), Some(Axis::Vertical));
+        for at in 15..60 {
+            way = step(2., 0., TouchPhase::Moved, at);
+        }
+        assert_eq!(way, Some(Axis::Horizontal));
+    }
+
+    #[test]
+    fn a_quick_flick_goes_on_and_a_held_row_stays() {
+        let start = Instant::now();
+        let mut grab = Grab::new(point(px(0.), px(0.)), 0.);
+        grab.last.1 = start;
+        for step in 1..=10_u32 {
+            grab.follow(step as f32 * -16., start + Duration::from_millis(16) * step);
+        }
+        let end = start + Duration::from_millis(160);
+        assert!((-260. ..-200.).contains(&grab.throw(end)), "{}", grab.throw(end));
+        assert_eq!(grab.throw(end + RESTED * 2), 0.);
     }
 }

@@ -19,6 +19,7 @@ pub struct Seen {
     pub opened: AtomicUsize,
     pub closed: AtomicUsize,
     pub fails_to_open: AtomicBool,
+    pub own: AtomicBool,
     pub breaks: AtomicUsize,
     pub paper: Mutex<Vec<u8>>,
     pub paints: AtomicUsize,
@@ -68,7 +69,8 @@ pub struct Fake {
 impl Codec for Fake {
     type Window = Screen;
 
-    fn open(_: &FilmShape, window: &Screen) -> Result<Self, String> {
+    fn open(_: &FilmShape, window: &Screen, own: bool) -> Result<Self, String> {
+        window.0.own.store(own, Ordering::Relaxed);
         if window.0.fails_to_open.load(Ordering::Relaxed) {
             return Err("This phone can't play this video.".to_string());
         }

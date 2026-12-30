@@ -152,4 +152,50 @@ impl Letters {
         );
         shaped.map_or(1, |lines| lines.iter().map(|line| line.wrap_boundaries.len() + 1).sum())
     }
+
+    pub fn balanced(&self, text: &str, width: f32, window: &Window) -> f32 {
+        even(width, |width| self.lines(text, width, window))
+    }
+}
+
+fn even(width: f32, lines: impl Fn(f32) -> usize) -> f32 {
+    let most = lines(width);
+    if most < 2 {
+        return width;
+    }
+    let (mut small, mut large) = (width / most as f32 * 0.8, width);
+    while large - small > 4. {
+        let middle = (small + large) / 2.;
+        if lines(middle) > most { small = middle } else { large = middle }
+    }
+    (large + 1.).min(width)
+}
+
+#[cfg(test)]
+mod even_tests {
+    use super::even;
+
+    fn wrapped(words: &[f32]) -> impl Fn(f32) -> usize + '_ {
+        move |width| {
+            let (mut lines, mut used) = (1, 0.);
+            for word in words {
+                if used > 0. && used + 10. + word > width {
+                    (lines, used) = (lines + 1, 0.);
+                }
+                used += if used > 0. { 10. + word } else { *word };
+            }
+            lines
+        }
+    }
+
+    #[test]
+    fn no_word_is_left_alone_on_the_last_line() {
+        let words = [70., 180., 30., 150., 100., 130., 20.];
+        let lines = wrapped(&words);
+        assert_eq!((lines(730.), lines(720.)), (2, 2));
+        let width = even(730., &lines);
+        assert_eq!(lines(width), 2);
+        assert!(width < 480., "{width}");
+        assert_eq!(even(900., &lines), 900.);
+    }
 }

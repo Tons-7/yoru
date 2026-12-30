@@ -25,7 +25,7 @@
     "@fontsource-variable/inter": "^5.3.2",
     "@fontsource-variable/outfit": "^5.3.1",
     "@tanstack/react-query": "^5.108.7",
-    "anime4k-webgpu": "^1.0.0",
+    "anime4k-webgpu": "file:vendor/anime4k-webgpu-1.0.0.tgz",
     "hls.js": "^1.7.5",
     "jassub": "^2.5.38",
     "libpgs": "0.9.0",

@@ -31,7 +31,7 @@ impl Tab {
     pub const GROUPS: [(&str, &[Self]); 3] = [
         ("Watching", &[Self::Playback, Self::Language, Self::Sound]),
         ("You", &[Self::Accounts, Self::Library, Self::Notifications]),
-        ("This PC", &[Self::Downloads, Self::Storage, Self::Devices, Self::Computer, Self::About]),
+        (here!(This), &[Self::Downloads, Self::Storage, Self::Devices, Self::Computer, Self::About]),
     ];
 
     pub fn all() -> impl Iterator<Item = Self> {
@@ -978,14 +978,46 @@ fn voice_hint(facts: &Facts) -> String {
     format!("{hint} Press {} in the player.", keys.hint(Action::Voice))
 }
 
+fn upscale_needs(facts: &Facts) -> Option<&'static str> {
+    match facts.card? {
+        card if card.upscale == "nvidia" && card.upscale_off => {
+            Some("Super resolution is off in the NVIDIA App: turn it on under System, Video.")
+        }
+        card if card.upscale.is_empty() && !card.vlc => Some("Needs an NVIDIA RTX, Intel Arc or AMD graphics card."),
+        _ => None,
+    }
+}
+
+fn hdr_needs(facts: &Facts) -> Option<&'static str> {
+    match facts.card? {
+        card if !card.rtx => Some("Needs an NVIDIA RTX graphics card."),
+        card if !card.hdr => Some("HDR is off in Windows: press Win + Alt + B to turn it on."),
+        card if card.hdr_off => Some("RTX Video HDR is off in the NVIDIA App: turn it on under System, Video."),
+        _ => None,
+    }
+}
+
+fn open_unless(needs: Option<&'static str>, on: bool) -> Open {
+    needs.filter(|_| !on).map_or(Open::Yes, Open::Off)
+}
+
+fn warned(needs: Option<&'static str>, on: bool) -> Vec<Note> {
+    needs.filter(|_| on).map_or_else(Vec::new, |why| note(Tone::Waiting, why))
+}
+
+pub fn waits_for_the_card(card: &GpuVideo) -> bool {
+    card.rtx && (!card.hdr || card.hdr_off) || card.upscale == "nvidia" && card.upscale_off
+}
+
 fn upscale_hint(facts: &Facts) -> String {
     let (Some(setup), Some(card)) = (facts.setup, facts.card) else { return String::new() };
+    if let Some(why) = upscale_needs(facts) {
+        return if facts.on("playback.gpu_upscale") { String::new() } else { why.into() };
+    }
     let hint = match card.upscale.as_str() {
-        "nvidia" if card.upscale_off => "Super resolution is off in the NVIDIA App: turn it on under System, Video.",
         "nvidia" => "Sharpens with RTX Video, in place of Anime4K in mpv.",
         "intel" => "Sharpens with Intel's video upscaling, in place of Anime4K in mpv.",
-        _ if card.vlc => "VLC only with this graphics card.",
-        _ => "Needs an NVIDIA RTX, Intel Arc or AMD graphics card.",
+        _ => "VLC only with this graphics card.",
     };
     let vlc_counts = card.vlc && (facts.word("playback.player") == "vlc" || card.upscale.is_empty());
     let lacks = if vlc_counts { vlc_lacks(setup, setup.vlc_upscale, "3.0.19") } else { String::new() };
@@ -994,13 +1026,11 @@ fn upscale_hint(facts: &Facts) -> String {
 
 fn hdr_hint(facts: &Facts) -> String {
     let (Some(setup), Some(card)) = (facts.setup, facts.card) else { return String::new() };
-    let hint = match card {
-        card if !card.rtx => "Needs an NVIDIA RTX graphics card.",
-        card if !card.hdr => "Turn on HDR in Windows first: press Win + Alt + B.",
-        card if card.hdr_off => "RTX Video HDR is off in the NVIDIA App: turn it on under System, Video.",
-        _ => "Brighter highlights and richer colour with RTX Video HDR.",
-    };
-    if !card.rtx || facts.word("playback.player") != "vlc" {
+    if let Some(why) = hdr_needs(facts) {
+        return if facts.on("playback.gpu_hdr") { String::new() } else { why.into() };
+    }
+    let hint = "Brighter highlights and richer colour with RTX Video HDR.";
+    if facts.word("playback.player") != "vlc" {
         return hint.into();
     }
     let lacks = vlc_lacks(setup, setup.vlc_hdr, "3.0.21");
@@ -1353,13 +1383,15 @@ fn https_hint(facts: &Facts) -> String {
     let blocked = https.at_home == Some(false);
     match https.state {
         HttpsState::Ready if blocked && !home_answer.is_empty() => format!(
-            "{domain} leads to {home_answer}, not to this PC, so phones on this network can't open it. Another PC may \
-             use the same name. Check again points it here, which can take a few minutes."
+            "{domain} leads to {home_answer}, not to {}, so phones on this network can't open it. Another PC may \
+             use the same name. Check again points it here, which can take a few minutes.",
+            here!()
         ),
         HttpsState::Ready if blocked => format!(
-            "Your router won't answer {domain} with this PC's address (DNS rebind protection), so phones on this \
+            "Your router won't answer {domain} with {}'s address (DNS rebind protection), so phones on this \
              network can't open it. Allow the name in the router's rebind exceptions, then check again. Until then \
-             the QR code uses the plain link."
+             the QR code uses the plain link.",
+            here!()
         ),
         HttpsState::Ready => {
             let address = https_address(facts, https);
@@ -1558,11 +1590,12 @@ fn unix(stamp: &str) -> Option<i64> {
 fn part_lines(facts: &Facts) -> Vec<Line> {
     let parts = facts.setup.map_or(&[][..], |setup| &setup.components);
     let line = |part: &Component| {
-        let place = if part.system { "On this system" } else { "Installed" };
+        let newer = !part.latest.is_empty() && !part.version.is_empty() && part.latest != part.version;
         let about = match part {
             part if !part.problem.is_empty() => part.problem.clone(),
-            part if part.present && part.version.is_empty() => place.into(),
-            part if part.present => format!("{place} · {}", part.version),
+            part if part.present && newer => format!("{} · {} is out", part.version, part.latest),
+            part if part.present && part.version == "built in" => "Built in".into(),
+            part if part.present => part.version.clone(),
             part if part.name == "player" => format!("{} · needed to play", part.size),
             part => format!("{} · {}", part.size, if part.required { "required" } else { "optional" }),
         };
@@ -2253,12 +2286,16 @@ pub static GROUPS: [Group; 42] = [
                 "rtx video super resolution vsr upscale sharpen",
             )
             .told(upscale_hint)
+            .noted(|f| warned(upscale_needs(f), f.on("playback.gpu_upscale")))
+            .open(|f| open_unless(upscale_needs(f), f.on("playback.gpu_upscale")))
             .since("2026.12.14")
             .native("Belongs under Only in mpv and VLC."),
             switch("playback.gpu_hdr", false, "Convert to HDR", "", "rtx video hdr truehdr sdr brightness")
                 .told(hdr_hint)
+                .noted(|f| warned(hdr_needs(f), f.on("playback.gpu_hdr")))
+                .open(|f| open_unless(hdr_needs(f), f.on("playback.gpu_hdr")))
                 .since("2026.12.14")
-                .native("Belongs under Only in mpv and VLC."),
+                .native("Yoru's own player does it too, so it stands with the picture."),
         ],
     )
     .open(|f| match (f.setup, f.card) {
@@ -4072,6 +4109,30 @@ mod tests {
     }
 
     #[test]
+    fn converting_to_hdr_is_off_with_its_reason_until_it_can_work() {
+        let (setup, off, on) = (Setup::default(), prefs(&[]), prefs(&[("playback.gpu_hdr", "true")]));
+        let row = Row::find("playback.gpu_hdr").unwrap();
+        let ready = GpuVideo { upscale: "nvidia".into(), rtx: true, hdr: true, ..GpuVideo::default() };
+        let cases = [
+            (GpuVideo { rtx: false, ..ready.clone() }, "Needs an NVIDIA RTX"),
+            (GpuVideo { hdr: false, ..ready.clone() }, "HDR is off in Windows"),
+            (GpuVideo { hdr_off: true, ..ready.clone() }, "RTX Video HDR is off"),
+        ];
+        for (card, why) in &cases {
+            let facts = |prefs| Facts { prefs: Some(prefs), setup: Some(&setup), card: Some(card), ..Facts::default() };
+            assert!(matches!(row.open_for(&facts(&off)), Open::Off(said) if said.starts_with(why)), "{why}");
+            assert!(row.notes(&facts(&off)).is_empty(), "{why}");
+            assert_eq!(row.open_for(&facts(&on)), Open::Yes, "{why}");
+            assert!(row.notes(&facts(&on)).iter().all(|note| note.text.starts_with(why)), "{why}");
+            assert_eq!((row.notes(&facts(&on)).len(), row.about(&facts(&on)).as_str()), (1, ""), "{why}");
+        }
+        let facts = Facts { prefs: Some(&off), setup: Some(&setup), card: Some(&ready), ..Facts::default() };
+        assert_eq!(row.open_for(&facts), Open::Yes);
+        assert!(!waits_for_the_card(&ready));
+        assert_eq!(cases.each_ref().map(|(card, _)| waits_for_the_card(card)), [false, true, true]);
+    }
+
+    #[test]
     fn a_row_that_could_not_be_read_stays_to_say_so() {
         let access = Access { host: true, ..Access::default() };
         let waiting = Facts { access: Some(&access), ..Facts::default() };
@@ -4162,6 +4223,21 @@ mod tests {
             ["player", "motion", "engine", "ffmpeg"]
         );
         assert_eq!((lines[0].about.as_str(), lines[1].about.as_str()), ("85 MB · needed to play", "85 MB · optional"));
+    }
+
+    #[test]
+    fn a_program_says_its_version_and_the_one_that_is_out() {
+        let part = |version: &str, latest: &str| Component {
+            present: true,
+            version: version.into(),
+            latest: latest.into(),
+            ..Component::default()
+        };
+        let components = vec![part("built in", ""), part("9.1", "9.1"), part("9.1", "9.2"), part("", "9.2")];
+        let setup = Setup { components, ..Setup::default() };
+        let lines = part_lines(&Facts { setup: Some(&setup), ..Facts::default() });
+        let about: Vec<_> = lines.iter().map(|line| line.about.as_str()).collect();
+        assert_eq!(about, ["Built in", "9.1", "9.1 · 9.2 is out", ""]);
     }
 
     #[test]

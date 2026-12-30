@@ -142,7 +142,7 @@ impl RenderOnce for SettingRow {
         let press = press.filter(|_| !still);
         let ink = if self.off.is_some() { look.muted } else { look.text };
         let line = |words: SharedString| div().small_words().text_color(look.muted).child(words);
-        let labelled = self.this_pc && !self.name.ends_with("this PC");
+        let labelled = self.this_pc && !self.name.ends_with(here!());
         let (usual, reset) = self.changed.unzip();
         let usual = usual.filter(|usual| !usual.is_empty());
         let words = div()
@@ -159,7 +159,7 @@ impl RenderOnce for SettingRow {
                     .gap_x(u(8.))
                     .child(div().label_words().text_color(ink).child(self.name.clone()))
                     .when(self.new, |all| all.child(div().size(u(8.)).rounded_full().bg(look.accent)))
-                    .when(labelled, |all| all.child(div().tiny_words().text_color(look.quiet).child("This PC"))),
+                    .when(labelled, |all| all.child(div().tiny_words().text_color(look.quiet).child(here!(This)))),
             )
             .when(!self.help.is_empty(), |all| all.child(line(self.help.clone())))
             .children(usual.map(|usual| line(format!("Default: {usual}").into())))
@@ -208,7 +208,6 @@ impl RenderOnce for SettingRow {
             .when(self.first, |all| all.rounded_t(u(12.)))
             .when(self.last, |all| all.rounded_b(u(12.)))
             .when(!self.first && !self.under, |all| all.border_t_1().border_color(look.line))
-            .when(!self.first && self.under, |all| all.pl(u(40.)))
             .child(
                 div()
                     .min_h(u(TARGET))

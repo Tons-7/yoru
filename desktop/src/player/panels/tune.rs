@@ -17,7 +17,7 @@ use crate::video::motion_missing;
 
 const TAB: &str = "yoru.player.settingsTab";
 const CREDIT: &str = "Frame generation by FlyHigh Engine (Apache 2.0); model under CC BY-NC 4.0.";
-const NO_MOTION: &str = "Not on this PC yet. Get it in Settings, About, under Programs Yoru uses.";
+const NO_MOTION: &str = concat!("Not on ", here!(), " yet. Get it in Settings, About, under Programs Yoru uses.");
 const STOPPED: &str = "Off for this episode: this device fell behind.";
 const SKIP_HINT: &str = "Button shows Skip while it plays. Auto skips by itself, with Undo.";
 const EVERY: std::time::Duration = std::time::Duration::from_secs(20);
@@ -25,7 +25,7 @@ const EVERY: std::time::Duration = std::time::Duration::from_secs(20);
 const TABS: [(&str, &str); 3] = [("picture", "Picture"), ("sound", "Sound"), ("playback", "Playback")];
 const LEVELS: [(&str, &str); 3] = [("off", "Off"), ("medium", "Medium"), ("high", "High")];
 const HERE: [(&str, &str, &str); 5] = [
-    ("auto", "Auto", "Follows the switch and steps down if this PC falls behind."),
+    ("auto", "Auto", concat!("Follows the switch and steps down if ", here!(), " falls behind.")),
     ("off", "Off", "Never on this device."),
     ("light", "Light", "Sharpens, and enlarges on screens bigger than the video. Cheapest; for weak graphics."),
     ("balanced", "Balanced", "The medium networks: about a quarter of the work of Full."),
@@ -104,7 +104,7 @@ fn mode_name(mode: &str) -> &'static str {
 fn sharper_words(here: &str, mode: &str) -> String {
     let name = |here: &str| HERE.iter().find(|(value, ..)| *value == here).map(|(_, name, _)| *name);
     match here {
-        "off" => "Off on this PC".into(),
+        "off" => concat!("Off on ", here!()).into(),
         "light" => "Light".into(),
         "auto" => mode_name(mode).into(),
         here => match name(here) {
@@ -116,8 +116,8 @@ fn sharper_words(here: &str, mode: &str) -> String {
 
 fn smooth_words(here: &str) -> &'static str {
     match here {
-        "off" => "Off on this PC",
-        "on" => "Always on this PC",
+        "off" => concat!("Off on ", here!()),
+        "on" => concat!("Always on ", here!()),
         _ => "Auto",
     }
 }
@@ -249,8 +249,14 @@ impl TunePanel {
         });
         div()
             .child(
-                segments("sharper-here", "On this PC", pairs(HERE), tune.sharper_here.clone(), self.here(SHARPER_HERE))
-                    .under(hint(&HERE, &tune.sharper_here)),
+                segments(
+                    "sharper-here",
+                    concat!("On ", here!()),
+                    pairs(HERE),
+                    tune.sharper_here.clone(),
+                    self.here(SHARPER_HERE),
+                )
+                .under(hint(&HERE, &tune.sharper_here)),
             )
             .child(line(look))
             .child(heading("Mode", EPISODE, look))
@@ -273,9 +279,15 @@ impl TunePanel {
         let both = tune.sharper && tune.smooth && tune.sharper_here != "off";
         div()
             .child(
-                segments("smooth-here", "On this PC", pairs(SMOOTH_ON), &tune.smooth_here, self.here(SMOOTH_HERE))
-                    .under(hint(&SMOOTH_ON, &tune.smooth_here))
-                    .off(still.clone()),
+                segments(
+                    "smooth-here",
+                    concat!("On ", here!()),
+                    pairs(SMOOTH_ON),
+                    &tune.smooth_here,
+                    self.here(SMOOTH_HERE),
+                )
+                .under(hint(&SMOOTH_ON, &tune.smooth_here))
+                .off(still.clone()),
             )
             .child(
                 segments("rate", "Frame rate", rates, picked, move |value, _, cx| {
@@ -310,7 +322,7 @@ impl TunePanel {
             _ if self.no_motion => NO_MOTION.into(),
             true if facts.smooth_stopped => STOPPED.into(),
             true if !facts.smooth.is_empty() => facts.smooth.clone(),
-            _ => "More frames, made on this PC.".into(),
+            _ => concat!("More frames, made on ", here!(), ".").into(),
         };
         let default = self.desk.clone();
         let saved = (tune.smooth, tune.rate.clone(), tune.held);
@@ -577,8 +589,9 @@ mod tests {
         assert_eq!(sharper_words("auto", "C"), "C · Denoise only");
         assert_eq!(sharper_words("full", "a+a"), "Full · A+A");
         assert_eq!(sharper_words("light", "A"), "Light");
-        assert_eq!((sharper_words("off", "A").as_str(), smooth_words("off")), ("Off on this PC", "Off on this PC"));
-        assert_eq!((smooth_words("auto"), smooth_words("on")), ("Auto", "Always on this PC"));
+        let off = concat!("Off on ", here!());
+        assert_eq!((sharper_words("off", "A").as_str(), smooth_words("off")), (off, off));
+        assert_eq!((smooth_words("auto"), smooth_words("on")), ("Auto", concat!("Always on ", here!())));
     }
 
     #[test]

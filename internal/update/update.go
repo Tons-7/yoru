@@ -755,7 +755,18 @@ func inWords(err error) string {
 	return err.Error()
 }
 
+func onePackage(goos, exe string) error {
+	if goos == "windows" || !config.HasDesktop(exe) {
+		return nil
+	}
+	return worded{"Download the new version from Yoru's page and put it in place of this one. Your history and settings stay.",
+		errors.New("the app and the server are one package on " + goos)}
+}
+
 func replaceable(exe string) error {
+	if err := onePackage(runtime.GOOS, exe); err != nil {
+		return err
+	}
 	f, err := os.CreateTemp(filepath.Dir(exe), ".yoru-update-*")
 	if err != nil {
 		return worded{"Yoru can't change the folder it runs from, so it can't update itself. Download the new version and replace this one by hand.", err}

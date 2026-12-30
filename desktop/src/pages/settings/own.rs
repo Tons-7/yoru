@@ -8,8 +8,10 @@ const LARGEST: u64 = 1 << 18;
 const MOST: usize = 200;
 const LONGEST: usize = 1 << 14;
 
-const BROKEN: &str =
-    "This PC's settings couldn't be read, so they start fresh. The old file is kept as this-pc.broken.json.";
+const BROKEN: &str = concat!(
+    here!(This),
+    "'s settings couldn't be read, so they start fresh. The old file is kept as this-pc.broken.json."
+);
 
 pub const SIZE: &str = "yoru.size";
 pub const COVERS: &str = "yoru.covers";
@@ -128,10 +130,12 @@ pub fn set(key: &str, value: &str, cx: &mut App) -> Result<(), SharedString> {
             return Ok(());
         }
         if !has_room(&next) {
-            return Err("There is no room for more settings on this PC.".into());
+            return Err(concat!("There is no room for more settings on ", here!(), ".").into());
         }
         if own.file.as_deref().is_some_and(|file| write(file, &next).is_err()) {
-            return Err("This PC's settings file couldn't be written. Check the drive's free space.".into());
+            return Err(
+                concat!(here!(This), "'s settings file couldn't be written. Check the drive's free space.").into()
+            );
         }
         own.kept = next;
         cx.notify();

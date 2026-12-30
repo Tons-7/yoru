@@ -1,0 +1,173 @@
+name: Native app
+
+on:
+  push:
+    branches: [gpui]
+    paths:
+      - desktop/**
+      - cmd/**
+      - internal/**
+      - .github/workflows/native.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native
+  cancel-in-progress: true
+
+env:
+  FFMPEG: '9.1'
+  FFMPEG_SHA256: 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+  DAV1D: '1.5.5'
+  DAV1D_SHA256: ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e
+  DRAFT: native-test
+
+jobs:
+  draft:
+    if: github.ref == 'refs/heads/gpui'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Have one draft for the test builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$DRAFT" --json isDraft --jq .isDraft; then
+            gh release create "$DRAFT" --draft --target gpui --title 'Yoru native test' --notes 'Test builds of the native app. Not a release.'
+          fi
+
+  build:
+    needs: draft
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: mac-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            pack: mac.sh
+          - name: mac-x86_64
+            runner: macos-26-intel
+            target: x86_64-apple-darwin
+            pack: mac.sh
+          - name: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            pack: linux.sh
+    defaults:
+      run:
+        shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      YORU_FFMPEG: ${{ github.workspace }}/ffmpeg
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build nasm pkg-config zlib1g-dev libva-dev libasound2-dev libfontconfig1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
+            xvfb xauth libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri
+
+      - name: Install Mac tools
+        if: runner.os == 'macOS'
+        run: brew install --quiet meson ninja nasm pkgconf
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: ${{ matrix.name }}
+
+      - uses: actions/cache@v6
+        id: ffmpeg
+        with:
+          path: ffmpeg
+          key: ffmpeg-${{ matrix.name }}-${{ env.FFMPEG }}-${{ env.DAV1D }}-${{ hashFiles('desktop/pack/ffmpeg.sh', 'desktop/pack/va.c') }}
+
+      - name: Build FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          work="$RUNNER_TEMP/ffmpeg"
+          mkdir "$work"
+          cd "$work"
+          curl -fsSL --retry 3 -O "https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz"
+          curl -fsSL --retry 3 -O "https://downloads.videolan.org/pub/videolan/dav1d/$DAV1D/dav1d-$DAV1D.tar.xz"
+          shasum -a 256 -c <<SUMS
+          $FFMPEG_SHA256  ffmpeg-$FFMPEG.tar.xz
+          $DAV1D_SHA256  dav1d-$DAV1D.tar.xz
+          SUMS
+          tar -xf "ffmpeg-$FFMPEG.tar.xz"
+          tar -xf "dav1d-$DAV1D.tar.xz"
+          rm -rf "$YORU_FFMPEG"
+          bash "$GITHUB_WORKSPACE/desktop/pack/ffmpeg.sh" "ffmpeg-$FFMPEG" "dav1d-$DAV1D" "$YORU_FFMPEG"
+
+      - name: Test on Linux
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        run: xvfb-run -a cargo test --locked --features driver
+
+      - name: Test on Mac
+        if: runner.os == 'macOS'
+        working-directory: desktop
+        run: cargo test --locked --features driver
+
+      - name: Collect licenses
+        shell: pwsh
+        run: scripts/app-licenses.ps1 -Out "$env:RUNNER_TEMP/THIRD-PARTY-APP.txt" -Target ${{ matrix.target }}
+
+      - name: Build and pack
+        env:
+          PACK: ${{ matrix.pack }}
+        run: |
+          APP_LICENSES="$RUNNER_TEMP/THIRD-PARTY-APP.txt" bash "desktop/pack/$PACK" "$(date -u +%Y.%m.%d)" "$RUNNER_TEMP/out"
+          ls -l "$RUNNER_TEMP/out"
+
+      - name: Install and remove on Linux
+        if: runner.os == 'Linux'
+        run: |
+          tar -xzf "$RUNNER_TEMP/out/yoru-native-linux-x86_64.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/yoru/install.sh"
+          "$HOME/.local/share/yoru/yoru-desktop" --version
+          "$HOME/.local/share/yoru/uninstall.sh"
+
+      - name: Put it on the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          [ "$(gh release view "$DRAFT" --json isDraft --jq .isDraft)" = true ]
+          gh release upload "$DRAFT" "$RUNNER_TEMP"/out/* --clobber

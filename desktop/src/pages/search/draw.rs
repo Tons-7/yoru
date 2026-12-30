@@ -13,6 +13,7 @@ use crate::parts::button::{button, icon_button, spinner};
 use crate::parts::controls::field;
 use crate::parts::layers::At;
 use crate::parts::{Space, TARGET, icon};
+use crate::rules::keys::as_written_here;
 
 const SHOW_ROW: f32 = 64.;
 const COVER: (f32, f32) = (36., 54.);
@@ -311,7 +312,7 @@ impl Search {
             .border_color(look.line)
             .tiny_words()
             .text_color(look.quiet)
-            .child(words)
+            .child(as_written_here(words))
             .child("Esc close")
     }
 

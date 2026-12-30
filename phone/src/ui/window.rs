@@ -51,6 +51,7 @@ pub struct Pane {
     glass: RefCell<Option<Glass>>,
     drawing: RefCell<Option<Drawing>>,
     words: RefCell<String>,
+    solid: Cell<bool>,
     pixels: Cell<(u32, u32)>,
     scale: Cell<f32>,
     edges: Cell<[f32; 4]>,
@@ -72,6 +73,7 @@ impl Default for Pane {
             glass: RefCell::default(),
             drawing: RefCell::default(),
             words: RefCell::default(),
+            solid: Cell::new(false),
             pixels: Cell::new((1, 1)),
             scale: Cell::new(1.),
             edges: Cell::default(),
@@ -92,6 +94,10 @@ impl Default for Pane {
 impl Pane {
     pub fn words(&self) -> String {
         self.words.borrow().clone()
+    }
+
+    pub fn solid(&self) -> bool {
+        self.solid.get()
     }
 
     pub fn scale(&self) -> f32 {
@@ -242,9 +248,10 @@ pub struct PhoneWindow {
 impl PhoneWindow {
     pub fn new(pane: &Rc<Pane>) -> Result<Self> {
         let glass = pane.glass.borrow().clone().ok_or_else(|| anyhow!("there is no surface yet"))?;
-        let (context, renderer, words) = gpu::open(&glass, pane.pixels.get())?;
+        let gpu::Opened { context, renderer, words, solid } = gpu::open(&glass, pane.pixels.get())?;
         let atlas = renderer.sprite_atlas().clone();
         pane.words.replace(words);
+        pane.solid.set(solid);
         pane.drawing.replace(Some(Drawing { context, renderer }));
         Ok(Self { pane: pane.clone(), atlas, typing: None })
     }

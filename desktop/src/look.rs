@@ -353,6 +353,16 @@ impl Class {
     }
 }
 
+pub fn stage_size(class: Class, long: bool) -> (f32, f32) {
+    const STEPS: [(f32, f32); 4] = [(28., 34.), (32., 36.), (44., 48.), (64., 68.)];
+    let step = match class {
+        Class::S | Class::M => 1,
+        Class::L => 2,
+        Class::XL => 3,
+    };
+    STEPS[step - usize::from(long)]
+}
+
 pub trait Words: Styled + Sized {
     fn text_face(self) -> Self {
         let mut it = self.font_family(TEXT);
@@ -367,13 +377,7 @@ pub trait Words: Styled + Sized {
     }
 
     fn stage_words(self, class: Class, long: bool) -> Self {
-        const STEPS: [(f32, f32); 4] = [(28., 34.), (32., 36.), (44., 48.), (64., 68.)];
-        let step = match class {
-            Class::S | Class::M => 1,
-            Class::L => 2,
-            Class::XL => 3,
-        };
-        titled(self, STEPS[step - usize::from(long)])
+        titled(self, stage_size(class, long))
     }
 
     fn show_words(self, class: Class) -> Self {

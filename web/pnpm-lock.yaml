@@ -185,8 +185,8 @@ importers:
         specifier: ^5.108.7
         version: 5.108.7(@types/react@19.3.4)(react@19.3.1)
       anime4k-webgpu:
-        specifier: ^1.0.0
-        version: 1.0.0(@webgpu/types@0.1.74)
+        specifier: file:vendor/anime4k-webgpu-1.0.0.tgz
+        version: file:vendor/anime4k-webgpu-1.0.0.tgz(@webgpu/types@0.1.74)
       hls.js:
         specifier: ^1.7.5
         version: 1.7.5
@@ -809,8 +809,9 @@ packages:
   abslink@1.3.1:
     resolution: {integrity: sha512-ukFoU6q/RBMjoC7fu0Zx2+eVH2QFMfV+aJ2cI3Ypl0Shm0ikGjZ0T2VN0xvLl0a8imhWqvfVrqu2n2Ml3eSMyQ==}
 
-  anime4k-webgpu@1.0.0:
-    resolution: {integrity: sha512-syZZyDRHYukFnDLxdES4AuMHzKwxlu5Lo52yhEEc1hwKQmvza8DGC62/VDPrrWOu4KArU5jh/0yFJQBwetGuxg==}
+  anime4k-webgpu@file:vendor/anime4k-webgpu-1.0.0.tgz:
+    resolution: {integrity: sha512-0UBuEBUjcFWabEdkmh4zx2pPDYejtabLJytBpih1t7qK9RiFM9Fkbq8up8qWkl863O2XBDy6jmNSoWWf31QOow==, tarball: file:vendor/anime4k-webgpu-1.0.0.tgz}
+    version: 1.0.0
     peerDependencies:
       '@webgpu/types': ^0.1.38
 
@@ -1447,7 +1448,7 @@ snapshots:
 
   abslink@1.3.1: {}
 
-  anime4k-webgpu@1.0.0(@webgpu/types@0.1.74):
+  anime4k-webgpu@file:vendor/anime4k-webgpu-1.0.0.tgz(@webgpu/types@0.1.74):
     dependencies:
       '@webgpu/types': 0.1.74
 

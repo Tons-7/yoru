@@ -6,7 +6,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 use super::av::{Decoder, Frame, Kind, Look, Media, Read, Track};
 
@@ -233,9 +232,7 @@ impl Previews {
         std::thread::Builder::new().name("seek pictures".into()).spawn({
             let shared = shared.clone();
             move || {
-                unsafe {
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                step_back();
                 shared.work(&episode, &ready);
             }
         })?;
@@ -671,6 +668,17 @@ impl Bytes {
         Ok((read, whole.context("Yoru didn't say how long the episode is")?))
     }
 }
+
+#[cfg(windows)]
+fn step_back() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn step_back() {}
 
 fn quiet(url: &str) -> String {
     format!("{url}{}warm=1", if url.contains('?') { '&' } else { '?' })

@@ -18,6 +18,8 @@ mod hardware;
 #[cfg(feature = "film")]
 mod letters;
 #[cfg(feature = "film")]
+mod own;
+#[cfg(feature = "film")]
 mod paint;
 #[cfg(not(feature = "film"))]
 mod pattern;
@@ -150,9 +152,11 @@ pub fn close() {
 }
 
 #[cfg(feature = "film")]
-pub fn open(source: String) {
+pub fn open(address: String, pass: String, again: impl Fn() -> Option<(String, String)> + Send + 'static) {
     close();
     let mut room = room();
+    let again = move || again().map(|(address, pass)| engine::Place { address, pass });
+    let source = engine::Source { place: engine::Place { address, pass }, again: Box::new(again) };
     room.playing = Some(Playing::open(source, room.film.clone(), room.titles.clone()));
 }
 
@@ -171,14 +175,24 @@ pub fn seek(ms: i64) {
 }
 
 #[cfg(feature = "film")]
+pub fn rest(on: bool) {
+    if let Some(playing) = &room().playing {
+        playing.rest(on);
+    }
+}
+
+#[cfg(not(feature = "film"))]
+pub fn rest(_: bool) {}
+
+#[cfg(feature = "film")]
 pub fn state() -> State {
     room().playing.as_ref().map_or_else(State::default, Playing::state)
 }
 
 #[cfg(not(feature = "film"))]
-pub fn open(source: String) {
+pub fn open(address: String, _: String, _: impl Fn() -> Option<(String, String)> + Send + 'static) {
     let mut room = room();
-    room.playing = Some(Playing::open(&source, std::time::Instant::now()));
+    room.playing = Some(Playing::open(&address, std::time::Instant::now()));
     show_film(&room);
     show_titles(&room);
     drop(room);

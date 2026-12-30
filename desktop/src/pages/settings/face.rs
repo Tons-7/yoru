@@ -16,7 +16,7 @@ use image::{DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader, Li
 use image::{Rgb, RgbImage, RgbaImage, imageops};
 
 use super::act;
-use super::bits::{answer, ear, gone, line, pick, small, stack, told};
+use super::bits::{Below, answer, ear, gone, line, pick, silent, small, stack, told};
 use super::facts::Ground;
 use super::own;
 use crate::images::picture;
@@ -373,6 +373,12 @@ pub struct Face {
 impl Face {
     pub fn new(ground: &Entity<Ground>, cx: &mut Context<Self>) -> Self {
         Self { ground: ground.clone(), _ear: ear(ground, cx) }
+    }
+}
+
+impl Below for Face {
+    fn empty(&self, cx: &App) -> bool {
+        silent(PICTURE, cx)
     }
 }
 

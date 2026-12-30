@@ -33,6 +33,22 @@ typedef struct yp_piece {
     double at;
 } yp_piece;
 
+typedef struct yp_eyes yp_eyes;
+
+typedef struct yp_paper {
+    uint8_t *pixels;
+    int32_t stride;
+    int32_t width;
+    int32_t height;
+} yp_paper;
+
+yp_eyes *yp_eyes_new(int32_t kind, const uint8_t *setup, int32_t size, int32_t threads);
+void yp_eyes_free(yp_eyes *eyes);
+void yp_eyes_flush(yp_eyes *eyes);
+int yp_eyes_send(yp_eyes *eyes, const uint8_t *bytes, int32_t size, int64_t at_us);
+int yp_eyes_take(yp_eyes *eyes, yv_frame **out, int64_t *at_us);
+int yp_draw(const yv_frame *frame, const yp_paper *paper);
+
 int yp_shape_of(yv_media *media, int index, yp_shape *out);
 int yp_name(const yv_media *media, char *out, int room);
 

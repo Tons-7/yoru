@@ -31,7 +31,7 @@ mod work;
 use gpui::prelude::*;
 use gpui::{
     Anchor, AnyView, App, Context, Entity, FocusHandle, Focusable, Global, KeyBinding, Pixels, Point, Role,
-    SharedString, Window, WindowControlArea, actions, deferred, div, point, px,
+    SharedString, Window, actions, deferred, div, point, px,
 };
 use gpui_kit::TestSupportExt as _;
 
@@ -39,7 +39,7 @@ pub use desk::{Cannot, Desk, Did, Do, Facts, Moment, Playing, Track, Tracks, Wor
 
 use crate::look::{self, u};
 use crate::nav;
-use crate::parts::caption::window_buttons;
+use crate::parts::caption::{moves_window, window_buttons};
 use crate::parts::grow::{Face, Place, grow};
 use crate::parts::{BAR, Space, layers, motion};
 use crate::rules::keys::{Action, Keymap};
@@ -494,7 +494,7 @@ impl Render for Panels {
                 .flex_col()
                 .when(!window.is_fullscreen(), |all| {
                     let buttons = window_buttons(look.body, look.control, |_, _| {}, window, cx);
-                    let drag = div().id("dock-drag").h_full().flex_1().window_control_area(WindowControlArea::Drag);
+                    let drag = moves_window(div().id("dock-drag").h_full().flex_1());
                     all.child(div().flex().flex_none().h(u(BAR)).child(drag).child(buttons))
                 })
                 .child(div().flex_1().min_h_0().w_full().child(self.dock.clone()))

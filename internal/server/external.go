@@ -257,6 +257,7 @@ func (s *Server) externalStream(w http.ResponseWriter, r *http.Request) {
 			for _, h := range []string{"Origin", "Referer", "Cookie", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest"} {
 				pr.Out.Header.Del(h)
 			}
+			s.engine.Sign(pr.Out)
 		},
 		ModifyResponse: func(res *http.Response) error {
 			save(res.Header)

@@ -5,6 +5,7 @@ use super::shelf::Shelf;
 use crate::actions::{Action, Show, Thing, clock, offer};
 use crate::pages::settings::{self, Entry, Ground};
 use crate::rules::finding::{is_whole, says};
+use crate::rules::keys::as_written_here;
 use crate::rules::library::status_label;
 use crate::rules::options::Kind;
 use crate::rules::search::{Answers, BoxNote, Hit, Show as Told, TOO_SHORT, box_rows, long_enough, see_all_words};
@@ -94,7 +95,7 @@ impl Row {
     }
 
     fn keys(self, keys: impl Into<SharedString>) -> Self {
-        Self { keys: keys.into(), ..self }
+        Self { keys: as_written_here(&keys.into()).into(), ..self }
     }
 
     pub fn tall(&self) -> bool {
@@ -363,6 +364,13 @@ fn nothing(groups: &[Group]) -> bool {
     groups.iter().any(|group| group.note == NOTHING)
 }
 
+pub fn only_a_setting(groups: &[Group]) -> Option<What> {
+    let mut rows = groups.iter().flat_map(|group| &group.rows);
+    let first = rows.next().map(|row| &row.what).filter(|what| matches!(what, What::Setting { .. }))?;
+    let shows = groups.iter().any(|group| group.busy || group.again) || rows.any(|row| row.tall());
+    (!shows).then(|| first.clone())
+}
+
 fn one_letter(typed: &str, ground: &Around) -> Vec<Group> {
     let mut rows = Vec::new();
     if let Some((show, episodes)) = ground.here.zip(Episodes::read(typed)) {
@@ -538,6 +546,22 @@ mod tests {
     fn all_results_are_not_offered_when_there_are_none() {
         assert!(nothing(&[Group::default(), Group::says(NOTHING)]));
         assert!(!nothing(&[]) && !nothing(&[Group::says("Searching all anime…")]));
+    }
+
+    #[test]
+    fn enter_opens_a_setting_when_no_show_is_found() {
+        let what = What::Setting { id: "playback.gpu_hdr", tab: Tab::Playback, on: Some(false) };
+        let setting =
+            || Group::of("Settings and actions", vec![Row::new("set", "settings", "Convert to HDR", what.clone())]);
+        let all = || Group::of("", vec![Row::new("all", "search", "See all results", What::All)]);
+        let film =
+            || Group::of("All anime", vec![Row::new("a", "play", "A film", What::Anime(Box::new(show(None, 0))))]);
+        let searching = || Group { busy: true, ..Group::says("Searching all anime…") };
+        assert!(only_a_setting(&[setting(), all()]) == Some(what.clone()));
+        assert!(only_a_setting(&[setting(), film(), all()]).is_none());
+        assert!(only_a_setting(&[setting(), searching(), all()]).is_none());
+        assert!(only_a_setting(&[film(), setting(), all()]).is_none());
+        assert!(only_a_setting(&[all()]).is_none());
     }
 
     #[test]

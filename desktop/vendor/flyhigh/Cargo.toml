@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/flyhigh-options", "crates/flyhigh-engine"]
+
+[workspace.package]
+version = "0.26.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/getflyhigh/flyhigh-engine"
+
+[workspace.dependencies]
+flyhigh-options = { path = "crates/flyhigh-options" }
+wgpu = { version = "=31.0.1", default-features = false, features = ["std", "wgsl"] }
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+libm = "0.2"
+half = "2"
+anyhow = "1"

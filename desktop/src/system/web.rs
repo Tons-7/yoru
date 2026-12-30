@@ -337,7 +337,11 @@ mod here {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "web/mac.rs"]
+mod here;
+
+#[cfg(target_os = "linux")]
 mod here {
     use std::path::Path;
 

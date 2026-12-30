@@ -34,6 +34,8 @@ type Options struct {
 	DisableUPnP bool
 
 	AwaitLimits bool
+
+	CloseStreams bool
 }
 
 type Engine struct {

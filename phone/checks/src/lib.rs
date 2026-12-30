@@ -11,6 +11,8 @@ mod clock;
 mod engine;
 #[path = "../../src/film/letters.rs"]
 mod letters;
+#[path = "../../src/film/own.rs"]
+mod own;
 #[path = "../../src/film/paint.rs"]
 mod paint;
 #[path = "../../src/film/pattern.rs"]

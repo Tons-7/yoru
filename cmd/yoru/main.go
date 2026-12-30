@@ -43,6 +43,7 @@ import (
 	"yoru/internal/library"
 	"yoru/internal/mal"
 	"yoru/internal/metadata"
+	"yoru/internal/owner"
 	"yoru/internal/player"
 	"yoru/internal/power"
 	"yoru/internal/proc"
@@ -101,13 +102,14 @@ func newTorrentEngine(cfg config.Config, log *slog.Logger) (*engine.Engine, erro
 		upload = 4 << 20
 	}
 	return engine.New(engine.Options{
-		CacheDir:    cfg.CacheDir,
-		SessionDir:  filepath.Join(cfg.CacheDir, library.EngineSessionDirName),
-		ListenPort:  cfg.Torrent.PeerPort(),
-		PeerLimit:   cfg.Torrent.PeerLimit,
-		UploadLimit: upload,
-		DisableUPnP: !cfg.Torrent.UPnPEnabled(),
-		AwaitLimits: true,
+		CacheDir:     cfg.CacheDir,
+		SessionDir:   filepath.Join(cfg.CacheDir, library.EngineSessionDirName),
+		ListenPort:   cfg.Torrent.PeerPort(),
+		PeerLimit:    cfg.Torrent.PeerLimit,
+		UploadLimit:  upload,
+		DisableUPnP:  !cfg.Torrent.UPnPEnabled(),
+		AwaitLimits:  true,
+		CloseStreams: runtime.GOOS == "android",
 	}, log)
 }
 
@@ -351,6 +353,8 @@ func cannotListen(cfg config.Config) error {
 }
 
 func run(log *slog.Logger, out *logSink) (failed error) {
+	ours := owner.Take()
+	followZone(runtime.GOOS, os.Getenv("TZ"), log)
 	ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
 	defer stop()
 	ctx, cancel := context.WithCancel(ctx)
@@ -911,6 +915,7 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 
 	api = server.New(server.Deps{
 		Config:     cfg,
+		Owner:      ours,
 		Streams:    streams,
 		Subtitles:  subtitles,
 		Thumbs:     thumbs,

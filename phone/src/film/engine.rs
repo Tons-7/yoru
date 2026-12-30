@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Error, Result, bail};
+use anyhow::{Context as _, Error, Result, bail, ensure};
 use log::{info, warn};
 
 use super::State;
@@ -26,6 +26,7 @@ const SPEAKER_TRIES: u32 = 2;
 const READ_AGAIN: Duration = Duration::from_millis(700);
 const READ_TRIES: u32 = 4;
 const CODEC_TRIES: usize = 3;
+const OWN_AFTER: usize = 2;
 const CODEC_MEMORY: Duration = Duration::from_secs(20);
 const REPORT: Duration = Duration::from_secs(10);
 const PLAIN_RATE: u32 = 48000;
@@ -36,6 +37,7 @@ const STANDARD: u32 = 576;
 struct Inside<W> {
     quit: bool,
     playing: bool,
+    resting: bool,
     turn: u64,
     target: f64,
     shape: Option<Arc<FilmShape>>,
@@ -77,10 +79,12 @@ struct Ears {
     mixer: Mixer,
     speaker: Option<Speaker>,
     tried: Instant,
+    asleep: bool,
     next: f64,
 }
 
 struct Reader {
+    source: Source,
     media: Media,
     film: i32,
     feed: Feed,
@@ -101,6 +105,7 @@ struct Eyes<C> {
     seen_until: f64,
     shown: Instant,
     failures: Vec<Instant>,
+    own: bool,
     silent: Option<Instant>,
     deaf: u32,
 }
@@ -205,7 +210,7 @@ impl<P: Phone> Core<P> {
         }
     }
 
-    fn read_film(&self, source: &str) {
+    fn read_film(&self, source: Source) {
         let read = Reader::open(self, source).and_then(|mut reader| reader.run(self));
         if let Err(error) = read {
             self.fail(format!("{error:#}"));
@@ -224,6 +229,7 @@ impl<P: Phone> Core<P> {
             seen_until: 0.,
             shown: Instant::now(),
             failures: Vec::new(),
+            own: false,
             silent: None,
             deaf: 0,
         };
@@ -303,7 +309,8 @@ impl<C: Codec> Eyes<C> {
                 return Some(Duration::ZERO);
             }
             drop(inside);
-            match C::open(&shape, &window) {
+            let own = shape.needs_own() || (self.own && shape.can_be_own());
+            match C::open(&shape, &window, own) {
                 Ok(codec) => self.codec = Some(codec),
                 Err(why) => core.fail(why),
             }
@@ -336,6 +343,7 @@ impl<C: Codec> Eyes<C> {
         self.used = true;
         self.failures.retain(|failure| failure.elapsed() < CODEC_MEMORY);
         self.failures.push(Instant::now());
+        self.own |= self.failures.len() >= OWN_AFTER;
         if self.failures.len() > CODEC_TRIES {
             core.fail("The phone's video decoder stopped working. Try again.".to_string());
         }
@@ -487,8 +495,8 @@ impl<C: Codec> Eyes<C> {
 impl Ears {
     fn open<P: Phone>(core: &Core<P>, media: &mut Media, track: i32) -> Result<Self> {
         let decoder = media.decoder(track)?;
-        let mut ears =
-            Self { track, decoder, mixer: Mixer::new(PLAIN_RATE)?, speaker: None, tried: Instant::now(), next: 0. };
+        let mixer = Mixer::new(PLAIN_RATE)?;
+        let mut ears = Self { track, decoder, mixer, speaker: None, tried: Instant::now(), asleep: false, next: 0. };
         ears.find_speaker(core)?;
         Ok(ears)
     }
@@ -510,13 +518,26 @@ impl Ears {
     }
 
     fn check<P: Phone>(&mut self, core: &Core<P>) -> Result<()> {
+        let inside = core.lock();
+        let resting = inside.resting && !inside.playing;
+        drop(inside);
+        if resting {
+            if self.speaker.take().is_some() {
+                self.asleep = true;
+                core.sound.absent.store(true, Ordering::Release);
+                info!("the speaker rests");
+            }
+            return Ok(());
+        }
         let lost = core.sound.lost.load(Ordering::Acquire);
-        let again = P::SPEAKER && self.speaker.is_none() && self.tried.elapsed() > SPEAKER_AGAIN;
+        let waited = self.asleep || self.tried.elapsed() > SPEAKER_AGAIN;
+        let again = P::SPEAKER && self.speaker.is_none() && waited;
         if !lost && !again {
             return Ok(());
         }
+        self.asleep = false;
         let found = self.find_speaker(core)?;
-        info!("the speaker went away, another one is {}", if found { "open" } else { "missing" });
+        info!("the speaker was gone, one is {}", if found { "open" } else { "missing" });
         if found {
             let mut inside = core.lock();
             if !inside.ended {
@@ -555,8 +576,9 @@ impl Ears {
 }
 
 impl Reader {
-    fn open<P: Phone>(core: &Core<P>, source: &str) -> Result<Self> {
-        let mut media = Media::open(source, core.stop.clone()).context("The video didn't open")?;
+    fn open<P: Phone>(core: &Core<P>, source: Source) -> Result<Self> {
+        let opened = Media::open(&source.place.address, &source.place.pass, core.stop.clone());
+        let mut media = opened.context("The video didn't open")?;
         let tracks = media.tracks();
         let film = film_track(&tracks).context("This file has no video")?;
         let mut shape = media.shape(film)?;
@@ -595,12 +617,32 @@ impl Reader {
         P::shape(shape.shown.0, shape.shown.1);
         let mut inside = core.lock();
         inside.length = media.length();
-        inside.title = media.name().unwrap_or_else(|| file_name(source));
+        inside.title = media.name().unwrap_or_else(|| file_name(&source.place.address));
         inside.sound = ears.is_some();
         inside.shape = Some(Arc::new(shape));
         core.change.notify_all();
         drop(inside);
-        Ok(Self { media, film, feed, ears, titles, turn: 1, failed: 0 })
+        Ok(Self { source, media, film, feed, ears, titles, turn: 1, failed: 0 })
+    }
+
+    fn open_again<P: Phone>(&mut self, core: &Core<P>) -> Result<()> {
+        let Some(place) = (self.source.again)().filter(|place| *place != self.source.place) else { return Ok(()) };
+        let mut media = Media::open(&place.address, &place.pass, core.stop.clone())?;
+        let feed = media.feed(self.film)?;
+        media.want(self.film);
+        let heard = self.ears.as_ref().map(|ears| media.decoder(ears.track)).transpose()?;
+        let read = self.titles.as_ref().map(|(track, _)| media.titles(*track)).transpose()?;
+        if let Some((ears, decoder)) = self.ears.as_mut().zip(heard) {
+            media.want(ears.track);
+            ears.decoder = decoder;
+        }
+        if let Some(((track, titles), decoder)) = self.titles.as_mut().zip(read) {
+            media.want(*track);
+            *titles = decoder;
+        }
+        info!("the film was opened again");
+        (self.media, self.feed, self.source.place) = (media, feed, place);
+        Ok(())
     }
 
     fn run<P: Phone>(&mut self, core: &Core<P>) -> Result<()> {
@@ -685,10 +727,8 @@ impl Reader {
 
     fn stumble<P: Phone>(&mut self, core: &Core<P>, error: Error) -> Result<()> {
         self.failed += 1;
-        if self.failed > READ_TRIES {
-            return Err(error.context("The film stopped loading"));
-        }
         warn!("reading failed: {error:#}");
+        ensure!(self.failed <= READ_TRIES, "The film stopped loading. Go back and open it again.");
         let until = Instant::now() + READ_AGAIN;
         loop {
             let mut inside = core.lock();
@@ -697,6 +737,14 @@ impl Reader {
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                drop(inside);
+                if let Err(error) = self.open_again(core) {
+                    warn!("the film didn't open again: {error:#}");
+                }
+                inside = core.lock();
+                if inside.turn != self.turn || inside.quit {
+                    return Ok(());
+                }
                 let place = core.place(&inside);
                 core.go(&mut inside, place);
                 return Ok(());
@@ -737,11 +785,30 @@ impl Reader {
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub struct Place {
+    pub address: String,
+    pub pass: String,
+}
+
+pub struct Source {
+    pub place: Place,
+    pub again: Box<dyn Fn() -> Option<Place> + Send>,
+}
+
+impl From<String> for Source {
+    fn from(address: String) -> Self {
+        Self { place: Place { address, pass: String::new() }, again: Box::new(|| None) }
+    }
+}
+
 impl<P: Phone> Film<P> {
-    pub fn open(source: String, film: Option<P::Window>, titles: Option<P::Window>) -> Self {
+    pub fn open(source: impl Into<Source>, film: Option<P::Window>, titles: Option<P::Window>) -> Self {
+        let source = source.into();
         let inside = Inside {
             quit: false,
             playing: true,
+            resting: false,
             turn: 1,
             target: 0.,
             shape: None,
@@ -758,7 +825,7 @@ impl<P: Phone> Film<P> {
             window_turn: 1,
             window_seen: 0,
             length: 0.,
-            title: file_name(&source),
+            title: file_name(&source.place.address),
             trouble: None,
             late: 0,
             dropped: 0,
@@ -774,7 +841,7 @@ impl<P: Phone> Film<P> {
         let mut film = Self { core, threads: Vec::new() };
         film.begin("film-picture", true, move || eyes.show_film());
         film.begin("film-titles", true, move || letters.work());
-        film.begin("film-reader", false, move || reader.read_film(&source));
+        film.begin("film-reader", false, move || reader.read_film(source));
         film
     }
 
@@ -826,6 +893,11 @@ impl<P: Phone> Film<P> {
         self.core.change.notify_all();
         drop(inside);
         P::changed();
+    }
+
+    pub fn rest(&self, on: bool) {
+        self.core.lock().resting = on;
+        self.core.change.notify_all();
     }
 
     pub fn seek(&self, ms: i64) {

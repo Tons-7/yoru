@@ -3,6 +3,9 @@
 
 extern crate gpui_kit as gpui;
 
+#[macro_use]
+mod here;
+
 mod actions;
 mod alerts;
 mod assets;
@@ -26,7 +29,7 @@ mod video;
 
 use std::path::PathBuf;
 
-use gpui::{App, AppContext, TaskExt, WindowOptions, px, size};
+use gpui::{App, AppContext, TaskExt, TitlebarOptions, WindowOptions, px, size};
 use gpui_kit::component::TitleBar;
 
 use look::Taste;
@@ -84,7 +87,14 @@ fn install_pictures(place: &server::Place, cx: &mut App) {
 fn main() {
     let begun = start::begin().unwrap_or_else(|code| std::process::exit(code));
     let hidden = hidden();
-    gpui_kit::application().with_assets(assets::Assets).run(move |cx| {
+    let app = gpui_kit::application().with_assets(assets::Assets);
+    #[cfg(target_os = "macos")]
+    let begun = {
+        let mut begun = begun;
+        begun.hear_links(&app);
+        begun
+    };
+    app.run(move |cx| {
         start::identify(cx);
         if let Err(error) = assets::add_fonts(cx) {
             eprintln!("fonts: {error:#}");
@@ -104,6 +114,7 @@ fn main() {
         player::bind_keys(cx);
         pages::search::start(cx);
         pages::settings::start(cx);
+        frame::menus::start(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -122,6 +133,11 @@ fn main() {
             window_min_size: Some(size(px(760. * larger), px(520. * larger))),
             show: !hidden,
             focus: !hidden,
+            app_id: Some(system::APP_ID.into()),
+            titlebar: Some(TitlebarOptions {
+                traffic_light_position: Some(parts::caption::lights_at(pages::settings::size(cx))),
+                ..TitleBar::title_bar_options()
+            }),
             ..TitleBar::window_options()
         };
         let build = move |window: &mut gpui::Window, cx: &mut App| {

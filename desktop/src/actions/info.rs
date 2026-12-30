@@ -678,7 +678,7 @@ impl Face {
             .when(!it.synopsis.is_empty(), |all| {
                 all.child(div().body_words().text_color(look.body).child(it.synopsis.clone()))
             })
-            .children(release.map(|words| small(format!("On this PC: {words}"), look.muted)));
+            .children(release.map(|words| small(format!("On {}: {words}", here!()), look.muted)));
         let art = div().relative().flex_none().w_full().h(u(191.)).rounded_t(u(15.)).bg(look.card);
         let art = art.child(still.size_full().rounded_t(u(15.)));
         let plays = it.out.then(|| (it.number, play_label(it.number, it.started, it.show.film())));

@@ -37,8 +37,8 @@ const COUNTING_TRIES: u32 = 48;
 const ON_HOME: i64 = 20;
 
 const READS: usize = 6;
-const OPEN_READS: usize = 16;
-const THREADS: usize = 24;
+const OPEN_READS: usize = 48;
+const THREADS: usize = 56;
 const IDLE: Duration = Duration::from_secs(20);
 
 const FORM: u32 = 1;
@@ -730,7 +730,7 @@ impl Ticket {
         true
     }
 
-    pub fn give_seat(&self) {
+    pub fn give_seat(&self) -> bool {
         let mut yard = self.gate.yard();
         if self.seat.load(Ordering::Relaxed) == RUNNING {
             self.seat.store(LEFT, Ordering::Relaxed);
@@ -738,6 +738,7 @@ impl Ticket {
             yard.left += 1;
             self.gate.call(&mut yard);
         }
+        self.seat.load(Ordering::Relaxed) != WAITING
     }
 }
 

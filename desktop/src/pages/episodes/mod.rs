@@ -57,7 +57,6 @@ const WAIT: Duration = Duration::from_millis(250);
 const MINUTE: Duration = Duration::from_secs(60);
 const UNFOLDS: Duration = Duration::from_millis(280);
 const SEARCH: &str = "episodes.search";
-const FILTER: &str = "episodes.filter";
 const OPEN: &str = "episodes.open";
 
 type Play = Rc<dyn Fn(i64, &mut Window, &mut App)>;
@@ -174,6 +173,7 @@ pub struct Episodes {
     search: Entity<InputState>,
     typed: String,
     filter: Filter,
+    recalled: bool,
     open: bool,
     told: Told,
     grid: Grid,
@@ -224,13 +224,12 @@ impl Episodes {
         let mut list = Self::make(show, window, cx);
         list.spot = Some(spot);
         list.typed = spot.note(SEARCH, cx);
-        list.filter = match spot.note(FILTER, cx).as_str() {
-            "unwatched" => Filter::Unwatched,
-            "downloaded" => Filter::Downloaded,
-            _ => Filter::All,
-        };
         list.open = spot.note(OPEN, cx) == "yes";
         list.wanted = going_to(spot, cx).is_some();
+        if !list.wanted {
+            list.filter = kept::filter(show, cx);
+            list.recalled = true;
+        }
         cx.observe_global_in::<Going>(window, move |list, window, cx| {
             let Some(words) = going_to(spot, cx) else { return };
             list.wanted = true;
@@ -298,6 +297,7 @@ impl Episodes {
             search,
             typed: String::new(),
             filter: Filter::All,
+            recalled: false,
             open: false,
             told: Told::default(),
             grid: Grid::default(),
@@ -451,8 +451,21 @@ impl Episodes {
         self.stock_of = Some((traffic, tidy));
     }
 
+    fn settle_filter(&mut self, cx: &App) {
+        if !self.recalled || self.filter == Filter::Downloaded && self.traffic.data(cx).is_none() {
+            return;
+        }
+        let bare = |seen: &Seen| seen.view.search == Search::None && seen.found.rows.is_empty();
+        let Some(bare) = self.read(cx, bare) else { return };
+        self.recalled = false;
+        if bare {
+            self.filter = Filter::All;
+        }
+    }
+
     fn lay_out(&mut self, window: &Window, cx: &App) {
         self.take_stock(cx);
+        self.settle_filter(cx);
         let space = Space::of(window);
         let here = self.prefs.data(cx).is_some_and(|prefs| shows_all(prefs.overrides.get(SPOILERS)));
         let usual = self.usual.data(cx).is_some_and(|prefs| prefs.word(SPOILERS) == "off");
@@ -598,14 +611,9 @@ impl Episodes {
     }
 
     fn set_filter(&mut self, filter: Filter, window: &mut Window, cx: &mut Context<Self>) {
-        self.filter = filter;
-        if let Some(spot) = self.spot {
-            let word = match filter {
-                Filter::All => "",
-                Filter::Unwatched => "unwatched",
-                Filter::Downloaded => "downloaded",
-            };
-            spot.keep(FILTER, word, cx);
+        (self.filter, self.recalled) = (filter, false);
+        if self.spot.is_some() {
+            kept::keep_filter(self.show, filter, cx);
         }
         self.asked = None;
         self.lay_out(window, cx);

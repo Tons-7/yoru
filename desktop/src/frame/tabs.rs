@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{Bounds, ClickEvent, Context, Pixels, Role, SharedString, Window, WindowControlArea, div};
+use gpui::{Bounds, ClickEvent, Context, Pixels, Role, SharedString, Window, div};
 use gpui_kit::TestSupportExt as _;
 
 use super::Frame;
@@ -10,6 +10,7 @@ use super::bar::measured;
 use crate::look::{self, Class, Words, u};
 use crate::nav;
 use crate::parts::button::{button, icon_button};
+use crate::parts::caption::moves_window;
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::{icon, ring_inside, tip};
@@ -221,12 +222,11 @@ impl Frame {
         {
             self.tab_scroll.scroll_to_item(at);
         }
-        div()
+        moves_window(div())
             .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .window_control_area(WindowControlArea::Drag)
             .flex()
             .items_center()
             .gap(u(4.))

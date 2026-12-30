@@ -19,7 +19,7 @@ type remoteRequests struct {
 }
 
 func (rr *remoteRequests) track(w http.ResponseWriter, r *http.Request) func() {
-	req := &remoteRequest{device: requestDevice(r), w: w, lan: !isLoopback(r.RemoteAddr)}
+	req := &remoteRequest{device: requestDevice(r), w: w, lan: !isLoopback(r.RemoteAddr) || stranger(r)}
 	if strings.HasPrefix(r.URL.Path, "/x/") || strings.HasPrefix(r.URL.Path, "/c/") {
 		req.link, _, _ = strings.Cut(r.URL.Path[len("/x/"):], "/")
 	}

@@ -69,8 +69,8 @@ impl Home {
         if let Some(base) = std::env::var("YORU_URL").ok().filter(|base| !base.is_empty()) {
             return Self::at(&base);
         }
-        let folder = std::env::current_exe().ok().and_then(|app| Some(app.parent()?.to_path_buf()));
-        Self::beside(&folder.unwrap_or_default(), std::env::var_os("YORU_ROOT").map(PathBuf::from))
+        let folder = app_folder();
+        Self::beside(&folder, own_root(&folder))
     }
 
     pub fn at(base: &str) -> Self {
@@ -78,10 +78,9 @@ impl Home {
     }
 
     pub fn beside(folder: &Path, root: Option<PathBuf>) -> Self {
-        let settings = root.filter(|root| !root.as_os_str().is_empty()).unwrap_or_else(|| folder.into());
-        let settings = std::fs::read_to_string(settings.join("config.toml")).unwrap_or_default();
+        let root = root.filter(|root| !root.as_os_str().is_empty()).unwrap_or_else(|| folder.into());
         let program = Some(folder.join(PROGRAM)).filter(|program| program.is_file());
-        Self { base: base_of(&address_in(&settings)), program }
+        Self { base: base_of(&told(&settings_in(&root), "addr")), program }
     }
 
     pub fn base(&self) -> &str {
@@ -89,18 +88,66 @@ impl Home {
     }
 }
 
-fn address_in(settings: &str) -> String {
+fn in_the_bundle(folder: &Path, home: Option<PathBuf>) -> Option<PathBuf> {
+    let contents = folder.parent().filter(|_| folder.file_name().is_some_and(|name| name == "MacOS"))?;
+    let app = contents.parent().filter(|_| contents.file_name().is_some_and(|name| name == "Contents"))?;
+    app.extension().filter(|kind| *kind == "app")?;
+    Some(home?.join("Library").join("Application Support").join("Yoru"))
+}
+
+fn app_folder() -> PathBuf {
+    std::env::current_exe().ok().and_then(|app| Some(app.parent()?.to_path_buf())).unwrap_or_default()
+}
+
+fn own_root(folder: &Path) -> Option<PathBuf> {
+    let root = std::env::var_os("YORU_ROOT").filter(|root| !root.is_empty()).map(PathBuf::from);
+    root.or_else(|| in_the_bundle(folder, std::env::var_os("HOME").map(PathBuf::from)))
+}
+
+fn settings_in(root: &Path) -> String {
+    std::fs::read_to_string(root.join("config.toml")).unwrap_or_default()
+}
+
+pub fn parts_folders() -> Vec<PathBuf> {
+    let folder = app_folder();
+    let root = own_root(&folder).unwrap_or(folder);
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let data = std::env::var_os("LOCALAPPDATA")
+        .filter(|data| !data.is_empty())
+        .map(|data| Path::new(&data).join("yoru"))
+        .or_else(|| Some(home.as_ref()?.join(".yoru")));
+    parts_in(&root, &settings_in(&root), home.as_deref(), data)
+}
+
+fn parts_in(root: &Path, settings: &str, home: Option<&Path>, data: Option<PathBuf>) -> Vec<PathBuf> {
+    let named = |key: &str| {
+        let text = told(settings, key);
+        let from_home = text.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']));
+        match (from_home, home) {
+            (Some(rest), Some(home)) => Some(home.join(rest.trim_start_matches(['/', '\\']))),
+            _ => Some(text).filter(|text| !text.is_empty()).map(|text| root.join(text)),
+        }
+    };
+    if let Some(own) = named("bin_dir") {
+        return vec![own];
+    }
+    let data = named("data_dir").or(data).map(|data| data.join("bin"));
+    [Some(root.join("bin")), data].into_iter().flatten().collect()
+}
+
+fn told(settings: &str, wanted: &str) -> String {
     settings
         .trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
         .take_while(|line| !line.starts_with('['))
         .filter_map(|line| line.split_once('='))
-        .find(|(key, _)| key.trim().trim_matches(['"', '\'']).eq_ignore_ascii_case("addr"))
+        .find(|(key, _)| key.trim().trim_matches(['"', '\'']).eq_ignore_ascii_case(wanted))
         .and_then(|(_, value)| {
             let value = value.trim();
             let mark = value.chars().next().filter(|mark| ['"', '\''].contains(mark))?;
-            value[1..].split(mark).next()
+            let text = value[1..].split(mark).next()?;
+            Some(if mark == '"' { text.replace(r"\\", r"\") } else { text.into() })
         })
         .unwrap_or_default()
         .trim()
@@ -157,6 +204,7 @@ impl Server {
             state: state.clone(),
             post,
             run: 0,
+            child: None,
         };
         std::thread::Builder::new().name("server-watch".into()).spawn(move || keeper.keep(&queue))?;
         Ok((Self { base, orders, state }, news))
@@ -189,6 +237,7 @@ struct Keeper {
     state: Arc<Mutex<State>>,
     post: Post<State>,
     run: u32,
+    child: Option<Child>,
 }
 
 enum Next {
@@ -240,6 +289,7 @@ impl Keeper {
         loop {
             let ended = ended(&mut child);
             if let Some(version) = self.version() {
+                self.child = Some(child).filter(|_| ended.is_none());
                 return Next::Follow(version);
             }
             if let Some(code) = ended {
@@ -255,7 +305,9 @@ impl Keeper {
         self.run += 1;
         let run = self.run;
         let since = Instant::now();
-        let watched = place_here(&self.home.base).is_some_and(|place| watch_end(place, run, self.orders.clone()));
+        let child = self.child.take();
+        let watched =
+            place_here(&self.home.base).is_some_and(|place| watch_end(place, child, run, self.orders.clone()));
         self.tell(State::Here { version: version.clone(), run });
         let mut misses = 0;
         loop {
@@ -267,6 +319,11 @@ impl Keeper {
             match order {
                 Ok(Order::Leave) | Err(RecvTimeoutError::Disconnected) => return Next::Leave,
                 Ok(Order::Ended { run: ended, code }) if ended == run => {
+                    if cfg!(unix)
+                        && let Some(now) = self.version()
+                    {
+                        return Next::Follow(now);
+                    }
                     let crashed = code.is_some_and(|code| code != 0);
                     return match code {
                         Some(_) if crashed && since.elapsed() >= self.pace.steady => Next::Start,
@@ -359,13 +416,13 @@ fn launch(program: &Path) -> std::io::Result<Child> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn launch(program: &Path) -> std::io::Result<Child> {
-    command(program).spawn()
+    super::apart(&mut command(program)).spawn()
 }
 
 #[cfg(windows)]
-fn watch_end(place: SocketAddr, run: u32, orders: Sender<Order>) -> bool {
+fn watch_end(place: SocketAddr, _: Option<Child>, run: u32, orders: Sender<Order>) -> bool {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
     use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
@@ -395,9 +452,14 @@ fn watch_end(place: SocketAddr, run: u32, orders: Sender<Order>) -> bool {
     waiting.is_ok()
 }
 
-#[cfg(not(windows))]
-fn watch_end(_: SocketAddr, _: u32, _: Sender<Order>) -> bool {
-    false
+#[cfg(unix)]
+fn watch_end(_: SocketAddr, child: Option<Child>, run: u32, orders: Sender<Order>) -> bool {
+    let Some(mut child) = child else { return false };
+    let waiting = std::thread::Builder::new().name("server-end".into()).stack_size(64 << 10).spawn(move || {
+        let code = child.wait().ok().map(|status| status.code().unwrap_or(-1));
+        let _ = orders.send(Order::Ended { run, code });
+    });
+    waiting.is_ok()
 }
 
 #[cfg(windows)]
@@ -506,7 +568,32 @@ mod tests {
             ("cache_dir = 'D:\\a=b'\naddr = \"127.0.0.1:4402\"", "http://127.0.0.1:4402"),
             ("[torrent]\naddr = \"127.0.0.1:9\"", "http://127.0.0.1:4321"),
         ] {
-            assert_eq!(base_of(&address_in(settings)), base, "{settings}");
+            assert_eq!(base_of(&told(settings, "addr")), base, "{settings}");
+        }
+    }
+
+    #[test]
+    fn downloaded_parts_are_looked_for_where_the_server_keeps_them() {
+        let (root, home, data) = (Path::new("/yoru"), Path::new("/home/a"), Path::new("/data"));
+        let usual = vec![root.join("bin"), data.join("bin")];
+        for (settings, wanted) in [
+            ("", usual.clone()),
+            ("# bin_dir = \"bin\"\nbin_dir = \"\"", usual),
+            ("bin_dir = 'tools'", vec![root.join("tools")]),
+            ("bin_dir = '/opt/tools'", vec![PathBuf::from("/opt/tools")]),
+            ("bin_dir = '~/tools'", vec![home.join("tools")]),
+            ("data_dir = '/big/data'", vec![root.join("bin"), Path::new("/big/data").join("bin")]),
+            ("[torrent]\nbin_dir = 'no'", vec![root.join("bin"), data.join("bin")]),
+        ] {
+            assert_eq!(parts_in(root, settings, Some(home), Some(data.into())), wanted, "{settings}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_folders_are_read_in_both_kinds_of_quotes() {
+        for settings in [r"bin_dir = 'E:\tools\yoru'", r#"bin_dir = "E:\\tools\\yoru""#] {
+            assert_eq!(parts_in(Path::new(r"D:\yoru"), settings, None, None), [PathBuf::from(r"E:\tools\yoru")]);
         }
     }
 
@@ -540,11 +627,44 @@ mod tests {
             state: Arc::new(Mutex::new(State::Looking)),
             post,
             run: 1,
+            child: None,
         };
         assert!(matches!(keeper.give_a_moment(&queue), Next::Start));
         assert_eq!(*keeper.state.lock().unwrap(), State::Away);
         orders.send(Order::Leave).unwrap();
         assert!(matches!(keeper.give_a_moment(&queue), Next::Leave));
+    }
+
+    #[test]
+    fn inside_an_app_bundle_the_settings_live_in_the_library() {
+        let home = || Some(PathBuf::from("/Users/a"));
+        let library = Path::new("/Users/a").join("Library").join("Application Support").join("Yoru");
+        assert_eq!(in_the_bundle(Path::new("/Applications/Yoru.app/Contents/MacOS"), home()), Some(library));
+        for folder in ["/opt/yoru", "/opt/Contents/MacOS", "/opt/a.app/MacOS", "/opt/a.app/Contents/Resources", ""] {
+            assert_eq!(in_the_bundle(Path::new(folder), home()), None, "{folder}");
+        }
+        assert_eq!(in_the_bundle(Path::new("/Yoru.app/Contents/MacOS"), None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_server_stands_apart_from_the_app_and_its_end_is_heard() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = std::env::temp_dir().join(format!("yoru-launch-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join(PROGRAM);
+        std::fs::write(&program, "#!/bin/sh\n[ \"$1\" = --tray ] && sleep 0.3 && exit 7\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(Home::beside(&folder, None).program.as_deref(), Some(program.as_path()));
+        let child = launch(&program).unwrap();
+        let id = child.id() as i32;
+        assert_eq!(unsafe { libc::getsid(id) }, id);
+        let (orders, queue) = channel();
+        assert!(watch_end("127.0.0.1:1".parse().unwrap(), Some(child), 3, orders));
+        let told = queue.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(told, Order::Ended { run: 3, code: Some(7) }));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

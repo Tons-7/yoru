@@ -156,6 +156,14 @@ impl Lab {
         assert!(matches!(news.answer, Answer::Missing), "{}", news.want.url);
     }
 
+    fn done(&self) {
+        let begun = Instant::now();
+        while self.board.waiting() > 0 {
+            assert!(begun.elapsed() < Duration::from_secs(20), "a picture never got its answer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn quiet(&mut self) {
         assert!(self.next(Duration::from_millis(400)).is_none());
         assert_eq!(self.board.waiting(), 0);
@@ -478,8 +486,9 @@ fn a_web_page_in_place_of_a_picture_spoils_nothing() {
     lab.again();
     lab.ask("/portal/1");
     lab.ready();
-    std::thread::sleep(Duration::from_secs(3));
+    lab.done();
     lab.quiet();
+    assert_eq!(lab.heard.times("/portal/1"), 3);
     lab.again();
     lab.ask("/portal/1");
     lab.ready();

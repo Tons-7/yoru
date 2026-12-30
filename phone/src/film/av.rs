@@ -1,4 +1,5 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::mem::offset_of;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
@@ -97,6 +98,66 @@ struct RawPiece {
     key: i32,
     at: f64,
 }
+
+const _: () = {
+    assert!(size_of::<RawStream>() == 208);
+    assert!(offset_of!(RawStream, kind) == 0);
+    assert!(offset_of!(RawStream, width) == 4);
+    assert!(offset_of!(RawStream, height) == 8);
+    assert!(offset_of!(RawStream, channels) == 12);
+    assert!(offset_of!(RawStream, chosen) == 16);
+    assert!(offset_of!(RawStream, forced) == 20);
+    assert!(offset_of!(RawStream, rate) == 24);
+    assert!(offset_of!(RawStream, codec) == 32);
+    assert!(offset_of!(RawStream, language) == 64);
+    assert!(offset_of!(RawStream, title) == 80);
+
+    assert!(size_of::<RawFile>() == 32);
+    assert!(offset_of!(RawFile, name) == 0);
+    assert!(offset_of!(RawFile, kind) == 8);
+    assert!(offset_of!(RawFile, bytes) == 16);
+    assert!(offset_of!(RawFile, size) == 24);
+
+    assert!(size_of::<RawScript>() == 24);
+    assert!(offset_of!(RawScript, header) == 0);
+    assert!(offset_of!(RawScript, size) == 8);
+    assert!(offset_of!(RawScript, own_order) == 12);
+    assert!(offset_of!(RawScript, pictures) == 16);
+
+    assert!(size_of::<RawShown>() == 32);
+    assert!(offset_of!(RawShown, at) == 0);
+    assert!(offset_of!(RawShown, lasts) == 8);
+    assert!(offset_of!(RawShown, width) == 16);
+    assert!(offset_of!(RawShown, height) == 20);
+    assert!(offset_of!(RawShown, parts) == 24);
+
+    assert!(size_of::<RawPart>() == 24);
+    assert!(offset_of!(RawPart, text) == 0);
+    assert!(offset_of!(RawPart, x) == 8);
+    assert!(offset_of!(RawPart, y) == 12);
+    assert!(offset_of!(RawPart, width) == 16);
+    assert!(offset_of!(RawPart, height) == 20);
+
+    assert!(size_of::<RawShape>() == 56);
+    assert!(offset_of!(RawShape, kind) == 0);
+    assert!(offset_of!(RawShape, width) == 4);
+    assert!(offset_of!(RawShape, height) == 8);
+    assert!(offset_of!(RawShape, shown_width) == 12);
+    assert!(offset_of!(RawShape, shown_height) == 16);
+    assert!(offset_of!(RawShape, depth) == 20);
+    assert!(offset_of!(RawShape, subsampled) == 24);
+    assert!(offset_of!(RawShape, dolby_only) == 28);
+    assert!(offset_of!(RawShape, bt2020) == 32);
+    assert!(offset_of!(RawShape, transfer) == 36);
+    assert!(offset_of!(RawShape, full_range) == 40);
+    assert!(offset_of!(RawShape, rate) == 48);
+
+    assert!(size_of::<RawPiece>() == 24);
+    assert!(offset_of!(RawPiece, bytes) == 0);
+    assert!(offset_of!(RawPiece, size) == 8);
+    assert!(offset_of!(RawPiece, key) == 12);
+    assert!(offset_of!(RawPiece, at) == 16);
+};
 
 unsafe extern "C" {
     fn yv_versions(codec: *mut i32, format: *mut i32, util: *mut i32) -> c_int;
@@ -232,13 +293,13 @@ pub struct Media {
 unsafe impl Send for Media {}
 
 impl Media {
-    pub fn open(url: &str, stop: Arc<AtomicI32>) -> Result<Self> {
+    pub fn open(url: &str, pass: &str, stop: Arc<AtomicI32>) -> Result<Self> {
         ensure!(fits(), "FFmpeg is the wrong version");
-        let url = CString::new(url)?;
+        let (url, pass) = (CString::new(url)?, CString::new(pass)?);
         let mut why = Words::new();
         let mut raw = null_mut();
-        let code =
-            unsafe { yv_open(&mut raw, url.as_ptr(), null(), Arc::as_ptr(&stop), why.0.as_mut_ptr(), WORDS as c_int) };
+        let (stopper, reason) = (Arc::as_ptr(&stop), why.0.as_mut_ptr());
+        let code = unsafe { yv_open(&mut raw, url.as_ptr(), pass.as_ptr(), stopper, reason, WORDS as c_int) };
         match NonNull::new(raw) {
             Some(raw) if code == OK => Ok(Self { raw, _stop: stop }),
             _ => bail!(why.text()),

@@ -368,7 +368,9 @@ impl Search {
             _ => How::Here,
         };
         let Some(what) = self.marked().map(|row| row.what.clone()) else {
-            if self.magnet.is_none() && self.wanted(cx).is_some() {
+            if let Some(setting) = rows::only_a_setting(&self.groups) {
+                self.aside_of(&setting, how, window, cx);
+            } else if self.magnet.is_none() && self.wanted(cx).is_some() {
                 self.go(What::All, how, window, cx);
             }
             return;

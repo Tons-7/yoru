@@ -2,9 +2,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, SharedString, Subscription};
+use gpui::{App, Context, Entity, SharedString, Subscription, Task};
 
 use super::follow::Follow;
 use super::own::{self, Own};
@@ -16,6 +17,8 @@ use crate::server::settings::Prefs;
 use crate::state::fetching::*;
 use crate::state::places::Tab;
 use crate::state::store::{self, Look, Watch, watch};
+
+const CARD_AGAIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Entry {
@@ -90,6 +93,7 @@ pub struct Ground {
     own: Entity<Own>,
     tabs: Vec<Tab>,
     kept: RefCell<Option<Rc<Vec<Shown>>>>,
+    card: Option<Task<()>>,
     _ears: [Subscription; 2],
 }
 
@@ -132,6 +136,7 @@ impl Ground {
                 own,
                 tabs: Vec::new(),
                 kept: RefCell::default(),
+                card: None,
                 _ears: [heard, turned],
             };
             ground.want(tabs, cx);
@@ -186,6 +191,19 @@ impl Ground {
             self.update = None;
         } else if self.update.is_none() {
             self.update = Some(watch(UpdateNow, cx));
+        }
+        let card = self.setup.data(cx).is_some_and(|setup| options::waits_for_the_card(&setup.gpu_video));
+        if !card || !tabs.contains(&Tab::Sound) {
+            self.card = None;
+        } else if self.card.is_none() {
+            self.card = Some(cx.spawn(async move |ground, cx| {
+                loop {
+                    cx.background_executor().timer(CARD_AGAIN).await;
+                    if ground.update(cx, |ground, cx| ground.setup.again(cx)).is_err() {
+                        return;
+                    }
+                }
+            }));
         }
     }
 

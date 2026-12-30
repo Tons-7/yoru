@@ -203,7 +203,14 @@ fn line_of(page: &Page, episodes: &[Episode], free: f32) -> Vec<(Fact, String)> 
     facts_that_fit(facts_line(page, episodes, &clock()), |kind| plain(kind, page), free)
 }
 
+fn roomy(title: &str, plan: Plan, window: &Window) -> Plan {
+    let lines = |plan: Plan| Letters::title(plan.title.0).lines(title, plan.title_width, window);
+    let wider = plan.wider();
+    if lines(plan) == 2 && lines(wider) == 1 { wider } else { plan }
+}
+
 fn laid(title: &str, others: bool, genres: bool, plan: Plan, window: &Window) -> (Plan, usize, Fits) {
+    let plan = roomy(title, plan, window);
     let lines = |plan: Plan| Letters::title(plan.title.0).lines(title, plan.title_width, window);
     let plan = if lines(plan) > plan.lines { plan.long() } else { plan };
     let title_lines = lines(plan);
@@ -350,6 +357,11 @@ impl Top {
         let (plan, title_lines, fits) = laid(&title, !others.is_empty(), genred, plan, window);
         let with_genres = fits.genres;
         let (size, line) = plan.title;
+        let cut = title_lines > plan.lines;
+        let title_width = match cut {
+            true => plan.title_width,
+            false => Letters::title(size).balanced(&title, plan.title_width, window),
+        };
         let column =
             div().absolute().left(u(plan.left)).top(u(plan.top)).w(u(plan.title_width)).text_color(look.text).child(
                 if title.is_empty() {
@@ -359,12 +371,11 @@ impl Top {
                         .id("title")
                         .role(gpui::Role::Heading)
                         .aria_label(SharedString::from(title.clone()))
+                        .w(u(title_width))
                         .title_words()
                         .text_size(u(size))
                         .line_height(u(line))
-                        .line_clamp(plan.lines)
-                        .text_ellipsis()
-                        .when(title_lines > plan.lines, |it| it.tooltip(tip(title.clone())))
+                        .when(cut, |it| it.line_clamp(plan.lines).text_ellipsis().tooltip(tip(title.clone())))
                         .child(title)
                         .into_any_element()
                 },
@@ -398,9 +409,9 @@ impl Render for Top {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let space = Space::of(window);
         let room = plan::room(space);
-        let plan = Plan::new(space, room);
         let (page, card) = (self.whole.read(cx).page(cx), self.whole.read(cx).card(cx));
         let known = self.whole.read(cx).known(cx);
+        let plan = roomy(&known.title, Plan::new(space, room), window);
         let art = match (&page, &card) {
             (Some(page), _) => Art::of_page(page),
             (None, Some(card)) => Art::of_card(card),

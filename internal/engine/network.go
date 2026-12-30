@@ -12,6 +12,7 @@ import (
 
 	"yoru/internal/bt"
 	"yoru/internal/bt/dht"
+	"yoru/internal/netlist"
 	"yoru/internal/torrent"
 )
 
@@ -55,7 +56,7 @@ var errNoAdapter = errors.New("not connected")
 var errRestarting = fmt.Errorf("%w: torrents are waiting for the chosen network", torrent.ErrUnavailable)
 
 func resolveAdapter(name string) (bindAddrs, error) {
-	iface, err := net.InterfaceByName(name)
+	iface, err := netlist.Named(name)
 	if err != nil || iface.Flags&net.FlagUp == 0 {
 		return bindAddrs{}, errNoAdapter
 	}
@@ -306,7 +307,7 @@ func (e *Engine) watchNetwork() {
 var localAddrs = machineAddrs
 
 func machineAddrs() map[string]bool {
-	ifaces, err := net.Interfaces()
+	ifaces, err := netlist.Cards()
 	if err != nil {
 		return nil
 	}

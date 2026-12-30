@@ -20,13 +20,13 @@ use crate::system::browser;
 use crate::video::sharper::{self, Level, Mode, Stage as Sharp};
 use crate::video::smooth::{self, Here, Rate, Stage as Motion};
 use crate::video::voice::{Boost, Settings};
-use crate::video::{AnyTrack, Own, Softening, Stage, Status, files, titles_name};
+use crate::video::{AnyTrack, Brightening, Own, Softening, Stage, Status, files, titles_name};
 
 const PICTURES: [&str; 4] = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
 const NO_LIST: &str = "Only episodes have releases";
 pub const HOST_CHANGES: &str = "The host changes what's playing.";
 const NO_SCREENSHOT: &str = "Couldn't take a screenshot";
-const NO_BROWSER: &str = "Casting needs Chrome or Edge on this PC. Your phone can cast from Yoru too.";
+const NO_BROWSER: &str = concat!("Casting needs Chrome or Edge on ", here!(), ". Your phone can cast from Yoru too.");
 const NOT_IN_A_ROOM: &str = "Leave the room to cast";
 const NOT_SAFE: &str = "Needs Yoru's HTTPS address when it runs on another PC";
 const METHOD: &str = "Played as it is, by Yoru's own player";
@@ -159,10 +159,11 @@ impl Keeping {
             return Some(smooth::TOO_SLOW.into());
         }
         if self.sharper == Sharp::On && now.sharper == Sharp::Slow {
-            return Some("The sharper picture turned itself off: this PC was falling behind.".into());
+            return Some(concat!("The sharper picture turned itself off: ", here!(), " was falling behind.").into());
         }
         let level = now.level.filter(|level| self.level.is_some_and(|was| *level < was))?;
-        Some(format!("The sharper picture went down to {}: this PC was falling behind.", level_word(Some(level))))
+        let level = level_word(Some(level));
+        Some(format!("The sharper picture went down to {level}: {} was falling behind.", here!()))
     }
 }
 
@@ -181,7 +182,7 @@ fn sharper_words(status: &sharper::Status, mode: &str) -> SharedString {
         Sharp::Off => "".into(),
         Sharp::Starting => "Starting".into(),
         Sharp::On => format!("On · {level} · mode {mode}").into(),
-        Sharp::Slow => "Off, too slow on this PC".into(),
+        Sharp::Slow => concat!("Off, too slow on ", here!()).into(),
         Sharp::Failed(_) => "Stopped, it couldn't run here".into(),
     }
 }
@@ -191,6 +192,15 @@ fn softened_words(status: &Softening) -> SharedString {
         Softening { trouble: Some(_), .. } => "Flashing can't be softened here".into(),
         Softening { on: true, .. } => "Flashing softened".into(),
         _ => "".into(),
+    }
+}
+
+fn brighter_words(status: Brightening) -> SharedString {
+    match status {
+        Brightening::Off => "".into(),
+        Brightening::Starting => "Starting".into(),
+        Brightening::On => "Converted with RTX Video HDR".into(),
+        Brightening::Not(why) => why.into(),
     }
 }
 
@@ -275,6 +285,10 @@ fn facts(core: &Core, status: &Status, wish: smooth::Wish, mode: &str) -> Facts 
         method: core.made().map_or_else(|| METHOD.into(), |made| converted::method(&made.plan, core.asked()).into()),
         source: source_words(status).into(),
         picture: core.screen().map(|screen| softened_words(&screen.softening())).unwrap_or_default(),
+        hdr: core
+            .screen()
+            .map(|screen| screen.hdr().map_or_else(|| brighter_words(screen.brighter()), |hdr| hdr.words().into()))
+            .unwrap_or_default(),
         smooth: if wish.on { motion.text() } else { String::new() }.into(),
         sharper: core.screen().map(|screen| sharper_words(&screen.sharper(), mode)).unwrap_or_default(),
         smooth_stopped: motion.stage == Motion::Slow,
@@ -337,6 +351,7 @@ impl Player {
             core.set_marking(marking, cx);
             core.set_tune(sound(&tune), wish);
             core.set_sharper(sharpened(&tune));
+            core.set_brighter(tune.brighter);
             core.set_picture(tune.fill, tune.soften);
         });
         if let Some(words) = self.core.update(cx, |core, cx| core.question(cx)) {
@@ -596,6 +611,13 @@ mod tests {
         assert_eq!(why_not_cast(false, false, "https://name.duckdns.org"), None);
         assert_eq!(why_not_cast(false, false, "http://192.168.1.5:4321"), Some(NOT_SAFE));
         assert_eq!(why_not_cast(true, true, "http://127.0.0.1:4321"), Some(NOT_IN_A_ROOM));
+    }
+
+    #[test]
+    fn converting_to_hdr_says_what_runs_or_why_not() {
+        assert_eq!(brighter_words(Brightening::Off), "");
+        assert_eq!(brighter_words(Brightening::On), "Converted with RTX Video HDR");
+        assert_eq!(brighter_words(Brightening::Not("This video is already HDR.".into())), "This video is already HDR.");
     }
 
     #[test]

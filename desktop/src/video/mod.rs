@@ -1,22 +1,50 @@
 mod av;
+#[cfg_attr(any(feature = "cross", not(windows)), path = "cross/brighter.rs")]
+mod brighter;
+mod brighter_facts;
+#[cfg_attr(any(feature = "cross", not(windows)), path = "cross/caption.rs")]
 mod caption;
+mod caption_math;
 mod choose;
+#[cfg_attr(target_os = "macos", path = "cross/clipboard_mac.rs")]
+#[cfg_attr(target_os = "linux", path = "cross/clipboard_linux.rs")]
+mod clipboard;
 mod clock;
+#[cfg(test)]
+mod extras_cases;
 mod facts;
 pub mod files;
+#[cfg_attr(any(feature = "cross", not(windows)), path = "cross/film.rs")]
 mod film;
+#[cfg(test)]
+mod film_cases;
+mod film_math;
 mod flow;
+#[cfg_attr(any(feature = "cross", not(windows)), path = "cross/gpu.rs")]
 mod gpu;
 mod library;
+mod light_math;
+#[cfg_attr(not(windows), path = "cross/monitor.rs")]
 mod monitor;
+mod monitor_facts;
+#[cfg(test)]
+mod pairs;
 mod piece;
 mod pointer;
 pub mod preview;
+#[cfg(all(windows, not(feature = "cross")))]
+mod shade;
+#[cfg_attr(any(feature = "cross", not(windows)), path = "cross/sharp.rs")]
 mod sharp;
+mod sharp_plan;
 pub mod sharper;
 pub mod smooth;
+#[cfg_attr(any(feature = "cross", not(windows)), path = "cross/snapshot.rs")]
 mod snapshot;
+mod snapshot_file;
+#[cfg_attr(any(feature = "cross", not(windows)), path = "cross/soften.rs")]
 mod soften;
+mod soften_judge;
 mod sound;
 mod subtitle_look;
 mod titles;
@@ -32,24 +60,23 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Error, Result, anyhow};
-use gpui::{Bounds, DevicePixels, Window, WindowCompositionSurface};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView;
-use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
-use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
-use windows::core::{IUnknown, Interface};
+use anyhow::{Result, anyhow};
+use gpui::{Bounds, DevicePixels, PlatformSurfaceAttachment, Window, WindowCompositionSurface};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
 pub use av::Track as AnyTrack;
+use brighter::Brighter;
+pub use brighter::Status as Brightening;
 use caption::Captions;
 pub use choose::{Voice, Wanted, WithDub, name as titles_name, titles as titles_for};
 pub use facts::{Chapter, FileFacts};
 use film::{Film, is_hdr};
 use flow::{Flow, Shot, Tick};
 pub use flow::{Source, Stage, Status};
-use gpu::{Chain, Gpu};
+use gpu::{Chain, Content, Gpu, Target, attach, is_lost};
 pub use library::MISSING as NO_PLAYER;
 use monitor::Watch;
+pub use monitor_facts::Hdr;
 pub use pointer::Pointer;
 use sharper::Sharper;
 use smooth::{Drawer, Files, Next, Shown, Smooth};
@@ -59,6 +86,7 @@ pub use subtitle_look::{Look as SubtitleLook, Wish};
 pub use words::Own;
 use words::Words;
 
+const LAYS_AGAIN: bool = cfg!(all(windows, feature = "cross"));
 const LOOK_AGAIN: Duration = Duration::from_millis(8);
 const SHORTEST: Duration = Duration::from_micros(500);
 const CARD_AGAIN: Duration = Duration::from_secs(1);
@@ -79,13 +107,18 @@ struct Shared {
     covered: AtomicU32,
     lost: AtomicBool,
     shown: AtomicU64,
+    shape: AtomicU64,
     trouble: Mutex<Option<String>>,
     wanted: Mutex<Vec<Screenshot>>,
     sharper: Mutex<sharper::Wish>,
     sharp: Mutex<sharper::Status>,
+    brighter: AtomicBool,
+    bright: Mutex<Brightening>,
+    hdr: Mutex<Option<Hdr>>,
     fill: AtomicBool,
     soften: AtomicBool,
     moving: AtomicBool,
+    turned: AtomicBool,
 }
 
 impl Shared {
@@ -118,29 +151,16 @@ struct Engine {
 }
 
 pub struct Screen {
+    engine: RefCell<Engine>,
+    content: Rc<RefCell<Content>>,
     surface: WindowCompositionSurface,
-    content: Rc<RefCell<IUnknown>>,
     shared: Arc<Shared>,
     window: isize,
-    engine: RefCell<Engine>,
+    display: Option<RawDisplayHandle>,
     from: RefCell<Source>,
     delay: Cell<f64>,
     own: RefCell<Vec<Own>>,
     tried: Cell<(u32, Option<Instant>)>,
-}
-
-fn is_lost(gpu: &Gpu, error: &Error) -> bool {
-    let code = error.downcast_ref::<windows::core::Error>().map(windows::core::Error::code);
-    code == Some(DXGI_ERROR_DEVICE_REMOVED)
-        || code == Some(DXGI_ERROR_DEVICE_RESET)
-        || unsafe { gpu.device.GetDeviceRemovedReason() }.is_err()
-}
-
-fn attach(handle: Box<dyn std::any::Any>, content: &IUnknown) -> Result<()> {
-    let visual: IDCompositionVisual =
-        handle.downcast::<IUnknown>().map_err(|_| anyhow!("the window gave no video layer"))?.cast()?;
-    unsafe { visual.SetContent(content)? };
-    Ok(())
 }
 
 fn lift(covered: u32, room: u32, area: (f32, f32, f32, f32)) -> f64 {
@@ -167,19 +187,31 @@ fn uncropped(canvas: (u32, u32), film: (u32, u32), area: Area, room: u32) -> Are
 fn handle(window: &Window) -> isize {
     match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
         Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+        Ok(RawWindowHandle::AppKit(handle)) => handle.ns_view.as_ptr() as isize,
+        Ok(RawWindowHandle::Xcb(handle)) => handle.window.get() as isize,
+        Ok(RawWindowHandle::Xlib(handle)) => handle.window as isize,
         _ => 0,
     }
 }
 
+fn display(window: &Window) -> Option<RawDisplayHandle> {
+    HasDisplayHandle::display_handle(window).ok().map(|handle| handle.as_raw())
+}
+
 fn motion_files() -> Files {
-    let beside = || {
-        let app = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        let (own, got) = (app.join("flyhigh"), app.join("bin").join("motion"));
-        Some(if own.is_dir() { own } else { got })
-    };
-    let given = std::env::var_os("YORU_FLYHIGH").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
+    use crate::system::server::parts_folders;
+
     let tuning = crate::state::folder("motion").unwrap_or_default();
-    Files::in_folder(&given.or_else(beside).unwrap_or_default(), tuning)
+    let files = |folder: PathBuf| Files::in_folder(&folder, tuning.clone());
+    if let Some(given) = std::env::var_os("YORU_FLYHIGH").filter(|_| cfg!(debug_assertions)) {
+        return files(given.into());
+    }
+    let own = std::env::current_exe().ok().and_then(|app| Some(app.parent()?.join("flyhigh")));
+    let kept = if cfg!(windows) { "motion" } else { "flyhigh" };
+    let got = parts_folders().into_iter().map(|folder| folder.join(kept));
+    let places: Vec<Files> = own.into_iter().chain(got).map(files).collect();
+    let whole = places.iter().find(|files| files.missing().is_none());
+    whole.or(places.last()).cloned().unwrap_or_else(|| files(PathBuf::new()))
 }
 
 pub fn motion_missing() -> bool {
@@ -198,7 +230,7 @@ impl Drawer for Frames {
         Ok((shot.look.shown_width.max(0) as u32, shot.look.shown_height.max(0) as u32))
     }
 
-    fn draw(&mut self, gpu: &Gpu, shot: &Shot, target: &ID3D11RenderTargetView, _: (u32, u32)) -> Result<f64> {
+    fn draw(&mut self, gpu: &Gpu, shot: &Shot, target: &Target, _: (u32, u32)) -> Result<f64> {
         self.0.load(gpu, shot)?;
         self.0.write(gpu, target);
         Ok(self.0.shape())
@@ -231,14 +263,14 @@ fn shoot(
     let size = snapshot::full_size(film.size(), |room| film.area(room));
     let any_size = matches!(said, Words::Pictures(_));
     let room = if any_size { size } else { room };
-    let draw = |target: &ID3D11RenderTargetView, area: Area| captions.draw(gpu, target, area);
+    let draw = |target: &Target, area: Area| captions.draw(gpu, target, area);
     let titles = (!captions.is_empty()).then(|| snapshot::Titles {
         film: film.area(room),
         area: words_area(said, film, room),
         any_size,
         draw: &draw,
     });
-    let picture = |target: &ID3D11RenderTargetView, size: (u32, u32)| match made {
+    let picture = |target: &Target, size: (u32, u32)| match made {
         Some(made) => film.draw_other(gpu, target, size, (made.view(), made.size)),
         None => film.draw(gpu, target, size),
     };
@@ -272,13 +304,19 @@ fn paint(
     let mut wish = Wish::default();
     let mut shown = Shown::default();
     let mut sharper = Sharper::new();
-    let (mut bad, mut ready, mut moved) = (0, false, false);
+    let mut brighter = Brighter::new();
+    let (mut bad, mut ready, mut moved, mut owed, mut turned) = (0, false, false, false, false);
+    let (mut deep, mut lit, mut refused) = (false, false, None);
     while !stop.load(Ordering::Acquire) {
         if !ready {
-            chain.wait();
+            chain.wait(gpu);
             ready = true;
         }
         let monitor = watch.check();
+        *shared.hdr.lock().expect("hdr") = match monitor.filter(|_| deep) {
+            Some(monitor) if refused == Some(monitor) => Some(Hdr::Refused),
+            monitor => monitor.map(|monitor| monitor.hdr),
+        };
         let relit = film.set_screen(gpu, monitor.and_then(|monitor| monitor.bright()));
         let motion = *shared.motion.lock().expect("smooth motion wish");
         let screen = monitor.map_or(0., |monitor| monitor.rate);
@@ -301,6 +339,7 @@ fn paint(
         let Tick { shot, words, moment } = flow.tick();
         let next = shown.next(smooth, moment, shot.map(|shot| (shot.look.at, shot)));
         if let Next::Load(shot) = &next {
+            deep = is_hdr(&shot.look);
             match film.load(gpu, shot) {
                 Ok(()) => bad = 0,
                 Err(error) if bad >= MOST_BAD || is_lost(gpu, &error) => return Err(error),
@@ -326,24 +365,26 @@ fn paint(
         }
         let wanted = std::mem::take(&mut *shared.wanted.lock().expect("screenshots"));
         if !wanted.is_empty() {
-            let bright = film.set_screen(gpu, None);
+            let bright = film.is_bright() && film.set_screen(gpu, None);
             let shot = shoot(gpu, &film, &captions, &said, shown.made(), chain.size());
             if bright {
                 film.set_screen(gpu, monitor.and_then(|monitor| monitor.bright()));
             }
             keep(shot, wanted, moment.now);
         }
-        let fresh = !matches!(next, Next::Same) || resized || relit || resharpened;
+        let brightened = brighter.set(gpu, shared.brighter.load(Ordering::Relaxed), monitor, &film);
+        *shared.bright.lock().expect("brighter picture") = brighter.status();
+        let fresh = !matches!(next, Next::Same) || resized || relit || resharpened || brightened || owed;
         let empty = shown.made().is_none() && film.picture().is_none();
         if empty || !fresh && words.is_none() {
-            unsafe { gpu.device.GetDeviceRemovedReason()? };
+            gpu.check()?;
             let wait = [flow.next_due(), smooth.wait(moment)].into_iter().flatten().min();
             std::thread::sleep(wait.unwrap_or(LOOK_AGAIN).clamp(SHORTEST, LOOK_AGAIN));
             continue;
         }
         drop(next);
+        turned |= size != chain.size();
         chain.resize(gpu, size)?;
-        chain.set_bright(gpu, film.is_bright())?;
         let area = film.area(chain.size());
         let made = shown.made().map(|made| (made.view(), made.size));
         if fresh {
@@ -353,12 +394,33 @@ fn paint(
                 None => sharper.skip(),
             }
             *shared.sharp.lock().expect("sharper picture") = sharper.status();
+            let finished = sharper.made().map(|(view, size)| (view, *size)).or(made).or_else(|| film.picture());
+            if let Some(finished) = finished {
+                brighter.run(gpu, &film, finished, chain.size());
+            }
         }
-        let target = chain.target(gpu)?;
-        let paper = film.paper(gpu, &target, chain.size())?;
-        match sharper.made().map(|(view, size)| (view, *size)).or(made) {
-            Some(other) => film.draw_other(gpu, &paper, chain.size(), other),
-            None => film.draw(gpu, &paper, chain.size()),
+        let bright = film.is_bright() || brighter.is_on();
+        turned |= std::mem::replace(&mut lit, bright) != bright;
+        chain.set_bright(gpu, bright)?;
+        let Some(target) = chain.target(gpu)? else {
+            (ready, owed) = (false, true);
+            std::thread::sleep(LOOK_AGAIN);
+            continue;
+        };
+        owed = false;
+        let paper = match brighter.draw(gpu, &film, chain.size()) {
+            Some(paper) => paper,
+            None => {
+                let paper = film.paper(gpu, &target, chain.size())?;
+                match sharper.made().map(|(view, size)| (view, *size)).or(made) {
+                    Some(other) => film.draw_other(gpu, &paper, chain.size(), other),
+                    None => film.draw(gpu, &paper, chain.size()),
+                }
+                paper
+            }
+        };
+        if bright && !film.is_bright() && !brighter.is_on() {
+            refused = monitor;
         }
         if !moving {
             flow.set_room((area.2 as u32, area.3 as u32), film.tones());
@@ -367,8 +429,13 @@ fn paint(
             captions.draw(gpu, &paper, words_area(&said, &film, chain.size()));
         }
         film.finish(gpu, &target);
-        chain.show()?;
+        brighter.finish(gpu, &film, &target);
+        chain.show(gpu)?;
+        if std::mem::take(&mut turned) && LAYS_AGAIN {
+            shared.turned.store(true, Ordering::Release);
+        }
         ready = false;
+        shared.shape.store(film.shape().to_bits(), Ordering::Relaxed);
         shared.shown.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
@@ -379,19 +446,18 @@ impl Engine {
         from: Source,
         shared: &Arc<Shared>,
         window: isize,
-        layer: &impl Fn(IUnknown) -> Result<()>,
-    ) -> Result<Self> {
-        let gpu = Gpu::open()?;
-        let chain = Chain::new(&gpu, (16, 9))?;
-        layer(chain.content().cast()?)?;
+        display: Option<RawDisplayHandle>,
+        layer: &dyn PlatformSurfaceAttachment,
+    ) -> Result<(Self, Content)> {
+        let (gpu, chain, content) = gpu::open(layer, display)?;
         let wish = *shared.motion.lock().expect("smooth motion wish");
         let smooth = Arc::new(Smooth::open(&gpu, motion_files(), wish, |gpu| Ok(Frames(Film::new(gpu)?)))?);
-        let flow = Arc::new(Flow::open(from, gpu.device.clone(), Some(smooth.feeder()))?);
+        let flow = Arc::new(Flow::open(from, gpu.shared(), Some(smooth.feeder()))?);
         flow.set_soften(shared.soften.load(Ordering::Relaxed));
         let stop = Arc::new(AtomicBool::new(false));
         let painter = std::thread::Builder::new().name("video paint".into()).spawn({
             let (shared, flow, smooth, stop) = (shared.clone(), flow.clone(), smooth.clone(), stop.clone());
-            let room = Room { chain, watch: Watch::new(window) };
+            let room = Room { chain, watch: Watch::new(window, display) };
             move || {
                 let Err(error) = paint(&gpu, room, &flow, &smooth, &shared, &stop) else { return };
                 if is_lost(&gpu, &error) {
@@ -402,7 +468,7 @@ impl Engine {
                 }
             }
         })?;
-        Ok(Self { flow, smooth, stop, painter: Some(painter) })
+        Ok((Self { flow, smooth, stop, painter: Some(painter) }, content))
     }
 }
 
@@ -410,7 +476,12 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.flow.set_playing(false);
-        let (painter, flow, smooth) = (self.painter.take(), self.flow.clone(), self.smooth.clone());
+        let (mut painter, flow, smooth) = (self.painter.take(), self.flow.clone(), self.smooth.clone());
+        if cfg!(not(windows))
+            && let Some(painter) = painter.take()
+        {
+            let _ = painter.join();
+        }
         let closing = std::thread::Builder::new().name("video close".into()).spawn(move || {
             flow.close();
             if let Some(painter) = painter {
@@ -435,32 +506,39 @@ impl Screen {
             covered: AtomicU32::new(0),
             lost: AtomicBool::new(false),
             shown: AtomicU64::new(0),
+            shape: AtomicU64::new(0),
             trouble: Mutex::new(None),
             wanted: Mutex::new(Vec::new()),
             sharper: Mutex::new(sharper::Wish::default()),
             sharp: Mutex::new(sharper::Status::default()),
+            brighter: AtomicBool::new(false),
+            bright: Mutex::new(Brightening::default()),
+            hdr: Mutex::new(None),
             fill: AtomicBool::new(false),
             soften: AtomicBool::new(false),
             moving: AtomicBool::new(false),
+            turned: AtomicBool::new(false),
         });
-        let content = RefCell::new(None);
-        let window = handle(window);
-        let engine = Engine::start(from.clone(), &shared, window, &|new| {
-            attach(layer.platform_handle()?, &new)?;
-            content.replace(Some(new));
-            Ok(())
-        })?;
-        let content = content.into_inner().ok_or_else(|| anyhow!("the video layer has no content"))?;
+        let (window, display) = (handle(window), display(window));
+        let (engine, content) = Engine::start(from.clone(), &shared, window, display, layer)?;
         let content = Rc::new(RefCell::new(content));
-        layer.set_compositor_recreated_callback(Rc::new({
-            let content = content.clone();
-            move |handle| attach(handle, &content.borrow())
-        }))?;
+        if cfg!(windows) {
+            layer.set_compositor_recreated_callback(Rc::new({
+                let (content, shared) = (content.clone(), shared.clone());
+                move |handle| {
+                    if LAYS_AGAIN {
+                        shared.lost.store(true, Ordering::Release);
+                    }
+                    attach(handle, &content.borrow())
+                }
+            }))?;
+        }
         Ok(Self {
             surface,
             content,
             shared,
             window,
+            display,
             engine: RefCell::new(engine),
             from: RefCell::new(from),
             delay: Cell::new(0.),
@@ -492,11 +570,9 @@ impl Screen {
             (engine.flow.status(), engine.flow.aim())
         };
         let layer = self.surface.platform_surface()?;
-        let engine = Engine::start(self.from.borrow().clone(), &self.shared, self.window, &|new| {
-            attach(layer.platform_handle()?, &new)?;
-            self.content.replace(new);
-            Ok(())
-        })?;
+        let from = self.from.borrow().clone();
+        let (engine, content) = Engine::start(from, &self.shared, self.window, self.display, layer)?;
+        self.content.replace(content);
         engine.flow.set_delay(self.delay.get());
         engine.flow.set_own(self.own.borrow().clone());
         engine.flow.set_tune(self.engine.borrow().flow.tune());
@@ -527,6 +603,18 @@ impl Screen {
         layer.set_visible(size.0 > 0 && size.1 > 0)
     }
 
+    fn lay_again(&self) -> Result<()> {
+        if self.shared.turned.swap(false, Ordering::AcqRel) {
+            let layer = self.surface.platform_surface()?;
+            let bounds = layer.bounds();
+            let mut other = bounds;
+            other.size.height.0 += 1;
+            layer.set_bounds(other)?;
+            layer.set_bounds(bounds)?;
+        }
+        Ok(())
+    }
+
     pub fn notice(&self) -> Option<String> {
         self.engine.borrow().flow.notice()
     }
@@ -536,6 +624,9 @@ impl Screen {
     }
 
     pub fn status(&self) -> Status {
+        if let Err(error) = self.lay_again() {
+            eprintln!("laying the video out again: {error:#}");
+        }
         self.engine.borrow().flow.status()
     }
 
@@ -572,6 +663,14 @@ impl Screen {
         *self.shared.sharper.lock().expect("sharper wish") = wish;
     }
 
+    pub fn set_brighter(&self, on: bool) {
+        self.shared.brighter.store(on, Ordering::Relaxed);
+    }
+
+    pub fn brighter(&self) -> Brightening {
+        self.shared.bright.lock().expect("brighter picture").clone()
+    }
+
     pub fn set_fill(&self, fill: bool) {
         self.shared.fill.store(fill, Ordering::Relaxed);
     }
@@ -587,6 +686,18 @@ impl Screen {
 
     pub fn sharper(&self) -> sharper::Status {
         self.shared.sharp.lock().expect("sharper picture").clone()
+    }
+
+    pub fn hdr(&self) -> Option<Hdr> {
+        *self.shared.hdr.lock().expect("hdr")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn follow(&self, window: &Window, cx: &gpui::App) {
+        monitor::follow(window.display(cx).map(|screen| {
+            let Bounds { origin, size } = screen.bounds();
+            [origin.x, origin.y, size.width, size.height].map(f32::from)
+        }));
     }
 
     pub fn motion(&self) -> smooth::Status {
@@ -626,6 +737,11 @@ impl Screen {
         self.engine.borrow().flow.renew(url);
     }
 
+    pub fn shape(&self) -> Option<f64> {
+        let shape = f64::from_bits(self.shared.shape.load(Ordering::Relaxed));
+        (0.2..5.).contains(&shape).then_some(shape)
+    }
+
     pub fn shown(&self) -> u64 {
         self.shared.shown.load(Ordering::Relaxed)
     }
@@ -639,7 +755,9 @@ impl Screen {
     }
 
     pub fn rest(self) -> LastPicture {
-        LastPicture(self.surface)
+        let Self { engine, content, surface, .. } = self;
+        drop((engine, content));
+        LastPicture(surface)
     }
 
     pub fn remove(self, window: &Window) -> Result<()> {

@@ -495,6 +495,9 @@ impl Player {
         if !self.core.read(cx).end().is_some_and(|ended| ended.rating) {
             return;
         }
+        if self.shape(cx) == Shape::Own {
+            return self.core.update(cx, |_, cx| cx.notify());
+        }
         if self.rating == 0 {
             self.rating = super::rate::open(&self.core, window, cx);
         } else {

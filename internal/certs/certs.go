@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"yoru/internal/netlist"
 )
 
 type Source struct {
@@ -100,7 +102,7 @@ func (s *Source) UseFiles(cert, key string) error {
 }
 
 func hasAddr(ip net.IP) bool {
-	addrs, err := net.InterfaceAddrs()
+	addrs, err := netlist.Addrs()
 	if err != nil {
 		return false
 	}

@@ -425,10 +425,15 @@ mod tests {
         text.encode_utf16().flat_map(u16::to_be_bytes).collect()
     }
 
-    fn renamed_impact(name: &str) -> Vec<u8> {
-        let folder = std::env::var("SystemRoot").unwrap();
-        let mut font = std::fs::read(format!("{folder}/Fonts/impact.ttf")).unwrap();
-        let (from, to) = (wide("Impact"), wide(name));
+    const OUTFIT: &[u8] = include_bytes!("../../assets/fonts/outfit-latin.ttf");
+
+    fn in_outfit() -> Vec<Piece> {
+        drawn("Outfit Thin", Some(("outfit.ttf", OUTFIT)))
+    }
+
+    fn renamed_outfit(name: &str) -> Vec<u8> {
+        let mut font = OUTFIT.to_vec();
+        let (from, to) = (wide("Outfit"), wide(name));
         assert_eq!(from.len(), to.len());
         let places: Vec<_> = (0..font.len() - from.len()).filter(|&at| font[at..].starts_with(&from)).collect();
         assert!(!places.is_empty());
@@ -485,6 +490,18 @@ mod tests {
     }
 
     #[test]
+    fn a_line_left_in_the_header_does_not_hide_the_first_one() {
+        let mut titles = started(true);
+        titles.line(0, 1000, &words(0, "Hello"));
+        let pieces = titles.draw(100).unwrap();
+        let left = header("Arial") + "Dialogue: 0,0:00:00.00,0:00:01.00,Main,,0,0,0,,Left here\n";
+        titles.start(left.as_bytes(), true).unwrap();
+        assert_eq!(titles.lines(), 0);
+        titles.line(0, 1000, &words(0, "Hello"));
+        assert_eq!(titles.draw(100), Some(pieces));
+    }
+
+    #[test]
     fn a_repeated_line_shows_once() {
         for own_order in [true, false] {
             let mut titles = started(own_order);
@@ -516,23 +533,23 @@ mod tests {
 
     #[test]
     fn an_attached_font_is_used() {
-        let font = renamed_impact("Yorutt");
-        let impact = drawn("Impact", None);
-        let missing = drawn("Yorutt", None);
+        let font = renamed_outfit("Yorutt");
+        let outfit = in_outfit();
+        let missing = drawn("Yorutt Thin", None);
         assert_eq!(missing, drawn("Arial", None));
-        assert_ne!(missing, impact);
-        assert_eq!(drawn("Yorutt", Some(("yorutt.ttf", &font))), impact);
+        assert_ne!(missing, outfit);
+        assert_eq!(drawn("Yorutt Thin", Some(("yorutt.ttf", &font))), outfit);
     }
 
     #[test]
     fn a_late_font_is_used() {
         let mut titles = Titles::new().unwrap();
         titles.room(FRAME, FRAME);
-        titles.start(header("Yorutt").as_bytes(), true).unwrap();
+        titles.start(header("Yorutt Thin").as_bytes(), true).unwrap();
         titles.line(0, 1000, &words(0, "Wavy quick fox"));
         assert_eq!(titles.draw(500).unwrap(), drawn("Arial", None));
-        titles.add_font("yorutt.ttf", &renamed_impact("Yorutt"));
-        assert_eq!(titles.draw(500).unwrap(), drawn("Impact", None));
+        titles.add_font("yorutt.ttf", &renamed_outfit("Yorutt"));
+        assert_eq!(titles.draw(500).unwrap(), in_outfit());
     }
 
     #[test]
@@ -637,12 +654,12 @@ mod tests {
             titles.set_styles(&[]);
             titles.add_font("", &noise(5000));
             titles.add_font("a\0b", b"OTTO");
-            let mut broken = renamed_impact("Yorutt");
+            let mut broken = renamed_outfit("Yorutt");
             for at in (0..broken.len()).step_by(97) {
                 broken[at] ^= 0x5a;
             }
             titles.add_font("broken.ttf", &broken);
-            titles.add_font("half.ttf", &renamed_impact("Yorutt")[..60_000]);
+            titles.add_font("half.ttf", &renamed_outfit("Yorutt")[..60_000]);
             let odd = b"[V4+ Styles]\nStyle:\nStyle: ,,,,,\nFormat:\n[Fonts]\nfontname: x\n!!".to_vec();
             for header in [vec![], noise(9000), odd] {
                 titles.start(&header, own_order).unwrap();

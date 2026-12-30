@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
-    SharedString, Window, black, canvas, deferred, div, white,
+    AnyElement, App, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ResizeEdge, Role, SharedString, Window, black, canvas, deferred, div, white,
 };
 use gpui_kit::TestSupportExt as _;
 
@@ -12,6 +12,7 @@ use super::bits::{Spot, measure};
 use super::core::{RING_AFTER, Step};
 use super::device::{self, Corner};
 use super::ending::{STAYED, airs};
+use super::float::{self, EDGES, Grab};
 use crate::look::{self, Class, Words, u};
 use crate::nav;
 use crate::parts::button::{button, icon_button, spinner};
@@ -20,11 +21,17 @@ use crate::parts::menu::Item;
 use crate::parts::{BAR, DOCK_ROOM, DOCK_WIDE, Space, docked, rail, ring_inside, tip, toast};
 use crate::rules::watching::{STILL_WATCHING, Spoilers, close_words, small_asked, small_line};
 use crate::state::tabs::Shape;
+use crate::system::afloat::Spot as Place;
 
 pub const UNDER: f32 = 52.;
 const EDGE: f32 = 24.;
 const PICKING_WIDE: f32 = 860.;
-const DRAG_FROM: f32 = 8.;
+const LEAST: f32 = 320.;
+const MOST: f32 = 0.6;
+const SIDE: f32 = 8.;
+const CORNER: f32 = 24.;
+const REACH: f32 = 0.22;
+const SIZES: [(&str, f32); 4] = [("Small", 320.), ("Medium", 400.), ("Large", 480.), ("Extra large", 640.)];
 const GLIDE: Duration = Duration::from_millis(280);
 const FLIGHT: Duration = Duration::from_millis(320);
 const LAYER: usize = 5;
@@ -32,7 +39,9 @@ const LAYER: usize = 5;
 #[derive(Default)]
 pub struct Small {
     corner: Corner,
-    drag: Option<Drag>,
+    grab: Option<Grab>,
+    at: (f32, f32),
+    wide: Option<f32>,
     glide: Option<Glide>,
     more: Spot,
     seen: Option<(Shape, Part)>,
@@ -58,14 +67,6 @@ fn flies(was: Option<Shape>, now: Shape) -> bool {
         (None, now) => now == Shape::Full,
         (Some(was), now) => was != now && was != Shape::Own && now != Shape::Own,
     }
-}
-
-#[derive(Clone, Copy)]
-struct Drag {
-    from: (f32, f32),
-    grabbed: (f32, f32),
-    at: (f32, f32),
-    moves: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -105,12 +106,36 @@ pub struct EndWords {
     pub kind: End,
 }
 
-pub fn picture_size(class: Class) -> (f32, f32) {
-    match class {
-        Class::S | Class::M => (320., 180.),
-        Class::L => (400., 225.),
-        Class::XL => (480., 270.),
-    }
+pub fn picture_size(kept: Option<f32>, class: Class, window: (f32, f32)) -> (f32, f32) {
+    let usual = match class {
+        Class::S | Class::M => 320.,
+        Class::L => 400.,
+        Class::XL => 480.,
+    };
+    let tallest = window.1 - BAR - DOCK_ROOM - EDGE - 2. * UNDER;
+    let widest = (window.0 - rail() - 2. * EDGE).min(window.0 * MOST).min(tallest * 16. / 9.);
+    let wide = kept.map_or(usual, |wide| wide.max(LEAST).min(widest.max(LEAST))).round();
+    (wide, (wide * 9. / 16.).round())
+}
+
+fn widened(wide: f32, corner: Corner, sides: (f32, f32), by: (f32, f32)) -> f32 {
+    let across = if corner.left() { by.0 } else { -by.0 } * sides.0.abs();
+    let down = if corner.top() { by.1 } else { -by.1 } * sides.1.abs() * 16. / 9.;
+    wide + if across.abs() >= down.abs() { across } else { down }
+}
+
+fn landed_in(spot: Place, speed: (f32, f32), window: (f32, f32)) -> Corner {
+    let (across, down) = spot.middle();
+    let (across, down) = (across + speed.0 * REACH, down + speed.1 * REACH);
+    Corner::near(across / window.0.max(1.), down / window.1.max(1.))
+}
+
+fn whole_window(window: (f32, f32)) -> Place {
+    Place { left: 0., top: BAR, wide: window.0, tall: window.1 - BAR }
+}
+
+pub fn viewport(window: &Window) -> (f32, f32) {
+    units(Point::new(window.viewport_size().width, window.viewport_size().height), window)
 }
 
 pub fn place(corner: Corner, size: (f32, f32), window: (f32, f32), picking: f32) -> (f32, f32) {
@@ -130,8 +155,7 @@ fn under_it(docked: bool, picking: f32, wide: f32, window: f32) -> f32 {
     if beside { EDGE } else { room }
 }
 
-pub fn room_below(corner: Corner, class: Class, window: f32) -> f32 {
-    let size = picture_size(class);
+pub fn room_below(corner: Corner, size: (f32, f32), window: f32) -> f32 {
     if corner.top() { 0. } else { size.1 + UNDER + under_it(docked(), 0., size.0, window) }
 }
 
@@ -244,10 +268,23 @@ impl Player {
             };
             Item::run(to.name(), go).ticked(to == corner)
         });
+        let now = self
+            .small
+            .wide
+            .unwrap_or_else(|| picture_size(device::of(cx).small_wide(), Space::of(window).class, viewport(window)).0);
+        let sizes = SIZES.map(|(name, wide)| {
+            let player = player.clone();
+            let go = move |_: &mut Window, cx: &mut gpui::App| {
+                device::keep_small_wide(wide, cx);
+                player.update(cx, |_, cx| cx.notify()).ok();
+            };
+            Item::run(name, go).ticked((now - wide).abs() < 1.)
+        });
         let items = vec![
             act("Back to the player", |player, window, cx| player.enlarge(window, cx)).icon("maximize"),
-            act("Own window", |player, window, cx| player.own_window(window, cx)).icon("picture-in-picture-2"),
+            act("Picture in picture", |player, window, cx| player.own_window(window, cx)).icon("picture-in-picture-2"),
             Item::more("Move to", corners.into()).icon("arrow-up-down"),
+            Item::more("Size", sizes.into()).icon("scaling"),
             Item::line(),
             act("Stop", |player, window, cx| player.stop(window, cx)).icon("x").keys("Shift+Esc"),
         ];
@@ -271,8 +308,8 @@ impl Player {
     }
 
     fn settle_glide(&mut self, to: (f32, f32), window: &Window) -> (f32, f32) {
-        if let Some(drag) = self.small.drag.filter(|drag| drag.moves) {
-            return (drag.at.0 - drag.grabbed.0, drag.at.1 - drag.grabbed.1);
+        if self.small.moves() {
+            return self.small.at;
         }
         let Some(glide) = self.small.glide else { return to };
         let part = glide.since.elapsed().as_secs_f32() / GLIDE.as_secs_f32();
@@ -287,13 +324,14 @@ impl Player {
     pub fn small_player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let look = look::of(cx).clone();
         let space = Space::of(window);
-        let viewport = units(Point::new(window.viewport_size().width, window.viewport_size().height), window);
-        let (wide, tall) = picture_size(space.class);
+        let viewport = viewport(window);
+        let kept = self.small.wide.or_else(|| device::of(cx).small_wide());
+        let (wide, tall) = picture_size(kept, space.class, viewport);
         let end = self.end_words(cx);
         let asks = end.as_ref().map(|end| end.kind).filter(|kind| *kind != End::Over);
         let under = if asks.is_some() { UNDER * 2. } else { UNDER };
         let whole = (wide, tall + under);
-        if self.small.drag.is_none() {
+        if self.small.grab.is_none() {
             self.small.corner = device::of(cx).corner();
         }
         let home = place(self.small.corner, whole, viewport, toast::raised(cx));
@@ -308,13 +346,12 @@ impl Player {
         let still = core.facts().still.clone();
         let (title, line, wrong) = self.small_lines(end.as_ref(), cx);
         let ring = ring_inside(&look);
-        let grab = cx.listener(move |player, event: &MouseDownEvent, window, cx| {
+        let spot = Place { left, top, wide, tall: tall + under };
+        let hold = move |player: &mut Self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| {
             window.prevent_default();
-            let from = units(event.position, window);
-            let grabbed = (from.0 - left, from.1 - top);
-            player.small.drag = Some(Drag { from, grabbed, at: from, moves: false });
+            player.small.hold(None, spot, units(event.position, window));
             cx.notify();
-        });
+        };
         let picture = div()
             .relative()
             .w_full()
@@ -346,7 +383,7 @@ impl Player {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_mouse_down(MouseButton::Left, grab)
+                        .on_mouse_down(MouseButton::Left, cx.listener(hold))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |player, event: &MouseDownEvent, window, cx| {
@@ -380,7 +417,6 @@ impl Player {
             .flex_col()
             .justify_center()
             .focus_visible(move |it| it.shadow(ring))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(|player, _, window, cx| player.enlarge(window, cx)))
             .child(div().label_words().text_color(look.text).truncate().child(title))
             .child(div().small_words().text_color(if wrong { look.wait } else { look.muted }).truncate().child(line))
@@ -392,6 +428,8 @@ impl Player {
             })),
         );
         let bar = div()
+            .id("small-bar")
+            .on_mouse_down(MouseButton::Left, cx.listener(hold))
             .h(u(UNDER))
             .px(u(4.))
             .flex()
@@ -417,7 +455,8 @@ impl Player {
             let close = div().flex_1().child(close);
             div().h(u(UNDER)).px(u(8.)).flex().items_center().gap(u(8.)).children(play).child(close)
         });
-        let catcher = self.small.drag.is_some().then(|| self.catcher(whole, viewport, cx));
+        let catcher = self.small.grab.is_some().then(|| self.catcher(cx));
+        let sizers = (!moving).then(|| self.sizers(spot, cx)).into_iter().flatten();
         div()
             .absolute()
             .inset_0()
@@ -439,38 +478,127 @@ impl Player {
                     .text_color(look.text)
                     .child(picture)
                     .child(bar.opacity(landed))
-                    .children(answers.map(|answers| answers.opacity(landed))),
+                    .children(answers.map(|answers| answers.opacity(landed)))
+                    .children(sizers)
+                    .test_support(),
             )
             .children(catcher)
             .into_any_element()
     }
 
-    fn catcher(&self, whole: (f32, f32), viewport: (f32, f32), cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let moves = self.small.drag.is_some_and(|drag| drag.moves);
-        let let_go = move |player: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
-            let Some(drag) = player.small.drag.take().filter(|drag| drag.moves) else { return cx.notify() };
-            let at = (drag.at.0 - drag.grabbed.0, drag.at.1 - drag.grabbed.1);
-            let middle = (at.0 + whole.0 / 2., at.1 + whole.1 / 2.);
-            let corner = Corner::near(middle.0 / viewport.0.max(1.), middle.1 / viewport.1.max(1.));
-            player.move_to(corner, at, cx);
-        };
+    fn sizers(&self, spot: Place, cx: &mut Context<Self>) -> [AnyElement; 3] {
+        let corner = self.small.corner;
+        let (across, down) = (if corner.left() { 1. } else { -1. }, if corner.top() { 1. } else { -1. });
+        let ways = [("small-size-side", (across, 0.)), ("small-size-end", (0., down)), ("small-size", (across, down))];
+        ways.map(|(name, sides)| {
+            let edge = EDGES.into_iter().find(|edge| float::sides(*edge) == sides);
+            let strip = div()
+                .id(name)
+                .role(Role::Splitter)
+                .aria_label("Size of the small player")
+                .absolute()
+                .occlude()
+                .map(|it| match sides {
+                    (_, 0.) => it.top_0().bottom_0().w(u(SIDE)).cursor_ew_resize(),
+                    (0., _) => it.left_0().right_0().h(u(SIDE)).cursor_ns_resize(),
+                    _ if across == down => it.size(u(CORNER)).cursor_nwse_resize(),
+                    _ => it.size(u(CORNER)).cursor_nesw_resize(),
+                })
+                .when(sides.0 < 0., |it| it.left_0())
+                .when(sides.0 > 0., |it| it.right_0())
+                .when(sides.1 < 0., |it| it.top_0())
+                .when(sides.1 > 0., |it| it.bottom_0())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |player, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        player.small.hold(edge, spot, units(event.position, window));
+                        cx.notify();
+                    }),
+                )
+                .test_support();
+            deferred(strip).with_priority(LAYER).into_any_element()
+        })
+    }
+
+    fn pull_small(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.small.grab.is_some() && event.pressed_button != Some(MouseButton::Left) {
+            return self.drop_small(window, cx);
+        }
+        let (at, viewport, class) = (units(event.position, window), viewport(window), Space::of(window).class);
+        let Some(grab) = &mut self.small.grab else { return };
+        let Some(by) = grab.pull(at, Instant::now(), 1.) else { return };
+        let spot = grab.spot;
+        match grab.edge {
+            Some(edge) => {
+                let wide = widened(spot.wide, self.small.corner, float::sides(edge), by);
+                self.small.wide = Some(picture_size(Some(wide), class, viewport).0);
+            }
+            None => {
+                let moved = Place { left: spot.left + by.0, top: spot.top + by.1, ..spot };
+                let held = float::inside(moved, whole_window(viewport));
+                self.small.at = (held.left, held.top);
+            }
+        }
+        cx.notify();
+    }
+
+    fn drop_small(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let moves = self.small.moves();
+        let Some(grab) = self.small.grab.take() else { return };
+        cx.notify();
+        if let Some(wide) = self.small.wide.take() {
+            device::keep_small_wide(wide, cx);
+        }
+        if moves {
+            let (left, top) = self.small.at;
+            let corner = landed_in(Place { left, top, ..grab.spot }, grab.speed(Instant::now()), viewport(window));
+            self.move_to(corner, (left, top), cx);
+        }
+    }
+
+    fn catcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let moves = self.small.moves();
+        let player = cx.entity();
+        let hears = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event({
+                    let player = player.clone();
+                    move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            player.update(cx, |player, cx| player.pull_small(event, window, cx));
+                        }
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        player.update(cx, |player, cx| player.drop_small(window, cx));
+                    }
+                });
+            },
+        );
         deferred(
             div()
                 .absolute()
                 .inset_0()
                 .when(moves, |it| it.occlude().cursor_grabbing())
-                .on_mouse_move(cx.listener(|player, event: &MouseMoveEvent, window, cx| {
-                    let at = units(event.position, window);
-                    if let Some(drag) = &mut player.small.drag {
-                        drag.at = at;
-                        drag.moves |= (at.0 - drag.from.0).hypot(at.1 - drag.from.1) > DRAG_FROM;
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_up(MouseButton::Left, cx.listener(let_go))
-                .on_mouse_up_out(MouseButton::Left, cx.listener(let_go)),
+                .child(hears.absolute().top_0().left_0().size_full()),
         )
         .with_priority(LAYER + 1)
+    }
+}
+
+impl Small {
+    fn hold(&mut self, edge: Option<ResizeEdge>, spot: Place, from: (f32, f32)) {
+        self.glide = None;
+        self.at = (spot.left, spot.top);
+        self.grab = Some(Grab::new(edge, spot, from, Instant::now()));
+    }
+
+    fn moves(&self) -> bool {
+        self.grab.as_ref().is_some_and(|grab| grab.moved && grab.edge.is_none())
     }
 }
 
@@ -488,6 +616,35 @@ mod tests {
         assert_eq!(place(Corner::BottomRight, size, window, 88.), (936., 495.));
         assert_eq!(place(Corner::TopLeft, size, window, 88.), (rail() + EDGE, BAR + EDGE));
         assert_eq!(place(Corner::BottomRight, size, (300., 200.), 0.), (0., 0.));
+    }
+
+    #[test]
+    fn its_size_is_kept_and_always_fits() {
+        let window = (1707., 1067.);
+        assert_eq!(picture_size(None, Class::L, window), (400., 225.));
+        assert_eq!(picture_size(Some(640.), Class::L, window), (640., 360.));
+        assert_eq!(picture_size(Some(10.), Class::L, window).0, LEAST);
+        for window in [window, (900., 700.), (700., 560.), (2560., 1600.)] {
+            let (wide, tall) = picture_size(Some(9000.), Class::L, window);
+            assert!(wide + 2. * EDGE <= window.0 && tall + BAR + EDGE + 2. * UNDER + DOCK_ROOM <= window.1 + 1.);
+        }
+    }
+
+    #[test]
+    fn it_grows_away_from_its_corner() {
+        assert_eq!(widened(400., Corner::BottomRight, (-1., 0.), (-60., 300.)), 460.);
+        assert_eq!(widened(400., Corner::TopLeft, (1., 1.), (60., 5.)), 460.);
+        assert_eq!(widened(400., Corner::TopLeft, (0., 1.), (500., 90.)), 560.);
+        assert_eq!(widened(400., Corner::BottomRight, (-1., -1.), (60., 5.)), 340.);
+    }
+
+    #[test]
+    fn a_throw_carries_it_to_the_next_corner() {
+        let spot = Place { left: 1000., top: 700., wide: 400., tall: 277. };
+        let window = (1707., 1067.);
+        assert_eq!(landed_in(spot, (0., 0.), window), Corner::BottomRight);
+        assert_eq!(landed_in(spot, (-3000., 0.), window), Corner::BottomLeft);
+        assert_eq!(landed_in(spot, (-3000., -3000.), window), Corner::TopLeft);
     }
 
     #[test]

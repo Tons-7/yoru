@@ -466,31 +466,39 @@ pub fn seen_width(space: Space, scale: Pixels) -> Pixels {
 mod tests {
     use std::cell::{Cell, RefCell};
 
-    use gpui::{Entity, TestAppContext, WindowHandle, size};
+    use gpui::{Entity, MouseButton, ScrollDelta, TestAppContext, WindowHandle, size};
     use gpui_kit::component::Root;
-    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 
     use super::*;
 
     type Drawn = Rc<RefCell<Vec<usize>>>;
 
-    fn room(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Shelf>, Drawn) {
+    fn made(
+        cx: &mut TestAppContext,
+        card: impl Fn(usize, f32) -> AnyElement + 'static,
+    ) -> (WindowHandle<Root>, Entity<Shelf>) {
         cx.update(gpui_kit::init);
         cx.update(|cx| look::apply(look::Taste::default(), cx));
-        let drawn = Drawn::default();
-        let seen = drawn.clone();
         let kept: Rc<RefCell<Option<Entity<Shelf>>>> = Rc::default();
         let made = kept.clone();
         let window = cx.open_window(size(px(1360.), px(860.)), move |window, cx| {
-            let draw = move |at: usize, width: f32, _: bool, _: &mut Window, _: &mut App| {
-                seen.borrow_mut().push(at);
-                div().w(u(width)).h(u(100.)).flex_none().into_any_element()
-            };
+            let draw = move |at: usize, width: f32, _: bool, _: &mut Window, _: &mut App| card(at, width);
             let shelf = cx.new(|cx| Shelf::new("Up next", Cards::Wide, draw, cx));
             *made.borrow_mut() = Some(shelf.clone());
             Root::new(shelf, window, cx)
         });
         let shelf = kept.borrow().clone().unwrap();
+        (window, shelf)
+    }
+
+    fn room(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Shelf>, Drawn) {
+        let drawn = Drawn::default();
+        let seen = drawn.clone();
+        let (window, shelf) = made(cx, move |at, width| {
+            seen.borrow_mut().push(at);
+            div().w(u(width)).h(u(100.)).flex_none().into_any_element()
+        });
         (window, shelf, drawn)
     }
 
@@ -506,6 +514,66 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(drawn.borrow().iter().min(), Some(&196));
             assert!(drawn.borrow().iter().max() <= Some(&210));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_wheel_a_swipe_and_a_drag_move_the_row(cx: &mut TestAppContext) {
+        let (window, shelf, _) = room(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.update_window(window.into(), |_, window, cx| {
+            shelf.update(cx, |shelf, cx| shelf.fill(50, cx));
+            window.render_frame(cx);
+            let seen = |cx: &App| -f32::from(shelf.read(cx).scroll.offset().x);
+            window.scroll("cards", ScrollDelta::Lines(point(-3., 0.)), cx);
+            let notch = seen(cx);
+            assert!(notch >= 120., "{notch}");
+            window.render_frame(cx);
+            window.scroll("cards", ScrollDelta::Pixels(point(px(-50.), px(0.))), cx);
+            assert_eq!(seen(cx), notch + 50.);
+            window.render_frame(cx);
+            window.scroll("cards", ScrollDelta::Lines(point(0., -3.)), cx);
+            assert_eq!(seen(cx), notch + 50.);
+
+            let hand = |x: f32| point(px(x), px(100.));
+            let left = MouseButton::Left;
+            window.pointer_move(hand(900.), None, cx);
+            window.pointer_down(hand(900.), left, cx);
+            window.pointer_move(hand(897.), Some(left), cx);
+            assert_eq!(seen(cx), notch + 50.);
+            window.pointer_move(hand(700.), Some(left), cx);
+            window.render_frame(cx);
+            assert_eq!(seen(cx), notch + 250.);
+            window.pointer_move(hand(1000.), Some(left), cx);
+            assert_eq!(seen(cx), (notch - 50.).max(0.));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_dragged_card_does_not_open(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let count = clicks.clone();
+        let (window, shelf) = made(cx, move |at, width| {
+            let count = count.clone();
+            let card = div().id(("card", at)).w(u(width)).h(u(100.)).flex_none();
+            card.on_click(move |_, _, _| count.set(count.get() + 1)).into_any_element()
+        });
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.update_window(window.into(), |_, window, cx| {
+            shelf.update(cx, |shelf, cx| shelf.fill(50, cx));
+            window.render_frame(cx);
+            let left = MouseButton::Left;
+            let hand = |x: f32| point(px(x), px(100.));
+            for (from, to, clicked) in [(500., 380., 0), (500., 500., 1), (500., 620., 1), (300., 302., 2)] {
+                window.pointer_move(hand(from), None, cx);
+                window.pointer_down(hand(from), left, cx);
+                window.pointer_move(hand(to), Some(left), cx);
+                window.pointer_up(hand(to), left, cx);
+                window.render_frame(cx);
+                assert_eq!(clicks.get(), clicked, "{from} to {to}");
+            }
         })
         .unwrap();
     }

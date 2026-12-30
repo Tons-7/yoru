@@ -14,7 +14,7 @@ use crate::parts::button::button;
 use crate::parts::controls::{field, segments};
 use crate::parts::{TARGET, layers, ring_inside};
 use crate::rules::keys::{
-    Action, GROUPS, Group, Keymap, LEAD, Modifiers, PANELS, Pick, Press, RESET, key_text, keycaps,
+    Action, GROUPS, Group, Keymap, LEAD, Modifiers, PANELS, Pick, Press, RESET, as_written_here, key_text, keycaps,
 };
 use crate::state::undo;
 
@@ -223,7 +223,7 @@ impl Shortcuts {
     }
 
     fn fixed(&self, (does, key): Fixed, look: &Look) -> Div {
-        self.row(does, div().pr(u(6.)).child(cap(key.to_string(), look)), look)
+        self.row(does, div().pr(u(6.)).child(cap(as_written_here(key), look)), look)
     }
 
     fn group(&self, group: &Group, keys: &Keymap, look: &Look, cx: &mut Context<Self>) -> Option<Div> {

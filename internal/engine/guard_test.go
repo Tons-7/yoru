@@ -40,4 +40,22 @@ func TestEngineAPIRefusesBrowsersAndStrangers(t *testing.T) {
 	if code := ask("/torrents/99/stream/0", map[string]string{"Sec-Fetch-Mode": "no-cors"}); code != http.StatusForbidden {
 		t.Errorf("a browser's stream read: %d, want 403", code)
 	}
+	f.engine.opts.CloseStreams = true
+	if code := ask("/torrents/99/stream/0", nil); code != http.StatusForbidden {
+		t.Errorf("closed streams without the secret: %d, want 403", code)
+	}
+	if code := ask("/torrents/99/stream/0", map[string]string{torrent.SecretHeader: f.engine.secret}); code != http.StatusNotFound {
+		t.Errorf("closed streams with the secret: %d, want 404", code)
+	}
+}
+
+func TestTheClientSignsOnlyForItsOwnEngine(t *testing.T) {
+	client := torrent.NewClient("http://127.0.0.1:1").WithSecret("k")
+	for address, want := range map[string]string{"http://127.0.0.1:1/x": "k", "http://127.0.0.1:2/x": ""} {
+		req, _ := http.NewRequest(http.MethodGet, address, nil)
+		client.Sign(req)
+		if got := req.Header.Get(torrent.SecretHeader); got != want {
+			t.Errorf("%s: %q, want %q", address, got, want)
+		}
+	}
 }

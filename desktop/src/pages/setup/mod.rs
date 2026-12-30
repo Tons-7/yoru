@@ -201,7 +201,7 @@ impl Setup {
                 ("Room for episodes", "Episodes stay after you watch them, so watching one again starts at once.")
             }
             Step::Computer => (
-                "Yoru on this PC",
+                concat!("Yoru on ", here!()),
                 "Yoru has to run for alerts, downloads and your other devices. Choose how it stays around.",
             ),
             Step::Done => {

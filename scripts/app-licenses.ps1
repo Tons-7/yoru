@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Out)
+param([Parameter(Mandatory)][string]$Out, [string]$Target = 'x86_64-pc-windows-msvc')
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -13,7 +13,7 @@ function Read-Notice($file) {
 Push-Location $app
 try {
     [Console]::OutputEncoding = $utf8
-    $told = cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc
+    $told = cargo metadata --format-version 1 --locked --offline --filter-platform $Target
     if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
 } finally {
     Pop-Location
@@ -21,7 +21,7 @@ try {
 $all = $told | ConvertFrom-Json
 $used = @{}
 $all.resolve.nodes | ForEach-Object { $used[$_.id] = $true }
-$packages = $all.packages | Where-Object { $_.source -and $used[$_.id] } | Sort-Object name, version
+$packages = $all.packages | Where-Object { ($_.source -or $_.name -eq 'gpui-fast-linux') -and $used[$_.id] } | Sort-Object name, version
 
 $texts = [ordered]@{}
 $bare = @()
@@ -58,7 +58,11 @@ foreach ($own in @(
     if (-not (Test-Path $file)) { throw "$($own[0]): $file is missing" }
     $parts.Add("$($own[0])`n`n$(Read-Notice $file)")
 }
-$parts.Add(@'
+if ($Target -notlike '*windows*') {
+    $engine = 'NOTICE', 'LICENSE' | ForEach-Object { Read-Notice (Join-Path $app "vendor\flyhigh\$_") }
+    $parts.Add("FlyHigh Engine, smooth motion`n`n$($engine -join "`n`n")")
+}
+$fetched = @'
 Parts Yoru downloads when you ask for them
 
 They are not in this download. Each comes from its own makers, under its own license.
@@ -75,7 +79,16 @@ FlyHigh Engine, smooth motion
     License texts: https://www.apache.org/licenses/LICENSE-2.0
     and https://creativecommons.org/licenses/by-nc/4.0/legalcode
     Source: https://github.com/Tons-7/flyhigh-engine
-'@.Replace("`r`n", "`n"))
+'@
+if ($Target -like '*windows*') {
+    $parts.Add($fetched.Replace("`r`n", "`n"))
+} else {
+    $parts.Add((@(
+                "FlyHigh's model, which Yoru downloads when you ask for smooth motion", ''
+                'It is not in this download. CC BY-NC 4.0, by getflyhigh.'
+                'License text: https://creativecommons.org/licenses/by-nc/4.0/legalcode'
+                'Source: https://github.com/Tons-7/flyhigh-engine') -join "`n"))
+}
 foreach ($entry in $texts.GetEnumerator()) { $parts.Add("$($entry.Value -join ', ')`n`n$($entry.Key)") }
 if ($bare) { $parts.Add("Rust packages that name their license without a copy of its text`n`n$($bare -join "`n")") }
 

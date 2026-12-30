@@ -113,10 +113,18 @@ impl FilmShape {
         if self.dolby_only {
             return Some("This video is Dolby Vision only. Pick another release.".to_string());
         }
-        if (self.kind == Kind::H264 && self.depth > 8) || !self.subsampled {
+        if self.needs_own() && !self.can_be_own() {
             return Some(format!("Phones can't play {} video like this. Pick another release.", self.name()));
         }
         None
+    }
+
+    pub fn needs_own(&self) -> bool {
+        (self.kind == Kind::H264 && self.depth > 8) || !self.subsampled
+    }
+
+    pub fn can_be_own(&self) -> bool {
+        matches!(self.kind, Kind::H264 | Kind::Hevc | Kind::Vp9) && self.light == Light::Plain && self.depth <= 12
     }
 
     pub fn largest_packet(&self) -> i32 {
@@ -404,10 +412,15 @@ mod tests {
         assert_eq!(film(Kind::H264, 8).refused(), None);
         assert_eq!(film(Kind::Hevc, 10).refused(), None);
         assert_eq!(film(Kind::Av1, 10).refused(), None);
-        assert!(film(Kind::H264, 10).refused().unwrap().contains("H.264 10-bit"));
+        let deep = film(Kind::H264, 10);
+        assert!(deep.refused().is_none() && deep.needs_own());
+        assert!(FilmShape { light: Light::Pq, ..deep }.refused().unwrap().contains("H.264 10-bit"));
+        assert!(film(Kind::Hevc, 10).can_be_own() && !film(Kind::Hevc, 10).needs_own());
+        assert!(!film(Kind::Av1, 8).can_be_own());
         assert!(film(Kind::Other, 8).refused().is_some());
         assert!(FilmShape { dolby_only: true, ..film(Kind::Hevc, 10) }.refused().unwrap().contains("Dolby"));
-        assert!(FilmShape { subsampled: false, ..film(Kind::Hevc, 8) }.refused().is_some());
+        assert!(FilmShape { subsampled: false, ..film(Kind::Hevc, 8) }.refused().is_none());
+        assert!(FilmShape { subsampled: false, ..film(Kind::Av1, 8) }.refused().is_some());
         assert!(FilmShape { size: (0, 0), ..film(Kind::Hevc, 8) }.refused().is_some());
     }
 

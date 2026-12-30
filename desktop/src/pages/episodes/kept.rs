@@ -3,9 +3,11 @@ use std::collections::BTreeSet;
 use gpui::{App, Global};
 
 use crate::pages::settings::own;
+use crate::rules::episodes::Filter;
 
 const NO_FILLER: &str = "yoru.episodes.nofiller";
 const NEWEST: &str = "yoru.episodes.newest";
+const FILTER: &str = "yoru.episodes.filter";
 const MOST: usize = 800;
 
 #[derive(Default)]
@@ -17,24 +19,32 @@ pub fn start(cx: &mut App) {
     own::install(cx);
 }
 
-fn find(kept: &str, show: i64) -> Option<bool> {
+fn word(kept: &str, show: i64) -> Option<&str> {
     kept.split(',').find_map(|part| {
-        let (id, on) = part.split_once('=')?;
-        (id.parse() == Ok(show)).then_some(on == "1")
+        let (id, word) = part.split_once('=')?;
+        (id.parse() == Ok(show)).then_some(word)
     })
 }
 
-fn with(kept: &str, show: i64, on: Option<bool>) -> String {
+fn find(kept: &str, show: i64) -> Option<bool> {
+    word(kept, show).map(|word| word == "1")
+}
+
+fn with_word(kept: &str, show: i64, word: Option<&str>) -> String {
     let own = format!("{show}=");
     let others: Vec<&str> = kept.split(',').filter(|part| !part.is_empty() && !part.starts_with(&own)).collect();
-    let new = on.map(|on| format!("{show}={}", u8::from(on)));
+    let new = word.map(|word| format!("{show}={word}"));
     let first = others.len().saturating_sub(MOST - 1);
     others[first..].iter().map(|part| part.to_string()).chain(new).collect::<Vec<_>>().join(",")
 }
 
-fn keep(key: &str, show: i64, on: Option<bool>, cx: &mut App) {
+fn digit(on: bool) -> &'static str {
+    if on { "1" } else { "0" }
+}
+
+fn keep(key: &str, show: i64, word: Option<&str>, cx: &mut App) {
     own::install(cx);
-    let next = with(&own::get(key, cx), show, on);
+    let next = with_word(&own::get(key, cx), show, word);
     if let Err(words) = own::set(key, &next, cx) {
         crate::state::undo::warn(words, None, cx);
     }
@@ -45,7 +55,7 @@ pub fn no_filler(show: i64, cx: &App) -> Option<bool> {
 }
 
 pub fn keep_no_filler(show: i64, on: Option<bool>, cx: &mut App) {
-    keep(NO_FILLER, show, on, cx);
+    keep(NO_FILLER, show, on.map(digit), cx);
 }
 
 pub fn newest(show: i64, cx: &App) -> bool {
@@ -53,7 +63,31 @@ pub fn newest(show: i64, cx: &App) -> bool {
 }
 
 pub fn keep_newest(show: i64, on: bool, cx: &mut App) {
-    keep(NEWEST, show, on.then_some(true), cx);
+    keep(NEWEST, show, on.then_some("1"), cx);
+}
+
+fn read_filter(word: Option<&str>) -> Filter {
+    match word {
+        Some("unwatched") => Filter::Unwatched,
+        Some("downloaded") => Filter::Downloaded,
+        _ => Filter::All,
+    }
+}
+
+fn filter_word(filter: Filter) -> Option<&'static str> {
+    match filter {
+        Filter::All => None,
+        Filter::Unwatched => Some("unwatched"),
+        Filter::Downloaded => Some("downloaded"),
+    }
+}
+
+pub fn filter(show: i64, cx: &App) -> Filter {
+    read_filter(word(&own::get(FILTER, cx), show))
+}
+
+pub fn keep_filter(show: i64, filter: Filter, cx: &mut App) {
+    keep(FILTER, show, filter_word(filter), cx);
 }
 
 pub fn is_revealed(show: i64, episode: i64, cx: &App) -> bool {
@@ -80,6 +114,22 @@ pub fn reveal(show: i64, episode: i64, on: bool, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with(kept: &str, show: i64, on: Option<bool>) -> String {
+        with_word(kept, show, on.map(digit))
+    }
+
+    #[test]
+    fn each_show_keeps_which_episodes_it_lists() {
+        let kept = with_word("", 235, filter_word(Filter::Unwatched));
+        let kept = with_word(&kept, 21, filter_word(Filter::Downloaded));
+        let read = |kept: &str, show| read_filter(word(kept, show));
+        assert_eq!((read(&kept, 235), read(&kept, 21)), (Filter::Unwatched, Filter::Downloaded));
+        assert_eq!(read(&kept, 1), Filter::All);
+        assert_eq!(with_word(&kept, 235, filter_word(Filter::All)), "21=downloaded");
+        let most = (1_000_000..1_002_000).fold(String::new(), |kept, show| with_word(&kept, show, Some("downloaded")));
+        assert!(most.len() < 1 << 14);
+    }
 
     #[test]
     fn each_show_keeps_its_own_choice() {

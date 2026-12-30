@@ -10,7 +10,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 
 use super::act;
-use super::bits::{answer, copy, ear, gone, input, line, small, stack, typed, write};
+use super::bits::{Below, answer, copy, ear, gone, input, line, silent, small, stack, typed, write};
 use super::face::took;
 use super::facts::Ground;
 use super::own;
@@ -548,17 +548,34 @@ impl Trackers {
     }
 }
 
+impl Trackers {
+    fn opened(&self, account: &Account, cx: &App) -> Open {
+        let host = self.ground.read(cx).host(cx);
+        match self.open {
+            Open::Keys if host => Open::Keys,
+            Open::Code if host && signs_in_quickly(account) => Open::Code,
+            _ => Open::Nothing,
+        }
+    }
+}
+
+impl Below for Trackers {
+    fn empty(&self, cx: &App) -> bool {
+        self.account(cx)
+            .is_none_or(|account| self.aside.get() && self.opened(&account, cx) == Open::Nothing && silent(self.id, cx))
+    }
+}
+
 impl Render for Trackers {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(account) = self.account(cx) else { return stack() };
-        let host = self.ground.read(cx).host(cx);
         let busy = own::busy(self.id, cx);
         let card = cx.entity();
         let buttons = if self.aside.get() { None } else { self.buttons(&card, cx) };
-        let below = match self.open {
-            Open::Keys if host => Some(self.keys(&account, busy, cx).into_any_element()),
-            Open::Code if signs_in_quickly(&account) && host => Some(self.paste(busy, cx).into_any_element()),
-            _ => None,
+        let below = match self.opened(&account, cx) {
+            Open::Keys => Some(self.keys(&account, busy, cx).into_any_element()),
+            Open::Code => Some(self.paste(busy, cx).into_any_element()),
+            Open::Nothing => None,
         };
         stack().gap(u(12.)).children(buttons).children(below).children(answer(self.id, cx))
     }

@@ -92,7 +92,12 @@ pub fn initials(name: &str) -> String {
 }
 
 fn tight(about: &str) -> String {
-    about.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
+    about
+        .lines()
+        .map(|line| line.trim_end().trim_end_matches(','))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn role_word(position: &str) -> String {
@@ -292,6 +297,7 @@ mod tests {
     #[test]
     fn spoilers_are_left_out_until_asked_for() {
         assert_eq!(spoilers("One\n\nTwo"), ("One\nTwo".into(), None));
+        assert_eq!(spoilers("Age: 15,\n[Spoiler]19[/Spoiler]").1.as_deref(), Some("Age: 15"));
         let (full, safe) = spoilers("One\n[Spoiler]Dies\n[/Spoiler]\nTwo [Spoiler]again");
         assert_eq!((full.as_str(), safe.as_deref()), ("One\nDies\nTwo again", Some("One\nTwo")));
     }

@@ -353,3 +353,21 @@ func TestTheWholeWayWithAnApp(t *testing.T) {
 		t.Error("the installed update is still offered")
 	}
 }
+
+func TestAPackageIsNeverHalfReplaced(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "yoru")
+	if err := onePackage("darwin", exe); err != nil {
+		t.Fatalf("the server alone updates itself, got %v", err)
+	}
+	if err := os.WriteFile(config.DesktopExe(exe), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := onePackage("windows", exe); err != nil {
+		t.Fatalf("on Windows the pair is replaced together, got %v", err)
+	}
+	for _, goos := range []string{"darwin", "linux"} {
+		if err := onePackage(goos, exe); err == nil || !strings.Contains(inWords(err), "Download the new version") {
+			t.Fatalf("%s: got %v", goos, err)
+		}
+	}
+}

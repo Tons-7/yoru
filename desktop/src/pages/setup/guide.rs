@@ -30,6 +30,11 @@ pub fn named(part: &str) -> Option<Named> {
         "motion" => {
             ("Smooth motion", "Smooth motion", "Extra frames between the episode's own, made by your graphics card.")
         }
+        "flyhigh" if !cfg!(windows) => (
+            "Smooth motion",
+            "Smooth motion",
+            "Extra frames between the episode's own, made by your graphics card. Here and in browsers.",
+        ),
         "flyhigh" => (
             "Smooth motion in browsers",
             "Smooth motion in browsers",
@@ -178,7 +183,7 @@ pub fn name(step: Step) -> &'static str {
         Step::Account => "Your list",
         Step::Watching => "Watching",
         Step::Storage => "Storage",
-        Step::Computer => "This PC",
+        Step::Computer => here!(This),
         Step::Done => "Done",
     }
 }

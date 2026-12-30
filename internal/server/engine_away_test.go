@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +13,7 @@ import (
 
 	"yoru/internal/config"
 	"yoru/internal/library"
+	"yoru/internal/netlist"
 	"yoru/internal/store"
 	"yoru/internal/torrent"
 )
@@ -206,10 +206,10 @@ func TestShadersAreFoundInABracketFolder(t *testing.T) {
 }
 
 func TestNoAdaptersIsAnEmptyList(t *testing.T) {
-	for _, ifaces := range [][]net.Interface{nil, {{Name: "Wi-Fi"}}} {
-		raw, err := json.Marshal(map[string]any{"adapters": describe(ifaces)})
+	for _, cards := range [][]netlist.Card{nil, {{Name: "Wi-Fi"}}} {
+		raw, err := json.Marshal(map[string]any{"adapters": describe(cards)})
 		if err != nil || string(raw) != `{"adapters":[]}` {
-			t.Errorf("%v: %s, %v", ifaces, raw, err)
+			t.Errorf("%d cards: %s, %v", len(cards), raw, err)
 		}
 	}
 }

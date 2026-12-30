@@ -1,7 +1,7 @@
 use std::io;
 use std::path::Path;
 
-pub const APP: &str = "Yoru.Desktop";
+pub const APP: &str = if cfg!(windows) { "Yoru.Desktop" } else { super::APP_ID };
 pub const NAME: &str = "Yoru";
 
 pub fn settle(app: &Path, icon: Option<&Path>) -> io::Result<()> {
@@ -122,12 +122,30 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "identity/linux.rs"]
+mod platform;
+
+#[cfg(target_os = "macos")]
 mod platform {
     use std::io;
     use std::path::Path;
 
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSBundle, NSString, NSURL};
+
+    use super::super::link::SCHEME;
+
     pub fn settle(_: &Path, _: Option<&Path>) -> io::Result<()> {
-        Ok(())
+        let own = NSBundle::mainBundle();
+        if own.bundleIdentifier().is_none() {
+            return Err(io::Error::other(format!("{SCHEME}: links open Yoru only from Yoru.app")));
+        }
+        let link = NSURL::URLWithString(&NSString::from_str(&format!("{SCHEME}://")));
+        let opener = link.and_then(|link| NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&link));
+        match opener {
+            Some(_) => Ok(()),
+            None => Err(io::Error::other(format!("this Mac does not know what opens {SCHEME}: links"))),
+        }
     }
 }

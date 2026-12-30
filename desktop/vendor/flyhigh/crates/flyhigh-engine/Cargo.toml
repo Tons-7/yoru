@@ -1,0 +1,25 @@
+[package]
+name = "flyhigh-engine"
+description = "FlyHigh Engine: wgpu / WGSL frame generation (FlyHighFG network), native and browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "flyhigh_engine"
+
+[dependencies]
+flyhigh-options.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libm.workspace = true
+half.workspace = true
+anyhow.workspace = true
+
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

@@ -1,11 +1,16 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::State;
-use super::av::{Media, Read};
-use super::engine::Film;
-use super::rules::Kind;
+use super::av::{Fed, Feed, Media, Read};
+use super::engine::{Film, Place, Source};
+use super::own::{Own, Shot, Wall};
+use super::phone::Taken;
+use super::rules::{FilmShape, Kind};
 use super::stage::{DEEP, Desk, FILM, HEVC, Loud, Quiet, Screen, Sounding, ffmpeg, folder};
 
 const FRAME: f64 = 1001. / 24000.;
@@ -129,6 +134,24 @@ fn twenty_jumps_land_quickly() {
 }
 
 #[test]
+fn a_hidden_film_gives_the_speaker_back_and_goes_on_from_its_place() {
+    let (film, ..) = opened::<Loud>();
+    wait(&film, 8., |state| state.at_ms > 1000);
+    film.play(false);
+    film.rest(true);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(film.core.sound.absent.load(Ordering::Acquire));
+    let place = film.state().at_ms;
+    film.rest(false);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!film.core.sound.absent.load(Ordering::Acquire));
+    let state = wait(&film, 2., |state| !state.waiting);
+    assert!((state.at_ms - place).abs() < 60 && !state.playing, "{place} {}", state.at_ms);
+    film.play(true);
+    wait(&film, 5., |state| state.at_ms > place + 500 && !state.waiting);
+}
+
+#[test]
 fn it_ends_and_starts_again() {
     let (film, screen, _) = opened::<Quiet>();
     wait(&film, 5., |state| !state.waiting);
@@ -178,6 +201,10 @@ fn a_broken_decoder_heals_and_a_missing_one_says_so() {
     screen.0.breaks.store(1, Ordering::Relaxed);
     wait(&film, 3., |state| state.at_ms > 1500);
     assert_eq!(screen.0.opened.load(Ordering::Relaxed), 2);
+    assert!(!screen.0.own.load(Ordering::Relaxed));
+    screen.0.breaks.store(1, Ordering::Relaxed);
+    wait(&film, 3., |state| state.at_ms > 2500);
+    assert!(screen.0.own.load(Ordering::Relaxed));
     screen.0.breaks.store(1000, Ordering::Relaxed);
     let trouble = wait(&film, 3., |state| state.trouble.is_some());
     assert!(!trouble.playing && !trouble.waiting && trouble.open);
@@ -193,11 +220,7 @@ fn a_broken_decoder_heals_and_a_missing_one_says_so() {
 fn bad_files_are_explained() {
     let rubbish = folder().join("rubbish.mkv");
     std::fs::write(&rubbish, vec![7; 100_000]).unwrap();
-    let cases = [
-        ("Z:/none.mkv".to_string(), "didn't open"),
-        (rubbish.to_str().unwrap().to_string(), "didn't open"),
-        (DEEP.clone(), "H.264 10-bit"),
-    ];
+    let cases = [("Z:/none.mkv".to_string(), "didn't open"), (rubbish.to_str().unwrap().to_string(), "didn't open")];
     for (source, words) in cases {
         let film = Film::<Desk<Quiet>>::open(source, Some(Screen::new()), None);
         let trouble = wait(&film, 5., |state| state.trouble.is_some()).trouble.unwrap();
@@ -250,7 +273,7 @@ fn closing_while_opening_is_quick() {
 }
 
 fn fed(source: &str, kind: Kind, name: &str) -> usize {
-    let mut media = Media::open(source, Arc::new(AtomicI32::new(0))).unwrap();
+    let mut media = Media::open(source, "", Arc::new(AtomicI32::new(0))).unwrap();
     let shape = media.shape(0).unwrap();
     assert_eq!((shape.kind, shape.size, shape.refused()), (kind, (640, 360), None));
     assert!((shape.rate - 24000. / 1001.).abs() < 0.001);
@@ -284,8 +307,211 @@ fn fed(source: &str, kind: Kind, name: &str) -> usize {
     count
 }
 
+fn asked_with(pass: &str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/api/local/7/stream", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let asked: Vec<_> =
+            BufReader::new(&stream).lines().map(|line| line.unwrap()).take_while(|line| !line.is_empty()).collect();
+        write!(&stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        asked.join("\n")
+    });
+    assert!(Media::open(&address, pass, Arc::new(AtomicI32::new(0))).is_err());
+    server.join().unwrap()
+}
+
+#[test]
+fn a_film_from_the_server_is_asked_for_with_the_pass() {
+    assert!(asked_with("X-Yoru-Owner: abc\r\n").contains("X-Yoru-Owner: abc"));
+    assert!(!asked_with("").contains("X-Yoru-Owner"));
+}
+
 #[test]
 fn the_decoder_gets_a_stream_others_can_read() {
     assert_eq!(fed(&FILM, Kind::H264, "fed.h264"), 480);
     assert_eq!(fed(&HEVC, Kind::Hevc, "fed.hevc"), 480);
+}
+
+const SIZE: (u32, u32) = (640, 360);
+const WHOLE: usize = (SIZE.0 * SIZE.1) as usize * 4;
+
+type Hung = Arc<Mutex<Vec<(Vec<u8>, Instant, Instant)>>>;
+
+struct Gallery(Hung);
+
+impl Wall for Gallery {
+    fn hang(&mut self, shot: &Shot, at: Instant) {
+        let mut pixels = vec![7; WHOLE + 64 * SIZE.1 as usize];
+        assert!(shot.draw(&mut pixels, SIZE.0 as usize + 16, SIZE));
+        let rows = pixels.chunks((SIZE.0 as usize + 16) * 4);
+        assert!(rows.clone().all(|row| row[SIZE.0 as usize * 4..].iter().all(|byte| *byte == 7)));
+        let tight = rows.flat_map(|row| &row[..SIZE.0 as usize * 4]).copied().collect();
+        self.0.lock().unwrap().push((tight, at, Instant::now()));
+    }
+}
+
+fn next_of(media: &mut Media, feed: &mut Feed, waiting: &mut VecDeque<Fed>) -> bool {
+    while waiting.is_empty() {
+        match media.read().unwrap() {
+            Read::Packet(packet, 0) => assert!(feed.send(Some(&packet))),
+            Read::Packet(..) => {}
+            _ => return false,
+        }
+        waiting.extend(std::iter::from_fn(|| feed.next()));
+    }
+    true
+}
+
+fn seen(source: &str, picture: usize) -> Vec<u8> {
+    let filter =
+        format!("select=eq(n\\,{picture}),scale=in_color_matrix=bt601:flags=bilinear+accurate_rnd,format=rgba");
+    ffmpeg(&["-i", source, "-map", "0:v:0", "-vf", &filter, "-frames:v", "1", "-f", "rawvideo", "-"]).stdout
+}
+
+fn plays_by_itself(source: &str) {
+    let mut media = Media::open(source, "", Arc::new(AtomicI32::new(0))).unwrap();
+    let mut shape = media.shape(0).unwrap();
+    let mut feed = media.feed(0).unwrap();
+    shape.setup = feed.setup();
+    media.want(0);
+    let hung = Hung::default();
+    let mut own = Own::open(&shape, Gallery(hung.clone())).unwrap();
+    let (mut waiting, mut times, mut shown, mut over) = (VecDeque::new(), Vec::new(), Vec::new(), false);
+    let mut turned = false;
+    loop {
+        if !over && !next_of(&mut media, &mut feed, &mut waiting) {
+            over = own.finish().unwrap();
+        }
+        while let Some(fed) = waiting.pop_front() {
+            if !own.feed(&fed).unwrap() {
+                waiting.push_front(fed);
+                break;
+            }
+        }
+        match own.take().unwrap() {
+            Taken::Picture { id, at } => {
+                if times.len() % 100 == 7 {
+                    own.show(id, 0.).unwrap();
+                    shown.push(times.len());
+                } else {
+                    own.skip(id).unwrap();
+                }
+                times.push(at);
+            }
+            Taken::Nothing => assert!(!over || own.finish().is_ok()),
+            Taken::End if turned => break,
+            Taken::End => {
+                assert_eq!(times.len(), 480);
+                turned = true;
+                over = false;
+                waiting.clear();
+                feed.flush();
+                media.seek(10.).unwrap();
+                own.flush().unwrap();
+            }
+        }
+    }
+    drop(own);
+    let (first, again) = times.split_at(480);
+    assert!(first.iter().enumerate().all(|(index, at)| (at - index as f64 * FRAME).abs() < ROUNDED));
+    assert!((200..300).contains(&again.len()) && again[0] <= 10. + ROUNDED, "{} from {}", again.len(), again[0]);
+    let hung = hung.lock().unwrap();
+    assert_eq!(hung.len(), shown.len());
+    for (picture, (pixels, ..)) in shown.iter().zip(hung.iter()).take(5) {
+        let wanted = seen(source, *picture);
+        assert_eq!(wanted.len(), pixels.len());
+        let off: Vec<u32> = wanted.iter().zip(pixels).map(|(one, two)| one.abs_diff(*two) as u32).collect();
+        let mean = off.iter().sum::<u32>() as f64 / off.len() as f64;
+        let same = off.iter().filter(|off| **off <= 2).count() as f64 / off.len() as f64;
+        println!("picture {picture} is {mean:.2} off, {:.1} % the same", same * 100.);
+        assert!(mean < 1.5 && same > 0.9, "picture {picture} is {mean} off, {same} the same");
+    }
+}
+
+#[test]
+fn our_own_decoder_shows_every_picture_in_its_colors() {
+    for source in [&FILM, &DEEP, &HEVC] {
+        plays_by_itself(source);
+    }
+}
+
+#[test]
+fn our_own_decoder_says_what_it_can_not_do() {
+    let shape = FilmShape { kind: Kind::Av1, size: SIZE, ..FilmShape::default() };
+    let why = Own::open(&shape, Gallery(Hung::default())).err().unwrap();
+    assert_eq!(why, "Yoru has no decoder for AV1 video.");
+}
+
+struct Shop {
+    address: String,
+    open: Arc<AtomicBool>,
+}
+
+fn sell(stream: TcpStream, goods: &[u8], key: &str, open: &AtomicBool) {
+    let lines: Vec<_> =
+        BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+    let after = |name: &str| lines.iter().find_map(|line| line.strip_prefix(name));
+    if after("X-Yoru-Owner: ") != Some(key) {
+        let _ = write!(&stream, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let from = after("Range: bytes=").and_then(|range| range.trim_end_matches('-').parse().ok()).unwrap_or(0);
+    let (left, size) = (goods.len() - from, goods.len());
+    let range = format!("Content-Range: bytes {from}-{}/{size}\r\nAccept-Ranges: bytes", size - 1);
+    let head =
+        format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {left}\r\n{range}\r\nConnection: close\r\n\r\n");
+    let mut sent = (&stream).write_all(head.as_bytes());
+    for piece in goods[from..].chunks(size / 200 + 1) {
+        if sent.is_err() || !open.load(Ordering::Relaxed) {
+            return;
+        }
+        sent = (&stream).write_all(piece);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn shop(key: &'static str) -> Shop {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/api/local/7/stream", listener.local_addr().unwrap());
+    let open = Arc::new(AtomicBool::new(true));
+    let door = open.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().map_while(Result::ok) {
+            let door = door.clone();
+            if door.load(Ordering::Relaxed) {
+                std::thread::spawn(move || sell(stream, &std::fs::read(FILM.as_str()).unwrap(), key, &door));
+            }
+        }
+    });
+    Shop { address, open }
+}
+
+#[test]
+fn a_new_server_takes_over_a_film_where_the_old_one_died() {
+    let (old, new) = (shop("one"), shop("two"));
+    let place =
+        |shop: &Shop, key: &str| Place { address: shop.address.clone(), pass: format!("X-Yoru-Owner: {key}\r\n") };
+    let next = place(&new, "two");
+    let source = Source { place: place(&old, "one"), again: Box::new(move || Some(next.clone())) };
+    let screen = Screen::new();
+    let film = Film::<Desk<Quiet>>::open(source, Some(screen.clone()), None);
+    wait(&film, 8., |state| state.at_ms > 1000);
+    old.open.store(false, Ordering::Relaxed);
+    let state = wait(&film, 25., |state| state.trouble.is_some() || state.at_ms > 15_000);
+    assert!(state.trouble.is_none(), "{state:?}");
+    let shown = screen.shown();
+    assert!(shown.windows(2).all(|two| two[1].0 > two[0].0 - 0.5), "jumped back");
+    assert!(shown.windows(2).all(|two| two[1].0 < two[0].0 + 0.5), "jumped ahead");
+}
+
+#[test]
+fn a_server_that_stays_away_ends_the_film_with_words() {
+    let only = shop("one");
+    let place = Place { address: only.address.clone(), pass: "X-Yoru-Owner: one\r\n".to_string() };
+    let film = Film::<Desk<Quiet>>::open(Source { place, again: Box::new(|| None) }, Some(Screen::new()), None);
+    wait(&film, 8., |state| state.at_ms > 500);
+    only.open.store(false, Ordering::Relaxed);
+    let state = wait(&film, 25., |state| state.trouble.is_some());
+    assert_eq!(state.trouble.unwrap(), "The film stopped loading. Go back and open it again.");
 }

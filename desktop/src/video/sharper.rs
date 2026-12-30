@@ -2,9 +2,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 
-use super::gpu::Gpu;
+use super::gpu::{self, Gpu};
 pub use super::sharp::{Level, Mode};
 use super::sharp::{Plan, Sharp, plan};
 
@@ -14,12 +13,14 @@ const PLAIN_GAP: Duration = Duration::from_millis(42);
 const LONGEST_GAP: Duration = Duration::from_millis(250);
 const GAPS: usize = 24;
 const ENOUGH_GAPS: usize = 8;
+const TIGHT_FOR: Duration = Duration::from_secs(4);
+const BEHIND_FOR: Duration = Duration::from_secs(1);
 const CLIMB_FIRST: Duration = Duration::from_secs(5 * 60);
 const CLIMB_MOST: Duration = Duration::from_secs(2 * 60 * 60);
 const CLIMB_FAILED: Duration = Duration::from_secs(60);
 
 type Size = (u32, u32);
-pub type View = (ID3D11ShaderResourceView, Size);
+pub type View = (gpu::View, Size);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Wish {
@@ -73,6 +74,7 @@ pub struct Sharper {
     gaps: Vec<Duration>,
     next_gap: usize,
     last: Option<Instant>,
+    slow_since: Option<Instant>,
     asked: u32,
     held: Option<View>,
 }
@@ -126,6 +128,15 @@ fn is_slow(cost: Duration, gap: Duration) -> bool {
     cost.as_secs_f64() > gap.as_secs_f64() * MOST_SHARE
 }
 
+fn stays_slow(since: &mut Option<Instant>, cost: Option<Duration>, gap: Duration, now: Instant) -> bool {
+    let Some(cost) = cost.filter(|cost| is_slow(*cost, gap)) else {
+        *since = None;
+        return false;
+    };
+    let patience = if cost > gap { BEHIND_FOR } else { TIGHT_FOR };
+    now - *since.get_or_insert(now) >= patience
+}
+
 impl Sharper {
     pub fn new() -> Self {
         Self {
@@ -137,6 +148,7 @@ impl Sharper {
             gaps: Vec::new(),
             next_gap: 0,
             last: None,
+            slow_since: None,
             asked: 0,
             held: None,
         }
@@ -176,7 +188,7 @@ impl Sharper {
 
     fn rest(&mut self) {
         self.gaps.clear();
-        (self.next_gap, self.last) = (0, None);
+        (self.next_gap, self.last, self.slow_since) = (0, None, None);
         if self.level().is_none() || self.failed.is_some() {
             (self.sharp, self.building, self.held) = (None, None, None);
         }
@@ -209,9 +221,9 @@ impl Sharper {
         if self.wish.level.is_some() {
             return;
         }
-        let cost = self.sharp.as_ref().and_then(|(_, sharp)| sharp.cost());
+        let cost = self.sharp.as_ref().filter(|_| self.building.is_none()).and_then(|(_, sharp)| sharp.cost());
         let gap = middle(&self.gaps).filter(|_| self.gaps.len() >= ENOUGH_GAPS).unwrap_or(PLAIN_GAP);
-        let slow = self.building.is_none() && cost.is_some_and(|cost| is_slow(cost, gap));
+        let slow = stays_slow(&mut self.slow_since, cost, gap, now);
         if slow {
             self.auto.down(now);
         }
@@ -249,7 +261,7 @@ impl Sharper {
         if self.building.is_some() {
             return;
         }
-        let gpu = Gpu { device: gpu.device.clone(), context: gpu.context.clone() };
+        let gpu = gpu.clone();
         let (tell, done) = channel();
         let started = std::thread::Builder::new().name("sharper picture".into()).spawn(move || {
             let _ = tell.send(Sharp::new(&gpu, mode, level, source, shown));
@@ -266,7 +278,7 @@ impl Sharper {
         waited && self.building.is_none()
     }
 
-    pub fn run(&mut self, gpu: &Gpu, input: (&ID3D11ShaderResourceView, Size), shown: Size) {
+    pub fn run(&mut self, gpu: &Gpu, input: (&gpu::View, Size), shown: Size) {
         let now = Instant::now();
         self.held = None;
         self.pace(now);
@@ -354,6 +366,17 @@ mod tests {
         assert!(!is_slow(ms(17), ms(42)) && is_slow(ms(31), ms(42)) && is_slow(ms(6), ms(8)));
         assert_eq!(middle(&[ms(9), ms(1), ms(5)]), Some(ms(5)));
         assert_eq!(middle(&[]), None);
+    }
+
+    #[test]
+    fn a_slow_start_alone_steps_nothing_down() {
+        let ms = Duration::from_millis;
+        let (start, gap, mut since) = (Instant::now(), ms(42), None);
+        let mut slow = |cost: u64, at: u64| stays_slow(&mut since, Some(ms(cost)), gap, start + ms(at));
+        assert!(!slow(30, 0) && !slow(30, 3900) && !slow(7, 3950));
+        assert!(!slow(30, 4000) && !slow(30, 7900) && slow(30, 8000));
+        assert!(!slow(7, 8100) && !slow(60, 9000) && !slow(60, 9900) && slow(60, 10000));
+        assert!(!stays_slow(&mut since, None, gap, start + ms(20000)) && since.is_none());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Role, SharedString, Window, WindowControlArea, div, px, white};
+use gpui::{AnyElement, App, Context, Role, SharedString, Window, black, div, px, white};
 use gpui_kit::TestSupportExt as _;
 
 use super::Player;
@@ -8,7 +8,7 @@ use super::seek::Seek;
 use super::{Turned, filled};
 use crate::look::{self, Words, u};
 use crate::nav;
-use crate::parts::caption::window_buttons;
+use crate::parts::caption::{lights_room, moves_window, window_buttons};
 use crate::parts::controls::slider;
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
@@ -18,6 +18,7 @@ use crate::rules::keys::Action;
 use crate::rules::library::clock_time;
 use crate::rules::watching::{By, Sleep};
 use crate::state::places::{Place, Settings, Tab};
+use crate::system::afloat;
 
 const TOP: f32 = 96.;
 const BOTTOM: f32 = 180.;
@@ -137,6 +138,7 @@ impl Player {
                     .flex_1()
                     .min_w_0()
                     .items_center()
+                    .ml(lights_room(window))
                     .pl(u(room.side()))
                     .pt(u(8.))
                     .gap(u(4.))
@@ -154,11 +156,11 @@ impl Player {
                         ),
                     ),
             )
-            .child(div().id("drag").h(u(BAR)).w(u(120.)).flex_none().window_control_area(WindowControlArea::Drag))
+            .child(moves_window(div().id("drag").h(u(BAR)).w(u(120.)).flex_none()))
             .when(!strip && !window.is_fullscreen(), |it| it.child(self.window_buttons(window, cx)))
     }
 
-    fn times(&self, cx: &Context<Self>) -> (String, String) {
+    pub fn times(&self, cx: &Context<Self>) -> (String, String) {
         let status = self.core.read(cx).seen();
         let at = self.seek.read(cx).shown_part().map_or(status.seconds, |part| part * status.length);
         let right = match status.length {
@@ -277,6 +279,7 @@ impl Player {
 
     pub fn bottom_bar(&self, room: Room, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let look = look::of(cx).clone();
+        let solid = look.plain.then_some(look.page).or((!afloat::blends()).then(black));
         let (fit, scale) = (room.fit(), room.scale());
         let core = self.core.read(cx);
         let playing = core.seen().playing;
@@ -356,8 +359,8 @@ impl Player {
                 .on_click(cx.listener(|player, _, window, cx| player.watch_together(window, cx)))
         });
         let own = (live && fit != Fit::Small).then(|| {
-            control("own-window", "picture-in-picture-2", "Own window")
-                .tip(with_key("Own window", "W".into()))
+            control("own-window", "picture-in-picture-2", "Picture in picture")
+                .tip(with_key("Picture in picture", "W".into()))
                 .scale(scale)
                 .on_click(cx.listener(|player, _, window, cx| player.own_window(window, cx)))
         });
@@ -397,7 +400,7 @@ impl Player {
             .left_0()
             .right_0()
             .h(u(BOTTOM))
-            .when(!look.plain, |it| it.bg(shade(0., 0.8)))
+            .when(solid.is_none(), |it| it.bg(shade(0., 0.8)))
             .flex()
             .flex_col()
             .justify_end()
@@ -406,7 +409,7 @@ impl Player {
                     .occlude()
                     .on_mouse_move(cx.listener(|player, event, _, cx| player.moved(event, cx)))
                     .on_click_quiet()
-                    .when(look.plain, |it| it.bg(look.page))
+                    .when_some(solid, |it, solid| it.bg(solid))
                     .px(u(room.side()))
                     .pb(u(12.))
                     .flex()
@@ -488,7 +491,7 @@ impl Player {
                 let (sign, name) = facts.panel();
                 items.push(act(name, |player, window, cx| player.toggle_dock(window, cx)).icon(sign));
                 items.push(
-                    act("Own window", |player, window, cx| player.own_window(window, cx))
+                    act("Picture in picture", |player, window, cx| player.own_window(window, cx))
                         .icon("picture-in-picture-2")
                         .keys("W"),
                 );

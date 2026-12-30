@@ -4,7 +4,7 @@ use gpui::{App, Context, Window};
 use super::Frame;
 use crate::nav;
 use crate::parts::{DOCK_ROOM, Space, docked};
-use crate::player::small::room_below;
+use crate::player::small::{picture_size, room_below, viewport};
 use crate::player::trailer::{Shut, Trailer};
 use crate::player::{Closed, Player, device};
 use crate::state::tabs::{Shape, Video};
@@ -13,11 +13,13 @@ use crate::video::{Source, Voice, Wanted, WithDub};
 impl Frame {
     pub fn room_below(&self, window: &Window, cx: &App) -> f32 {
         let small = |video: &&Video| video.window == self.id && video.shape == Shape::Small;
-        let one = f32::from(window.rem_size()) / 16.;
-        let wide = f32::from(window.viewport_size().width) / one;
         let bar = if docked() { DOCK_ROOM } else { 0. };
         let video = nav::yoru(cx).read(cx).desk.video().filter(small);
-        video.map_or(bar, |_| room_below(device::of(cx).corner(), Space::of(window).class, wide).max(bar))
+        video.map_or(bar, |_| {
+            let (device, whole) = (device::of(cx), viewport(window));
+            let size = picture_size(device.small_wide(), Space::of(window).class, whole);
+            room_below(device.corner(), size, whole.0).max(bar)
+        })
     }
 
     pub fn settle_trailer(&mut self, moved: bool, window: &mut Window, cx: &mut Context<Self>) {

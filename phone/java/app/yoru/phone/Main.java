@@ -1,18 +1,25 @@
 package app.yoru.phone;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.PictureInPictureParams;
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.util.Rational;
 import android.view.Choreographer;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.Surface;
 import android.view.View;
 import android.view.Window;
@@ -25,6 +32,7 @@ import android.window.OnBackInvokedDispatcher;
 import java.io.File;
 import java.io.IOException;
 import java.util.List;
+import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class Main extends Activity {
@@ -32,23 +40,31 @@ public final class Main extends Activity {
     private static final int FILM = 0;
     private static final int TITLES = 1;
     private static final int CONTROLS = 2;
+    static final int PLAY_KEY = 0;
+    static final int BACK_KEY = 1;
+    static final int FORWARD_KEY = 2;
+    private static final double WIDEST = 2.39;
 
     private static final Handler ON_UI = new Handler(Looper.getMainLooper());
     private static final AtomicBoolean ASKED = new AtomicBoolean();
     private static boolean begun;
     private static Context app;
     private static Main here;
+    private static Listening listening;
+    private static boolean visible;
+    private static boolean kept;
 
     private FrameLayout stage;
     private Layer film;
     private Layer titles;
     private Layer controls;
     private AlertDialog picker;
-    private boolean watching;
-    private int shapeWidth;
-    private int shapeHeight;
+    private static boolean watching;
+    private static int shapeWidth;
+    private static int shapeHeight;
+    private boolean playing;
 
-    static native void begin(Context app, String filesDir, String nativeDir, String fontsDir);
+    static native void begin(Context app, String filesDir, String nativeDir, String fontsDir, String timeZone);
 
     static native void surface(int layer, Surface surface, int width, int height, float density);
 
@@ -65,6 +81,14 @@ public final class Main extends Activity {
     static native void shown(boolean shown);
 
     static native void play(String path, String title);
+
+    static native void run(boolean playing);
+
+    static native void seek(long timeMillis);
+
+    static native void press(int key);
+
+    static native boolean busy();
 
     static native void close();
 
@@ -90,11 +114,19 @@ public final class Main extends Activity {
         ON_UI.post(() -> Toast.makeText(app, text, Toast.LENGTH_LONG).show());
     }
 
-    static void shape(int width, int height) {
+    static void fade(float strength) {
         ON_UI.post(() -> {
             if (here != null) {
-                here.shapeWidth = width;
-                here.shapeHeight = height;
+                here.controls.setAlpha(strength);
+            }
+        });
+    }
+
+    static void shape(int width, int height) {
+        ON_UI.post(() -> {
+            shapeWidth = width;
+            shapeHeight = height;
+            if (here != null) {
                 here.fit();
             }
         });
@@ -102,11 +134,47 @@ public final class Main extends Activity {
 
     static void left() {
         ON_UI.post(() -> {
-            if (here != null && here.watching) {
-                here.watching = false;
+            boolean left = watching;
+            watching = false;
+            if (left && here != null) {
                 here.pick();
             }
         });
+    }
+
+    static void news(boolean open, boolean playing, boolean waiting, long at, long length, String title) {
+        listening.tell(open, playing, waiting, at, length, title);
+        if (here != null) {
+            here.follow(playing);
+        }
+    }
+
+    private void follow(boolean playing) {
+        if (playing) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+        this.playing = playing;
+        floatWhilePlaying();
+    }
+
+    private void floatWhilePlaying() {
+        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            return;
+        }
+        PictureInPictureParams.Builder small =
+                new PictureInPictureParams.Builder().setAutoEnterEnabled(playing).setSeamlessResizeEnabled(true);
+        if (shapeWidth > 0 && shapeHeight > 0) {
+            double shape = (double) shapeWidth / shapeHeight;
+            shape = Math.max(1 / WIDEST, Math.min(WIDEST, shape));
+            small.setAspectRatio(new Rational((int) (shape * 10_000), 10_000));
+        }
+        Rect place = new Rect();
+        if (!isInPictureInPictureMode() && film.getGlobalVisibleRect(place)) {
+            small.setSourceRectHint(place);
+        }
+        setPictureInPictureParams(small.build());
     }
 
     @SuppressWarnings("deprecation")
@@ -118,7 +186,6 @@ public final class Main extends Activity {
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
         Window window = getWindow();
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         window.setDecorFitsSystemWindows(false);
         WindowManager.LayoutParams look = window.getAttributes();
         look.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
@@ -148,7 +215,9 @@ public final class Main extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             NewBack.follow(this);
         }
-        pick();
+        if (!watching) {
+            pick();
+        }
     }
 
     private void prepare() {
@@ -157,6 +226,7 @@ public final class Main extends Activity {
         }
         begun = true;
         app = getApplicationContext();
+        listening = new Listening(app);
         System.loadLibrary("yoruphone");
         File fonts = new File(getFilesDir(), "fonts");
         try {
@@ -164,7 +234,8 @@ public final class Main extends Activity {
         } catch (IOException err) {
             Log.e(TAG, "fonts", err);
         }
-        begin(app, getFilesDir().getPath(), getApplicationInfo().nativeLibraryDir, fonts.getPath());
+        begin(app, getFilesDir().getPath(), getApplicationInfo().nativeLibraryDir, fonts.getPath(),
+                TimeZone.getDefault().getID());
     }
 
     private static FrameLayout.LayoutParams whole() {
@@ -190,6 +261,40 @@ public final class Main extends Activity {
                 layer.setLayoutParams(new FrameLayout.LayoutParams(width, height, Gravity.CENTER));
             }
         }
+        stage.post(this::floatWhilePlaying);
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean small, Configuration look) {
+        super.onPictureInPictureModeChanged(small, look);
+        controls.setVisibility(small ? View.INVISIBLE : View.VISIBLE);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int key = keyOf(event.getKeyCode());
+        if (!watching || key < 0) {
+            return super.dispatchKeyEvent(event);
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN && (key != PLAY_KEY || event.getRepeatCount() == 0)) {
+            press(key);
+        }
+        return true;
+    }
+
+    private static int keyOf(int code) {
+        switch (code) {
+            case KeyEvent.KEYCODE_SPACE:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+                return PLAY_KEY;
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                return BACK_KEY;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                return FORWARD_KEY;
+            default:
+                return -1;
+        }
     }
 
     private static WindowInsets onInsets(View view, WindowInsets all) {
@@ -211,6 +316,7 @@ public final class Main extends Activity {
         if (isFinishing() || (picker != null && picker.isShowing())) {
             return;
         }
+        film.setVisibility(View.INVISIBLE);
         List<File> found = Episodes.find(this);
         AlertDialog.Builder box = new AlertDialog.Builder(this)
                 .setTitle("Pick an episode")
@@ -230,6 +336,7 @@ public final class Main extends Activity {
 
     private void watch(File file) {
         watching = true;
+        film.setVisibility(View.VISIBLE);
         hideBars();
         say("Opening the episode.");
         play(file.getPath(), Episodes.title(file));
@@ -254,13 +361,47 @@ public final class Main extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        visible = true;
+        listening.setShown(true);
         shown(true);
+        Keeper.stop(app);
+        askForNotes();
     }
 
     @Override
     protected void onStop() {
-        shown(false);
         super.onStop();
+        if (here != this) {
+            return;
+        }
+        visible = false;
+        listening.setShown(false);
+        shown(false);
+        if (!isFinishing()) {
+            new Thread(Main::keepDownloading, "downloads").start();
+        }
+    }
+
+    private static void keepDownloading() {
+        if (busy()) {
+            ON_UI.post(() -> {
+                if (!visible) {
+                    kept = true;
+                    Keeper.start(app);
+                }
+            });
+        }
+    }
+
+    private void askForNotes() {
+        if (!kept || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return;
+        }
+        kept = false;
+        String notes = Manifest.permission.POST_NOTIFICATIONS;
+        if (checkSelfPermission(notes) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {notes}, 0);
+        }
     }
 
     @Override
@@ -279,6 +420,8 @@ public final class Main extends Activity {
         if (here == this) {
             here = null;
             if (isFinishing()) {
+                watching = false;
+                Keeper.stop(app);
                 end();
             }
         }

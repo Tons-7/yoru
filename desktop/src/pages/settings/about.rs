@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use super::act::{self, Ask};
-use super::bits::{answer, bar, ear, gone, item, line, save_as, small, stack, told};
+use super::bits::{Below, answer, bar, ear, gone, item, line, save_as, small, stack, told};
 use super::facts::{Entry, Ground, clock};
 use super::own;
 use crate::look::{self, Look, Words, u};
@@ -205,15 +205,25 @@ impl Versions {
     pub fn new(ground: &Entity<Ground>, brings: bool, cx: &mut Context<Self>) -> Self {
         Self { ground: ground.clone(), brings, turned: Vec::new(), _ear: ear(ground, cx) }
     }
+
+    fn notes(&self, cx: &App) -> Vec<Notes> {
+        let update = self.ground.read(cx).update.as_ref().and_then(|update| update.data(cx));
+        let Some(update) = update else { return Vec::new() };
+        let notes = if self.brings { pending(&update) } else { update.whats_new.clone() };
+        notes.into_iter().filter(|notes| !notes.notes.trim().is_empty()).collect()
+    }
+}
+
+impl Below for Versions {
+    fn empty(&self, cx: &App) -> bool {
+        self.notes(cx).is_empty()
+    }
 }
 
 impl Render for Versions {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
-        let update = self.ground.read(cx).update.as_ref().and_then(|update| update.data(cx));
-        let Some(update) = update else { return stack() };
-        let notes = if self.brings { pending(&update) } else { update.whats_new.clone() };
-        let notes: Vec<Notes> = notes.into_iter().filter(|notes| !notes.notes.trim().is_empty()).collect();
+        let notes = self.notes(cx);
         let count = notes.len();
         let part = if self.brings { "pending" } else { "since" };
         let made: Vec<_> = notes
@@ -453,11 +463,18 @@ fn offer(part: &Component, words: String, why: String, cx: &App) -> (Button, Vec
 fn beside(name: &str, setup: &Setup, cx: &App) -> Vec<AnyElement> {
     let Some(own) = setup.components.iter().find(|part| part.name == name) else { return Vec::new() };
     let progress = setup.progress.iter().find(|progress| progress.component == name);
+    let sign = |key: &str, tone: Tone, words: &'static str| {
+        let sign = told(SharedString::from(format!("{key}-{name}")), tone, words, cx);
+        div().flex_none().child(sign).into_any_element()
+    };
+    let there = || sign("there", Tone::Good, if own.system { "On this system" } else { "Installed" });
     match state(own, progress) {
-        State::Fine => Vec::new(),
+        State::Fine if !own.problem.is_empty() => vec![sign("trouble", Tone::Wait, "Needs attention")],
+        State::Fine | State::Said(Tone::Good, _) => vec![there()],
         State::Offer(words, why) if !setup.config_path.is_empty() => {
-            let (made, below) = offer(own, words, why, cx);
-            std::iter::once(made.into_any_element()).chain(below).collect()
+            let updates = own.present && why.is_empty();
+            let (made, below) = offer(own, if updates { "Update".into() } else { words }, why, cx);
+            updates.then(there).into_iter().chain([made.into_any_element()]).chain(below).collect()
         }
         _ => part(name, setup, cx).into_iter().collect(),
     }

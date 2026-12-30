@@ -35,7 +35,8 @@ pub fn enter(name: &str, args: &[String]) -> io::Result<Entry> {
 
 pub fn name() -> String {
     let folder = ["LOCALAPPDATA", "HOME"].iter().find_map(std::env::var_os).unwrap_or_default();
-    format!("yoru-desktop-{:016x}", mark(&folder.to_string_lossy().to_lowercase()))
+    let app = if cfg!(windows) { "yoru-desktop" } else { super::APP_ID };
+    format!("{app}-{:016x}", mark(&folder.to_string_lossy().to_lowercase()))
 }
 
 fn mark(text: &str) -> u64 {
@@ -238,20 +239,9 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
-mod platform {
-    use std::io;
-
-    use super::super::{Post, post};
-    use super::Entry;
-
-    pub struct Door(#[allow(dead_code)] Post<Vec<String>>);
-
-    pub fn enter(_: &str, _: &[String]) -> io::Result<Entry> {
-        let (post, news) = post();
-        Ok(Entry::First(Door(post), news))
-    }
-}
+#[cfg(unix)]
+#[path = "single/unix.rs"]
+mod platform;
 
 #[cfg(test)]
 mod tests {

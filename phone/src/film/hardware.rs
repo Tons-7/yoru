@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::ptr::{NonNull, null_mut};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use ndk::hardware_buffer_format::HardwareBufferFormat;
@@ -9,6 +9,7 @@ use ndk::native_window::{ChangeFrameRateStrategy, FrameRateCompatibility, Native
 use ndk_sys as sys;
 
 use super::av::Fed;
+use super::own::{Own, Shot, Wall};
 use super::paint::Canvas;
 use super::phone::{Codec, Phone, Taken};
 use super::rules::{self, Area, FilmShape, Light};
@@ -23,6 +24,7 @@ const TRANSFER_HLG: i32 = 7;
 const RANGE_FULL: i32 = 1;
 const RANGE_LIMITED: i32 = 2;
 const PIXEL: usize = 4;
+const EARLY: Duration = Duration::from_millis(8);
 
 pub struct Android;
 
@@ -65,9 +67,116 @@ fn format(film: &FilmShape) -> MediaFormat {
     format
 }
 
-impl Codec for Hardware {
+pub enum Maker {
+    Phone(Hardware),
+    Own(Own),
+}
+
+struct Glass {
+    window: NativeWindow,
+    broken: bool,
+}
+
+impl Wall for Glass {
+    fn hang(&mut self, shot: &Shot, at: Instant) {
+        let drawn = on_glass(&self.window, None, |pixels, stride, size, _| {
+            let drawn = shot.draw(pixels, stride, size);
+            std::thread::sleep(at.saturating_duration_since(Instant::now()).saturating_sub(EARLY));
+            drawn
+        });
+        if drawn != Some(true) && !self.broken {
+            self.broken = true;
+            warn!("a picture could not be shown");
+        }
+    }
+}
+
+fn own(film: &FilmShape, window: &NativeWindow) -> Result<Maker, String> {
+    let (width, height) = (film.size.0 as i32, film.size.1 as i32);
+    window
+        .set_buffers_geometry(width, height, Some(HardwareBufferFormat::R8G8B8X8_UNORM))
+        .map_err(|error| format!("The picture has no room: {error}"))?;
+    match_rate(film, window);
+    let made = Own::open(film, Glass { window: window.clone(), broken: false })?;
+    info!("our own decoder runs for {} {width}x{height}", film.name());
+    Ok(Maker::Own(made))
+}
+
+impl Codec for Maker {
     type Window = NativeWindow;
 
+    fn open(film: &FilmShape, window: &NativeWindow, asked: bool) -> Result<Self, String> {
+        if asked {
+            return own(film, window);
+        }
+        match Hardware::open(film, window) {
+            Ok(hardware) => Ok(Self::Phone(hardware)),
+            Err(why) if film.can_be_own() => {
+                warn!("{why} Trying our own decoder.");
+                own(film, window)
+            }
+            Err(why) => Err(why),
+        }
+    }
+
+    fn feed(&mut self, fed: &Fed) -> Result<bool, String> {
+        match self {
+            Self::Phone(hardware) => hardware.feed(fed),
+            Self::Own(own) => own.feed(fed),
+        }
+    }
+
+    fn finish(&mut self) -> Result<bool, String> {
+        match self {
+            Self::Phone(hardware) => hardware.finish(),
+            Self::Own(own) => own.finish(),
+        }
+    }
+
+    fn take(&mut self, most: Duration) -> Result<Taken, String> {
+        match self {
+            Self::Phone(hardware) => hardware.take(most),
+            Self::Own(own) => own.take(),
+        }
+    }
+
+    fn show(&mut self, picture: usize, after: f64) -> Result<(), String> {
+        match self {
+            Self::Phone(hardware) => hardware.show(picture, after),
+            Self::Own(own) => own.show(picture, after),
+        }
+    }
+
+    fn skip(&mut self, picture: usize) -> Result<(), String> {
+        match self {
+            Self::Phone(hardware) => hardware.skip(picture),
+            Self::Own(own) => own.skip(picture),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        match self {
+            Self::Phone(hardware) => hardware.flush(),
+            Self::Own(own) => own.flush(),
+        }
+    }
+}
+
+fn match_rate(film: &FilmShape, window: &NativeWindow) {
+    if film.rate <= 0. {
+        return;
+    }
+    let matched = window.set_frame_rate_with_change_strategy(
+        film.rate as f32,
+        FrameRateCompatibility::FixedSource,
+        ChangeFrameRateStrategy::OnlyIfSeamless,
+    );
+    if let Err(error) = matched {
+        warn!("the screen keeps its own rate: {error}");
+    }
+}
+
+impl Hardware {
     fn open(film: &FilmShape, window: &NativeWindow) -> Result<Self, String> {
         let missing = || format!("This phone has no decoder for {} video.", film.name());
         let mime = CString::new(film.kind.mime()).map_err(|_| missing())?;
@@ -83,16 +192,7 @@ impl Codec for Hardware {
             warn!("{why}, {format}");
             return Err(format!("This phone can't play this {} video.", film.name()));
         }
-        if film.rate > 0. {
-            let matched = window.set_frame_rate_with_change_strategy(
-                film.rate as f32,
-                FrameRateCompatibility::FixedSource,
-                ChangeFrameRateStrategy::OnlyIfSeamless,
-            );
-            if let Err(error) = matched {
-                warn!("the screen keeps its own rate: {error}");
-            }
-        }
+        match_rate(film, window);
         info!("the decoder runs, {format}");
         Ok(hardware)
     }
@@ -156,9 +256,7 @@ impl Codec for Hardware {
         self.over = false;
         done("flush", unsafe { sys::AMediaCodec_flush(self.codec.as_ptr()) })
     }
-}
 
-impl Hardware {
     fn empty_buffer(&mut self) -> Result<Option<usize>, String> {
         let index = unsafe { sys::AMediaCodec_dequeueInputBuffer(self.codec.as_ptr(), 0) };
         if index >= 0 {
@@ -186,7 +284,7 @@ impl Drop for Hardware {
 
 impl Phone for Android {
     type Window = NativeWindow;
-    type Codec = Hardware;
+    type Codec = Maker;
 
     fn shape(width: u32, height: u32) {
         crate::shape(width, height);
@@ -211,20 +309,39 @@ impl Phone for Android {
     }
 
     fn paint(window: &NativeWindow, dirty: Area, draw: &mut dyn FnMut(&mut Canvas, Area)) -> bool {
-        let window = window.ptr().as_ptr();
-        let mut area = sys::ARect { left: dirty.left, top: dirty.top, right: dirty.right, bottom: dirty.bottom };
-        let mut buffer: sys::ANativeWindow_Buffer = unsafe { std::mem::zeroed() };
-        if unsafe { sys::ANativeWindow_lock(window, &mut buffer, &mut area) } != 0 {
-            return false;
-        }
-        let side = |side: i32| side.max(0) as usize;
-        let (stride, height) = (side(buffer.stride), side(buffer.height));
-        if !buffer.bits.is_null() && stride > 0 && height > 0 {
-            let pixels = unsafe { std::slice::from_raw_parts_mut(buffer.bits.cast(), stride * height * PIXEL) };
-            let mut canvas = Canvas { pixels, stride, width: side(buffer.width) as u32, height: height as u32 };
-            let area = Area { left: area.left, top: area.top, right: area.right, bottom: area.bottom };
-            draw(&mut canvas, area);
-        }
-        unsafe { sys::ANativeWindow_unlockAndPost(window) == 0 }
+        on_glass(window, Some(dirty), |pixels, stride, (width, height), area| {
+            draw(&mut Canvas { pixels, stride, width, height }, area)
+        })
+        .is_some()
     }
+}
+
+fn on_glass<T: Default>(
+    window: &NativeWindow,
+    dirty: Option<Area>,
+    draw: impl FnOnce(&mut [u8], usize, (u32, u32), Area) -> T,
+) -> Option<T> {
+    let window = window.ptr().as_ptr();
+    let mut area =
+        dirty.map(|dirty| sys::ARect { left: dirty.left, top: dirty.top, right: dirty.right, bottom: dirty.bottom });
+    let wanted = area.as_mut().map_or(null_mut(), |area| area as *mut sys::ARect);
+    let mut buffer: sys::ANativeWindow_Buffer = unsafe { std::mem::zeroed() };
+    if unsafe { sys::ANativeWindow_lock(window, &mut buffer, wanted) } != 0 {
+        return None;
+    }
+    let side = |side: i32| side.max(0) as usize;
+    let (stride, height) = (side(buffer.stride), side(buffer.height));
+    let size = (side(buffer.width) as u32, height as u32);
+    let mut drawn = T::default();
+    if !buffer.bits.is_null() && stride > 0 && height > 0 {
+        let pixels = unsafe { std::slice::from_raw_parts_mut(buffer.bits.cast(), stride * height * PIXEL) };
+        let area = area.map_or(Area::new(0, 0, size.0, size.1), |area| Area {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        });
+        drawn = draw(pixels, stride, size, area);
+    }
+    (unsafe { sys::ANativeWindow_unlockAndPost(window) } == 0).then_some(drawn)
 }

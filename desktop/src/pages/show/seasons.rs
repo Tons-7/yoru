@@ -1,7 +1,10 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ClickEvent, Context, Entity, KeyDownEvent, MouseButton, Role, SharedString, Window, div};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Entity, KeyDownEvent, MouseButton, Role, SharedString, Task, Window, div,
+};
 use gpui_kit::TestSupportExt as _;
 
 use super::about::About;
@@ -15,6 +18,7 @@ use crate::actions::{self, Show, Thing};
 use crate::images::picture;
 use crate::look::{self, Class, Words, u};
 use crate::nav::{self, Spot};
+use crate::parts::button::spinner;
 use crate::parts::layers::At;
 use crate::parts::{Space, icon, ring_inside, tip};
 use crate::rules::show::Tile;
@@ -25,6 +29,7 @@ use crate::state::tabs::How;
 
 const NOT_LOADED: &str = "The seasons couldn't be loaded.";
 const LEAST: usize = 2;
+const SLOW: Duration = Duration::from_millis(400);
 
 pub struct Seasons {
     whole: Entity<Whole>,
@@ -35,6 +40,8 @@ pub struct Seasons {
     start: Option<f32>,
     begun: bool,
     chosen: Option<i64>,
+    waiting: Task<()>,
+    slow: bool,
 }
 
 pub fn there(id: i64, look: &Look<Franchise>, count: impl Fn(&Franchise) -> bool) -> There {
@@ -61,7 +68,7 @@ fn size(space: Space) -> (f32, f32) {
 
 fn tile(
     season: &Season,
-    (own, chosen): (bool, bool),
+    (own, chosen, waits): (bool, bool, bool),
     ringed: bool,
     (width, height): (f32, f32),
     cx: &mut Context<Seasons>,
@@ -132,6 +139,10 @@ fn tile(
                     )
                 }),
         )
+        .when(waits, |it| {
+            let ring = spinner(("season-ring", season.id as u64), 18., look.accent_text);
+            it.child(div().flex_none().pr(u(6.)).child(ring))
+        })
         .test_support()
         .into_any_element()
 }
@@ -139,7 +150,20 @@ fn tile(
 impl Seasons {
     pub fn new(whole: Entity<Whole>, about: Entity<About>, marks: Marks, spot: Spot, cx: &mut Context<Self>) -> Self {
         cx.observe(&whole, |_, _, cx| cx.notify()).detach();
-        Self { whole, about, marks, spot, rail: Rail::new(cx), start: None, begun: false, chosen: None }
+        let (rail, waiting) = (Rail::new(cx), Task::ready(()));
+        Self { whole, about, marks, spot, rail, start: None, begun: false, chosen: None, waiting, slow: false }
+    }
+
+    fn wait(&mut self, cx: &mut Context<Self>) {
+        self.waiting = cx.spawn(async move |seasons, cx| {
+            cx.background_executor().timer(SLOW).await;
+            seasons
+                .update(cx, |seasons, cx| {
+                    seasons.slow = seasons.chosen.is_some();
+                    cx.notify();
+                })
+                .ok();
+        });
     }
 
     pub fn start_at(&mut self, seen: f32) {
@@ -148,6 +172,7 @@ impl Seasons {
 
     pub fn settled(&mut self, cx: &mut Context<Self>) {
         if self.chosen.take().is_some() {
+            (self.waiting, self.slow) = (Task::ready(()), false);
             cx.notify();
         }
     }
@@ -158,7 +183,8 @@ impl Seasons {
             let (page, open) = (self.spot.scroll(cx).offset, self.about.read(cx).is_open());
             let row = self.marks.top(Part::Seasons).filter(|_| page > MOVED).map(|top| top - page);
             carry::give(id, Carried { page, row, rail: self.rail.seen(window), open }, window, cx);
-            self.chosen = Some(id);
+            (self.chosen, self.slow) = (Some(id), false);
+            self.wait(cx);
             cx.notify();
         }
         nav::open_as(Place::Show(id), how, window, cx);
@@ -217,7 +243,7 @@ impl Render for Seasons {
                 None => self.rail.centre(at),
             }
         }
-        let rail = self.rail.clone();
+        let (rail, slow) = (self.rail.clone(), self.slow);
         let tools = rail.arrows(window, cx);
         let row = rail.draw(
             "Seasons",
@@ -225,7 +251,7 @@ impl Render for Seasons {
             Self::key,
             |at, on, window, cx| {
                 let season = &told.seasons[at];
-                let marked = (season.id == own, season.id == chosen);
+                let marked = (season.id == own, season.id == chosen, slow && season.id == chosen);
                 tile(season, marked, on && window.last_input_was_keyboard(), size, cx)
             },
             window,

@@ -144,8 +144,16 @@ fn stay_behind() {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
-#[cfg(not(windows))]
-fn stay_behind() {}
+#[cfg(target_os = "macos")]
+fn stay_behind() {
+    let _ = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+}
+
+#[cfg(target_os = "linux")]
+fn stay_behind() {
+    const BEHIND: libc::c_int = 5;
+    let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, BEHIND) };
+}
 
 impl Board {
     pub fn start(shelf: Option<Shelf>, place: Place, news: UnboundedSender<News>) -> Arc<Self> {
@@ -250,6 +258,9 @@ impl Board {
             let now = Instant::now();
             let mut soonest = None;
             if let Some(taken) = held.next(lane, now, &mut soonest) {
+                if soonest.is_some() {
+                    self.wake(lane);
+                }
                 return Some(Task::Job(taken));
             }
             if lane == Lane::Read && std::mem::take(&mut held.tidy) {

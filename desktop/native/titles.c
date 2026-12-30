@@ -153,6 +153,7 @@ int yt_start(yt_titles *titles, const uint8_t *header, int32_t size, int fonts, 
     if (!track) return 0;
     ass_set_extract_fonts(titles->library, fonts);
     ass_process_codec_private(track, (const char *)header, size);
+    ass_flush_events(track);
     if (plain) read_as_plain(track);
     if (titles->track) ass_free_track(titles->track);
     titles->track = track;

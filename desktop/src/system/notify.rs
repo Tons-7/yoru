@@ -166,8 +166,8 @@ fn plain(text: &str) -> String {
     out
 }
 
-fn file_link(path: &Path) -> Option<String> {
-    let mut link = String::from("file:///");
+pub(super) fn file_link(path: &Path) -> Option<String> {
+    let mut link = String::from(if cfg!(windows) { "file:///" } else { "file://" });
     for byte in path.to_str()?.replace('\\', "/").bytes() {
         if byte.is_ascii_alphanumeric() || b"/:-_.~".contains(&byte) {
             link.push(byte as char);
@@ -279,33 +279,16 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
-mod platform {
-    use anyhow::Result;
+#[cfg(target_os = "macos")]
+#[path = "notify/mac.rs"]
+mod platform;
 
-    use super::super::Post;
-    use super::{Click, Notice};
+#[cfg(target_os = "linux")]
+#[path = "notify/linux.rs"]
+mod platform;
 
-    pub struct Notices;
-
-    impl Notices {
-        pub fn new(_: Post<Click>, _: bool) -> Result<Self> {
-            Ok(Self)
-        }
-
-        pub fn allowed(&self) -> bool {
-            false
-        }
-
-        pub fn show(&mut self, _: &Notice) -> Result<()> {
-            Ok(())
-        }
-
-        pub fn close(&mut self, _: &str) -> Result<()> {
-            Ok(())
-        }
-    }
-}
+#[cfg(target_os = "linux")]
+pub use platform::errand;
 
 #[cfg(test)]
 mod tests {

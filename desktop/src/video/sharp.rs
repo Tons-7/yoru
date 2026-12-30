@@ -1,10 +1,7 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, PoisonError};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
     D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_FILTER,
@@ -17,85 +14,12 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
-use windows::core::PCSTR;
 
 use super::gpu::Gpu;
+use super::shade::made;
+use super::sharp_plan::{CLOCKS, Frame, Shader, Size, Times, WEIGHTS};
+pub use super::sharp_plan::{Level, Mode, Plan, plan};
 
-const CODE: &str = include_str!("sharp.hlsl");
-const WEIGHTS: &[u8] = include_bytes!("sharp.weights");
-const WORTH_GROWING: f64 = 1.2;
-const WORTH_SHRINKING: f64 = 0.85;
-const LAYERS: usize = 7;
-const GROUP: u32 = 8;
-const MOST_TAPS: u32 = 8;
-const CLOCKS: usize = 4;
-const TIMES: usize = 24;
-const ENOUGH_TIMES: usize = 8;
-
-type Size = (u32, u32);
-
-static COMPILED: Mutex<Option<HashMap<Shader, Vec<u8>>>> = Mutex::new(None);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    A,
-    B,
-    C,
-    AA,
-    BB,
-    CA,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Level {
-    Light,
-    Balanced,
-    Full,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Net {
-    Restore,
-    RestoreSoft,
-    RestoreSmall,
-    RestoreSoftSmall,
-    Grow,
-    GrowClean,
-    GrowSmall,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
-    Shrink(Size),
-    Resize(Size),
-    Lines,
-    Net(Net),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Plan {
-    steps: Vec<Step>,
-    calm: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Shader {
-    entry: &'static str,
-    wide: usize,
-    layers: usize,
-    weights: usize,
-    calm: bool,
-}
-
-#[repr(C)]
-struct Frame {
-    source: [f32; 2],
-    made: [f32; 2],
-    taps: [u32; 2],
-    unused: [u32; 2],
-}
-
-#[derive(Clone)]
 struct Page {
     view: ID3D11ShaderResourceView,
     target: ID3D11UnorderedAccessView,
@@ -116,14 +40,6 @@ struct Clock {
     waiting: bool,
 }
 
-struct Work<'a> {
-    gpu: &'a Gpu,
-    shaders: HashMap<Shader, ID3D11ComputeShader>,
-    layers: Vec<(Size, Vec<Page>)>,
-    peaks: Option<Page>,
-    passes: Vec<Pass>,
-}
-
 pub struct Sharp {
     plan: Plan,
     passes: Vec<Pass>,
@@ -131,182 +47,12 @@ pub struct Sharp {
     output: Option<ID3D11ShaderResourceView>,
     size: Size,
     clocks: Vec<Clock>,
-    times: Vec<Duration>,
-    next_time: usize,
+    times: Times,
 }
 
-impl Net {
-    fn wide(self) -> usize {
-        match self {
-            Net::RestoreSmall | Net::RestoreSoftSmall | Net::GrowSmall => 1,
-            _ => 2,
-        }
-    }
-
-    fn grows(self) -> bool {
-        matches!(self, Net::Grow | Net::GrowClean | Net::GrowSmall)
-    }
-
-    fn colors(self) -> usize {
-        if self.grows() && self.wide() == 2 { 3 } else { 1 }
-    }
-
-    fn thinking(self) -> usize {
-        if !self.grows() && self.wide() == 2 { LAYERS } else { LAYERS - 1 }
-    }
-
-    fn weights(self) -> [usize; 3] {
-        let (wide, colors) = (self.wide(), self.colors());
-        [28 * wide, 72 * wide * wide + wide, LAYERS * wide * colors * 8 + colors]
-    }
-
-    fn total(self) -> usize {
-        let [begin, think, end] = self.weights();
-        begin + think * self.thinking() + end
-    }
-
-    fn start(self) -> usize {
-        let order = [
-            Net::Restore,
-            Net::RestoreSoft,
-            Net::RestoreSmall,
-            Net::RestoreSoftSmall,
-            Net::Grow,
-            Net::GrowClean,
-            Net::GrowSmall,
-        ];
-        order.into_iter().take_while(|net| *net != self).map(Net::total).sum()
-    }
-}
-
-fn grows(size: Size, shown: Size) -> bool {
-    shown.0 as f64 > size.0 as f64 * WORTH_GROWING && shown.1 as f64 > size.1 as f64 * WORTH_GROWING
-}
-
-fn within(size: Size, shown: Size, most: u32) -> bool {
-    shown.0 < size.0 * most && shown.1 < size.1 * most
-}
-
-fn doubled(size: Size) -> Size {
-    (size.0 * 2, size.1 * 2)
-}
-
-pub fn plan(mode: Mode, level: Level, source: Size, shown: Size) -> Plan {
-    let mut steps = Vec::new();
-    let mut start = source;
-    if (shown.0 as f64) < source.0 as f64 * WORTH_SHRINKING {
-        steps.push(Step::Shrink(shown));
-        start = shown;
-    }
-    let (first, again) = restores(mode, level);
-    if level == Level::Light {
-        steps.push(Step::Lines);
-    }
-    steps.extend(first.map(Step::Net));
-    let mut size = start;
-    let mut fitted = None;
-    if grows(start, shown) {
-        steps.push(Step::Net(match (level, mode) {
-            (Level::Full, Mode::C | Mode::CA) => Net::GrowClean,
-            (Level::Full, _) => Net::Grow,
-            _ => Net::GrowSmall,
-        }));
-        size = doubled(start);
-        let half = (shown.0.div_ceil(2), shown.1.div_ceil(2));
-        if within(start, shown, 2) {
-            fitted = Some(shown);
-        } else if grows(size, shown) && within(size, shown, 2) {
-            fitted = Some(half);
-        }
-    }
-    let early = level == Level::Full && mode == Mode::AA;
-    if early {
-        steps.extend(again.map(Step::Net));
-    }
-    if let Some(fitted) = fitted {
-        steps.push(Step::Resize(fitted));
-        size = fitted;
-    }
-    if !early {
-        steps.extend(again.map(Step::Net));
-    }
-    if grows(size, shown) {
-        steps.push(Step::Net(Net::GrowSmall));
-    }
-    while matches!(steps.last(), Some(Step::Shrink(_) | Step::Resize(_))) {
-        steps.pop();
-    }
-    Plan { calm: level != Level::Light && !steps.is_empty(), steps }
-}
-
-fn restores(mode: Mode, level: Level) -> (Option<Net>, Option<Net>) {
-    let full = level == Level::Full;
-    let (hard, soft) = if full { (Net::Restore, Net::RestoreSoft) } else { (Net::RestoreSmall, Net::RestoreSoftSmall) };
-    match mode {
-        _ if level == Level::Light => (None, None),
-        Mode::A => (Some(hard), None),
-        Mode::B => (Some(soft), None),
-        Mode::C => (None, None),
-        Mode::AA => (Some(hard), Some(Net::RestoreSmall)),
-        Mode::BB => (Some(soft), Some(Net::RestoreSoftSmall)),
-        Mode::CA => (None, Some(Net::RestoreSmall)),
-    }
-}
-
-fn taps(source: u32, made: u32) -> u32 {
-    (source * 2).div_ceil(made).clamp(1, MOST_TAPS)
-}
-
-fn compile(shader: Shader) -> Result<Vec<u8>> {
-    let (mut code, mut trouble): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
-    let bytes = |blob: &ID3DBlob| unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
-    };
-    let colors = if shader.wide == 2 { 3 } else { 1 };
-    let settings = [
-        ("WIDE", shader.wide),
-        ("LAYERS", shader.layers),
-        ("WEIGHTS", shader.weights),
-        ("COLORS", colors),
-        ("CALM", shader.calm as usize),
-    ];
-    let text = settings.map(|(name, value)| format!("#define {name} {value}\n")).concat() + CODE;
-    let entry = format!("{}\0", shader.entry);
-    let made = unsafe {
-        D3DCompile(
-            text.as_ptr().cast(),
-            text.len(),
-            None,
-            None,
-            None,
-            PCSTR(entry.as_ptr()),
-            windows::core::s!("cs_5_0"),
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut trouble),
-        )
-    };
-    if let Err(error) = made {
-        let why = trouble.as_ref().map(bytes).unwrap_or_default();
-        bail!("preparing the sharper picture: {error} {}", String::from_utf8_lossy(&why));
-    }
-    Ok(bytes(&code.context("no sharpening code")?))
-}
-
-fn compiled(wanted: &[Shader]) -> Result<Vec<Vec<u8>>> {
-    let mut held = COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
-    let held = held.get_or_insert_default();
-    let missing: Vec<_> = wanted.iter().copied().filter(|shader| !held.contains_key(shader)).collect();
-    let fresh = std::thread::scope(|scope| {
-        let running: Vec<_> = missing.iter().map(|shader| scope.spawn(|| compile(*shader))).collect();
-        running
-            .into_iter()
-            .map(|one| one.join().unwrap_or_else(|_| bail!("preparing the sharper picture stopped")))
-            .collect::<Result<Vec<_>>>()
-    })?;
-    held.extend(missing.into_iter().zip(fresh));
-    Ok(wanted.iter().map(|shader| held[shader].clone()).collect())
+fn code(shader: &Shader) -> Result<&'static [u8]> {
+    let Shader { entry, wide, layers, weights, calm } = shader;
+    made(&format!("sharp/{entry}/{wide}/{layers}/{weights}/{}", *calm as u8))
 }
 
 fn buffer(gpu: &Gpu, bytes: &[u8]) -> Result<Option<ID3D11Buffer>> {
@@ -320,6 +66,10 @@ fn buffer(gpu: &Gpu, bytes: &[u8]) -> Result<Option<ID3D11Buffer>> {
     let mut buffer = None;
     unsafe { gpu.device.CreateBuffer(&description, Some(&data), Some(&mut buffer))? };
     Ok(buffer)
+}
+
+fn frame(gpu: &Gpu, frame: &Frame) -> Result<Option<ID3D11Buffer>> {
+    buffer(gpu, unsafe { std::slice::from_raw_parts((&raw const *frame).cast::<u8>(), size_of::<Frame>()) })
 }
 
 fn sampler(gpu: &Gpu, filter: D3D11_FILTER) -> Result<Option<ID3D11SamplerState>> {
@@ -397,171 +147,14 @@ impl Clock {
     }
 }
 
-impl Shader {
-    fn plain(entry: &'static str) -> Self {
-        Self { entry, wide: 1, layers: 1, weights: 1, calm: false }
+fn prepare(gpu: &Gpu, plan: &Plan) -> Result<HashMap<Shader, ID3D11ComputeShader>> {
+    let mut ready = HashMap::new();
+    for shader in plan.shaders() {
+        let mut held = None;
+        unsafe { gpu.device.CreateComputeShader(code(&shader)?, None, Some(&mut held))? };
+        ready.insert(shader, held.context("no sharpening shader")?);
     }
-
-    fn net(net: Net, calm: bool) -> [Self; 3] {
-        let (wide, [begin, think, end]) = (net.wide(), net.weights());
-        let last = if net.grows() { "grow" } else { "restore" };
-        [
-            Self { entry: "begin", wide, layers: 1, weights: begin, calm: false },
-            Self { entry: "think", wide, layers: wide, weights: think, calm: false },
-            Self { entry: last, wide, layers: LAYERS * wide, weights: end, calm },
-        ]
-    }
-}
-
-impl Plan {
-    fn calms(&self, at: usize) -> bool {
-        self.calm && at + 1 == self.steps.len()
-    }
-
-    fn shaders(&self) -> Vec<Shader> {
-        let mut all = Vec::new();
-        if self.calm {
-            all.extend(["brightest_across", "brightest_down"].map(Shader::plain));
-        }
-        for (at, step) in self.steps.iter().enumerate() {
-            match step {
-                Step::Shrink(_) => all.push(Shader::plain("shrink")),
-                Step::Resize(_) => all.push(Shader::plain("resize")),
-                Step::Lines => all.extend(["lines_across", "lines_down"].map(Shader::plain)),
-                Step::Net(net) => all.extend(Shader::net(*net, self.calms(at))),
-            }
-        }
-        let mut seen = HashSet::new();
-        all.retain(|shader| seen.insert(*shader));
-        all
-    }
-}
-
-impl Work<'_> {
-    fn prepare(&mut self, plan: &Plan) -> Result<()> {
-        let wanted = plan.shaders();
-        for (shader, code) in wanted.iter().zip(compiled(&wanted)?) {
-            let mut made = None;
-            unsafe { self.gpu.device.CreateComputeShader(&code, None, Some(&mut made))? };
-            self.shaders.insert(*shader, made.context("no sharpening shader")?);
-        }
-        Ok(())
-    }
-
-    fn layers(&mut self, size: Size, count: usize) -> Result<Vec<Page>> {
-        let at = match self.layers.iter().position(|(held, _)| *held == size) {
-            Some(at) => at,
-            None => {
-                self.layers.push((size, Vec::new()));
-                self.layers.len() - 1
-            }
-        };
-        let pages = &mut self.layers[at].1;
-        while pages.len() < count {
-            pages.push(Page::new(self.gpu, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?);
-        }
-        Ok(pages[..count].to_vec())
-    }
-
-    fn page(&self, size: Size) -> Result<Page> {
-        Page::new(self.gpu, size, DXGI_FORMAT_R16G16B16A16_FLOAT)
-    }
-
-    fn pass(
-        &mut self,
-        shader: Shader,
-        weights: Option<ID3D11Buffer>,
-        sizes: (Size, Size),
-        picture: Option<&Page>,
-        layers: &[Page],
-        targets: &[Page],
-    ) -> Result<()> {
-        let (source, made) = sizes;
-        let frame = Frame {
-            source: [1. / source.0 as f32, 1. / source.1 as f32],
-            made: [1. / made.0 as f32, 1. / made.1 as f32],
-            taps: [taps(source.0, made.0), taps(source.1, made.1)],
-            unused: [0; 2],
-        };
-        let bytes = unsafe { std::slice::from_raw_parts((&raw const frame).cast::<u8>(), size_of::<Frame>()) };
-        let peaks = if shader.calm { self.peaks.as_ref() } else { None };
-        let mut reads = vec![picture.map(|page| page.view.clone()), peaks.map(|page| page.view.clone())];
-        reads.extend(layers.iter().map(|page| Some(page.view.clone())));
-        let area = if shader.entry == "grow" { source } else { made };
-        self.passes.push(Pass {
-            shader: self.shaders[&shader].clone(),
-            buffers: [buffer(self.gpu, bytes)?, weights],
-            reads,
-            targets: [0, 1].map(|at| targets.get(at).map(|page| page.target.clone())),
-            groups: (area.0.div_ceil(GROUP), area.1.div_ceil(GROUP)),
-        });
-        Ok(())
-    }
-
-    fn two(&mut self, entries: [&'static str; 2], picture: Option<&Page>, size: Size, target: &Page) -> Result<()> {
-        let between = self.layers(size, 1)?;
-        self.pass(Shader::plain(entries[0]), None, (size, size), picture, &[], &between)?;
-        self.pass(Shader::plain(entries[1]), None, (size, size), picture, &between, std::slice::from_ref(target))
-    }
-
-    fn net(&mut self, net: Net, calm: bool, picture: Option<&Page>, size: Size) -> Result<(Page, Size)> {
-        let (wide, [begin, think, end]) = (net.wide(), net.weights());
-        let shaders = Shader::net(net, calm);
-        let layers = self.layers(size, LAYERS * wide)?;
-        let slot = |at: usize| &layers[at % LAYERS * wide..][..wide];
-        let mut from = net.start() * 16;
-        let mut weights = |rows: usize| {
-            from += rows * 16;
-            buffer(self.gpu, &WEIGHTS[from - rows * 16..from])
-        };
-        let first = weights(begin)?;
-        let middle = (0..net.thinking()).map(|_| weights(think)).collect::<Result<Vec<_>>>()?;
-        let last = weights(end)?;
-        self.pass(shaders[0], first, (size, size), picture, &[], slot(0))?;
-        for (at, weights) in middle.into_iter().enumerate() {
-            self.pass(shaders[1], weights, (size, size), None, slot(at), slot(at + 1))?;
-        }
-        let read: Vec<_> = (0..LAYERS).flat_map(|at| slot(at + net.thinking() + 1 - LAYERS)).cloned().collect();
-        let made = if net.grows() { doubled(size) } else { size };
-        let page = self.page(made)?;
-        self.pass(shaders[2], last, (size, made), picture, &read, std::slice::from_ref(&page))?;
-        Ok((page, made))
-    }
-
-    fn build(&mut self, plan: &Plan, source: Size) -> Result<(Option<Page>, Size)> {
-        let (mut picture, mut size): (Option<Page>, Size) = (None, source);
-        let mut calm = plan.calm;
-        for (at, step) in plan.steps.iter().enumerate() {
-            if calm && !matches!(step, Step::Shrink(_)) {
-                calm = false;
-                let peaks = Page::new(self.gpu, size, DXGI_FORMAT_R16_FLOAT)?;
-                self.two(["brightest_across", "brightest_down"], picture.as_ref(), size, &peaks)?;
-                self.peaks = Some(peaks);
-            }
-            let page = match *step {
-                Step::Shrink(made) | Step::Resize(made) => {
-                    let page = self.page(made)?;
-                    let entry = if matches!(step, Step::Shrink(_)) { "shrink" } else { "resize" };
-                    let sizes = (size, made);
-                    self.pass(Shader::plain(entry), None, sizes, picture.as_ref(), &[], std::slice::from_ref(&page))?;
-                    size = made;
-                    page
-                }
-                Step::Lines => {
-                    let page = self.page(size)?;
-                    self.two(["lines_across", "lines_down"], picture.as_ref(), size, &page)?;
-                    page
-                }
-                Step::Net(net) => {
-                    let (page, made) = self.net(net, plan.calms(at), picture.as_ref(), size)?;
-                    size = made;
-                    page
-                }
-            };
-            picture = Some(page);
-        }
-        Ok((picture, size))
-    }
+    Ok(ready)
 }
 
 impl Sharp {
@@ -570,20 +163,38 @@ impl Sharp {
             bail!("the picture has no size");
         }
         let plan = plan(mode, level, source, shown);
-        let mut work = Work { gpu, shaders: HashMap::new(), layers: Vec::new(), peaks: None, passes: Vec::new() };
-        work.prepare(&plan)?;
-        let (output, size) = work.build(&plan, source)?;
+        let shaders = prepare(gpu, &plan)?;
+        let script = plan.script(source);
+        let format = |gray: bool| if gray { DXGI_FORMAT_R16_FLOAT } else { DXGI_FORMAT_R16G16B16A16_FLOAT };
+        let pages =
+            script.pages.iter().map(|page| Page::new(gpu, page.size, format(page.gray))).collect::<Result<Vec<_>>>()?;
+        let view = |at: usize| pages[at].view.clone();
+        let mut passes = Vec::with_capacity(script.passes.len());
+        for pass in script.passes {
+            let mut reads = vec![pass.picture.map(view), pass.peaks.map(view)];
+            reads.extend(pass.layers.iter().map(|at| Some(view(*at))));
+            let weights = match pass.weights {
+                Some(from) => buffer(gpu, &WEIGHTS[from])?,
+                None => None,
+            };
+            passes.push(Pass {
+                shader: shaders[&pass.shader].clone(),
+                buffers: [frame(gpu, &pass.frame)?, weights],
+                reads,
+                targets: [0, 1].map(|at| pass.targets.get(at).map(|page| pages[*page].target.clone())),
+                groups: pass.groups,
+            });
+        }
         Ok(Self {
-            passes: work.passes,
+            passes,
             samplers: [
                 sampler(gpu, D3D11_FILTER_MIN_MAG_MIP_POINT)?,
                 sampler(gpu, D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT)?,
             ],
-            output: output.map(|page| page.view),
-            size,
+            output: script.output.map(view),
+            size: script.size,
             clocks: (0..CLOCKS).map(|_| Clock::new(gpu)).collect::<Result<_>>()?,
-            times: Vec::new(),
-            next_time: 0,
+            times: Times::default(),
             plan,
         })
     }
@@ -597,25 +208,14 @@ impl Sharp {
     }
 
     pub fn cost(&self) -> Option<Duration> {
-        if self.times.len() < ENOUGH_TIMES {
-            return None;
-        }
-        let mut times = self.times.clone();
-        times.sort();
-        Some(times[times.len() / 2])
+        self.times.middle()
     }
 
     fn note(&mut self, gpu: &Gpu) {
         for clock in self.clocks.iter_mut().filter(|clock| clock.waiting) {
-            let Some(time) = clock.read(gpu) else {
-                continue;
-            };
-            if self.times.len() < TIMES {
-                self.times.push(time);
-            } else {
-                self.times[self.next_time] = time;
+            if let Some(time) = clock.read(gpu) {
+                self.times.add(time);
             }
-            self.next_time = (self.next_time + 1) % TIMES;
         }
     }
 
@@ -658,63 +258,18 @@ impl Sharp {
 mod tests {
     use super::*;
 
-    const HD: Size = (1920, 1080);
-
-    fn steps(mode: Mode, level: Level, source: Size, shown: Size) -> Vec<Step> {
-        plan(mode, level, source, shown).steps
-    }
-
     #[test]
-    fn the_weights_are_all_there() {
-        assert_eq!(WEIGHTS.len(), (Net::GrowSmall.start() + Net::GrowSmall.total()) * 16);
-    }
-
-    #[test]
-    fn a_bigger_screen_doubles_once() {
-        let full = |mode, shown| steps(mode, Level::Full, HD, shown);
-        let (restore, grow) = (Step::Net(Net::Restore), Step::Net(Net::Grow));
-        assert_eq!(full(Mode::A, (2560, 1440)), [restore, grow]);
-        assert_eq!(full(Mode::A, (3840, 2160)), [restore, grow]);
-        assert_eq!(full(Mode::C, (3840, 2160)), [Step::Net(Net::GrowClean)]);
-        assert_eq!(full(Mode::AA, (2560, 1440)), [restore, grow, Step::Net(Net::RestoreSmall)]);
-        assert_eq!(
-            full(Mode::BB, (2560, 1440)),
-            [Step::Net(Net::RestoreSoft), grow, Step::Resize((2560, 1440)), Step::Net(Net::RestoreSoftSmall),]
-        );
-    }
-
-    #[test]
-    fn a_small_video_doubles_twice() {
-        assert_eq!(
-            steps(Mode::A, Level::Full, (640, 480), (1920, 1440)),
-            [Step::Net(Net::Restore), Step::Net(Net::Grow), Step::Resize((960, 720)), Step::Net(Net::GrowSmall),]
-        );
-        assert_eq!(
-            steps(Mode::C, Level::Full, (640, 480), (2880, 2160)),
-            [Step::Net(Net::GrowClean), Step::Net(Net::GrowSmall)]
-        );
-        assert_eq!(steps(Mode::C, Level::Full, (1280, 720), (2816, 1584)), [Step::Net(Net::GrowClean)]);
-    }
-
-    #[test]
-    fn the_same_size_only_restores() {
-        assert_eq!(steps(Mode::A, Level::Full, HD, HD), [Step::Net(Net::Restore)]);
-        assert_eq!(steps(Mode::B, Level::Balanced, HD, HD), [Step::Net(Net::RestoreSoftSmall)]);
-        assert_eq!(steps(Mode::A, Level::Light, HD, HD), [Step::Lines]);
-        assert!(steps(Mode::C, Level::Full, HD, HD).is_empty());
-    }
-
-    #[test]
-    fn a_small_window_shrinks_first() {
-        let small = (1280, 720);
-        assert_eq!(steps(Mode::A, Level::Full, HD, small), [Step::Shrink(small), Step::Net(Net::Restore)]);
-        assert!(steps(Mode::C, Level::Balanced, HD, small).is_empty());
-    }
-
-    #[test]
-    fn shrinking_a_lot_averages() {
-        assert_eq!(taps(1920, 1280), 3);
-        assert_eq!(taps(3840, 1280), 6);
-        assert_eq!(taps(3840, 1), MOST_TAPS);
+    fn every_way_of_sharpening_has_its_shaders_ready() {
+        for mode in [Mode::A, Mode::B, Mode::C, Mode::AA, Mode::BB, Mode::CA] {
+            for level in [Level::Light, Level::Balanced, Level::Full] {
+                for source in [(640, 480), (1280, 720), (1920, 1080), (3840, 2160)] {
+                    for shown in [(960, 540), (1920, 1080), (2560, 1600), (3840, 2160), (7680, 4320)] {
+                        for shader in plan(mode, level, source, shown).shaders() {
+                            code(&shader).unwrap();
+                        }
+                    }
+                }
+            }
+        }
     }
 }

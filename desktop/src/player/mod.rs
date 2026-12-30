@@ -16,6 +16,7 @@ mod bars;
 mod bits;
 mod ending;
 mod errands;
+mod float;
 mod hands;
 mod link;
 pub mod media;
@@ -42,6 +43,7 @@ use self::small::Small;
 use self::wires::Keeping;
 use crate::look::{Words as _, u};
 use crate::nav;
+use crate::parts::caption::show_lights;
 use crate::parts::layers::{self, At};
 use crate::parts::motion;
 use crate::rules::keys::Action;
@@ -481,6 +483,8 @@ impl Player {
     fn hide_controls(&mut self, cx: &mut Context<Self>) {
         self.controls = false;
         self.pointer.set_hidden(self.shape(cx) == Shape::Full);
+        #[cfg(target_os = "linux")]
+        self.pointer.hide_until_it_moves(cx);
         self.core.update(cx, |core, _| core.set_lively(false));
         cx.notify();
     }
@@ -720,6 +724,7 @@ impl Player {
         let last = !ready && core.keeps_last();
         let barred = ready || core.switching();
         let shown = self.controls || !ready && !last;
+        show_lights(shown, window);
         let alone = self.panels.read(cx).alone();
         let taken = self.panels.read(cx).takes_the_bar();
         let poster = if ready || last { None } else { self.poster(cx) };

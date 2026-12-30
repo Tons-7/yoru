@@ -59,7 +59,7 @@ fn has_folders(cx: &App) -> bool {
 }
 
 macro_rules! page {
-    ($id:literal, $words:literal, $icon:literal, $keys:literal, $more:literal, $place:expr) => {
+    ($id:literal, $words:expr, $icon:literal, $keys:literal, $more:literal, $place:expr) => {
         Deed {
             id: $id,
             words: $words,
@@ -138,11 +138,18 @@ const DEEDS: [Deed; 17] = [
     ),
     page!("history", "Go to History", "clock", "", "watched seen", Place::History(Default::default())),
     page!("statistics", "Go to Statistics", "chart-column", "", "stats time numbers", Place::Statistics),
-    page!("local", "Go to Files on this PC", "folder", "", "local folders own", Place::Local(Default::default())),
+    page!(
+        "local",
+        concat!("Go to Files on ", here!()),
+        "folder",
+        "",
+        "local folders own",
+        Place::Local(Default::default())
+    ),
     page!("notices", "Go to Notifications", "bell", "", "alerts news", Place::Notifications),
     Deed {
         id: "scan",
-        words: "Look for new files on this PC",
+        words: concat!("Look for new files on ", here!()),
         icon: "folder-open",
         keys: "",
         goes: false,

@@ -180,7 +180,7 @@ impl Downloads {
     }
 
     fn shelf_name(&self) -> &'static str {
-        if self.told.host() { "On this PC" } else { "On the PC" }
+        if self.told.host() { concat!("On ", here!()) } else { "On the PC" }
     }
 
     pub(super) fn shelf_tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -359,7 +359,7 @@ impl Downloads {
             let look = self.watches.traffic.look(cx);
             let away = matches!(look, Look::Away);
             if !self.failed && !away && !matches!(look, Look::Failed(_)) {
-                let rows = skeleton("loading").rows(88., (124., 70.), 6);
+                let rows = skeleton("loading").rows(88., (124., 70.), 8).cards(0.);
                 return middle(div().pt(u(16.)).w(u(self.list_width(0))).child(rows).into_any_element());
             }
             let line = if away { "Yoru isn't answering." } else { "Something went wrong while loading." };

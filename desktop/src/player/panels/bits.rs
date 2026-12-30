@@ -11,7 +11,7 @@ use crate::parts::{TARGET, icon, ring, ring_inside, tip};
 
 pub const EPISODE: &str = "This episode";
 pub const SHOW: &str = "This show";
-pub const PC: &str = "This PC";
+pub const PC: &str = here!(This);
 
 pub type Press = Rc<dyn Fn(&mut Window, &mut App)>;
 

@@ -110,7 +110,7 @@ fn lines(told: &Told) -> Vec<Fact> {
     let height = if facts.height > 0 { format!("{}p", facts.height) } else { String::new() };
     let frames = match facts.drawn {
         0 => String::new(),
-        all => format!("{} of {all}", facts.dropped),
+        drawn => format!("{} of {}", facts.dropped, drawn + facts.dropped),
     };
     let shown = facts.shown_fps.map(|fps| format!("{} frames a second on screen", number(fps)));
     let shown = shown.filter(|_| !facts.smooth.contains("on screen"));

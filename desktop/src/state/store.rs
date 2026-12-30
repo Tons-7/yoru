@@ -23,6 +23,7 @@ const REFRESH_TURNS: usize = 7;
 const FED_EDIT: Duration = Duration::from_secs(3);
 const LAST_CHANGES: Duration = Duration::from_secs(3);
 const LANDING: Duration = Duration::from_secs(60);
+const SLOW: Duration = Duration::from_millis(500);
 const ONLY_IN_EVERYTHING: Topic = Topic::Accounts;
 const BROKEN: &str = "That didn't load. Try again.";
 
@@ -130,6 +131,7 @@ pub struct Store {
     updating: HashSet<EntityId>,
     lines: HashMap<&'static str, (usize, Stale)>,
     changes: u64,
+    prefs_changed: u64,
     fed: Vec<AnyEntity>,
 }
 
@@ -166,6 +168,7 @@ pub fn start(yoru: Client, folder: Option<PathBuf>, cx: &mut App) {
         updating: HashSet::new(),
         lines: HashMap::new(),
         changes: 0,
+        prefs_changed: 0,
         fed: Vec::new(),
     });
     cx.set_global(Here(store.clone()));
@@ -193,7 +196,7 @@ fn hear(word: News, store: &Entity<Store>, cx: &mut App) {
         return;
     }
     match word {
-        News::Stale(stale) => store.update(cx, |_, cx| cx.emit(Word::Stale(stale))),
+        News::Stale(stale) => store.update(cx, |store, cx| store.age(stale, cx)),
         News::Notes(notes) => slot(NewestNotes, cx).update(cx, |slot, cx| slot.put(notes, cx)),
         News::Downloads(downloads, queue) => {
             let traffic = Arc::new(Traffic { downloads, queue });
@@ -217,7 +220,7 @@ pub fn make_old(stale: Stale, cx: &mut App) {
         if stale.touches(Topic::Notes, None) || stale.touches(Topic::Downloads, None) {
             store.live.check_now();
         }
-        cx.emit(Word::Stale(stale));
+        store.age(stale, cx);
     });
 }
 
@@ -270,6 +273,15 @@ impl Store {
 
     pub fn reach(&self) -> &Reach {
         &self.reach
+    }
+
+    pub fn prefs_changed(&self) -> u64 {
+        self.prefs_changed
+    }
+
+    fn age(&mut self, stale: Stale, cx: &mut Context<Self>) {
+        self.prefs_changed += u64::from(stale.touches(Topic::Prefs, None));
+        cx.emit(Word::Stale(stale));
     }
 
     pub fn saved_since(&self) -> Option<i64> {
@@ -335,6 +347,7 @@ struct Flight<A: Ask> {
     again: bool,
     edits: Vec<Edit<A>>,
     _landing: Task<()>,
+    _slow: Task<()>,
 }
 
 pub struct Slot<A: Ask> {
@@ -454,7 +467,16 @@ impl<A: Ask> Slot<A> {
             let reply = told.await.unwrap_or_else(|_| Err(Fault::words(Trouble::Failed, BROKEN)));
             let _ = slot.update(cx, |slot, cx| slot.land(reply, cx));
         });
-        self.flight = Some(Flight { ticket, again: false, edits: Vec::new(), _landing: landing });
+        let slow = cx.spawn(async move |slot, cx| {
+            loop {
+                cx.background_executor().timer(SLOW).await;
+                let begun = |slot: &mut Self| slot.flight.as_ref().is_none_or(|flight| flight.ticket.give_seat());
+                if slot.update(cx, |slot, _| begun(slot)).unwrap_or(true) {
+                    break;
+                }
+            }
+        });
+        self.flight = Some(Flight { ticket, again: false, edits: Vec::new(), _landing: landing, _slow: slow });
     }
 
     fn land(&mut self, reply: Reply<Answer<A::Got>>, cx: &mut Context<Self>) {
@@ -932,5 +954,52 @@ impl Store {
             return Stale::default();
         }
         self.lines.remove(line).map(|(_, stale)| stale).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::mpsc::channel;
+
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::server::Place;
+    use crate::state::fetching::ShowPage;
+
+    struct Page(Vec<Watch<ShowPage>>);
+
+    #[gpui_kit::test]
+    fn slow_answers_do_not_hold_up_what_is_asked_next(cx: &mut TestAppContext) {
+        const USUAL: Duration = Duration::from_millis(200);
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let place = Place::at(&format!("http://{}", silent.local_addr().unwrap()));
+        let (tell, asked) = channel();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for caller in silent.incoming().flatten() {
+                let mut line = String::new();
+                let _ = BufReader::new(&caller).read_line(&mut line);
+                open.push(caller);
+                if line.contains("/api/anime/") && tell.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        cx.executor().allow_parking();
+        cx.update(|cx| start(Client::new(place), None, cx));
+        let page = cx.new(|cx| Page((1..=30).map(|show| watch(ShowPage(show), cx)).collect()));
+        cx.run_until_parked();
+        for turn in 1..=5 {
+            for _ in 0..6 {
+                asked.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            assert!(turn > 1 || asked.recv_timeout(USUAL).is_err());
+            cx.executor().advance_clock(SLOW);
+            cx.run_until_parked();
+        }
+        page.read_with(cx, |page, cx| assert!(page.0.iter().all(|show| show.data(cx).is_none())));
     }
 }

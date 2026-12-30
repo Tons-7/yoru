@@ -13,6 +13,7 @@ final class Layer extends SurfaceView implements SurfaceHolder.Callback {
     private static final int UP = 2;
     private static final int CANCEL = 3;
     private static final int CONTROLS = 2;
+    private static final Layer[] OWNERS = new Layer[CONTROLS + 1];
 
     private final int layer;
 
@@ -27,12 +28,16 @@ final class Layer extends SurfaceView implements SurfaceHolder.Callback {
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        OWNERS[layer] = this;
         Main.surface(layer, holder.getSurface(), width, height, getResources().getDisplayMetrics().density);
     }
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
-        Main.surfaceGone(layer);
+        if (OWNERS[layer] == this) {
+            OWNERS[layer] = null;
+            Main.surfaceGone(layer);
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")

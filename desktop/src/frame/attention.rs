@@ -48,7 +48,7 @@ fn without_catalogue((cause, since): (&str, i64)) -> Need {
     let ago = clock().relative(since);
     match cause {
         "dns" => Need::Offline,
-        "certificate" => Need::SavedCopy("Check the Wi-Fi sign-in and the clock on this PC.", ago),
+        "certificate" => Need::SavedCopy(concat!("Check the Wi-Fi sign-in and the clock on ", here!(), "."), ago),
         _ => Need::SavedCopy("It updates by itself once AniList is back.", ago),
     }
 }
@@ -70,7 +70,8 @@ impl Known<'_> {
         match self.reach {
             Some(Reach::Shut(fault)) => return vec![Need::NotConnected(fault.words.clone())],
             Some(Reach::Away) => {
-                return vec![Need::NotConnected(self.why.unwrap_or("Yoru isn't answering on this PC.").into())];
+                let why = self.why.unwrap_or(concat!("Yoru isn't answering on ", here!(), "."));
+                return vec![Need::NotConnected(why.into())];
             }
             _ => {}
         }
@@ -154,7 +155,7 @@ impl Need {
             Self::Update(version) => format!("Yoru {version} is out."),
             Self::Loading(_) => "The new version is downloading.".into(),
             Self::Reconnect(_) => "Your list stopped syncing.".into(),
-            Self::Offline => "This PC has no internet. What you downloaded still plays.".into(),
+            Self::Offline => concat!(here!(This), " has no internet. What you downloaded still plays.").into(),
             Self::SavedCopy(what, ago) => {
                 format!("AniList isn't answering, so this is Yoru's saved copy from {ago}. {what}")
             }

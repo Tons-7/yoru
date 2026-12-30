@@ -13,7 +13,7 @@ pub enum Taken {
 pub trait Codec: Sized {
     type Window: Clone;
 
-    fn open(film: &FilmShape, window: &Self::Window) -> Result<Self, String>;
+    fn open(film: &FilmShape, window: &Self::Window, own: bool) -> Result<Self, String>;
     fn feed(&mut self, fed: &Fed) -> Result<bool, String>;
     fn finish(&mut self) -> Result<bool, String>;
     fn take(&mut self, most: Duration) -> Result<Taken, String>;

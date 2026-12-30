@@ -6,6 +6,7 @@ use gpui_kit::TestSupportExt as _;
 
 use super::{icon, layers, motion};
 use crate::look::{self, Words, u};
+use crate::rules::keys::as_written_here;
 
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -63,7 +64,7 @@ impl Item {
     }
 
     pub fn keys(self, keys: impl Into<SharedString>) -> Self {
-        Self { keys: keys.into(), ..self }
+        Self { keys: as_written_here(&keys.into()).into(), ..self }
     }
 
     pub fn red(self) -> Self {

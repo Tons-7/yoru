@@ -4,8 +4,7 @@ use futures::StreamExt as _;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, MouseButton,
-    NavigationDirection, Pixels, Role, SharedString, Subscription, Task, Window, WindowControlArea, black, canvas, div,
-    white,
+    NavigationDirection, Pixels, Role, SharedString, Subscription, Task, Window, black, canvas, div, white,
 };
 use gpui_kit::TestSupportExt as _;
 
@@ -15,7 +14,7 @@ use super::media::number_of;
 use crate::look::{Words, u};
 use crate::parts::BAR;
 use crate::parts::button::{button, spinner};
-use crate::parts::caption::window_buttons;
+use crate::parts::caption::{lights_room, moves_window, window_buttons};
 use crate::parts::layers;
 use crate::state::folder;
 use crate::state::store::here;
@@ -273,6 +272,7 @@ impl Trailer {
                     .flex_1()
                     .min_w_0()
                     .items_center()
+                    .ml(lights_room(window))
                     .pl(u(16.))
                     .pt(u(8.))
                     .gap(u(4.))
@@ -283,7 +283,7 @@ impl Trailer {
                     )
                     .child(named),
             )
-            .child(div().id("drag").h(u(BAR)).w(u(120.)).flex_none().window_control_area(WindowControlArea::Drag))
+            .child(moves_window(div().id("drag").h(u(BAR)).w(u(120.)).flex_none()))
             .when(!window.is_fullscreen(), |it| it.child(window_buttons(white(), glass(0.16), leave, window, cx)))
     }
 

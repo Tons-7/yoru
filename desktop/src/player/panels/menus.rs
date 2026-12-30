@@ -90,7 +90,7 @@ pub fn picture(desk: Entity<Desk>, panels: Entity<Panels>, at: Point<Pixels>, wi
         marks.icon("flag"),
         Item::line(),
         tell("Screenshot", Do::Screenshot).icon("camera").keys(keys.hint(Action::Screenshot)).off(cannot.screenshot),
-        tell("Own window", Do::OwnWindow).icon("picture-in-picture-2").keys("W").off(cannot.own_window),
+        tell("Picture in picture", Do::OwnWindow).icon("picture-in-picture-2").keys("W").off(cannot.own_window),
         opens("Playback info", Which::Info).icon("info").keys(keys.hint(Action::Info)),
         Item::run("Keyboard shortcuts", keys::open).icon("keyboard").keys("?"),
     ];

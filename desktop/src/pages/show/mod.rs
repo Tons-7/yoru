@@ -68,6 +68,8 @@ use crate::state::tabs::Scroll;
 
 const UNDER: f32 = BAR + TALL + 8.;
 const SETTLES: Duration = Duration::from_secs(4);
+const STILL: Duration = Duration::from_millis(50);
+const GIVES_UP: Duration = Duration::from_millis(400);
 const LINE: f32 = 80.;
 const END: f32 = 64.;
 const AFTER_TOP: f32 = 16.;
@@ -115,6 +117,11 @@ pub struct Show {
     seen: Seen,
     aim: Option<Aim>,
     back: Option<Back>,
+    still: Instant,
+}
+
+pub fn next_season(show: i64, window: &Window, cx: &App) -> bool {
+    carry::waits(show, window, cx)
 }
 
 fn id_of(place: &Place) -> i64 {
@@ -181,6 +188,7 @@ impl Show {
                 there: false,
                 until: Instant::now() + SETTLES,
             }),
+            still: Instant::now(),
         };
         cx.observe(&show.whole, |_, _, cx| cx.notify()).detach();
         cx.observe(&show.note, |_, _, cx| cx.notify()).detach();
@@ -298,6 +306,8 @@ impl Show {
 
     fn put_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let row = self.marks.top(Part::Seasons);
+        let coming = self.seasons.read(cx).there(cx) == There::Coming;
+        self.still = Instant::now();
         let Some(back) = &mut self.back else { return };
         let late = Instant::now() > back.until;
         if !(late && back.there) {
@@ -305,12 +315,21 @@ impl Show {
             let most = f32::from(self.scroll.max_offset().y);
             let now = self.scroll.offset();
             self.scroll.set_offset(point(now.x, px(-wanted.min(most))));
-            back.there |= most >= wanted;
+            back.there |= most >= wanted && (back.row.is_none() || row.is_some() || !coming);
         }
         if late || (back.there && back.row.is_none()) {
             self.back = None;
         }
         cx.notify();
+    }
+
+    fn settled(&self, cx: &App) -> bool {
+        if self.back.as_ref().is_none_or(|back| back.row.is_none()) {
+            return self.arrived();
+        }
+        let still = self.still.elapsed();
+        let there = self.arrived() && still > STILL || still > GIVES_UP;
+        there && self.note.read(cx).knows(cx)
     }
 
     fn arrived(&self) -> bool {
@@ -464,7 +483,7 @@ impl Page for Show {
 
     fn ready(&self, cx: &App) -> bool {
         let whole = self.whole.read(cx);
-        self.arrived() && whole.ready(cx) && is_in(&whole.seasons(cx))
+        whole.ready(cx) && is_in(&whole.seasons(cx)) && self.settled(cx)
     }
 
     fn refresh(&mut self, _: &mut Window, cx: &mut Context<Self>) {

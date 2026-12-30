@@ -6,6 +6,7 @@ const BESIDE: f32 = 24.;
 const LINE: f32 = 20.;
 const VERY_LOW: f32 = 440.;
 const LIFT: f32 = 58.;
+const WIDER: f32 = 1.2;
 
 fn low(space: Space) -> bool {
     space.class <= Class::M && space.height < VERY_LOW
@@ -78,6 +79,10 @@ impl Plan {
             tall: room.buttons - 12. - top,
             most,
         }
+    }
+
+    pub fn wider(self) -> Self {
+        Self { title_width: (self.title_width * WIDER).min(self.free), ..self }
     }
 
     pub fn long(self) -> Self {

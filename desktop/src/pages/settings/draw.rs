@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, AnyView, App, Entity, SharedString, Window, div};
 
 use super::account::{Import, NameCards, Trackers};
-use super::bits::{GONE, gone, small, stack, told, tone};
+use super::bits::{Below, GONE, gone, small, stack, told, tone};
 use super::colour::Themes;
 use super::devices::{self, Duck, Pair, Pairing, Wall};
 use super::face::Face;
@@ -132,6 +132,25 @@ fn from_piece(piece: &AnyView, cx: &App) -> Option<AnyElement> {
     piece.clone().downcast::<Trial>().ok().map(|trial| Trial::run_button(&trial, cx))
 }
 
+fn is_empty(piece: &AnyView, cx: &App) -> bool {
+    fn own<V: Below + 'static>(piece: &AnyView, cx: &App) -> Option<bool> {
+        piece.clone().downcast::<V>().ok().map(|view| view.read(cx).empty(cx))
+    }
+    own::<Trackers>(piece, cx)
+        .or_else(|| own::<Face>(piece, cx))
+        .or_else(|| own::<Leftovers>(piece, cx))
+        .or_else(|| own::<Pairing>(piece, cx))
+        .or_else(|| own::<Wall>(piece, cx))
+        .or_else(|| own::<Jimaku>(piece, cx))
+        .or_else(|| own::<Hidden>(piece, cx))
+        .or_else(|| own::<about::Versions>(piece, cx))
+        .unwrap_or(false)
+}
+
+fn unseen(piece: AnyView) -> AnyElement {
+    div().absolute().size_0().child(piece).into_any_element()
+}
+
 fn control(entry: &Entry, ground: &Entity<Ground>, off: Option<SharedString>, cx: &App) -> Option<AnyElement> {
     match entry.id {
         "display.theme" | "profile-name" => return None,
@@ -219,6 +238,8 @@ fn noted(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, cx: &Ap
 pub fn panel(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, cx: &App) -> gpui::Stateful<gpui::Div> {
     let look = look::of(cx);
     let fault = entry.fault.clone().filter(|_| !SPEAK.contains(&entry.id));
+    let (quiet, piece): (Option<_>, Option<_>) =
+        if piece.as_ref().is_some_and(|piece| is_empty(piece, cx)) { (piece, None) } else { (None, piece) };
     let parts = noted(entry, ground, piece, cx).into_iter().enumerate();
     let parts = parts.map(|(at, part)| hold(ground, entry.id, &format!("below-{at}"), part, true, cx));
     div()
@@ -237,6 +258,7 @@ pub fn panel(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, cx:
                 stack()
                     .mt(gpui::px(-1.))
                     .children(parts)
+                    .children(quiet.map(unseen))
                     .children(fault.map(|why| told("panel-fault", Tone::Bad, why, cx))),
             ),
         )
@@ -275,8 +297,13 @@ pub fn row(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, how: 
         let back = hold(ground, id, "back", back_button(entry, ground), false, cx);
         made = made.changed(entry.default_words.clone(), back);
     }
+    let (quiet, piece): (Option<_>, Option<_>) =
+        if piece.as_ref().is_some_and(|piece| is_empty(piece, cx)) { (piece, None) } else { (None, piece) };
     for (at, below) in noted(entry, ground, piece, cx).into_iter().enumerate() {
         made = made.below(hold(ground, id, &format!("below-{at}"), below, true, cx));
+    }
+    if let Some(quiet) = quiet {
+        made = made.below(unseen(quiet));
     }
     if let Some(follow) = &ground.read(cx).follow {
         made = made.below(follow.row(id, cx));

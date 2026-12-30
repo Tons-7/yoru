@@ -5,7 +5,6 @@ pub mod downloads;
 pub mod episodes;
 pub mod history;
 pub mod home;
-mod later;
 pub mod library;
 pub mod local;
 pub mod notices;
@@ -156,7 +155,7 @@ pub fn make(place: &Place, spot: Spot, window: &mut Window, cx: &mut App) -> Liv
     match place {
         Place::Home => page!(home::Home),
         Place::Show(_) => page!(show::Show),
-        Place::Watch(_) => page!(later::Later),
+        Place::Watch(watch) => make(&Place::Show(watch.show), spot, window, cx),
         Place::Browse(_) => page!(browse::Browse),
         Place::Schedule(_) => page!(schedule::Schedule),
         Place::Library(_) => page!(library::Library),

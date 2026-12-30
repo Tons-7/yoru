@@ -253,7 +253,7 @@ pub const PANELS: [(&str, &str); 5] = [
     ("Episodes panel", "E"),
     ("Audio & subtitles", "A"),
     ("Player settings", "O"),
-    ("Own window", "W"),
+    ("Picture in picture", "W"),
     ("Choose release", "R"),
 ];
 
@@ -292,6 +292,18 @@ pub fn keycaps(key: &str) -> Vec<String> {
 
 pub fn key_text(key: &str) -> String {
     keycaps(key).join("+")
+}
+
+fn with_signs(keys: &str) -> String {
+    let own = keys.replace("Ctrl + Shift + Tab", "⌃⇧Tab").replace("Ctrl + Tab", "⌃Tab");
+    let signs = [("Ctrl", "⌘"), ("Shift", "⇧"), ("Alt", "⌥")];
+    signs.into_iter().fold(own, |text, (word, sign)| {
+        [" + ", "+", " "].into_iter().fold(text, |text, between| text.replace(&format!("{word}{between}"), sign))
+    })
+}
+
+pub fn as_written_here(keys: &str) -> String {
+    if cfg!(target_os = "macos") { with_signs(keys) } else { keys.to_string() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,6 +448,14 @@ mod tests {
     const SHIFT: Modifiers = Modifiers { shift: true, ctrl: false, alt: false, win: false };
     const CTRL: Modifiers = Modifiers { shift: false, ctrl: true, alt: false, win: false };
     const ALT_GR: Modifiers = Modifiers { shift: false, ctrl: true, alt: true, win: false };
+
+    #[test]
+    fn a_mac_shows_its_own_signs() {
+        assert_eq!(["Ctrl K", "Ctrl+C", "Ctrl Shift T"].map(with_signs), ["⌘K", "⌘C", "⌘⇧T"]);
+        assert_eq!(["Ctrl + 1 to 5", "Alt+Home", "Shift + D"].map(with_signs), ["⌘1 to 5", "⌥Home", "⇧D"]);
+        assert_eq!(with_signs("Ctrl + Tab, Ctrl + Shift + Tab"), "⌃Tab, ⌃⇧Tab");
+        assert_eq!(["Shift", "Delete", "F6"].map(with_signs), ["Shift", "Delete", "F6"]);
+    }
 
     fn press(key: &str) -> Press {
         Press::new(key, Some(key).filter(|k| k.chars().count() == 1), Modifiers::default(), false)

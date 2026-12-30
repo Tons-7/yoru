@@ -69,7 +69,7 @@ impl Ui {
         self.app.update(|cx| {
             let opened = cx.open_window(options, {
                 let pane = pane.clone();
-                move |window, cx| cx.new(|cx| Controls::new(pane.words(), window, cx))
+                move |window, cx| cx.new(|cx| Controls::new(pane.words(), pane.solid(), window, cx))
             });
             cx.spawn(async move |_| {
                 match opened.await {
@@ -161,6 +161,12 @@ pub fn frame(_nanos: i64) {
     let Some(ui) = ui() else { return };
     if !ui.pane.frame() && ui.pane.ready() {
         ui.controls(|controls, cx| controls.look(cx));
+    }
+}
+
+pub fn press(key: i32) {
+    if let Some(ui) = ui() {
+        ui.controls(|controls, cx| controls.press(key, cx));
     }
 }
 

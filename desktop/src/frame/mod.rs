@@ -5,6 +5,7 @@ mod cover;
 mod dock;
 mod ends;
 pub mod glow;
+pub mod menus;
 mod rail;
 mod room;
 mod slide;
@@ -28,13 +29,14 @@ use self::cover::Cover;
 use self::dock::Dock;
 use self::ends::Ends;
 use self::slide::{Pages, Slide, passing};
-use self::swap::Swap;
+use self::swap::{Swap, WAITS, WAITS_FOR_A_SEASON};
 use crate::actions;
 use crate::look::{self, Words, u};
 use crate::nav::{self, Spot};
 use crate::pages::notices::DeviceCards;
 use crate::pages::people::{Face, Teller};
 use crate::pages::{self, Living};
+use crate::parts::caption::show_lights;
 use crate::parts::layers::{self, Layers};
 use crate::parts::toast::{self, Toasts};
 use crate::parts::{docked, flight, is_letter, keep_below, motion};
@@ -190,7 +192,8 @@ impl Frame {
             frame.looking = cx.spawn_in(window, async move |_, cx| {
                 cx.background_executor().timer(MINIMISING).await;
                 let look = |window: &mut Window, cx: &mut App| {
-                    Self::put_away(number_of(window).is_some_and(minimised), window, cx);
+                    let unseen = cfg!(target_os = "linux") && !window.is_visible();
+                    Self::put_away(unseen || number_of(window).is_some_and(minimised), window, cx);
                 };
                 cx.update(look).ok();
             });
@@ -312,7 +315,8 @@ impl Frame {
             return None;
         }
         let seen = self.swap.as_ref().filter(|swap| swap.waits()).map_or(*old, |swap| swap.old);
-        Some(Swap::new(seen))
+        let season = pages::show::next_season(*show, window, cx);
+        Some(Swap::new(seen, if season { WAITS_FOR_A_SEASON } else { WAITS }))
     }
 
     fn swapping(&self, entry: u64, window: &Window, cx: &App) -> Option<Vec<AnyElement>> {
@@ -444,6 +448,9 @@ impl Render for Frame {
         let entry = self.shown.as_ref().map(|(entry, _)| *entry).unwrap_or_default();
         let top = nav::yoru(cx).read(cx).top(entry);
         let covered = self.trailer.is_some() || nav::yoru(cx).read(cx).desk.covered(self.id);
+        if !covered || self.trailer.is_some() {
+            show_lights(true, window);
+        }
         let growing = self.trailer.is_none() && self.player.as_ref().is_some_and(|player| player.read(cx).growing(cx));
         let hidden = covered && !growing;
         let pages = if hidden { Vec::new() } else { self.pages(window, cx) };

@@ -308,6 +308,10 @@ impl Downloads {
     }
 
     pub(super) fn fold(&mut self, line: &Line, cx: &mut Context<Self>) {
+        self.pressed = self.find(&line.key).and_then(|(column, at)| {
+            let above = usize::from(matches!(line.body, Body::More(..)));
+            self.columns[column].lines.get(at.checked_sub(above)?).map(|line| line.key.clone())
+        });
         match &line.body {
             Body::Run(run, _) => self.folds.toggle(run, &self.blocks),
             Body::More(run, _) => self.folds.show_more(run),

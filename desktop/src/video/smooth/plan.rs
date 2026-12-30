@@ -149,6 +149,7 @@ pub fn wants_precise(size: (u32, u32)) -> bool {
 pub enum Kind {
     #[default]
     Moving,
+    #[cfg_attr(any(feature = "cross", not(windows)), allow(dead_code))]
     Cut,
     Held,
 }
@@ -469,7 +470,7 @@ pub fn hint(rate: Rate, screen: f64, source: f64, running: Option<f64>) -> Strin
         return format!("{fps} fps, {times}× the episode's frame rate.");
     }
     match running.map(f64::round).filter(|running| *running < fps) {
-        Some(running) => format!("{running} fps for now, so this PC keeps up."),
+        Some(running) => format!("{running} fps for now, so {} keeps up.", here!()),
         None => format!("{fps} fps, the best fit for this screen."),
     }
 }
@@ -900,7 +901,7 @@ mod tests {
     #[test]
     fn texts_name_real_numbers() {
         assert_eq!(hint(Rate::Auto, 120., ANIME, None), "120 fps, the best fit for this screen.");
-        assert_eq!(hint(Rate::Auto, 120., ANIME, Some(60.)), "60 fps for now, so this PC keeps up.");
+        assert_eq!(hint(Rate::Auto, 120., ANIME, Some(60.)), concat!("60 fps for now, so ", here!(), " keeps up."));
         assert_eq!(hint(Rate::Lowest, 240., ANIME, None), "48 fps, 2× the episode's frame rate.");
         assert_eq!(hint(Rate::Highest, 60., ANIME, None), "60 fps, 2.5× the episode's frame rate.");
     }

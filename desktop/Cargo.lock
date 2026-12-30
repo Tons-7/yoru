@@ -1960,6 +1960,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "flyhigh-engine"
+version = "0.26.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "flyhigh-options",
+ "half",
+ "libm",
+ "pollster 1.0.3",
+ "serde",
+ "serde_json",
+ "wgpu",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "flyhigh-options"
+version = "0.26.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2667,8 +2692,6 @@ dependencies = [
 [[package]]
 name = "gpui-fast-linux"
 version = "0.1.25"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05796e1ab939aebe69ca4bd51f33076a7528a71c228c5f257b325be17cb1b39a"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_unix 0.24.2",
@@ -4904,6 +4927,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-location"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca347214e24bc973fc025fd0d36ebb179ff30536ed1f80252706db19ee452009"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-core-services"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5076,6 +5109,20 @@ dependencies = [
  "bitflags 2.13.3",
  "block2 0.6.2",
  "objc2 0.6.5",
+ "objc2-core-location",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-web-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2e5aaab980c433cf470df9d7af96a7b46a9d892d521a2cbbb2f8a4c16751e7f"
+dependencies = [
+ "bitflags 2.13.3",
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
 ]
 
@@ -8621,15 +8668,23 @@ name = "yoru-desktop"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "cc",
  "cpal",
  "dirs 6.0.0",
  "embed-resource",
  "encoding_rs",
+ "flyhigh-engine",
  "futures",
  "gpui-kit",
  "image",
  "jiff 1.1.1",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
+ "objc2-web-kit",
  "png",
  "raw-window-handle",
  "regex",
@@ -8638,8 +8693,13 @@ dependencies = [
  "unicode-properties",
  "unicode-script",
  "ureq",
+ "wayland-client",
+ "wayland-protocols",
  "webview2-com",
+ "wgpu",
  "windows 0.62.2",
+ "x11rb",
+ "zbus 6.11.0",
 ]
 
 [[package]]

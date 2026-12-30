@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 
+pub mod afloat;
 pub mod browser;
+#[cfg(target_os = "linux")]
+mod bus;
 pub mod identity;
 pub mod link;
 pub mod motion;
@@ -13,6 +16,8 @@ pub mod web;
 use std::sync::{Arc, Mutex};
 
 use futures::channel::mpsc;
+
+pub const APP_ID: &str = "app.yoru.Yoru";
 
 const WAITING_NEWS: usize = 64;
 
@@ -35,6 +40,22 @@ impl<T> Post<T> {
 pub fn post<T>() -> (Post<T>, News<T>) {
     let (way, news) = mpsc::channel(WAITING_NEWS);
     (Post(Arc::new(Mutex::new(way))), news)
+}
+
+#[cfg(unix)]
+fn apart(command: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::unix::process::CommandExt as _;
+
+    let leave = || if unsafe { libc::setsid() } == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) };
+    unsafe { command.pre_exec(leave) }
+}
+
+#[cfg(unix)]
+fn let_go(mut child: std::process::Child) {
+    let wait = move || {
+        let _ = child.wait();
+    };
+    let _ = std::thread::Builder::new().name("other-program".into()).stack_size(64 << 10).spawn(wait);
 }
 
 #[cfg(test)]

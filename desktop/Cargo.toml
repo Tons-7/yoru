@@ -26,7 +26,46 @@ regex = "1"
 unicode-properties = "0.1.3"
 unicode-script = "0.5.9"
 
+[target.'cfg(not(windows))'.dependencies]
+flyhigh-engine = { path = "vendor/flyhigh/crates/flyhigh-engine" }
+wgpu = { version = "=31.0.1", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "gles"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-user-notifications = "0.3.2"
+objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-app-kit",
+    "WKFrameInfo",
+    "WKNavigation",
+    "WKNavigationAction",
+    "WKNavigationDelegate",
+    "WKPreferences",
+    "WKSecurityOrigin",
+    "WKUIDelegate",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebpagePreferences",
+    "WKWebsiteDataStore",
+    "WKWindowFeatures",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+x11rb = { version = "0.13.2", features = ["randr"] }
+zbus = { version = "6.11", default-features = false, features = ["default-rt", "proxy", "service"] }
+
 [target.'cfg(windows)'.dependencies]
+flyhigh-engine = { path = "vendor/flyhigh/crates/flyhigh-engine", optional = true }
+wgpu = { version = "=31.0.1", default-features = false, features = ["std", "wgsl", "dx12"], optional = true }
 webview2-com = "0.39.1"
 windows = { version = "0.62", features = [
     "Data_Xml_Dom",
@@ -65,7 +104,11 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[patch.crates-io]
+gpui-fast-linux = { path = "vendor/gpui-fast-linux" }
+
 [features]
+cross =["dep:wgpu", "dep:flyhigh-engine"]
 driver = ["gpui-kit/driver"]
 measure = ["gpui-kit/driver-in-release", "driver"]
 

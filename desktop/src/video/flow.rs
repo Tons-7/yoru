@@ -5,11 +5,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Error, Result, anyhow, bail, ensure};
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 use super::av::{Decoder, Frame, Kind, Look, Media, Mixed, Mixer, Packet, Read, Track};
 use super::choose::{self, Wanted};
 use super::facts::FileFacts;
+use super::gpu::Device;
 use super::smooth::{Feeder, Moment};
 use super::soften::{self, Card, Softener};
 use super::sound::{GAP, Shared as Sound, Speaker};
@@ -68,6 +68,7 @@ pub struct Source {
 pub enum Kept {
     Frame(#[allow(dead_code)] Frame),
     Card(Arc<Card>),
+    #[cfg_attr(any(feature = "cross", not(windows)), allow(dead_code))]
     Planes(#[allow(dead_code)] [Vec<u8>; 3]),
 }
 
@@ -224,7 +225,7 @@ struct Core {
 }
 
 struct Helper {
-    device: ID3D11Device,
+    device: Device,
     softener: Option<Softener>,
     on: bool,
     failed: u32,
@@ -850,7 +851,7 @@ impl Core {
         }
     }
 
-    fn video(&self, mut decoder: Decoder, device: ID3D11Device) {
+    fn video(&self, mut decoder: Decoder, device: Device) {
         let mut helper = Helper { device, softener: None, on: false, failed: 0 };
         let (mut turn, mut next) = (0, 0.);
         while let Some(taken) = self.take(Kind::Video, turn, None) {
@@ -1096,7 +1097,7 @@ impl Core {
         self: &Arc<Self>,
         media: &mut Media,
         wanted: &Wanted,
-        device: &ID3D11Device,
+        device: &Device,
         threads: &mut Vec<JoinHandle<()>>,
     ) -> Result<Plan> {
         let tracks = media.tracks();
@@ -1202,7 +1203,7 @@ impl Core {
         Ok(plan)
     }
 
-    fn work(self: &Arc<Self>, wanted: &Wanted, device: &ID3D11Device) -> Result<()> {
+    fn work(self: &Arc<Self>, wanted: &Wanted, device: &Device) -> Result<()> {
         super::library::ready().map_err(|why| anyhow!(why))?;
         let mut tries = 0;
         let mut media = loop {
@@ -1430,7 +1431,7 @@ fn pick(tracks: &[Track], kind: Kind) -> Option<i32> {
 }
 
 impl Flow {
-    pub fn open(from: Source, device: ID3D11Device, early: Option<Feeder<Shot>>) -> Result<Self> {
+    pub fn open(from: Source, device: Device, early: Option<Feeder<Shot>>) -> Result<Self> {
         let Source { url, headers, volume, wanted } = from;
         let core = Arc::new(Core {
             state: Mutex::new(State { link: (url, headers), playing: true, fresh: true, ..State::default() }),

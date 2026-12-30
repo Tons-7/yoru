@@ -97,6 +97,14 @@ pub fn told(id: impl Into<ElementId>, tone: Tone, words: impl Into<SharedString>
         .into_any_element()
 }
 
+pub trait Below {
+    fn empty(&self, cx: &App) -> bool;
+}
+
+pub fn silent(id: &str, cx: &App) -> bool {
+    own::fault(id, cx).is_none() && own::told(id, cx).is_none()
+}
+
 pub fn answer(id: &str, cx: &App) -> Option<AnyElement> {
     let fault = own::fault(id, cx).map(|words| (Tone::Bad, words));
     let (tone, words) = fault.or_else(|| own::told(id, cx).map(|words| (Tone::Good, words)))?;

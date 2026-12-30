@@ -166,6 +166,7 @@ pub struct Downloads {
     still: Option<Instant>,
     waiting: Task<()>,
     under: Option<String>,
+    pressed: Option<String>,
     at: Option<String>,
     at_place: usize,
     stop: Option<usize>,
@@ -263,6 +264,7 @@ impl Downloads {
             still: None,
             waiting: Task::ready(()),
             under: None,
+            pressed: None,
             at: None,
             at_place: 0,
             stop: None,
@@ -416,6 +418,7 @@ impl Downloads {
             busy.append(&mut shelf);
         }
         let room = store::known(&DriveSpace, cx);
+        let pressed = self.pressed.take();
         for (at, mut lines) in [busy, shelf].into_iter().enumerate() {
             if still {
                 let old: Vec<Line> =
@@ -436,7 +439,7 @@ impl Downloads {
                 heights.push(line.height(tall, self.picked.on) + more);
             }
             let unit = f32::from(window.rem_size()) / 16.;
-            self.columns[at].fill(lines, &heights, unit, self.under.as_deref());
+            self.columns[at].fill(lines, &heights, unit, pressed.as_deref(), self.under.as_deref());
             self.columns[at].faces = faces;
         }
         self.keep_current(window, cx);

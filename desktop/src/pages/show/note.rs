@@ -50,6 +50,10 @@ impl Note {
         }
     }
 
+    pub fn knows(&self, cx: &App) -> bool {
+        !matches!(self.copies.look(cx), Look::Loading)
+    }
+
     pub fn says(&self, cx: &App) -> Option<Say> {
         let whole = self.whole.read(cx);
         let look = whole.look(cx);

@@ -24,7 +24,7 @@ const SYNCED: &str = "The episodes folder is synced by OneDrive, so every episod
 const POINTS: [(&str, &str, &str); 3] = [
     ("play", "Plays while it downloads", "Pick an episode and it starts, without waiting for the whole file."),
     ("user", "Keeps your list", "Progress goes to AniList or MyAnimeList, and comes back from them."),
-    ("smartphone", "Phone and TV too", "Watch on your other devices once this PC is set up."),
+    ("smartphone", "Phone and TV too", concat!("Watch on your other devices once ", here!(), " is set up.")),
 ];
 
 fn muted(words: impl Into<SharedString>, cx: &App) -> Div {
@@ -206,7 +206,7 @@ impl Setup {
         column()
             .child(titled("AniList", self.rows(&["anilist"], window, cx), cx))
             .child(titled("MyAnimeList", self.rows(&["mal"], window, cx), cx))
-            .child(muted("Without either, Yoru keeps a list of its own on this PC.", cx))
+            .child(muted(concat!("Without either, Yoru keeps a list of its own on ", here!(), "."), cx))
             .child(self.rows(&["profile-picture", "profile-name"], window, cx))
     }
 

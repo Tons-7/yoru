@@ -4,13 +4,15 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context as _, Result, bail};
-use windows::Win32::Foundation::{HANDLE, HMODULE};
+use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::core::{HSTRING, PCSTR};
 
+use super::super::gpu::Gpu;
 use super::plan::Kind;
+use super::share::{Canvas, Fence};
 
 const LIBRARY: &str = "flyhigh.dll";
 const MODEL: [&str; 3] = ["graph.json", "flyhighfg.json", "flyhighfg.bin"];
@@ -272,7 +274,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn open(library: Arc<Library>, files: &Files, card: &str, done: HANDLE) -> Result<Rc<Self>> {
+    pub fn open(_: &Gpu, library: Arc<Library>, files: &Files, card: &str, done: &Fence) -> Result<Rc<Self>> {
         let (tuning, model, card) = (path_text(&files.tuning)?, path_text(&files.model)?, CString::new(card)?);
         let mut options = library.engine_options(size_of::<EngineOptions>())?;
         options.backend = VULKAN;
@@ -284,7 +286,7 @@ impl Engine {
         let engine = library.made(unsafe { (library.calls.fh_engine_create)(&options) })?;
         let mut made = Self { library: library.clone(), engine, model: null, done: null };
         made.model = library.made(unsafe { (library.calls.fh_model_load)(model.as_ptr()) })?;
-        made.done = library.made(unsafe { (library.calls.fh_d3d11_fence_import)(engine, done.0 as isize) })?;
+        made.done = library.made(unsafe { (library.calls.fh_d3d11_fence_import)(engine, done.handle.0 as isize) })?;
         Ok(Rc::new(made))
     }
 
@@ -351,17 +353,17 @@ impl Stream {
         self.engine.library.good(code)
     }
 
-    pub fn add_input(&self, handle: HANDLE) -> Result<usize> {
+    pub fn add_input(&self, canvas: &Canvas) -> Result<usize> {
         let (width, height) = self.size;
         let call = self.calls().fh_stream_import_d3d11;
-        let slot = unsafe { call(self.stream, self.engine.engine, handle.0 as isize, width, height) };
+        let slot = unsafe { call(self.stream, self.engine.engine, canvas.handle.0 as isize, width, height) };
         Ok(self.good(slot)? as usize)
     }
 
-    pub fn add_output(&self, handle: HANDLE) -> Result<usize> {
+    pub fn add_output(&self, canvas: &Canvas) -> Result<usize> {
         let (width, height) = self.size;
         let call = self.calls().fh_stream_import_output_d3d11;
-        let slot = unsafe { call(self.stream, self.engine.engine, handle.0 as isize, width, height) };
+        let slot = unsafe { call(self.stream, self.engine.engine, canvas.handle.0 as isize, width, height) };
         Ok(self.good(slot)? as usize)
     }
 

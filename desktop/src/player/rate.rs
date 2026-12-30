@@ -1,10 +1,11 @@
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, FocusHandle, Focusable, SharedString, Window, div};
+use gpui::{AnyElement, App, Context, Entity, FocusHandle, Focusable, SharedString, Window, div};
+use gpui_kit::TestSupportExt as _;
 
 use super::core::Core;
 use super::ending::ask_score_off;
 use crate::images::picture;
-use crate::look::{self, Words, u};
+use crate::look::{self, Look, Words, u};
 use crate::parts::button::button;
 use crate::parts::controls::{stars, switch};
 use crate::parts::layers;
@@ -14,6 +15,7 @@ use crate::state::fetching::AccountList;
 use crate::state::store::{Change, Watch, watch};
 
 const WIDTH: f32 = 640.;
+const SMALL: f32 = 304.;
 
 #[derive(Default, PartialEq)]
 enum Told {
@@ -24,7 +26,8 @@ enum Told {
     Failed(SharedString),
 }
 
-struct Rate {
+pub struct Rate {
+    small: Option<Entity<Core>>,
     show: i64,
     title: SharedString,
     cover: SharedString,
@@ -43,11 +46,20 @@ impl Focusable for Rate {
     }
 }
 
-pub fn open(core: &Entity<Core>, window: &mut Window, cx: &mut App) -> u64 {
+fn asked(title: &str) -> String {
+    format!("How was {title}?")
+}
+
+pub fn small(core: &Entity<Core>, cx: &mut App) -> Entity<Rate> {
+    make(core, Some(core.clone()), cx)
+}
+
+fn make(core: &Entity<Core>, small: Option<Entity<Core>>, cx: &mut App) -> Entity<Rate> {
     let read = core.read(cx);
     let facts = read.facts().clone();
     let what = read.with_ahead(cx, |ahead| ahead.finished_words()).unwrap_or_default();
-    let rate = cx.new(|cx| Rate {
+    cx.new(|cx| Rate {
+        small,
         show: facts.show,
         title: facts.title.clone(),
         cover: facts.cover.clone(),
@@ -58,8 +70,13 @@ pub fn open(core: &Entity<Core>, window: &mut Window, cx: &mut App) -> u64 {
         quiet: false,
         accounts: watch(AccountList, cx),
         focus: cx.focus_handle(),
-    });
-    let id = layers::dialog(format!("How was {}?", facts.title), rate, WIDTH, window, cx);
+    })
+}
+
+pub fn open(core: &Entity<Core>, window: &mut Window, cx: &mut App) -> u64 {
+    let rate = make(core, None, cx);
+    let title = asked(&rate.read(cx).title);
+    let id = layers::dialog(title, rate, WIDTH, window, cx);
     let core = core.clone();
     if id == 0 {
         core.update(cx, |core, cx| core.rated(cx));
@@ -108,6 +125,43 @@ impl Rate {
     }
 }
 
+impl Rate {
+    fn card(&self, core: Entity<Core>, note: SharedString, look: &Look, cx: &Context<Self>) -> AnyElement {
+        let view = cx.entity();
+        let words = if self.score > 0 { "Done" } else { "Not now" };
+        let close = button("own-rated", words).on_click(move |_, _, cx| core.update(cx, |core, cx| core.rated(cx)));
+        let shown = if note.is_empty() { self.what.clone() } else { note };
+        div()
+            .id("own-rate")
+            .occlude()
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .track_focus(&self.focus)
+            .w(u(SMALL))
+            .p(u(12.))
+            .rounded(u(12.))
+            .bg(look.float)
+            .text_color(look.text)
+            .flex()
+            .flex_col()
+            .gap(u(8.))
+            .child(div().label_words().truncate().child(asked(&self.title)))
+            .child(stars("own-score", self.score).centred().on_change(move |score, _, cx| {
+                view.update(cx, |rate, cx| rate.save(score, cx));
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .child(div().flex_1().min_w_0().small_words().text_color(look.muted).truncate().child(shown))
+                    .child(close),
+            )
+            .test_support()
+            .into_any_element()
+    }
+}
+
 impl Render for Rate {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
@@ -120,6 +174,9 @@ impl Render for Rate {
             Told::Saved => score_note(self.score, true, accounts).into(),
             Told::Failed(words) => words.clone(),
         };
+        if let Some(core) = self.small.clone() {
+            return self.card(core, note, &look, cx);
+        }
         div()
             .track_focus(&self.focus)
             .flex()
@@ -163,5 +220,6 @@ impl Render for Rate {
                     },
                 ),
             ))
+            .into_any_element()
     }
 }

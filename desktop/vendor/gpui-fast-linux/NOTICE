@@ -1,0 +1,8 @@
+GPUI Fast for Linux (gpui-fast-linux 0.1.25)
+https://github.com/longbridge/gpui-fast
+
+This copy was changed for Yoru. In src/fast/composition/occluders.rs only the solid part of a rounded
+box counts as covering the film, and icons and pictures no longer count, so no black boxes or corners
+are drawn around them over a playing film on X11.
+
+Licensed under the Apache License, Version 2.0. See LICENSE.

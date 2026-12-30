@@ -218,6 +218,12 @@ impl Slides {
         let long = slide.title.chars().count() > LONG || (small && wraps(32.));
         let most = room::title_lines(space);
         let close = small && most > 1 && long && wraps(28.);
+        let letters = Letters::title(look::stage_size(space.class, long).0);
+        let cut = letters.lines(&slide.title, room.words, window) > most;
+        let title_width = match cut {
+            true => room.words,
+            false => letters.balanced(&slide.title, room.words, window),
+        };
         let facts = div().min_w_0().truncate().body_words().text_color(look.body);
         let lines = match space.class {
             _ if space.height < 640. => 0,
@@ -239,11 +245,11 @@ impl Slides {
                         .id("slide-title")
                         .role(Role::Heading)
                         .aria_label(slide.title.clone())
-                        .w_full()
+                        .w(u(title_width))
+                        .max_w_full()
                         .stage_words(space.class, long)
                         .text_color(look.text)
-                        .line_clamp(most)
-                        .text_ellipsis()
+                        .when(cut, |it| it.line_clamp(most).text_ellipsis())
                         .child(slide.title.clone()),
                 )
                 .child(

@@ -54,6 +54,10 @@ impl Canvas {
             Ok(Self { texture, view: view.context("no view")?, target: target.context("no target")?, handle })
         }
     }
+
+    pub fn copy_from(&self, gpu: &Gpu, other: &Self) {
+        unsafe { gpu.context.CopyResource(&self.texture, &other.texture) };
+    }
 }
 
 impl Drop for Canvas {

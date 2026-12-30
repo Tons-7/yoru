@@ -25,6 +25,7 @@ import (
 	"yoru/internal/jobs"
 	"yoru/internal/library"
 	"yoru/internal/mal"
+	"yoru/internal/owner"
 	"yoru/internal/power"
 	"yoru/internal/push"
 	"yoru/internal/store"
@@ -147,6 +148,7 @@ type Server struct {
 
 	tokenMu     sync.RWMutex
 	token       string
+	owner       owner.Secret
 	proxyMu     sync.Mutex
 	proxy       proxySeen
 	grantSecret []byte
@@ -205,6 +207,7 @@ type Deps struct {
 	Desktop    *desktop.App
 	AppLeft    func() bool
 	Token      string
+	Owner      owner.Secret
 	Log        *slog.Logger
 }
 
@@ -240,6 +243,7 @@ func New(d Deps) *Server {
 		desktop:      d.Desktop,
 		appLeft:      d.AppLeft,
 		token:        d.Token,
+		owner:        d.Owner,
 		grantSecret:  randomBytes(32),
 		fonts:        map[string][]transcode.FontFile{},
 		fontJobs:     map[string]struct{}{},
@@ -561,7 +565,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		app.ServeHTTP(w, r)
 	})
-	return s.logging(s.guard(root))
+	return s.logging(s.judge(s.guard(root)))
 }
 
 func (s *Server) continueWatching(w http.ResponseWriter, r *http.Request) {

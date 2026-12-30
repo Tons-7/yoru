@@ -13,6 +13,7 @@ const MUTED: &str = "yoru.player.muted";
 const RATE: &str = "yoru.player.rate";
 const SUBTITLE_SIZE: &str = "yoru.player.subScale";
 const CORNER: &str = "yoru.mini.corner";
+const SMALL_WIDE: &str = "yoru.mini.width";
 const FULL: &str = "yoru.player.full";
 const OWN_WINDOW: &str = "yoru.player.window";
 const PANEL: &str = "yoru.player.panel";
@@ -118,6 +119,10 @@ impl Device<'_> {
         Corner::ALL.into_iter().find(|corner| corner.word() == self.word(CORNER)).unwrap_or_default()
     }
 
+    pub fn small_wide(&self) -> Option<f32> {
+        self.word(SMALL_WIDE).parse::<f32>().ok().filter(|wide| wide.is_finite() && *wide > 0.)
+    }
+
     pub fn opens_full(&self) -> bool {
         self.word(own::PLAYER_LEFT) != "false" && self.word(FULL) == "true"
     }
@@ -145,7 +150,7 @@ pub fn start(cx: &mut App) {
 
 fn store(key: &str, value: &str, cx: &mut App) {
     if let Err(why) = own::set(key, value, cx) {
-        eprintln!("keeping {key} on this PC: {why}");
+        eprintln!("keeping {key} on {}: {why}", here!());
     }
 }
 
@@ -178,6 +183,10 @@ pub fn keep_volume(volume: f32, muted: bool, cx: &mut App) {
 
 pub fn keep_corner(corner: Corner, cx: &mut App) {
     keep(CORNER, corner.word(), cx);
+}
+
+pub fn keep_small_wide(wide: f32, cx: &mut App) {
+    keep(SMALL_WIDE, wide.round(), cx);
 }
 
 pub fn keep_full(full: bool, cx: &mut App) {
@@ -218,6 +227,9 @@ mod tests {
         assert_eq!(device(&[(RATE, "1.5")]).rate(), 1.5);
         assert_eq!(device(&[(OWN_WINDOW, "-40,20,480")]).own_window(), Some([-40., 20., 480.]));
         assert_eq!(device(&[(OWN_WINDOW, "1,2,3,4")]).own_window(), None);
+        let small = |wide| device(wide).small_wide();
+        assert_eq!((small(&[]), small(&[(SMALL_WIDE, "inf")]), small(&[(SMALL_WIDE, "-5")])), (None, None, None));
+        assert_eq!(small(&[(SMALL_WIDE, "512")]), Some(512.));
     }
 
     #[test]

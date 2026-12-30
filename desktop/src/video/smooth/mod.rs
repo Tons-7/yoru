@@ -1,8 +1,11 @@
+#[cfg_attr(any(feature = "cross", not(windows)), path = "../cross/smooth_engine.rs")]
 mod engine;
 mod plan;
+#[cfg_attr(any(feature = "cross", not(windows)), path = "../cross/smooth_share.rs")]
 mod share;
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -10,9 +13,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11ShaderResourceView};
 
-use super::gpu::Gpu;
+use super::gpu::{Gpu, Target, View};
 use engine::{Engine, Library, Stream};
 use plan::{Can, Care, Change, Kind, Line, Pace, Part, Rest, Rhythm, Span, WINDOW, Window};
 use share::{Canvas, Fence, card, is_lost, memory};
@@ -24,6 +26,7 @@ pub use share::Pen;
 const INPUTS: usize = 6;
 const KEPT: usize = 3;
 const INBOX: usize = 5;
+const TUNINGS: usize = 8;
 const MISSES: u32 = 12;
 const NAP: Duration = Duration::from_millis(20);
 const LONGEST_CLOSE: Duration = Duration::from_millis(400);
@@ -35,7 +38,7 @@ const TOO_FAST: &str = "not needed at this speed on this screen";
 const NO_ROOM: &str = "too little free memory on the graphics card";
 const RESET: &str = "the graphics card was reset";
 
-pub const TOO_SLOW: &str = "Smooth motion turned itself off: this PC was falling behind.";
+pub const TOO_SLOW: &str = concat!("Smooth motion turned itself off: ", here!(), " was falling behind.");
 
 static ALONE: Mutex<()> = Mutex::new(());
 static PRECISE: Mutex<Option<Rest>> = Mutex::new(None);
@@ -47,7 +50,7 @@ pub trait Drawer: 'static {
 
     fn size(&self, shot: &Self::Shot) -> Result<Size, String>;
 
-    fn draw(&mut self, gpu: &Gpu, shot: &Self::Shot, target: &ID3D11RenderTargetView, size: Size) -> Result<f64>;
+    fn draw(&mut self, gpu: &Gpu, shot: &Self::Shot, target: &Target, size: Size) -> Result<f64>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,7 +105,7 @@ impl Status {
             Stage::Idle(why) => format!("Not used, {why}"),
             Stage::Missing(file) => format!("Off, {file} is missing"),
             Stage::Failed(why) => format!("Stopped, it couldn't run: {why}"),
-            Stage::Slow => "Off for this episode, this PC fell behind".into(),
+            Stage::Slow => concat!("Off for this episode, ", here!(), " fell behind").into(),
             Stage::On => {
                 let mut parts = vec!["On".to_string(), format!("{:.0} fps", self.fps)];
                 if self.precise {
@@ -132,7 +135,7 @@ pub struct Picture {
 }
 
 impl Picture {
-    pub fn view(&self) -> &ID3D11ShaderResourceView {
+    pub fn view(&self) -> &View {
         &self.canvas.view
     }
 }
@@ -403,7 +406,7 @@ impl Pool {
         let mut pool = Self { stream, key, ins: vec![], outs: vec![], read: vec![0; INPUTS], free: vec![] };
         for _ in 0..INPUTS {
             let canvas = Canvas::new(gpu, key.size)?;
-            ensure!(pool.stream.add_input(canvas.handle)? == pool.ins.len(), "a source picture got a wrong place");
+            ensure!(pool.stream.add_input(&canvas)? == pool.ins.len(), "a source picture got a wrong place");
             pool.ins.push(Arc::new(canvas));
         }
         pool.grow(gpu, outputs)?;
@@ -414,7 +417,7 @@ impl Pool {
     fn grow(&mut self, gpu: &Gpu, outputs: usize) -> Result<()> {
         while self.outs.len() < outputs {
             let canvas = Canvas::new(gpu, self.key.size)?;
-            ensure!(self.stream.add_output(canvas.handle)? == self.outs.len(), "a made picture got a wrong place");
+            ensure!(self.stream.add_output(&canvas)? == self.outs.len(), "a made picture got a wrong place");
             self.free.push(self.outs.len());
             self.outs.push(Arc::new(canvas));
         }
@@ -458,9 +461,9 @@ impl<D: Drawer> Session<D> {
         let (name, id) = card(gpu)?;
         let (sent, done) = (Fence::new(gpu)?, Arc::new(Fence::new(gpu)?));
         let speaks = format!("{}.{}", library.speaks.0, library.speaks.1);
-        let engine = Engine::open(library, files, &id, done.handle)?;
+        let engine = Engine::open(gpu, library, files, &id, &done)?;
         let pen = Pen::new(gpu)?;
-        let gpu = Gpu { device: gpu.device.clone(), context: gpu.context.clone() };
+        let gpu = gpu.clone();
         let drawer = drawer(&gpu)?;
         let mut state = core.lock();
         state.done = Some(done.clone());
@@ -600,7 +603,7 @@ impl<D: Drawer> Session<D> {
             return Ok(());
         };
         if let Some(pool) = &self.pool {
-            unsafe { self.gpu.context.CopyResource(&pool.ins[slot].texture, &pool.ins[last.slot].texture) };
+            pool.ins[slot].copy_from(&self.gpu, &pool.ins[last.slot]);
         }
         if !self.settle()? {
             return Ok(());
@@ -831,7 +834,24 @@ fn rest_a_moment<S>(core: &Core<S>) {
     }
 }
 
+fn tidy(folder: &Path) {
+    let Ok(inside) = std::fs::read_dir(folder) else { return };
+    let mut kept: Vec<_> = inside
+        .flatten()
+        .filter(|file| {
+            let name = file.file_name();
+            ["tune-", "stages-", "costs-"].iter().any(|start| name.to_string_lossy().starts_with(start))
+        })
+        .filter_map(|file| Some((file.metadata().ok()?.modified().ok()?, file.path())))
+        .collect();
+    kept.sort();
+    for (_, old) in kept.iter().rev().skip(TUNINGS) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
 fn work<D: Drawer>(core: &Arc<Core<D::Shot>>, gpu: &Gpu, files: &Files, drawer: &dyn Fn(&Gpu) -> Result<D>) {
+    tidy(&files.tuning);
     let mut failed = false;
     loop {
         let mut state = core.lock();
@@ -927,7 +947,7 @@ impl<S: Send + 'static> Smooth<S> {
             status: Status::default(),
         };
         let core = Arc::new(Core { state: Mutex::new(state), change: Condvar::new() });
-        let gpu = Gpu { device: gpu.device.clone(), context: gpu.context.clone() };
+        let gpu = gpu.clone();
         let worker = std::thread::Builder::new().name("smooth motion".into()).spawn({
             let core = core.clone();
             move || {
@@ -1082,6 +1102,24 @@ fn sane(wish: Wish) -> Wish {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_tunings_do_not_pile_up() {
+        let folder = std::env::temp_dir().join(format!("yoru-tunings-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("other.txt"), "").unwrap();
+        let start = std::time::SystemTime::now() - Duration::from_secs(1000);
+        for at in 0..TUNINGS + 3 {
+            let file = std::fs::File::create(folder.join(format!("tune-{at:02}.txt"))).unwrap();
+            file.set_modified(start + Duration::from_secs(at as u64)).unwrap();
+        }
+        tidy(&folder);
+        let left = |name: &str| folder.join(name).is_file();
+        let told = [left("other.txt"), left("tune-02.txt"), left("tune-03.txt"), left("tune-10.txt")];
+        let count = std::fs::read_dir(&folder).unwrap().count();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!((told, count), ([true, false, true, true], TUNINGS + 1));
+    }
 
     fn state() -> State<u32> {
         State {

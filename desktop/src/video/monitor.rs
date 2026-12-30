@@ -1,10 +1,12 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use raw_window_handle::RawDisplayHandle;
 use windows::Win32::Devices::Display::{
-    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
-    QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
@@ -12,20 +14,17 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXG
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::core::Interface;
 
-use super::film::Bright;
+use super::monitor_facts::{Hdr, LOOK_AGAIN, Monitor, USUAL_PEAK, USUAL_WHITE, sane};
 
-const LOOK_AGAIN: Duration = Duration::from_millis(500);
-const USUAL_WHITE: f64 = 200.;
-const USUAL_PEAK: f64 = 1000.;
-const MOST: f64 = 10000.;
+const GET_DEPTH_AND_KIND: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+const CAN_DEEPEN: u32 = 1;
+const CAN_HDR: u32 = 1 << 4;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Monitor {
-    pub hdr: bool,
-    pub white: f64,
-    pub peak: f64,
-    pub whole: f64,
-    pub rate: f64,
+#[repr(C)]
+#[derive(Default)]
+struct Depth {
+    about: DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+    kind: i32,
 }
 
 pub struct Watch {
@@ -37,10 +36,6 @@ pub struct Watch {
 }
 
 unsafe impl Send for Watch {}
-
-fn sane(nits: f64, usual: f64) -> f64 {
-    if nits.is_finite() && nits > 0. { nits.min(MOST) } else { usual }
-}
 
 fn header(path: &DISPLAYCONFIG_PATH_INFO, source: bool, size: usize) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
     let (kind, adapter, id) = if source {
@@ -89,6 +84,19 @@ fn white(path: Option<&DISPLAYCONFIG_PATH_INFO>) -> f64 {
     sane(level.unwrap_or(0) as f64 * 80. / 1000., USUAL_WHITE)
 }
 
+fn can_hdr(path: &DISPLAYCONFIG_PATH_INFO) -> Option<bool> {
+    let ask = |kind, size: usize, sign: u32| {
+        let mut depth = Depth::default();
+        depth.about.header = DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: kind, ..header(path, false, size) };
+        let asked = unsafe { DisplayConfigGetDeviceInfo(&mut depth.about.header) };
+        (asked == 0).then(|| unsafe { depth.about.Anonymous.value } & sign != 0)
+    };
+    ask(GET_DEPTH_AND_KIND, size_of::<Depth>(), CAN_HDR).or_else(|| {
+        let older = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>();
+        ask(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, older, CAN_DEEPEN)
+    })
+}
+
 fn output(factory: &IDXGIFactory1, monitor: HMONITOR) -> Option<DXGI_OUTPUT_DESC1> {
     let cards = (0..).map_while(|at| unsafe { factory.EnumAdapters1(at) }.ok());
     cards
@@ -102,7 +110,12 @@ fn read(about: &DXGI_OUTPUT_DESC1) -> Monitor {
     let peak = sane(about.MaxLuminance as f64, USUAL_PEAK);
     let path = paths().into_iter().find(|path| is_on(path, &about.DeviceName));
     Monitor {
-        hdr,
+        hdr: match hdr {
+            true => Hdr::On,
+            false => {
+                path.as_ref().and_then(can_hdr).map_or(Hdr::Unsure, |can| if can { Hdr::Off } else { Hdr::Cannot })
+            }
+        },
         white: if hdr { white(path.as_ref()) } else { USUAL_WHITE },
         peak,
         whole: sane(about.MaxFullFrameLuminance as f64, peak),
@@ -110,14 +123,8 @@ fn read(about: &DXGI_OUTPUT_DESC1) -> Monitor {
     }
 }
 
-impl Monitor {
-    pub fn bright(&self) -> Option<Bright> {
-        self.hdr.then_some(Bright { white: self.white, peak: self.peak.max(self.white) })
-    }
-}
-
 impl Watch {
-    pub fn new(window: isize) -> Self {
+    pub fn new(window: isize, _: Option<RawDisplayHandle>) -> Self {
         Self { window, factory: None, output: None, seen: None, next: None }
     }
 
@@ -148,16 +155,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_hdr_screen_is_bright() {
-        let screen = Monitor { hdr: false, white: 200., peak: 600., whole: 400., rate: 60. };
-        assert_eq!(screen.bright(), None);
-        assert_eq!(Monitor { hdr: true, ..screen }.bright(), Some(Bright { white: 200., peak: 600. }));
-        assert_eq!(Monitor { hdr: true, peak: 100., ..screen }.bright(), Some(Bright { white: 200., peak: 200. }));
-    }
-
-    #[test]
-    fn missing_or_silly_brightness_falls_back() {
-        assert_eq!([sane(0., 1000.), sane(f64::NAN, 200.), sane(-5., 200.)], [1000., 200., 200.]);
-        assert_eq!([sane(603., 1000.), sane(1e9, 1000.)], [603., MOST]);
+    fn this_screen_says_whether_it_can_show_hdr() {
+        assert_eq!((size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(), size_of::<Depth>()), (32, 36));
+        let Some(screen) = Watch::new(0, None).check() else { return };
+        eprintln!("{screen:?}");
+        assert_eq!(screen.bright().is_some(), screen.hdr == Hdr::On);
+        assert!((0. ..1000.).contains(&screen.rate), "{screen:?}");
     }
 }

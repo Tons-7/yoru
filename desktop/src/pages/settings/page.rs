@@ -43,7 +43,7 @@ const ABOVE: f32 = 120.;
 const INSIDE: f32 = 16.;
 const APART: f32 = 32.;
 const MOST: f32 = 820.;
-const ONLY_HERE: &str = "Only on this PC.";
+const ONLY_HERE: &str = concat!("Only on ", here!(), ".");
 const AWAY: &str = "Yoru isn't answering. Settings can be changed as soon as it is back.";
 
 #[derive(Clone, Debug, PartialEq)]

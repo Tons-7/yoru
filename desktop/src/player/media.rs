@@ -31,6 +31,10 @@ struct Cover {
 pub fn number_of(window: &Window) -> Option<isize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr() as isize),
+        RawWindowHandle::Wayland(handle) => Some(handle.surface.as_ptr() as isize),
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get() as isize),
+        RawWindowHandle::Xlib(handle) => Some(handle.window as isize),
         _ => None,
     }
 }

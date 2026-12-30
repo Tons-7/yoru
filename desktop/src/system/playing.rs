@@ -349,53 +349,13 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
-mod platform {
-    use anyhow::Result;
+#[cfg(target_os = "macos")]
+#[path = "playing/mac.rs"]
+mod platform;
 
-    use super::super::Post;
-    use super::{Beat, Now, Press, Progress};
-
-    pub struct Controls;
-    pub struct Taskbar;
-    pub struct Awake;
-
-    impl Controls {
-        pub fn new(_: isize, _: Post<Press>) -> Result<Self> {
-            Ok(Self)
-        }
-
-        pub fn show(&mut self, _: &Now) -> Result<()> {
-            Ok(())
-        }
-
-        pub fn beat(&mut self, _: Beat) -> Result<()> {
-            Ok(())
-        }
-
-        pub fn clear(&mut self) {}
-    }
-
-    impl Taskbar {
-        pub fn new(_: isize) -> Result<Self> {
-            Ok(Self)
-        }
-
-        pub fn show(&mut self, _: Progress) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Awake {
-        pub fn new(_: &str) -> Result<Self> {
-            Ok(Self)
-        }
-
-        pub fn hold(&mut self, _: bool) -> Result<()> {
-            Ok(())
-        }
-    }
-}
+#[cfg(target_os = "linux")]
+#[path = "playing/linux.rs"]
+mod platform;
 
 #[cfg(test)]
 mod tests {

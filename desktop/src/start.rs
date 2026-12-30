@@ -60,6 +60,18 @@ pub struct Begun {
     server: Option<(Server, News<State>)>,
     folder: Option<PathBuf>,
     crash: Option<Crash>,
+    links: Option<News<Vec<String>>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Begun {
+    pub fn hear_links(&mut self, app: &gpui::Application) {
+        let (post, links) = crate::system::post();
+        app.on_open_urls(move |urls| {
+            post.send(urls);
+        });
+        self.links = Some(links);
+    }
 }
 
 pub fn real() -> bool {
@@ -76,8 +88,27 @@ fn left(name: &str, args: &[String], since: Instant) -> i32 {
     STILL_OPEN
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn frames_only_x11(desktops: &str) -> bool {
+    desktops.split(':').any(|desktop| desktop.eq_ignore_ascii_case("gnome"))
+}
+
+#[cfg(target_os = "linux")]
+fn let_the_desktop_draw_the_frame() {
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty());
+    if x11 && std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| frames_only_x11(&desktops)) {
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
+}
+
 pub fn begin() -> Result<Begun, i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let Some(code) = crate::system::notify::errand(&args) {
+        return Err(code);
+    }
+    #[cfg(target_os = "linux")]
+    let_the_desktop_draw_the_frame();
     let call = Call::read(&args);
     if call == Call::Version {
         println!("{}", env!("YORU_APP_VERSION"));
@@ -85,7 +116,7 @@ pub fn begin() -> Result<Begun, i32> {
     }
     if !real() {
         let folder = std::env::var_os("YORU_SAVED").filter(|folder| !folder.is_empty()).map(PathBuf::from);
-        return Ok(Begun { call, door: None, server: None, folder, crash: None });
+        return Ok(Begun { call, door: None, server: None, folder, crash: None, links: None });
     }
     let name = single::name();
     let quits = matches!(call, Call::Quit { .. });
@@ -123,7 +154,7 @@ pub fn begin() -> Result<Begun, i32> {
     if let Some(folder) = &folder {
         crash::watch(folder.clone());
     }
-    Ok(Begun { call, door, server, folder, crash })
+    Ok(Begun { call, door, server, folder, crash, links: None })
 }
 
 pub fn identify(cx: &mut App) {
@@ -251,7 +282,7 @@ fn answer(call: Call, window: &mut Window, cx: &mut App) {
 }
 
 pub fn follow(begun: Begun, window: &mut Window, cx: &mut App) {
-    let Begun { call, door, server, folder, crash } = begun;
+    let Begun { call, door, server, folder, crash, links } = begun;
     if let Some(crash) = crash {
         crash.tell(cx);
     }
@@ -280,7 +311,7 @@ pub fn follow(begun: Begun, window: &mut Window, cx: &mut App) {
             }
         }));
         let mut news = Vec::new();
-        if let Some(mut calls) = calls {
+        for mut calls in [calls, links].into_iter().flatten() {
             news.push(cx.spawn_in(window, async move |_, cx| {
                 while let Some(args) = calls.next().await {
                     if cx.update(|window, cx| answer(Call::read(&args), window, cx)).is_err() {
@@ -321,8 +352,11 @@ impl Global for Serving {}
 fn why_away(state: &State) -> Option<&'static str> {
     Some(match state {
         State::Starting => "Yoru is starting.",
-        State::Missing(Why::NoProgram) => "yoru.exe is missing. Extract Yoru again, into the same folder.",
-        State::Missing(Why::NotStarted(_)) => "Yoru couldn't start on this PC.",
+        State::Missing(Why::NoProgram) if cfg!(windows) => {
+            "yoru.exe is missing. Extract Yoru again, into the same folder."
+        }
+        State::Missing(Why::NoProgram) => "A part of Yoru is missing. Install Yoru again.",
+        State::Missing(Why::NotStarted(_)) => "Yoru couldn't start here.",
         State::Missing(Why::Stopped(_)) => "Yoru stopped by itself.",
         State::Missing(Why::NotBack) => "Yoru didn't come back after it closed.",
         State::Looking | State::Here { .. } | State::Away => return None,
@@ -389,6 +423,12 @@ mod tests {
 
     fn call(args: &[&str]) -> Call {
         Call::read(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn gnome_draws_the_frame_only_through_x11() {
+        assert!(frames_only_x11("GNOME") && frames_only_x11("ubuntu:GNOME"));
+        assert!(!frames_only_x11("KDE") && !frames_only_x11("Hyprland") && !frames_only_x11(""));
     }
 
     #[test]

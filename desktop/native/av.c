@@ -10,13 +10,28 @@
 #include <libavutil/channel_layout.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/hwcontext.h>
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(YORU_CROSS)
+#define SHARED_PICTURES
 #include <libavutil/hwcontext_d3d11va.h>
 #endif
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
+
+#if defined(_WIN32)
+#define HARD_FORMAT AV_PIX_FMT_D3D11
+#define HARD_DEVICE AV_HWDEVICE_TYPE_D3D11VA
+#elif defined(__APPLE__)
+#define HARD_FORMAT AV_PIX_FMT_VIDEOTOOLBOX
+#define HARD_DEVICE AV_HWDEVICE_TYPE_VIDEOTOOLBOX
+#elif defined(__ANDROID__)
+#define HARD_FORMAT AV_PIX_FMT_MEDIACODEC
+#define HARD_DEVICE AV_HWDEVICE_TYPE_MEDIACODEC
+#else
+#define HARD_FORMAT AV_PIX_FMT_VAAPI
+#define HARD_DEVICE AV_HWDEVICE_TYPE_VAAPI
+#endif
 
 #define EXTRA_SURFACES 8
 #define LAST_SECOND 1e9
@@ -40,6 +55,7 @@ struct yv_decoder {
     double lasts;
     int64_t offset;
     struct SwsContext *convert;
+    int32_t hard_only;
     int32_t dolby_only;
     int32_t transfer;
     int32_t primaries;
@@ -308,12 +324,10 @@ void yv_packet_free(yv_packet *packet) {
 }
 
 static enum AVPixelFormat pick_format(AVCodecContext *codec, const enum AVPixelFormat *formats) {
-#ifdef _WIN32
     if (codec->hw_device_ctx) {
         for (const enum AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; format++)
-            if (*format == AV_PIX_FMT_D3D11) return *format;
+            if (*format == HARD_FORMAT) return *format;
     }
-#endif
     for (const enum AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; format++) {
         const AVPixFmtDescriptor *about = av_pix_fmt_desc_get(*format);
         if (about && !(about->flags & AV_PIX_FMT_FLAG_HWACCEL)) return *format;
@@ -322,7 +336,7 @@ static enum AVPixelFormat pick_format(AVCodecContext *codec, const enum AVPixelF
 }
 
 static AVBufferRef *share_device(void *device) {
-#ifdef _WIN32
+#ifdef SHARED_PICTURES
     AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
     if (!ref) return NULL;
     AVD3D11VADeviceContext *inner = ((AVHWDeviceContext *)ref->data)->hwctx;
@@ -332,7 +346,8 @@ static AVBufferRef *share_device(void *device) {
     return ref;
 #else
     (void)device;
-    return NULL;
+    AVBufferRef *ref = NULL;
+    return av_hwdevice_ctx_create(&ref, HARD_DEVICE, NULL, NULL, 0) < 0 ? NULL : ref;
 #endif
 }
 
@@ -368,6 +383,7 @@ int yv_decoder_new(yv_decoder **out, yv_media *media, int index, void *device, c
         if (device && stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
             decoder->codec->hw_device_ctx = share_device(device);
             decoder->codec->extra_hw_frames = EXTRA_SURFACES;
+            decoder->hard_only = stream->codecpar->codec_id == AV_CODEC_ID_AV1;
         }
         code = avcodec_open2(decoder->codec, codec, NULL);
     }
@@ -396,8 +412,32 @@ void yv_decoder_free(yv_decoder *decoder) {
     av_free(decoder);
 }
 
+static int go_soft(yv_decoder *decoder) {
+    decoder->hard_only = 0;
+    const AVCodec *codec = avcodec_find_decoder(decoder->codec->codec_id);
+    AVCodecContext *made = codec ? avcodec_alloc_context3(codec) : NULL;
+    AVCodecParameters *has = avcodec_parameters_alloc();
+    int fine = made && has && avcodec_parameters_from_context(has, decoder->codec) >= 0 &&
+               avcodec_parameters_to_context(made, has) >= 0;
+    if (fine) {
+        made->pkt_timebase = decoder->codec->pkt_timebase;
+        made->get_format = pick_format;
+        made->thread_count = 0;
+        fine = avcodec_open2(made, codec, NULL) >= 0;
+    }
+    avcodec_parameters_free(&has);
+    if (!fine) {
+        avcodec_free_context(&made);
+        return 0;
+    }
+    avcodec_free_context(&decoder->codec);
+    decoder->codec = made;
+    return 1;
+}
+
 int yv_send(yv_decoder *decoder, const yv_packet *packet) {
     int code = avcodec_send_packet(decoder->codec, packet);
+    if (code == AVERROR(ENOSYS) && decoder->hard_only && go_soft(decoder)) code = avcodec_send_packet(decoder->codec, packet);
     if (code == AVERROR(EAGAIN)) return YV_WAIT;
     if (code == AVERROR_EOF) return YV_END;
     return code < 0 ? YV_FAIL : YV_OK;
@@ -432,6 +472,22 @@ static int plain(enum AVPixelFormat format) {
     if (about->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_FLOAT | AV_PIX_FMT_FLAG_HWACCEL)) return 0;
     return about->comp[0].shift == 0 && about->comp[0].depth <= 16;
 }
+
+#ifndef SHARED_PICTURES
+static AVFrame *brought_home(const AVFrame *frame) {
+    AVFrame *made = av_frame_alloc();
+    if (!made) return NULL;
+    int code = -1;
+#ifdef __APPLE__
+    code = av_hwframe_map(made, frame, AV_HWFRAME_MAP_READ);
+    if (code < 0) av_frame_unref(made);
+#endif
+    if (code < 0) code = av_hwframe_transfer_data(made, frame, 0);
+    if (code >= 0) code = av_frame_copy_props(made, frame);
+    if (code < 0) av_frame_free(&made);
+    return made;
+}
+#endif
 
 static AVFrame *made_plain(yv_decoder *decoder, const AVFrame *frame) {
     AVFrame *made = av_frame_alloc();
@@ -489,7 +545,18 @@ static void look_at_light(const yv_decoder *decoder, const AVFrame *frame, yv_pi
 int yv_look(const yv_decoder *decoder, yv_frame **held, yv_picture *out) {
     memset(out, 0, sizeof(*out));
     AVFrame *frame = *held;
-    if (frame->format != AV_PIX_FMT_D3D11 && !plain(frame->format)) {
+    int ready = frame->format == HARD_FORMAT;
+#ifndef SHARED_PICTURES
+    if (ready) {
+        AVFrame *made = brought_home(frame);
+        if (!made) return YV_FAIL;
+        av_frame_free(&frame);
+        frame = made;
+        *held = made;
+        ready = frame->format == AV_PIX_FMT_NV12 || frame->format == AV_PIX_FMT_P010LE;
+    }
+#endif
+    if (!ready && !plain(frame->format)) {
         AVFrame *made = made_plain((yv_decoder *)decoder, frame);
         if (!made) return YV_FAIL;
         av_frame_free(&frame);
@@ -497,7 +564,7 @@ int yv_look(const yv_decoder *decoder, yv_frame **held, yv_picture *out) {
         *held = made;
     }
     enum AVPixelFormat format = frame->format;
-#ifdef _WIN32
+#ifdef SHARED_PICTURES
     if (format == AV_PIX_FMT_D3D11) {
         out->texture = frame->data[0];
         out->slice = (int32_t)(intptr_t)frame->data[1];

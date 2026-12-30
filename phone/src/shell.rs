@@ -1,7 +1,8 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jlong};
@@ -9,6 +10,7 @@ use jni::{JNIEnv, JavaVM};
 use log::{error, info, warn};
 use ndk::native_window::NativeWindow;
 
+use crate::news::{News, Told};
 use crate::{film, server, ui};
 
 const FILM: jint = 0;
@@ -27,6 +29,8 @@ static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
 static TITLE: Mutex<String> = Mutex::new(String::new());
 static PICK: AtomicU64 = AtomicU64::new(0);
 static SEEN_OPEN: AtomicBool = AtomicBool::new(false);
+static SHOWN: AtomicBool = AtomicBool::new(false);
+static TOLD: LazyLock<Mutex<Told>> = LazyLock::new(Mutex::default);
 
 pub fn ask_frame() {
     call("askFrame", "()V", &[]);
@@ -39,6 +43,10 @@ pub fn on_ui(job: impl FnOnce() + Send + 'static) {
 
 pub fn shape(width: u32, height: u32) {
     call("shape", "(II)V", &[JValue::Int(width as jint), JValue::Int(height as jint)]);
+}
+
+pub fn fade(strength: f32) {
+    call("fade", "(F)V", &[JValue::Float(strength)]);
 }
 
 pub fn title() -> String {
@@ -54,6 +62,30 @@ pub fn say(text: &str) {
         Ok(())
     });
     settle(&mut env, "say", said);
+}
+
+fn tell(news: &News) {
+    let Some(app) = APP.get() else { return };
+    let Ok(mut env) = app.vm.attach_current_thread_permanently() else { return };
+    let told = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+        let title = env.new_string(&news.title)?;
+        let values = [
+            JValue::Bool(news.open.into()),
+            JValue::Bool(news.playing.into()),
+            JValue::Bool(news.waiting.into()),
+            JValue::Long(news.at),
+            JValue::Long(news.length),
+            JValue::Object(&title),
+        ];
+        env.call_static_method(class(app), "news", "(ZZZJJLjava/lang/String;)V", &values)?;
+        Ok(())
+    });
+    settle(&mut env, "news", told);
+}
+
+fn now() -> i64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as i64
 }
 
 fn call(name: &str, signature: &str, values: &[JValue]) {
@@ -114,6 +146,7 @@ pub extern "system" fn Java_app_yoru_phone_Main_begin<'a>(
     files: JString<'a>,
     native: JString<'a>,
     fonts: JString<'a>,
+    zone: JString<'a>,
 ) {
     android_logger::init_once(
         android_logger::Config::default().with_tag("Yoru").with_max_level(log::LevelFilter::Info),
@@ -128,13 +161,9 @@ pub extern "system" fn Java_app_yoru_phone_Main_begin<'a>(
         let files = PathBuf::from(text(&mut env, &files));
         let native = PathBuf::from(text(&mut env, &native));
         let fonts = PathBuf::from(text(&mut env, &fonts));
-        info!("files {}, programs {}", files.display(), native.display());
-        server::begin(server::Home::inside(&native, &files));
-        work("server-start", || {
-            if let Err(err) = server::ready() {
-                warn!("{err}");
-            }
-        });
+        let zone = text(&mut env, &zone);
+        info!("files {}, programs {}, time zone {zone}", files.display(), native.display());
+        server::begin(server::Home::inside(&native, &files, zone));
         ui::begin(fonts);
     });
 }
@@ -208,6 +237,17 @@ pub extern "system" fn Java_app_yoru_phone_Main_frame(_: JNIEnv, _: JClass, nano
         }
         ui::frame(nanos);
         let state = film::state();
+        let news = News {
+            open: state.open,
+            playing: state.playing,
+            waiting: state.waiting,
+            at: state.at_ms,
+            length: state.length_ms,
+            title: if state.title.is_empty() { title() } else { state.title },
+        };
+        if TOLD.lock().unwrap_or_else(PoisonError::into_inner).worth(&news, now()) {
+            tell(&news);
+        }
         let open = state.open || state.trouble.is_some();
         if SEEN_OPEN.swap(open, Ordering::Relaxed) && !open {
             call("left", "()V", &[]);
@@ -224,10 +264,55 @@ pub extern "system" fn Java_app_yoru_phone_Main_back(_: JNIEnv, _: JClass) -> jb
 pub extern "system" fn Java_app_yoru_phone_Main_shown(_: JNIEnv, _: JClass, shown: jboolean) {
     guard("shown", || {
         info!("shown {}", shown != 0);
-        if shown == 0 && film::state().open {
-            film::play(false);
+        SHOWN.store(shown != 0, Ordering::Relaxed);
+        if shown == 0 {
+            hide();
+        } else {
+            film::rest(false);
+            work("server-start", || {
+                if let Err(err) = server::ready() {
+                    warn!("{err}");
+                }
+            });
         }
+        ask_frame();
     });
+}
+
+fn hide() {
+    if film::state().open {
+        film::play(false);
+    }
+    film::rest(true);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_yoru_phone_Main_run(_: JNIEnv, _: JClass, on: jboolean) {
+    guard("run", || {
+        film::play(on != 0);
+        ask_frame();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_yoru_phone_Main_seek(_: JNIEnv, _: JClass, to: jlong) {
+    guard("seek", || {
+        film::seek(to);
+        ask_frame();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_yoru_phone_Main_press(_: JNIEnv, _: JClass, key: jint) {
+    guard("press", || {
+        ui::press(key);
+        ask_frame();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_yoru_phone_Main_busy(_: JNIEnv, _: JClass) -> jboolean {
+    guard("busy", server::busy).into()
 }
 
 #[unsafe(no_mangle)]
@@ -244,15 +329,21 @@ pub extern "system" fn Java_app_yoru_phone_Main_play<'a>(
         film::close();
         SEEN_OPEN.store(false, Ordering::Relaxed);
         work("film-open", move || {
-            let source = server::stream(&path).unwrap_or_else(|err| {
+            let (address, pass) = server::stream(&path).unwrap_or_else(|err| {
                 warn!("{err}");
                 say("Playing without the server.");
-                path
+                (path.clone(), String::new())
             });
             on_ui(move || {
                 if PICK.load(Ordering::Relaxed) == pick {
-                    info!("opening {source}");
-                    film::open(source);
+                    info!("opening {address}");
+                    film::open(address, pass, move || {
+                        let wanted = PICK.load(Ordering::Relaxed) == pick;
+                        wanted.then(|| server::stream(&path).unwrap_or_else(|_| (path.clone(), String::new())))
+                    });
+                    if !SHOWN.load(Ordering::Relaxed) {
+                        hide();
+                    }
                     ask_frame();
                 }
             });

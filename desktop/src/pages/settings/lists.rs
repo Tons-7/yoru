@@ -4,7 +4,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 
 use super::act;
-use super::bits::{ear, gone, input, item, line, small, stack, typed, write};
+use super::bits::{Below, ear, gone, input, item, line, small, stack, typed, write};
 use super::facts::{Entry, Ground};
 use super::own;
 use crate::images::picture;
@@ -168,13 +168,25 @@ fn keep_key(key: String, cx: &mut App) {
     act::ask_yoru(JIMAKU, run, then, cx);
 }
 
+impl Jimaku {
+    fn has_key(&self, cx: &App) -> Option<bool> {
+        let ground = self.ground.read(cx);
+        let set = ground.jimaku.as_ref()?.data(cx)?;
+        ground.host(cx).then_some(*set)
+    }
+}
+
+impl Below for Jimaku {
+    fn empty(&self, cx: &App) -> bool {
+        self.has_key(cx).is_none()
+    }
+}
+
 impl Render for Jimaku {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ground = self.ground.read(cx);
-        let set = ground.jimaku.as_ref().and_then(|jimaku| jimaku.data(cx));
-        let (host, busy, off) = (ground.host(cx), own::busy(JIMAKU, cx), gone(cx));
-        let Some(set) = set.filter(|_| host) else { return div() };
-        if *set {
+        let (busy, off) = (own::busy(JIMAKU, cx), gone(cx));
+        let Some(set) = self.has_key(cx) else { return div() };
+        if set {
             if !self.input.read(cx).value().is_empty() {
                 write(&self.input, "", window, cx);
             }
@@ -213,6 +225,13 @@ fn show_again(show: i64, cx: &mut App) {
         .show::<HiddenShows>(move |_, shows| shows.retain(|hidden| hidden.anime_id != show))
         .makes_old(Stale::after_not_interested());
     act::send("not-interested", change, |_, _| {}, cx);
+}
+
+impl Below for Hidden {
+    fn empty(&self, cx: &App) -> bool {
+        let shows = self.ground.read(cx).hidden.as_ref().and_then(|hidden| hidden.data(cx));
+        shows.is_none_or(|shows| shows.is_empty())
+    }
 }
 
 impl Render for Hidden {

@@ -1,13 +1,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use gpui::{DevicePixels, size};
 use gpui_renderer_wgpu::wgpu::{
-    BackendOptions, Backends, CompositeAlphaMode, Instance, InstanceDescriptor, InstanceFlags, MemoryBudgetThresholds,
-    PresentMode, Surface, SurfaceCapabilities, SurfaceTargetUnsafe,
+    Backend, BackendOptions, Backends, CompositeAlphaMode, Instance, InstanceDescriptor, InstanceFlags,
+    MemoryBudgetThresholds, PresentMode, Surface, SurfaceCapabilities, SurfaceTargetUnsafe,
 };
 use gpui_renderer_wgpu::{GpuContext, WgpuContext, WgpuRenderer, WgpuSurfaceConfig};
+use ndk::hardware_buffer_format::HardwareBufferFormat;
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 
@@ -40,11 +41,20 @@ fn surface(instance: &Instance, glass: &Glass) -> Result<Surface<'static>> {
     Ok(unsafe { instance.create_surface_unsafe(target) }?)
 }
 
-fn seen_through(offered: &SurfaceCapabilities) -> Option<CompositeAlphaMode> {
-    [CompositeAlphaMode::PreMultiplied, CompositeAlphaMode::Inherit]
-        .into_iter()
-        .find(|mode| offered.alpha_modes.contains(mode))
-        .or_else(|| offered.alpha_modes.first().copied())
+fn seen_through(backend: Backend, offered: &SurfaceCapabilities) -> bool {
+    let modes = [CompositeAlphaMode::PreMultiplied, CompositeAlphaMode::Inherit];
+    backend == Backend::Gl || modes.iter().any(|mode| offered.alpha_modes.contains(mode))
+}
+
+fn is_solid(glass: &Glass) -> bool {
+    use HardwareBufferFormat::{R8G8B8A8_UNORM, R10G10B10A2_UNORM, R16G16B16A16_FLOAT};
+    !matches!(glass.0.format(), R8G8B8A8_UNORM | R10G10B10A2_UNORM | R16G16B16A16_FLOAT)
+}
+
+fn wants_opengl() -> bool {
+    let mut value = [0u8; libc::PROP_VALUE_MAX as usize];
+    let length = unsafe { libc::__system_property_get(c"debug.yoru.graphics".as_ptr(), value.as_mut_ptr().cast()) };
+    value.get(..length.max(0) as usize) == Some(b"gl")
 }
 
 fn context(glass: &Glass, pixels: (u32, u32), backends: Backends) -> Result<(WgpuContext, String)> {
@@ -59,11 +69,9 @@ fn context(glass: &Glass, pixels: (u32, u32), backends: Backends) -> Result<(Wgp
     let context = WgpuContext::new(instance, &surface, &config(pixels), None)?;
     let offered = surface.get_capabilities(&context.adapter);
     let info = context.adapter.get_info();
-    let alpha = seen_through(&offered);
     log::info!(
-        "controls: backend {:?}, alpha {:?} of {:?}, {} {:?}, driver {} {}, formats {:?}, present {:?}",
+        "controls: backend {:?}, alpha {:?}, {} {:?}, driver {} {}, formats {:?}, present {:?}",
         info.backend,
-        alpha,
         offered.alpha_modes,
         info.name,
         info.device_type,
@@ -72,20 +80,36 @@ fn context(glass: &Glass, pixels: (u32, u32), backends: Backends) -> Result<(Wgp
         offered.formats,
         offered.present_modes,
     );
-    let mut words = format!("{:?}", info.backend);
-    if !matches!(alpha, Some(CompositeAlphaMode::PreMultiplied | CompositeAlphaMode::Inherit)) {
-        log::warn!("controls: this surface is opaque, the film below it will not show");
-        words += " opaque";
+    if !seen_through(info.backend, &offered) {
+        bail!("the film would not show through this surface");
     }
-    Ok((context, words))
+    Ok((context, format!("{:?}", info.backend)))
 }
 
-pub fn open(glass: &Glass, pixels: (u32, u32)) -> Result<(GpuContext, WgpuRenderer, String)> {
-    let (context, words) = context(glass, pixels, Backends::VULKAN).or_else(|error| {
-        log::warn!("controls: no Vulkan, trying OpenGL: {error:#}");
-        context(glass, pixels, Backends::GL)
-    })?;
+pub struct Opened {
+    pub context: GpuContext,
+    pub renderer: WgpuRenderer,
+    pub words: String,
+    pub solid: bool,
+}
+
+fn open_with(glass: &Glass, pixels: (u32, u32), backends: Backends) -> Result<Opened> {
+    let (context, words) = context(glass, pixels, backends)?;
     let context: GpuContext = Rc::new(RefCell::new(Some(context)));
     let renderer = WgpuRenderer::new(context.clone(), glass, config(pixels), None)?;
-    Ok((context, renderer, words))
+    let solid = is_solid(glass);
+    if solid {
+        log::warn!("controls: {:?} hides the film, the whole layer fades instead", glass.0.format());
+    }
+    Ok(Opened { context, renderer, words, solid })
+}
+
+pub fn open(glass: &Glass, pixels: (u32, u32)) -> Result<Opened> {
+    if wants_opengl() {
+        return open_with(glass, pixels, Backends::GL);
+    }
+    open_with(glass, pixels, Backends::VULKAN).or_else(|error| {
+        log::warn!("controls: no Vulkan, trying OpenGL: {error:#}");
+        open_with(glass, pixels, Backends::GL)
+    })
 }

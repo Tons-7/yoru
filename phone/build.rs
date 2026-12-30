@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 const LIBRARIES: [&str; 5] = ["avformat", "avcodec", "swresample", "swscale", "avutil"];
 const MAJOR: &str = "63";
-const AARCH64: u16 = 183;
+const PROCESSORS: [(&str, u16); 2] = [("aarch64", 183), ("x86_64", 62)];
 
 const FREETYPE: [&str; 16] = [
     "autofit/autofit.c",
@@ -63,17 +63,20 @@ fn has_headers(folder: &Path) -> bool {
     version.lines().any(|line| line.split_whitespace().eq(["#define", "LIBAVCODEC_VERSION_MAJOR", MAJOR]))
 }
 
-fn is_for_android(file: &Path) -> bool {
+fn is_for(processor: &str, file: &Path) -> bool {
     let Ok(bytes) = std::fs::read(file) else { return false };
-    bytes.starts_with(b"\x7fELF\x02\x01") && bytes.get(18..20) == Some(&AARCH64.to_le_bytes())
+    let Some((_, number)) = PROCESSORS.iter().find(|(name, _)| *name == processor) else { return false };
+    bytes.starts_with(b"\x7fELF\x02\x01") && bytes.get(18..20) == Some(&number.to_le_bytes())
 }
 
 fn ffmpeg_for_android() -> PathBuf {
     if let Some(folder) = told("YORU_FFMPEG") {
         assert!(has_headers(&folder), "YORU_FFMPEG has no headers of FFmpeg 9: {}", folder.display());
+        let processor = env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH");
         for name in LIBRARIES {
             let file = folder.join(format!("lib/lib{name}.so"));
-            assert!(is_for_android(&file), "This is not an Android arm64 library: {}", file.display());
+            assert!(is_for(&processor, &file), "This is not an Android {processor} library: {}", file.display());
+            println!("cargo:rerun-if-changed={}", file.display());
             println!("cargo:rustc-link-lib=dylib={name}");
         }
         println!("cargo:rustc-link-search=native={}", folder.join("lib").display());
@@ -276,6 +279,8 @@ fn main() {
     let ffmpeg = if places.android { ffmpeg_for_android() } else { ffmpeg_for_pc() };
     cc::Build::new()
         .file(places.phone.join("native/film.c"))
+        .file(places.phone.join("native/eyes.c"))
+        .file(places.phone.join("native/layout.c"))
         .include(ffmpeg.join("include"))
         .std("c17")
         .warnings(false)

@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, Role, SharedString, Window, div};
+use gpui::{App, Axis, Context, Entity, Role, ScrollHandle, SharedString, Window, div};
 use gpui_kit::TestSupportExt as _;
 
 use super::play;
@@ -9,6 +9,7 @@ use super::whole::Whole;
 use crate::frame::glow::glow;
 use crate::images::picture;
 use crate::look::{self, Class, Words, u};
+use crate::parts::glide::Glide;
 use crate::parts::{Space, TARGET, rail, ring_inside};
 
 pub const TALL: f32 = TARGET;
@@ -89,12 +90,16 @@ pub struct Jump {
     stops: Vec<Stop>,
     current: Option<Part>,
     go: Go,
+    scroll: ScrollHandle,
+    glide: Glide,
 }
 
 impl Jump {
     pub fn new(whole: Entity<Whole>, go: Go, cx: &mut Context<Self>) -> Self {
         cx.observe(&whole, |_, _, cx| cx.notify()).detach();
-        Self { whole, stops: Vec::new(), current: None, go }
+        let scroll = ScrollHandle::new();
+        let glide = Glide::new(scroll.clone(), Axis::Horizontal);
+        Self { whole, stops: Vec::new(), current: None, go, scroll, glide }
     }
 
     pub fn show(&mut self, stops: Vec<Stop>, current: Option<Part>, cx: &mut Context<Self>) {
@@ -199,16 +204,23 @@ impl Render for Jump {
             .child(head)
             .child(
                 div()
-                    .id("stops")
-                    .role(Role::Navigation)
-                    .aria_label("Parts of this page")
+                    .relative()
                     .flex_1()
                     .min_w_0()
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .flex()
-                    .items_center()
-                    .children(stops),
+                    .child(
+                        div()
+                            .id("stops")
+                            .role(Role::Navigation)
+                            .aria_label("Parts of this page")
+                            .w_full()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&self.scroll)
+                            .flex()
+                            .items_center()
+                            .children(stops),
+                    )
+                    .child(self.glide.wheel()),
             )
     }
 }

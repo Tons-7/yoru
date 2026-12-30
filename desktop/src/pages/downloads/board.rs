@@ -427,20 +427,29 @@ pub fn tops(heights: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-pub fn shifted(old: (&[Line], &[f32]), new: (&[Line], &[f32]), scrolled: f32, under: Option<&str>) -> f32 {
-    let place = |(lines, tops): (&[Line], &[f32]), key: &str| {
+fn moved(old: (&[Line], &[f32]), new: (&[Line], &[f32]), key: &str) -> Option<f32> {
+    let place = |(lines, tops): (&[Line], &[f32])| {
         lines.iter().position(|line| line.key == key).and_then(|at| tops.get(at)).copied()
     };
-    let moved = |key: &str| Some(place(new, key)? - place(old, key)?);
-    let around = |from: usize| {
-        let mut all: Vec<f32> = old.0.iter().skip(from).filter_map(|line| moved(&line.key)).take(AROUND).collect();
-        all.sort_by(f32::total_cmp);
-        all.get(all.len() / 2).copied()
-    };
+    Some(place(new)? - place(old)?)
+}
+
+fn middle(moves: impl Iterator<Item = f32>) -> Option<f32> {
+    let mut all: Vec<f32> = moves.take(AROUND).collect();
+    all.sort_by(f32::total_cmp);
+    all.get(all.len() / 2).copied()
+}
+
+pub fn shifted(old: (&[Line], &[f32]), new: (&[Line], &[f32]), scrolled: f32, under: Option<&str>) -> f32 {
+    let of = |line: &Line| moved(old, new, &line.key);
+    let around = |from: usize| middle(old.0.iter().skip(from).filter_map(of));
     if let Some(at) = under.and_then(|key| old.0.iter().position(|line| line.key == key)) {
-        let (mine, usual) = (under.and_then(moved), around(at));
-        let near = mine.filter(|by| usual.is_none_or(|usual| (by - usual).abs() <= NEAR));
-        return near.or(usual).unwrap_or(0.);
+        let (mine, usual) = (of(&old.0[at]), around(at));
+        let above = middle(old.0[..at].iter().rev().filter_map(of));
+        let near = |by: f32, other: f32| (by - other).abs() <= NEAR;
+        let stayed =
+            mine.filter(|by| usual.is_none_or(|usual| near(*by, usual)) || above.is_some_and(|above| near(*by, above)));
+        return stayed.or(usual).unwrap_or(0.);
     }
     if scrolled < 1. {
         return 0.;
@@ -502,9 +511,12 @@ impl Column {
         -f32::from(self.scroll.base_handle().offset().y)
     }
 
-    pub fn fill(&mut self, lines: Vec<Line>, heights: &[f32], unit: f32, under: Option<&str>) {
+    pub fn fill(&mut self, lines: Vec<Line>, heights: &[f32], unit: f32, pressed: Option<&str>, under: Option<&str>) {
         let tops = tops(heights);
-        let by = shifted((&self.lines, &self.tops), (&lines, &tops), self.scrolled() / self.unit, under);
+        let (old, new) = ((&self.lines[..], &self.tops[..]), (&lines[..], &tops[..]));
+        let by = pressed
+            .and_then(|key| moved(old, new, key))
+            .unwrap_or_else(|| shifted(old, new, self.scrolled() / self.unit, under));
         if by != 0. {
             let handle = self.scroll.base_handle();
             let now = handle.offset();
@@ -677,6 +689,23 @@ mod tests {
         let paused = [line("b"), line("c"), line("x"), line("a")];
         let sank = tops(&[10., 10., 800., 10.]);
         assert_eq!(shifted((&old, &was), (&paused, &sank), 0., Some("a")), -10.);
+    }
+
+    #[test]
+    fn opening_a_long_show_stays_at_its_top() {
+        let line = |key: &str| Line::new(key, Body::Tools);
+        let around = ["tools", "group", "first", "conan", "next", "last"].map(line);
+        let mut open = around[..4].to_vec();
+        open.extend((1..=40).map(|at| line(&format!("ep-{at}"))));
+        open.extend_from_slice(&around[4..]);
+        let (shut, long) = (tops(&[96.; 6]), tops(&[96.; 46]));
+        assert_eq!(shifted((&around, &shut), (&open, &long), 0., Some("conan")), 0.);
+        assert_eq!(shifted((&open, &long), (&around, &shut), 0., Some("conan")), 0.);
+        assert_eq!(shifted((&around, &shut), (&open, &long), 0., Some("next")), 40. * 96.);
+        let mut column = Column::default();
+        column.fill(around.to_vec(), &[96.; 6], 1., None, None);
+        column.fill(open.clone(), &[96.; 46], 1., Some("conan"), Some("next"));
+        assert_eq!(column.scrolled(), 0.);
     }
 
     #[test]

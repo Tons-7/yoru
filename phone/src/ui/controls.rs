@@ -19,6 +19,7 @@ const ROUND: f32 = 56.;
 const ROUND_ICON: f32 = 28.;
 const PLAY: f32 = 64.;
 const PLAY_ICON: f32 = 32.;
+const SOLID_LOOK: f32 = 0.7;
 const BELOW_PLAY: f32 = 116.;
 const SIDE: f32 = 12.;
 const TOP: f32 = 96.;
@@ -29,6 +30,9 @@ const HANDLE: f32 = 14.;
 const BUBBLE: f32 = 72.;
 const AFTER_TOUCH: i64 = 1_000;
 const HURRY: u64 = 100;
+const PLAY_KEY: i32 = 0;
+const BACK_KEY: i32 = 1;
+const FORWARD_KEY: i32 = 2;
 
 pub struct Controls {
     place: Place,
@@ -37,6 +41,8 @@ pub struct Controls {
     seen: Seen,
     bar: Rc<Cell<Bounds<Pixels>>>,
     gpu: SharedString,
+    solid: bool,
+    drawn: Option<bool>,
     hurry: i64,
     beat: Task<()>,
 }
@@ -90,7 +96,7 @@ fn notice(inside: impl IntoElement) -> impl IntoElement {
 }
 
 impl Controls {
-    pub fn new(gpu: String, _: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(gpu: String, solid: bool, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut controls = Self {
             place: Place::default(),
             shown: Shown::new(now()),
@@ -98,6 +104,8 @@ impl Controls {
             seen: Seen::default(),
             bar: Rc::default(),
             gpu: gpu.into(),
+            solid,
+            drawn: None,
             hurry: 0,
             beat: Task::ready(()),
         };
@@ -116,6 +124,7 @@ impl Controls {
 
     pub fn rest(&mut self) {
         self.beat = Task::ready(());
+        self.drawn = None;
     }
 
     fn glance(&mut self, cx: &mut Context<Self>) -> u64 {
@@ -140,7 +149,8 @@ impl Controls {
         let was = self.shown.on();
         self.shown.pass(self.place.holding() || !state.playing || seen.trouble.is_some(), now);
         let on = self.shown.on() && seen.open;
-        if was != self.shown.on() || worth_drawing(on, &self.seen, &seen) {
+        let new_layer = self.solid && self.drawn.is_none();
+        if new_layer || was != self.shown.on() || worth_drawing(on, &self.seen, &seen) {
             cx.notify();
         }
         self.seen = seen;
@@ -176,6 +186,18 @@ impl Controls {
         let state = film::state();
         film::seek(self.place.jump(by, state.at_ms, state.length_ms, now()));
         self.acted(cx);
+    }
+
+    pub fn press(&mut self, key: i32, cx: &mut Context<Self>) {
+        if !self.seen.open || self.seen.trouble.is_some() {
+            return;
+        }
+        match key {
+            PLAY_KEY => self.play(cx),
+            BACK_KEY => self.jump(-JUMP, cx),
+            FORWARD_KEY => self.jump(JUMP, cx),
+            _ => {}
+        }
     }
 
     fn leave(&mut self, cx: &mut Context<Self>) {
@@ -455,6 +477,10 @@ impl Render for Controls {
         let trouble = self.seen.trouble.clone();
         let shown = self.shown.on() && open;
         let loading = open && self.seen.slow && trouble.is_none();
+        let drawn = shown || loading || trouble.is_some();
+        if self.solid && self.drawn.replace(drawn) != Some(drawn) {
+            crate::fade(if drawn { SOLID_LOOK } else { 0. });
+        }
         div()
             .id("film")
             .relative()

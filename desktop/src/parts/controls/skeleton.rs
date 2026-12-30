@@ -1,18 +1,20 @@
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{App, Context, Div, ElementId, Hsla, Role, Task, Window, div};
+use gpui::{App, Context, Div, ElementId, Hsla, Role, Task, Window, div, relative};
 use gpui_kit::TestSupportExt as _;
 
 use super::super::card::{CORNER, cover_height, wide_height};
 use super::kept;
-use crate::look::{self, u};
+use crate::look::{self, Look, u};
 
 const HIDDEN: Duration = Duration::from_millis(300);
 const STILL: Duration = Duration::from_millis(600);
 const ROUND: f32 = 1.8;
 const SHIFT: f32 = 0.09;
 const ROUNDING: f32 = 0.5;
+const NAMES: [f32; 5] = [260., 200., 300., 230., 280.];
+const FACTS: [f32; 5] = [160., 190., 130., 170., 150.];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
@@ -37,6 +39,7 @@ struct Set {
     shape: Shape,
     count: usize,
     one_line: bool,
+    card: Option<f32>,
 }
 
 #[derive(IntoElement)]
@@ -48,7 +51,7 @@ pub struct Skeleton {
 pub fn skeleton(id: impl Into<ElementId>) -> Skeleton {
     Skeleton {
         id: id.into(),
-        set: Set { shape: Shape::Block { width: None, height: 120. }, count: 1, one_line: false },
+        set: Set { shape: Shape::Block { width: None, height: 120. }, count: 1, one_line: false, card: None },
     }
 }
 
@@ -75,6 +78,10 @@ impl Skeleton {
 
     pub fn one_line(self) -> Self {
         Self { set: Set { one_line: true, ..self.set }, ..self }
+    }
+
+    pub fn cards(self, button: f32) -> Self {
+        Self { set: Set { card: Some(button), ..self.set }, ..self }
     }
 }
 
@@ -119,7 +126,33 @@ fn words(fill: Hsla, width: f32) -> Div {
     div().flex_none().h(u(12.)).w(u(width)).max_w_full().rounded(u(6.)).bg(fill)
 }
 
-fn one(shape: Shape, fill: Hsla) -> Div {
+fn faded(at: usize, count: usize) -> f32 {
+    1. - at as f32 / count.max(1) as f32 * 0.85
+}
+
+fn card(set: Set, at: usize, fill: Hsla, button: f32, look: &Look) -> Div {
+    let Shape::Rows { height, picture: (wide, tall) } = set.shape else { return div() };
+    let bar = |share: f32| div().h(u(12.)).w(relative(share)).rounded(u(6.)).bg(fill);
+    let most = NAMES[at % NAMES.len()] / 300. * 0.72;
+    let least = FACTS[at % FACTS.len()] / 190. * 0.38;
+    div()
+        .w_full()
+        .flex_none()
+        .h(u(height))
+        .px(u(12.))
+        .flex()
+        .items_center()
+        .gap(u(16.))
+        .rounded(u(12.))
+        .bg(look.card)
+        .when(look.plain || look.outline > 0., |card| card.border_1().border_color(look.line))
+        .opacity(faded(at, set.count))
+        .when(wide > 0., |card| card.child(plate(fill).w(u(wide)).h(u(tall))))
+        .child(div().flex_1().min_w_0().flex().flex_col().gap(u(10.)).child(bar(most)).child(bar(least)))
+        .when(button > 0., |card| card.child(div().flex_none().w(u(button)).h(u(36.)).rounded(u(10.)).bg(fill)))
+}
+
+fn one(shape: Shape, at: usize, fill: Hsla) -> Div {
     match shape {
         Shape::Covers { width } => div()
             .flex_none()
@@ -142,7 +175,16 @@ fn one(shape: Shape, fill: Hsla) -> Div {
             .items_center()
             .gap(u(12.))
             .when(wide > 0., |row| row.child(plate(fill).w(u(wide)).h(u(tall))))
-            .child(div().flex_1().flex().flex_col().gap(u(10.)).child(words(fill, 260.)).child(words(fill, 160.))),
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(u(10.))
+                    .child(words(fill, NAMES[at % NAMES.len()]))
+                    .child(words(fill, FACTS[at % FACTS.len()])),
+            ),
         Shape::Block { width, height } => div().h(u(height)).rounded(u(12.)).bg(fill).map(|block| match width {
             Some(width) => block.w(u(width)).max_w_full(),
             None => block.w_full(),
@@ -160,14 +202,15 @@ impl Render for Waiting {
             window.request_animation_frame();
         }
         let after = passed.saturating_sub(STILL).as_secs_f32();
+        let set = self.set;
         let fill = |at: usize| {
             if look.plain {
                 return look.line.opacity(0.3);
             }
             let strength = if lit { light(after, at) } else { 0. };
+            let strength = if set.card.is_some() { 0.55 + 0.45 * strength } else { strength };
             look.card.blend(look.control.opacity(strength))
         };
-        let set = self.set;
         let shape = if set.one_line { set.shape } else { set.shape.snug() };
         let rows = matches!(set.shape, Shape::Rows { .. });
         div()
@@ -177,12 +220,15 @@ impl Render for Waiting {
             .w_full()
             .flex()
             .map(|all| match (rows, set.one_line) {
-                (true, _) => all.flex_col(),
+                (true, _) => all.flex_col().when(set.card.is_some(), |all| all.gap(u(8.))),
                 (false, true) => all.gap(u(16.)).overflow_hidden(),
                 (false, false) => all.flex_wrap().gap_x(u(16.)).gap_y(u(24.)),
             })
             .when(!shown, |all| all.opacity(0.))
-            .children((0..set.count).map(|at| one(shape, fill(at))))
+            .children((0..set.count).map(|at| match set.card {
+                Some(button) => card(set, at, fill(at), button, &look),
+                None => one(shape, at, fill(at)),
+            }))
             .test_support()
     }
 }
@@ -190,6 +236,13 @@ impl Render for Waiting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_fade_towards_the_end_and_never_vanish() {
+        let all: Vec<f32> = (0..9).map(|at| faded(at, 9)).collect();
+        assert_eq!(all[0], 1.);
+        assert!(all.windows(2).all(|two| two[1] < two[0]) && all[8] > 0.15);
+    }
 
     #[test]
     fn the_light_starts_dark_and_reaches_one_shape_after_the_other() {

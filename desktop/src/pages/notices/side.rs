@@ -200,8 +200,8 @@ impl Side {
         }
         let on = own::alerts(cx);
         let hint = match on {
-            true => "New episodes reach this PC, even with Yoru closed.",
-            false => "This PC doesn't get alerts yet.",
+            true => concat!("New episodes reach ", here!(), ", even with Yoru closed."),
+            false => concat!(here!(This), " doesn't get alerts yet."),
         };
         let view = cx.weak_entity();
         let change = move |on: bool, _: &mut Window, cx: &mut App| {
@@ -211,8 +211,8 @@ impl Side {
             .flex()
             .items_start()
             .gap(u(12.))
-            .child(words("Alerts on this PC", hint))
-            .child(switch("alerts-here", "Alerts on this PC", on).on_change(change));
+            .child(words(concat!("Alerts on ", here!()), hint))
+            .child(switch("alerts-here", concat!("Alerts on ", here!()), on).on_change(change));
         let test = button("send-a-test", if self.sent.is_some() { "Sent" } else { "Send a test" })
             .plain()
             .on_click(cx.listener(|side, _, _, cx| side.test(cx)));
@@ -415,8 +415,8 @@ impl Side {
         let here = own::alerts(cx);
         let state = match (off, here) {
             (true, _) => "Off for every show",
-            (_, true) => "On for this PC",
-            _ => "Off for this PC",
+            (_, true) => concat!("On for ", here!()),
+            _ => concat!("Off for ", here!()),
         };
         let count = self.of.as_ref().map_or(0, |alerts| coming(&alerts.shows, &self.silenced));
         let words = SharedString::from(match count {

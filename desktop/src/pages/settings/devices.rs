@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use gpui::prelude::*;
 use gpui::{App, Bounds, Context, Entity, Pixels, Role, SharedString, Subscription, Window};
 use gpui::{canvas, div, fill, point, px, size};
@@ -5,7 +7,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 
 use super::act;
-use super::bits::{answer, copy, ear, gone, input, item, line, small, stack, told, typed, write};
+use super::bits::{Below, answer, copy, ear, gone, input, item, line, small, stack, told, typed, write};
 use super::facts::{Entry, Ground};
 use super::follow::Follow;
 use super::own;
@@ -14,7 +16,7 @@ use crate::look::{self, Words, u};
 use crate::parts::button::button;
 use crate::parts::card::Tone;
 use crate::parts::controls::{field, setting_row};
-use crate::server::devices::{Approval, DeviceStatus, Firewall, Https, HttpsState, PeersFirewall, Rotated};
+use crate::server::devices::{Access, Approval, DeviceStatus, Firewall, Https, HttpsState, PeersFirewall, Rotated};
 use crate::state::fetching::{AccessNow, DeviceList, FirewallNow, HttpsNow, PeersFirewallNow};
 use crate::state::store::{self, Look};
 
@@ -58,15 +60,22 @@ impl Pairing {
     pub fn new(ground: &Entity<Ground>, cx: &mut Context<Self>) -> Self {
         Self { ground: ground.clone(), made: None, _ear: ear(ground, cx) }
     }
+
+    fn access(&self, cx: &App) -> Option<Arc<Access>> {
+        self.ground.read(cx).access.data(cx).filter(|access| access.reachable && !access.urls.is_empty())
+    }
+}
+
+impl Below for Pairing {
+    fn empty(&self, cx: &App) -> bool {
+        self.access(cx).is_none()
+    }
 }
 
 impl Render for Pairing {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
-        let access = self.ground.read(cx).access.data(cx);
-        let Some(access) = access.filter(|access| access.reachable && !access.urls.is_empty()) else {
-            return stack();
-        };
+        let Some(access) = self.access(cx) else { return stack() };
         let first = access.urls[0].clone();
         if self.made.as_ref().is_none_or(|(url, _)| *url != first) {
             let code = qr::encode(&first);
@@ -381,6 +390,10 @@ impl Wall {
         Self { ground: ground.clone(), also_public: false, _ear: ear(ground, cx) }
     }
 
+    fn now(&self, cx: &App) -> Option<Arc<Firewall>> {
+        self.ground.read(cx).firewall.as_ref()?.data(cx)
+    }
+
     fn allow(&self, cx: &mut App) {
         let (also_public, ground) = (self.also_public, self.ground.downgrade());
         let took = move |got: &Firewall, cx: &mut App| {
@@ -392,17 +405,21 @@ impl Wall {
     }
 }
 
+impl Below for Wall {
+    fn empty(&self, cx: &App) -> bool {
+        self.now(cx).is_some_and(|firewall| !firewall.status.supported)
+    }
+}
+
 impl Render for Wall {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let firewall = self.ground.read(cx).firewall.as_ref().and_then(|firewall| firewall.data(cx));
+        if self.empty(cx) {
+            return stack();
+        }
+        let firewall = self.now(cx);
         let (busy, off) = (own::busy(WALL, cx), gone(cx));
-        if let Some(firewall) = &firewall {
-            if !firewall.status.supported {
-                return stack();
-            }
-            if firewall.reachable {
-                return stack().child(told("firewall-open", Tone::Good, "Allowed.", cx)).child(small(WALL_FOOT, cx));
-            }
+        if firewall.as_ref().is_some_and(|firewall| firewall.reachable) {
+            return stack().child(told("firewall-open", Tone::Good, "Allowed.", cx)).child(small(WALL_FOOT, cx));
         }
         let public = firewall.as_deref().is_some_and(public);
         let view = cx.entity();
