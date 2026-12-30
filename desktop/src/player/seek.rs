@@ -167,7 +167,7 @@ impl Seek {
 
     pub fn let_go(&mut self, cx: &mut Context<Self>) {
         let Some(part) = self.held.take() else { return };
-        let length = self.core.read(cx).status().length;
+        let length = self.core.read(cx).seen().length;
         if length > 0. {
             cx.emit(Moved::To(part * length));
         }
@@ -186,7 +186,7 @@ impl Seek {
         cx.stop_propagation();
         let (length, live) = {
             let core = self.core.read(cx);
-            (core.status().length, core.place().is_some())
+            (core.seen().length, core.place().is_some())
         };
         let at = along(self.bar.get(), event.position.x) * length;
         let seek = cx.weak_entity();
@@ -290,7 +290,7 @@ impl Render for Seek {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
         let core = self.core.read(cx);
-        let status = core.status();
+        let status = core.seen();
         let length = status.length;
         let skips = core.skips(cx);
         let ranges = skips.as_ref().map_or(&[][..], |skips| &skips.ranges);

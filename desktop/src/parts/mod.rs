@@ -146,7 +146,30 @@ pub fn look(cx: &App) -> &Look {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+
+    fn free_scrolls(folder: &Path, found: &mut Vec<String>) {
+        for item in std::fs::read_dir(folder).unwrap().flatten() {
+            let path = item.path();
+            if path.is_dir() {
+                free_scrolls(&path, found);
+            } else if path.extension().is_some_and(|kind| kind == "rs") {
+                let text: String = std::fs::read_to_string(&path).unwrap().split_whitespace().collect();
+                let call = concat!(".overflow_y", "_scroll()");
+                let free = text.split(call).skip(1).filter(|after| !after.starts_with(".restrict_scroll_to_axis()"));
+                found.extend(free.map(|_| path.display().to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_sideways_swipe_never_moves_a_page_up_or_down() {
+        let mut found = Vec::new();
+        free_scrolls(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        assert!(found.is_empty(), "{found:?}");
+    }
 
     #[test]
     fn covers_fill_the_width_as_designed() {

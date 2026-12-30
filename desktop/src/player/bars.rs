@@ -159,7 +159,7 @@ impl Player {
     }
 
     fn times(&self, cx: &Context<Self>) -> (String, String) {
-        let status = self.core.read(cx).status();
+        let status = self.core.read(cx).seen();
         let at = self.seek.read(cx).shown_part().map_or(status.seconds, |part| part * status.length);
         let right = match status.length {
             length if length <= 0. => "0:00".into(),
@@ -279,7 +279,7 @@ impl Player {
         let look = look::of(cx).clone();
         let (fit, scale) = (room.fit(), room.scale());
         let core = self.core.read(cx);
-        let playing = core.status().playing;
+        let playing = core.seen().playing;
         let facts = core.facts().clone();
         let guest = core.room().guest();
         let live = core.place().is_some();

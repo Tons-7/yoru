@@ -8,6 +8,7 @@ pub mod glow;
 mod rail;
 mod room;
 mod slide;
+mod swap;
 mod tabs;
 mod video;
 
@@ -27,6 +28,7 @@ use self::cover::Cover;
 use self::dock::Dock;
 use self::ends::Ends;
 use self::slide::{Pages, Slide, passing};
+use self::swap::Swap;
 use crate::actions;
 use crate::look::{self, Words, u};
 use crate::nav::{self, Spot};
@@ -35,7 +37,7 @@ use crate::pages::people::{Face, Teller};
 use crate::pages::{self, Living};
 use crate::parts::layers::{self, Layers};
 use crate::parts::toast::{self, Toasts};
-use crate::parts::{docked, is_letter, keep_below, motion};
+use crate::parts::{docked, flight, is_letter, keep_below, motion};
 use crate::player::Player;
 use crate::player::media::number_of;
 use crate::player::panels::keys;
@@ -130,6 +132,7 @@ pub struct Frame {
     tab: u64,
     homes: Pages,
     slide: Option<Slide>,
+    swap: Option<Swap>,
     steady: bool,
     left: HashMap<u64, FocusHandle>,
     focus: FocusHandle,
@@ -201,6 +204,7 @@ impl Frame {
             tab: 0,
             homes: Pages::default(),
             slide: None,
+            swap: None,
             steady: false,
             left: HashMap::new(),
             focus: cx.focus_handle(),
@@ -263,8 +267,9 @@ impl Frame {
             if !same_tab {
                 self.homes = Pages::default();
             }
-            let still = !same_tab || !docked() || cx.reduce_motion() || yoru.read(cx).desk.covered(self.id);
-            self.slide = if still { None } else { self.slide_to(before.as_ref(), entry, &place) };
+            let still = !same_tab || cx.reduce_motion() || yoru.read(cx).desk.covered(self.id);
+            self.slide = if still || !docked() { None } else { self.slide_to(before.as_ref(), entry, &place) };
+            self.swap = if still { None } else { self.swap_from(before.as_ref(), &place, window, cx) };
             if let Some(section) = place.section() {
                 self.homes[section as usize] = Some(entry);
             }
@@ -280,7 +285,8 @@ impl Frame {
             Some(_) => {}
         }
         if moved {
-            self.living.retain(|id, _| *id == entry || alive.contains(id));
+            let old = self.swap.as_ref().map(|swap| swap.old);
+            self.living.retain(|id, _| *id == entry || Some(*id) == old || alive.contains(id));
             self.left.retain(|id, _| *id == entry || alive.contains(id));
             self.focus_page(window, cx);
         }
@@ -300,13 +306,43 @@ impl Frame {
         Some(Slide::new(at, to, pages))
     }
 
+    fn swap_from(&self, before: Option<&(u64, Place)>, place: &Place, window: &Window, cx: &App) -> Option<Swap> {
+        let (Some((old, Place::Show(_))), Place::Show(show)) = (before, place) else { return None };
+        if window.last_input_was_keyboard() || flight::flies(*show, cx) {
+            return None;
+        }
+        let seen = self.swap.as_ref().filter(|swap| swap.waits()).map_or(*old, |swap| swap.old);
+        Some(Swap::new(seen))
+    }
+
+    fn swapping(&self, entry: u64, window: &Window, cx: &App) -> Option<Vec<AnyElement>> {
+        let swap = self.swap.as_ref().filter(|swap| swap.old != entry)?;
+        let (old, new) = (self.living.get(&swap.old)?, self.living.get(&entry)?);
+        swap.look(new.ready(cx));
+        window.request_animation_frame();
+        let (leaving, coming) = swap.shown();
+        let one = |entry: u64, page: &Living, shown: f32| {
+            div().id(("page", entry as usize)).absolute().inset_0().opacity(shown).child(page.view())
+        };
+        let (old, new) = (one(swap.old, old, leaving), one(entry, new, coming));
+        Some(if swap.waits() {
+            vec![new.into_any_element(), old.occlude().into_any_element()]
+        } else {
+            vec![old.into_any_element(), new.occlude().into_any_element()]
+        })
+    }
+
     fn pages(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         self.slide.take_if(|slide| slide.done());
+        self.swap.take_if(|swap| swap.done());
         let held = |entry: u64, page: &Living| div().id(("page", entry as usize)).absolute().child(page.view());
         let entry = self.shown.as_ref().map(|(entry, _)| *entry).unwrap_or_default();
         let goal = self.slide.as_ref().and_then(Slide::goal).unwrap_or(entry);
         let come = motion::here(("page-here", goal as usize), true, motion::QUICK, window, cx);
         let come = if self.steady { 1. } else { come };
+        if let Some(both) = self.swapping(entry, window, cx) {
+            return both;
+        }
         let Some(slide) = &self.slide else {
             let page = self.page().map(|page| held(entry, page).inset_0().opacity(come).into_any_element());
             return page.into_iter().collect();

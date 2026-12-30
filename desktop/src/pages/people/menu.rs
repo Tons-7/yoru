@@ -646,6 +646,7 @@ impl Render for You {
             .on_key_down(cx.listener(Self::key))
             .max_h(u(most))
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.scroll)
             .p(u(8.))
             .children(rows)

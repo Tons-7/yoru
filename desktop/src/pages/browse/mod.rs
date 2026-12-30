@@ -866,9 +866,25 @@ impl Render for Browse {
             .on_key_down(cx.listener(Self::page_key))
             .relative()
             .size_full()
-            .child(div().id("browse-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(
-                div().relative().w_full().flex().flex_col().child(start).child(holder).child(body).children(over),
-            ))
+            .child(
+                div()
+                    .id("browse-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(start)
+                            .child(holder)
+                            .child(body)
+                            .children(over),
+                    ),
+            )
             .child(self.glide.wheel())
             .child(Scrollbar::vertical(&self.scroll))
             .children(to_top)

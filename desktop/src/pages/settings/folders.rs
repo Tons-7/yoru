@@ -614,7 +614,15 @@ impl Render for Leftovers {
                             .on_click(cx.listener(|left, _, _, cx| left.delete(cx))),
                     ),
             )
-            .child(div().id("orphans").w_full().max_h(u(220.)).overflow_y_scroll().children(rows))
+            .child(
+                div()
+                    .id("orphans")
+                    .w_full()
+                    .max_h(u(220.))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .children(rows),
+            )
             .children(answer(ORPHANS, cx))
     }
 }

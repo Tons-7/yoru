@@ -16,7 +16,7 @@ use super::preview::Trial;
 use super::sites::Sites;
 use super::{about, act, live};
 use crate::look::{self, Words, u};
-use crate::parts::button::button;
+use crate::parts::button::{button, icon_button};
 use crate::parts::card::Tone;
 use crate::parts::controls::{Choice, SettingRow, segments, select, setting_row};
 use crate::rules::options::Kind;
@@ -57,9 +57,9 @@ fn hold(ground: &Entity<Ground>, id: &str, part: &str, child: AnyElement, wide: 
 
 fn back_button(entry: &Entry, ground: &Entity<Ground>) -> AnyElement {
     let (id, ground) = (entry.id, ground.clone());
-    let made = button("back-to-default", format!("Back to default ({})", entry.default_words)).icon("rotate-ccw");
-    let made = made.on_click(move |_, window, cx| act::reset(id, &ground, window, cx));
-    div().flex().justify_end().mt(u(-4.)).child(made).into_any_element()
+    let name = format!("Back to default ({})", entry.default_words);
+    let made = icon_button("back-to-default", "rotate-ccw", name);
+    made.on_click(move |_, window, cx| act::reset(id, &ground, window, cx)).into_any_element()
 }
 
 pub fn piece(entry: &Entry, ground: &Entity<Ground>, window: &mut Window, cx: &mut App) -> Option<AnyView> {
@@ -272,7 +272,8 @@ pub fn row(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, how: 
         made = made.control(hold(ground, id, "control", control, false, cx));
     }
     if how.back && entry.changed {
-        made = made.below(hold(ground, id, "back", back_button(entry, ground), true, cx));
+        let back = hold(ground, id, "back", back_button(entry, ground), false, cx);
+        made = made.changed(entry.default_words.clone(), back);
     }
     for (at, below) in noted(entry, ground, piece, cx).into_iter().enumerate() {
         made = made.below(hold(ground, id, &format!("below-{at}"), below, true, cx));

@@ -4,7 +4,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt as _, App, ClickEvent, ElementId, FocusHandle, Hsla, Role, SharedString, Transformation,
-    Window, div, percentage, transparent_black,
+    Window, black, div, percentage, transparent_black, white,
 };
 
 use gpui_kit::TestSupportExt as _;
@@ -22,6 +22,7 @@ enum Kind {
     Main,
     Plain,
     Backed,
+    Dark,
     Red,
     FullRed,
 }
@@ -98,6 +99,10 @@ impl Button {
 
     pub fn backed(self) -> Self {
         self.kind(Kind::Backed)
+    }
+
+    pub fn on_picture(self) -> Self {
+        self.kind(Kind::Dark)
     }
 
     pub fn red(self) -> Self {
@@ -187,6 +192,7 @@ impl RenderOnce for Button {
             }
             Kind::Plain if self.on => (clear, look.control, look.control_hover, look.accent_text),
             Kind::Plain => (clear, look.control, look.control_hover, look.body),
+            Kind::Dark => (black().opacity(0.6), black().opacity(0.78), black().opacity(0.88), white()),
             Kind::Red => (look.bad.opacity(0.12), look.bad.opacity(0.2), look.bad.opacity(0.28), look.bad),
             Kind::FullRed => (look.bad_fill, look.bad_fill.opacity(0.9), look.bad_fill.opacity(0.8), look.on_bad),
         };

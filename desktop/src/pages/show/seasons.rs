@@ -1,31 +1,40 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, KeyDownEvent, MouseButton, Role, SharedString, Window, div};
+use gpui::{AnyElement, App, ClickEvent, Context, Entity, KeyDownEvent, MouseButton, Role, SharedString, Window, div};
 use gpui_kit::TestSupportExt as _;
 
-use super::bits::{aside, bone, failed, go, head, padded};
-use super::jump::There;
+use super::about::About;
+use super::bits::{aside, bone, failed, head, padded};
+use super::carry::{self, Carried};
+use super::jump::{Part, There};
 use super::rail::{Cut, Rail};
+use super::sight::{MOVED, Marks};
 use super::whole::Whole;
 use crate::actions::{self, Show, Thing};
 use crate::images::picture;
 use crate::look::{self, Class, Words, u};
-use crate::nav;
+use crate::nav::{self, Spot};
 use crate::parts::layers::At;
 use crate::parts::{Space, icon, ring_inside, tip};
 use crate::rules::show::Tile;
 use crate::server::shows::{Franchise, Season};
 use crate::state::places::Place;
 use crate::state::store::Look;
+use crate::state::tabs::How;
 
 const NOT_LOADED: &str = "The seasons couldn't be loaded.";
 const LEAST: usize = 2;
 
 pub struct Seasons {
     whole: Entity<Whole>,
+    about: Entity<About>,
+    marks: Marks,
+    spot: Spot,
     rail: Rail,
-    centred: bool,
+    start: Option<f32>,
+    begun: bool,
+    chosen: Option<i64>,
 }
 
 pub fn there(id: i64, look: &Look<Franchise>, count: impl Fn(&Franchise) -> bool) -> There {
@@ -50,7 +59,18 @@ fn size(space: Space) -> (f32, f32) {
     }
 }
 
-fn tile(season: &Season, own: bool, ringed: bool, (width, height): (f32, f32), cx: &App) -> AnyElement {
+fn tile(
+    season: &Season,
+    (own, chosen): (bool, bool),
+    ringed: bool,
+    (width, height): (f32, f32),
+    cx: &mut Context<Seasons>,
+) -> AnyElement {
+    let id = season.id;
+    let press = cx.listener(move |seasons, event, window, cx| {
+        cx.stop_propagation();
+        seasons.press(id, event, window, cx);
+    });
     let look = look::of(cx);
     let told = Tile::of(season);
     let place = Place::Show(season.id);
@@ -74,13 +94,13 @@ fn tile(season: &Season, own: bool, ringed: bool, (width, height): (f32, f32), c
         .gap(u(10.))
         .rounded(u(10.))
         .border_2()
-        .border_color(if own { look.accent } else { look.card })
+        .border_color(if chosen { look.accent } else { look.card })
         .bg(look.card)
         .cursor_pointer()
         .hover(move |it| it.bg(over))
         .when(ringed, |it| it.shadow(ring))
         .tooltip(tip(told.name.clone()))
-        .on_click(go(place.clone()))
+        .on_click(press)
         .on_aux_click(aside(place))
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
@@ -117,9 +137,31 @@ fn tile(season: &Season, own: bool, ringed: bool, (width, height): (f32, f32), c
 }
 
 impl Seasons {
-    pub fn new(whole: Entity<Whole>, cx: &mut Context<Self>) -> Self {
+    pub fn new(whole: Entity<Whole>, about: Entity<About>, marks: Marks, spot: Spot, cx: &mut Context<Self>) -> Self {
         cx.observe(&whole, |_, _, cx| cx.notify()).detach();
-        Self { whole, rail: Rail::new(cx), centred: false }
+        Self { whole, about, marks, spot, rail: Rail::new(cx), start: None, begun: false, chosen: None }
+    }
+
+    pub fn start_at(&mut self, seen: f32) {
+        self.start = Some(seen);
+    }
+
+    pub fn settled(&mut self, cx: &mut Context<Self>) {
+        if self.chosen.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn press(&mut self, id: i64, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let how = nav::how(event, cx);
+        if how == How::Here && id != self.whole.read(cx).id && !window.last_input_was_keyboard() {
+            let (page, open) = (self.spot.scroll(cx).offset, self.about.read(cx).is_open());
+            let row = self.marks.top(Part::Seasons).filter(|_| page > MOVED).map(|top| top - page);
+            carry::give(id, Carried { page, row, rail: self.rail.seen(window), open }, window, cx);
+            self.chosen = Some(id);
+            cx.notify();
+        }
+        nav::open_as(Place::Show(id), how, window, cx);
     }
 
     pub fn there(&self, cx: &App) -> There {
@@ -167,8 +209,13 @@ impl Render for Seasons {
         };
         let own = self.whole.read(cx).id;
         self.rail.fill(told.seasons.len());
-        if !std::mem::replace(&mut self.centred, true) {
-            self.rail.centre(told.seasons.iter().position(|season| season.id == own).unwrap_or(0));
+        let chosen = self.chosen.unwrap_or(own);
+        if !std::mem::replace(&mut self.begun, true) {
+            let at = told.seasons.iter().position(|season| season.id == own).unwrap_or(0);
+            match self.start {
+                Some(seen) => self.rail.keep(at, seen),
+                None => self.rail.centre(at),
+            }
         }
         let rail = self.rail.clone();
         let tools = rail.arrows(window, cx);
@@ -178,7 +225,8 @@ impl Render for Seasons {
             Self::key,
             |at, on, window, cx| {
                 let season = &told.seasons[at];
-                tile(season, season.id == own, on && window.last_input_was_keyboard(), size, cx)
+                let marked = (season.id == own, season.id == chosen);
+                tile(season, marked, on && window.last_input_was_keyboard(), size, cx)
             },
             window,
             cx,

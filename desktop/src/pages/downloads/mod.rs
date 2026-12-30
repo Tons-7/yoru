@@ -26,7 +26,7 @@ use gpui::{
 use gpui_kit::component::input::{InputEvent, InputState};
 
 use self::board::{Body, Column, Line, Plan};
-use self::face::Face;
+use self::face::{Face, Fit};
 use self::room::Room;
 use super::Page;
 use super::episodes::is_revealed;
@@ -432,7 +432,8 @@ impl Downloads {
             for (line, face) in lines.iter().zip(&faces) {
                 let notes = self.note_lines(line, face, wide, window, cx);
                 let more = if line.body == Body::End { self.below } else { 0. };
-                heights.push(line.height(face::tall(line, &face.card, notes), self.picked.on) + more);
+                let tall = face::tall(line, &face.card, notes, Fit::of(wide));
+                heights.push(line.height(tall, self.picked.on) + more);
             }
             let unit = f32::from(window.rem_size()) / 16.;
             self.columns[at].fill(lines, &heights, unit, self.under.as_deref());
@@ -446,11 +447,12 @@ impl Downloads {
             return 0;
         }
         let taps = face::taps_wide(&face::taps(line, &face.card, wide, cx));
-        let wide = (wide - row::before_words(line) - row::AFTER - taps).max(80.);
-        face.notes.iter().map(|note| self.lines_of(&note.text, wide, window)).sum()
+        let fit = Fit::of(wide);
+        let wide = (wide - row::before_words(line, fit) - row::AFTER - taps).max(80.);
+        face.notes.iter().map(|note| self.lines_of(&note.text, wide, fit.under.0, window)).sum()
     }
 
-    fn lines_of(&mut self, text: &SharedString, wide: f32, window: &Window) -> usize {
+    fn lines_of(&mut self, text: &SharedString, wide: f32, size: f32, window: &Window) -> usize {
         let one = f32::from(window.rem_size()) / 16.;
         let key = (text.to_string(), (wide * one) as u32);
         if let Some(lines) = self.lengths.get(&key) {
@@ -464,7 +466,7 @@ impl Downloads {
             underline: None,
             strikethrough: None,
         };
-        let shaped = window.text_system().shape_text(text.clone(), px(13. * one), &[run], Some(px(wide * one)), None);
+        let shaped = window.text_system().shape_text(text.clone(), px(size * one), &[run], Some(px(wide * one)), None);
         let lines = shaped.map_or(1, |all| all.iter().map(|line| line.wrap_boundaries.len() + 1).sum::<usize>());
         let lines = lines.clamp(1, face::LONGEST);
         if self.lengths.len() >= MOST_LENGTHS {

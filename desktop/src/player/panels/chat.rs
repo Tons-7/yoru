@@ -437,6 +437,7 @@ impl Chat {
             .id("people-list")
             .max_h(u(360.))
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .py(u(8.))
             .children(playing.map(|words| {
                 div()

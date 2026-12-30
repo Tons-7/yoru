@@ -59,6 +59,10 @@ pub fn off(show: i64, window: &Window, cx: &mut App) {
     sky.flying = what.map(|what| Flying { show, what, since: None });
 }
 
+pub fn flies(show: i64, cx: &App) -> bool {
+    cx.try_global::<Sky>().and_then(|sky| sky.flying.as_ref()).is_some_and(|flying| flying.show == show)
+}
+
 fn under_way(show: i64, window: &Window, cx: &mut App) -> Option<(Lifted, f32)> {
     let here = window.window_handle().window_id();
     let sky = cx.default_global::<Sky>();

@@ -226,6 +226,7 @@ impl Render for Keys {
                     .w_full()
                     .max_h(window.viewport_size().height * 0.56)
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .flex()
                     .when(!wide, |all| all.flex_col())
                     .gap_x(u(32.))

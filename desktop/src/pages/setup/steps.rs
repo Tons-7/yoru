@@ -59,6 +59,7 @@ impl Setup {
             Step::Sources => self.sources(window, cx),
             Step::Account => self.account(window, cx),
             Step::Watching => self.watching(cx),
+            Step::Storage => self.storage(window, cx),
             Step::Computer => self.computer(window, cx),
             Step::Done => self.done(window, cx),
         }
@@ -262,35 +263,17 @@ impl Setup {
             .child(muted(about, cx))
     }
 
-    fn computer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let open = self.folders_open;
-        let toggle = button("folders-open", if open { "Hide" } else { "Show folders" }).plain().opens(open);
-        let toggle = toggle.on_click(cx.listener(|page, _, _, cx| {
-            page.folders_open = !page.folders_open;
-            cx.notify();
-        }));
-        let folders = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(u(12.))
-            .child(heading("Where things go", cx))
-            .child(toggle);
-        let inside = if open { self.panel("folders", window, cx) } else { None };
-        let ids = [
-            "window.on_close",
-            "start-at-sign-in",
-            "start-menu",
-            "power.awake_watching",
-            "notify.enabled",
-            "update.auto",
-        ];
-        let folders = self.follow.hold("folders-line", folders, cx);
+    fn storage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let folders = self.panel("folders", window, cx);
         column()
             .child(self.follow.hold("room-line", self.room(cx), cx))
             .child(self.question("cache.autodelete", "After you finish an episode", &AFTER, cx))
-            .child(settle("folders-fold", open, column().child(folders).children(inside)))
-            .child(self.rows(&ids, window, cx))
+            .children(folders.map(|folders| titled("Where things go", folders, cx)))
+    }
+
+    fn computer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let ids = ["window.on_close", "start-at-sign-in", "start-menu", "notify.enabled", "update.auto"];
+        column().child(self.rows(&ids, window, cx))
     }
 
     fn told_card(&self, step: Step, note: guide::Note, cx: &App) -> impl IntoElement + use<> {

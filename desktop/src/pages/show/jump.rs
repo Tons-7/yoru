@@ -21,7 +21,6 @@ pub enum Part {
     Cast,
     Credits,
     Alike,
-    About,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,9 +33,8 @@ pub enum There {
 }
 
 impl Part {
-    pub const SHOW: [Self; 7] =
-        [Self::Seasons, Self::Episodes, Self::Related, Self::Cast, Self::Credits, Self::Alike, Self::About];
-    pub const FILM: [Self; 6] = [Self::Seasons, Self::Related, Self::Cast, Self::Credits, Self::Alike, Self::About];
+    pub const SHOW: [Self; 6] = [Self::Seasons, Self::Episodes, Self::Related, Self::Cast, Self::Credits, Self::Alike];
+    pub const FILM: [Self; 5] = [Self::Seasons, Self::Related, Self::Cast, Self::Credits, Self::Alike];
 
     pub fn order(film: bool) -> &'static [Self] {
         if film { &Self::FILM } else { &Self::SHOW }
@@ -50,7 +48,6 @@ impl Part {
             Self::Cast => "to-cast",
             Self::Credits => "to-credits",
             Self::Alike => "to-alike",
-            Self::About => "to-about",
         }
     }
 }
@@ -221,7 +218,7 @@ mod tests {
     use super::*;
 
     const TOPS: [(Part, f32); 4] =
-        [(Part::Seasons, 400.), (Part::Episodes, 500.), (Part::Cast, 1500.), (Part::About, 2600.)];
+        [(Part::Seasons, 400.), (Part::Episodes, 500.), (Part::Cast, 1500.), (Part::Alike, 2600.)];
 
     fn seen(scrolled: f32, stuck: bool, at_end: bool) -> Seen {
         let tops = TOPS.map(|(part, top)| (part, top - scrolled));
@@ -238,7 +235,7 @@ mod tests {
     #[test]
     fn a_short_last_part_is_marked_at_the_end_of_the_page() {
         assert_eq!(seen(1900., true, false).current, Some(Part::Cast));
-        assert_eq!(seen(1900., true, true).current, Some(Part::About));
+        assert_eq!(seen(1900., true, true).current, Some(Part::Alike));
         assert_eq!(seen(0., false, true).current, Some(Part::Seasons));
     }
 
@@ -256,6 +253,6 @@ mod tests {
     fn a_film_has_the_order_of_a_series_without_episodes() {
         let series = Part::order(false).iter().filter(|part| **part != Part::Episodes);
         assert!(series.eq(Part::order(true)));
-        assert_eq!(Part::order(true).last(), Some(&Part::About));
+        assert_eq!(Part::order(true).last(), Some(&Part::Alike));
     }
 }

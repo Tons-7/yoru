@@ -680,7 +680,15 @@ impl Render for About {
         div()
             .relative()
             .size_full()
-            .child(div().id("about-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(body))
+            .child(
+                div()
+                    .id("about-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.scroll)
+                    .child(body),
+            )
             .child(self.glide.wheel())
     }
 }

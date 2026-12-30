@@ -15,7 +15,7 @@ use crate::parts::glide::Glide;
 use crate::parts::{Space, TARGET};
 
 pub const GAP: f32 = 16.;
-const AHEAD: usize = 2;
+const AHEAD: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cut {
@@ -41,11 +41,22 @@ pub struct Rail {
     scroll: ScrollHandle,
     glide: Glide,
     cut: Rc<Cell<Cut>>,
-    centre: Rc<Cell<Option<usize>>>,
+    start: Rc<Cell<Option<Start>>>,
+}
+
+#[derive(Clone, Copy)]
+enum Start {
+    Middle(usize),
+    Kept(usize, f32),
 }
 
 pub fn middle(at: usize, cut: Cut, content: f32) -> f32 {
     (at as f32 * cut.step() + cut.card / 2. - content / 2.).max(0.)
+}
+
+pub fn kept(at: usize, seen: f32, cut: Cut, content: f32) -> f32 {
+    let place = at as f32 * cut.step();
+    seen.max(place + cut.card - content).min(place).max(0.)
 }
 
 impl Rail {
@@ -58,7 +69,7 @@ impl Rail {
             glide: Glide::new(scroll.clone(), Axis::Horizontal),
             scroll,
             cut: Rc::new(Cell::new(Cut { card: 1., whole: 1 })),
-            centre: Rc::default(),
+            start: Rc::default(),
         }
     }
 
@@ -69,7 +80,12 @@ impl Rail {
 
     pub fn centre(&mut self, at: usize) {
         self.at = at;
-        self.centre.set(Some(at));
+        self.start.set(Some(Start::Middle(at)));
+    }
+
+    pub fn keep(&mut self, at: usize, seen: f32) {
+        self.at = at;
+        self.start.set(Some(Start::Kept(at, seen)));
     }
 
     pub fn to_start(&mut self) {
@@ -77,7 +93,7 @@ impl Rail {
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
-    fn seen(&self, window: &Window) -> f32 {
+    pub fn seen(&self, window: &Window) -> f32 {
         -f32::from(self.scroll.offset().x) / one(window)
     }
 
@@ -154,8 +170,12 @@ impl Rail {
     ) -> AnyElement {
         let space = Space::of(window);
         self.cut.set(cut);
-        if let Some(at) = self.centre.take() {
-            self.scroll.set_offset(point(px(-middle(at, cut, space.content) * one(window)), px(0.)));
+        if let Some(start) = self.start.take() {
+            let from = match start {
+                Start::Middle(at) => middle(at, cut, space.content),
+                Start::Kept(at, seen) => kept(at, seen, cut, space.content),
+            };
+            self.scroll.set_offset(point(px(-from * one(window)), px(0.)));
         }
         let first = ((self.seen(window) / cut.step()).floor().max(0.) as usize).saturating_sub(AHEAD);
         let last = (first + cut.whole + 2 * AHEAD + 2).min(self.count);
@@ -202,6 +222,15 @@ mod tests {
         let cut = Cut { card: 220., whole: 5 };
         assert_eq!(middle(0, cut, 1200.), 0.);
         assert_eq!(middle(10, cut, 1200.), 1870.);
+    }
+
+    #[test]
+    fn a_kept_row_moves_only_for_a_card_that_is_cut_off() {
+        let cut = Cut { card: 220., whole: 5 };
+        assert_eq!(kept(5, 900., cut, 1200.), 900.);
+        assert_eq!(kept(3, 900., cut, 1200.), 708.);
+        assert_eq!(kept(9, 900., cut, 1200.), 1144.);
+        assert_eq!(kept(0, 0., cut, 1200.), 0.);
     }
 
     #[test]

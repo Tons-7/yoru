@@ -566,6 +566,7 @@ impl Assign {
                         .flex()
                         .flex_col()
                         .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
                         .track_scroll(&self.scroll)
                         .children(rows)
                         .test_support()

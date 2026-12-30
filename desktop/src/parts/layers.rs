@@ -393,6 +393,7 @@ impl Layers {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
                         .px(u(side))
                         .pt(u(6.))
                         .pb(u(side))
@@ -414,6 +415,7 @@ impl Layers {
                     .role(if matches!(layer.kind, Kind::Menu(_)) { Role::Menu } else { Role::Dialog })
                     .max_h(most)
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .map(|body| match layer.kind {
                         Kind::Panel(_, width) => body.w(u(width)).max_w(size.width - px(2. * EDGE)),
                         _ => body.min_w(u(260.)).max_w(u(320.)),

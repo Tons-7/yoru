@@ -138,6 +138,7 @@ impl Bell {
             .tab_index(0)
             .max_h(u(most))
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.scroll)
             .children(all)
             .test_support()

@@ -468,7 +468,7 @@ impl Player {
         let core = self.core.read(cx);
         let panels = self.panels.read(cx);
         let by_keys = window.last_input_was_keyboard() && self.bars.contains_focused(window, cx);
-        !core.status().playing
+        !core.seen().playing
             || core.ended()
             || self.seek.read(cx).holding()
             || self.volume_open
@@ -718,6 +718,7 @@ impl Player {
         let core = self.core.read(cx);
         let (ready, ended) = (*core.step() == Step::Ready, core.ended());
         let last = !ready && core.keeps_last();
+        let barred = ready || core.switching();
         let shown = self.controls || !ready && !last;
         let alone = self.panels.read(cx).alone();
         let taken = self.panels.read(cx).takes_the_bar();
@@ -727,7 +728,7 @@ impl Player {
         let risen = if ended { risen } else { 1. };
         let ring = if (ready || last) && middle.is_none() { self.waiting(cx) } else { None };
         let corner = if ended || !ready { None } else { self.corner(cx) };
-        let above = EDGE + if shown && ready { room.bar() } else { 0. };
+        let above = EDGE + if shown && barred { room.bar() } else { 0. };
         let resumed = if ready { self.resumed_line(cx) } else { None };
         let notice = self.notice_line(cx);
         let bars = div()
@@ -735,7 +736,7 @@ impl Player {
             .inset_0()
             .track_focus(&self.bars.clone().tab_stop(false))
             .when(!alone || !ready, |it| it.child(self.top_bar(room, window, cx)))
-            .when(ready && !taken, |it| it.child(self.bottom_bar(room, window, cx)));
+            .when(barred && !taken, |it| it.child(self.bottom_bar(room, window, cx)));
         let centre = || div().absolute().inset_0().flex().items_center().justify_center();
         div()
             .absolute()
@@ -770,8 +771,9 @@ impl Player {
         let beside = self.panels.read(cx).beside(window, cx);
         let size = window.viewport_size();
         let room = Room { wide: f32::from(size.width) / one - beside, tall: f32::from(size.height) / one };
-        let ready = *self.core.read(cx).step() == Step::Ready;
-        let covered = if self.controls && ready { room.bar() } else { 0. };
+        let core = self.core.read(cx);
+        let barred = *core.step() == Step::Ready || core.switching();
+        let covered = if self.controls && barred { room.bar() } else { 0. };
         self.panels.update(cx, |panels, cx| panels.set_below(covered, cx));
         self.seek.update(cx, |seek, _| seek.scale = room.scale());
         let core = self.core.clone();

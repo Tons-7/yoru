@@ -100,9 +100,21 @@ impl Track {
         div()
             .absolute()
             .inset_0()
-            .child(div().id(id).size_full().overflow_y_scroll().track_scroll(&self.scroll).child(
-                div().relative().w_full().child(start.absolute().top_0().left_0().w_full().h_0()).child(content),
-            ))
+            .child(
+                div()
+                    .id(id)
+                    .size_full()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(start.absolute().top_0().left_0().w_full().h_0())
+                            .child(content),
+                    ),
+            )
             .child(self.glide.wheel())
             .child(Scrollbar::vertical(&self.scroll))
     }

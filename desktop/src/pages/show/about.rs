@@ -1,26 +1,33 @@
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Div, Entity, Role, SharedString, Window, div};
+use gpui::{AnyElement, App, Context, Div, Entity, Pixels, Role, SharedString, Window, canvas, div};
 use gpui_kit::TestSupportExt as _;
 
-use super::bits::{BETWEEN, aside, go, head, link, padded, third};
+use super::bits::{BETWEEN, aside, go, link, padded};
 use super::follow::Follow;
-use super::jump::There;
 use super::links;
-use super::top::Shown;
+use super::top::shows_genres;
 use super::whole::{Whole, clock};
 use crate::look::{self, Class, Words, u};
-use crate::parts::Space;
 use crate::parts::button::button;
-use crate::parts::{TARGET, ring};
-use crate::rules::show::{About as Told, about_rows, synopsis};
+use crate::parts::{Space, TARGET, motion, ring};
+use crate::rules::show::{About as Told, about_rows};
 use crate::server::shows::{Facts, Page};
 
-const LABEL: f32 = 128.;
-const LINE: f32 = 720.;
+const LABEL: f32 = 88.;
+const WIDE: f32 = 1500.;
+const MOST: f32 = 1400.;
+const UNFOLDS: Duration = Duration::from_millis(260);
 
 pub struct About {
     whole: Entity<Whole>,
     follow: Follow,
+    open: bool,
+    still: bool,
+    tall: Rc<Cell<Pixels>>,
 }
 
 pub fn paragraphs(text: &str) -> Vec<String> {
@@ -96,15 +103,7 @@ fn row(label: &'static str, value: impl IntoElement, cx: &App) -> Div {
         .child(div().flex_1().min_w_0().text_color(look.text).child(value))
 }
 
-fn told_above(label: &str, shown: Shown) -> bool {
-    match label {
-        "Season" => shown.season,
-        "Length" => shown.length,
-        _ => false,
-    }
-}
-
-fn facts(page: &Page, shown: Shown, cx: &App) -> Vec<Div> {
+fn facts(page: &Page, cx: &App) -> Vec<Div> {
     let facts = &page.facts;
     let value = |label: &str, told: Told| match (label, told, links::season(facts)) {
         (_, Told::Studios, _) => studios(facts, cx).into_any_element(),
@@ -113,7 +112,7 @@ fn facts(page: &Page, shown: Shown, cx: &App) -> Vec<Div> {
         }
         (_, Told::Text(words), _) => div().child(words).into_any_element(),
     };
-    let rows = about_rows(facts, &clock()).into_iter().filter(|(label, _)| !told_above(label, shown));
+    let rows = about_rows(facts, &clock()).into_iter();
     rows.map(|(label, told)| row(label, value(label, told), cx)).collect()
 }
 
@@ -129,73 +128,68 @@ fn sites(page: &Page) -> Vec<impl IntoElement + use<>> {
 }
 
 impl About {
-    pub fn new(whole: Entity<Whole>, follow: Follow, cx: &mut Context<Self>) -> Self {
+    pub fn new(whole: Entity<Whole>, follow: Follow, open: bool, cx: &mut Context<Self>) -> Self {
         cx.observe(&whole, |_, _, cx| cx.notify()).detach();
-        Self { whole, follow }
+        Self { whole, follow, open, still: true, tall: Rc::default() }
     }
 
-    pub fn there(&self, cx: &App) -> There {
-        if self.whole.read(cx).page(cx).is_some() { There::Yes } else { There::Coming }
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn turn(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.open = !self.open;
+        self.still = window.last_input_was_keyboard();
+        cx.notify();
+    }
+
+    pub fn shown(&self, name: &'static str, window: &mut Window, cx: &mut App) -> f32 {
+        let part = motion::here(name, self.open, UNFOLDS, window, cx);
+        match (self.still, self.open) {
+            (false, _) => part,
+            (true, open) => f32::from(u8::from(open)),
+        }
+    }
+
+    fn whole_story(&self, page: &Page, space: Space, window: &mut Window, cx: &mut App) -> Div {
+        let across = match space.class {
+            Class::S | Class::M => 1,
+            Class::L if space.page < WIDE => 2,
+            _ => 3,
+        };
+        let genres = page.facts.genres.iter().filter(|_| !shows_genres(page, window));
+        let genres: Vec<_> = genres.map(|name| genre(name, cx)).collect();
+        let sites = sites(page);
+        let told = div().max_w(u(MOST)).grid().grid_cols(across).gap_x(u(BETWEEN)).children(facts(page, cx));
+        let rows = div()
+            .when(!genres.is_empty(), |all| all.child(div().pb(u(4.)).flex().flex_wrap().gap_x(u(8.)).children(genres)))
+            .child(told)
+            .when(!sites.is_empty(), |all| all.child(div().pt(u(8.)).flex().flex_wrap().gap(u(8.)).children(sites)));
+        padded(space).pt(u(4.)).pb(u(8.)).child(self.follow.hold("about-facts", rows, window, cx))
     }
 }
 
 impl Render for About {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let space = Space::of(window);
-        let look = look::of(cx).clone();
-        let Some(page) = self.whole.read(cx).page(cx) else { return div() };
-        let two = space.class >= Class::L;
-        let text = paragraphs(&synopsis(&page.facts.description));
-        let none = text.is_empty().then(|| div().text_color(look.muted).child("No description yet."));
-        let story = div()
-            .max_w(u(LINE))
-            .flex()
-            .flex_col()
-            .gap(u(12.))
-            .pt(u(6.))
-            .body_words()
-            .line_height(u(22.))
-            .text_color(look.body)
-            .children(text)
-            .children(none);
-        let episodes = self.whole.read(cx).episodes(cx);
-        let shown = Shown::of(&page, episodes.as_ref().map_or(&[], |list| &list.items), window);
-        let genres: Vec<_> = page.facts.genres.iter().filter(|_| !shown.genres).map(|name| genre(name, cx)).collect();
-        let sites = sites(&page);
-        let third = third(space);
-        let told = div().children(facts(&page, shown, cx));
-        let told = if third.is_some() { told.grid().grid_cols(2).gap_x(u(BETWEEN)) } else { told };
-        let rows = div()
-            .child(told)
-            .when(!genres.is_empty(), |all| all.child(div().pt(u(8.)).flex().flex_wrap().gap_x(u(8.)).children(genres)))
-            .when(!sites.is_empty(), |all| all.child(div().pt(u(8.)).flex().flex_wrap().gap(u(8.)).children(sites)));
-        let rows = self.follow.hold("about-facts", rows, window, cx);
-        let side = |it: Div| div().map(|side| if two { side.flex_1().min_w_0() } else { side.w_full() }).child(it);
-        let story = match third {
-            Some(wide) => div().flex_none().w(u(wide)).child(story),
-            None => side(story),
-        };
-        div().child(head("About", "", div(), space, cx)).child(
-            padded(space)
-                .flex()
-                .gap(u(if two { BETWEEN } else { 16. }))
-                .when(!two, |both| both.flex_col())
-                .child(story)
-                .child(side(rows)),
-        )
+        let whole = div().id("about").role(Role::Region).aria_label("About").relative().w_full();
+        let shown = self.shown("about-unfolds", window, cx);
+        let page = self.whole.read(cx).page(cx).filter(|_| shown > 0.);
+        let Some(page) = page else { return whole };
+        let story = self.whole_story(&page, Space::of(window), window, cx);
+        let tall = self.tall.clone();
+        let measure = canvas(move |bounds, _, _| tall.set(bounds.size.height), |_, _, _, _| {});
+        let story = div().relative().w_full().child(story).child(measure.absolute().inset_0());
+        if shown >= 1. {
+            return whole.child(story);
+        }
+        let story = div().absolute().top_0().left_0().w_full().opacity(shown).child(story);
+        whole.h(self.tall.get() * shown).overflow_hidden().child(story)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_what_the_top_shows_is_left_out() {
-        let shown = Shown { season: true, ..Shown::default() };
-        assert!(told_above("Season", shown));
-        assert!(!told_above("Length", shown) && !told_above("Source", shown));
-    }
 
     #[test]
     fn a_blank_line_starts_a_new_paragraph() {

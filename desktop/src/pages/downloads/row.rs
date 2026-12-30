@@ -9,7 +9,7 @@ use gpui_kit::TestSupportExt as _;
 
 use super::Downloads;
 use super::board::{Body, GAP, Head, Line, Shape};
-use super::face::{BAR, Face, Ink, LONGEST, TAP, Tap, taps};
+use super::face::{BAR, Face, Fit, Ink, LONGEST, TAP, Tap, taps};
 use crate::images::picture;
 use crate::look::{self, Look, Words, u};
 use crate::nav;
@@ -24,6 +24,7 @@ pub const AFTER: f32 = 20.;
 const SIDE: f32 = 12.;
 const BETWEEN: f32 = 16.;
 const DISC: f32 = 32.;
+const LARGE_DISC: f32 = 40.;
 const FACES: f32 = 0.2;
 
 #[derive(Clone)]
@@ -63,19 +64,23 @@ pub fn lane_id(line: &Line) -> Option<String> {
     }
 }
 
-fn picture_size(line: &Line) -> (f32, f32) {
+fn picture_size(line: &Line, fit: Fit) -> (f32, f32) {
     match &line.body {
-        Body::Entry(_) if line.nested() => (88., 50.),
-        Body::Entry(_) | Body::Hold(_) => (124., 70.),
-        Body::Offer(_) => (48., 68.),
+        Body::Entry(_) if line.nested() => fit.nested,
+        Body::Entry(_) | Body::Hold(_) => fit.picture,
+        Body::Offer(_) => fit.offer,
         Body::Done(_) => (30., 42.),
-        _ => (40., 56.),
+        _ => fit.cover,
     }
 }
 
-pub fn before_words(line: &Line) -> f32 {
+pub fn before_words(line: &Line, fit: Fit) -> f32 {
     let grip = if lane_id(line).is_some() { TAP } else { SIDE };
-    grip + picture_size(line).0 + BETWEEN
+    grip + picture_size(line, fit).0 + BETWEEN
+}
+
+fn written((size, line): (f32, f32)) -> Div {
+    div().text_size(u(size)).line_height(u(line))
 }
 
 fn cover(line: &Line) -> Option<String> {
@@ -266,9 +271,9 @@ impl Downloads {
             .test_support()
     }
 
-    fn still(&self, line: &Line, card: &Card, cx: &mut Context<Self>) -> AnyElement {
+    fn still(&self, line: &Line, card: &Card, fit: Fit, cx: &mut Context<Self>) -> AnyElement {
         let look = look::of(cx).clone();
-        let (width, height) = picture_size(line);
+        let (width, height) = picture_size(line, fit);
         let own = card.look.as_ref();
         let hidden = own.is_some_and(|look| look.hidden);
         let still = own.and_then(|look| look.still.clone());
@@ -301,7 +306,7 @@ impl Downloads {
             .child(
                 div().absolute().inset_0().flex().items_center().justify_center().child(
                     div()
-                        .size(u(DISC))
+                        .size(u(if fit == Fit::of(f32::MAX) { LARGE_DISC } else { DISC }))
                         .rounded_full()
                         .flex()
                         .items_center()
@@ -319,9 +324,13 @@ impl Downloads {
             .into_any_element()
     }
 
-    fn heads(&self, line: &Line, card: &Card, cx: &mut Context<Self>) -> Div {
+    fn heads(&self, line: &Line, card: &Card, fit: Fit, cx: &mut Context<Self>) -> Div {
         let look = look::of(cx);
         let id = show_of(line);
+        let strong = || {
+            let words = div().strong_words().text_size(u(fit.title.0)).line_height(u(fit.title.1));
+            words.min_w_0().h(u(fit.title.1)).text_color(look.text).truncate()
+        };
         let named = card.look.as_ref().map(|look| look.title.clone()).filter(|title| !title.is_empty());
         let episode = match named {
             Some(title) if !card.episode.is_empty() => format!("{} · {title}", card.episode),
@@ -344,15 +353,9 @@ impl Downloads {
         });
         if line.nested() {
             let words = if episode.is_empty() { card.file.clone() } else { episode };
-            return div()
-                .flex()
-                .items_center()
-                .gap(u(8.))
-                .child(div().min_w_0().h(u(20.)).strong_words().text_color(look.text).truncate().child(words))
-                .children(badges);
+            return div().flex().items_center().gap(u(8.)).child(strong().child(words)).children(badges);
         }
-        let title = div().min_w_0().h(u(20.)).strong_words().text_color(look.text).truncate();
-        let title = title.child(card.title.clone());
+        let title = strong().child(card.title.clone());
         let title = if id == 0 || self.picked.on {
             title.into_any_element()
         } else {
@@ -370,17 +373,18 @@ impl Downloads {
                 .test_support()
                 .into_any_element()
         };
-        div()
-            .flex()
-            .flex_col()
-            .child(div().flex().items_center().gap(u(8.)).child(title).children(badges))
-            .when(!episode.is_empty(), |all| {
-                all.child(div().h(u(18.)).small_words().text_color(look.body).truncate().child(episode))
-            })
+        div().flex().flex_col().child(div().flex().items_center().gap(u(8.)).child(title).children(badges)).when(
+            !episode.is_empty(),
+            |all| {
+                let words = written(fit.under).h(u(fit.under.1));
+                all.child(words.text_color(look.body).truncate().child(episode))
+            },
+        )
     }
 
-    fn words(&self, line: &Line, face: &Face, cx: &mut Context<Self>) -> Div {
+    fn words(&self, line: &Line, face: &Face, fit: Fit, cx: &mut Context<Self>) -> Div {
         let look = look::of(cx).clone();
+        let under = || written(fit.under).h(u(fit.under.1));
         let card = &face.card;
         let gone = !line.gone.is_empty();
         let colour = if !card.error.is_empty() {
@@ -397,18 +401,15 @@ impl Downloads {
             div().flex_none().text_color(colour).child(format!("{}{more}", card.seen))
         });
         let details = (!card.details.is_empty() || seen.is_some()).then(|| {
-            div()
-                .h(u(18.))
+            under()
                 .flex()
                 .min_w_0()
-                .small_words()
                 .text_color(look.muted)
                 .children(seen)
                 .child(div().min_w_0().truncate().child(card.details.clone()))
         });
         let notes = face.notes.iter().map(|note| {
-            div()
-                .small_words()
+            written(fit.under)
                 .text_color(ink(note.ink, &look))
                 .line_clamp(LONGEST)
                 .text_ellipsis()
@@ -420,10 +421,10 @@ impl Downloads {
             .flex()
             .flex_col()
             .justify_center()
-            .child(self.heads(line, card, cx))
+            .child(self.heads(line, card, fit, cx))
             .when(!gone, |all| all.children(card.percent.map(|percent| thin_bar(percent, colour, look.control))))
             .when(!status.is_empty(), |all| {
-                let words = div().h(u(18.)).small_words().font_weight(gpui::FontWeight::MEDIUM);
+                let words = under().font_weight(gpui::FontWeight::MEDIUM);
                 all.child(words.text_color(look.body).truncate().child(status))
             })
             .children(details)
@@ -574,6 +575,7 @@ impl Downloads {
     ) -> impl IntoElement + use<> {
         let look = look::of(cx).clone();
         let card = face.card.clone();
+        let fit = Fit::of(wide);
         let key = line.key.clone();
         let current = self.at.as_ref() == Some(&key);
         let keys_here = self.focus.is_focused(window) && window.last_input_was_keyboard();
@@ -603,8 +605,8 @@ impl Downloads {
                 .items_center()
                 .children(tick)
                 .children(lane.clone().filter(|_| !self.picked.on).map(|id| self.grip(line, &card, id, cx)))
-                .child(self.still(line, &card, cx))
-                .child(self.words(line, face, cx).pl(u(BETWEEN)).pr(u(12.)))
+                .child(self.still(line, &card, fit, cx))
+                .child(self.words(line, face, fit, cx).pl(u(BETWEEN)).pr(u(12.)))
                 .children(taps.into_iter().enumerate().map(|(at, tap)| self.tap(&key, tap, stop == Some(at), cx)))
                 .into_any_element(),
         };
@@ -703,7 +705,8 @@ mod tests {
         let (waits, failed) = (Line::entry("a", entry(Some(1))), Line::entry("a", entry(None)));
         assert_eq!(lane_id(&waits).as_deref(), Some("q-4-2"));
         assert_eq!(lane_id(&failed), None);
-        assert!(before_words(&waits) > before_words(&failed));
+        let fit = Fit::of(0.);
+        assert!(before_words(&waits, fit) > before_words(&failed, fit));
         assert_eq!(count_words(&[waits.clone(), failed, waits], 2), (3, 3));
     }
 }

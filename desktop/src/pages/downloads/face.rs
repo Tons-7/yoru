@@ -10,8 +10,49 @@ use crate::rules::downloads::{
 };
 use crate::server::downloads::{Cache, QueueState};
 
-pub const TITLE: f32 = 20.;
-pub const UNDER: f32 = 18.;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit {
+    pub title: (f32, f32),
+    pub under: (f32, f32),
+    pub picture: (f32, f32),
+    pub nested: (f32, f32),
+    pub offer: (f32, f32),
+    pub cover: (f32, f32),
+    row: f32,
+    small_row: f32,
+    head_row: f32,
+}
+
+const SNUG: Fit = Fit {
+    title: (15., 20.),
+    under: (13., 18.),
+    picture: (124., 70.),
+    nested: (88., 50.),
+    offer: (48., 68.),
+    cover: (40., 56.),
+    row: ROW,
+    small_row: SMALL_ROW,
+    head_row: HEAD_ROW,
+};
+
+const LARGE: Fit = Fit {
+    title: (17., 24.),
+    under: (14., 20.),
+    picture: (192., 108.),
+    nested: (144., 81.),
+    offer: (72., 108.),
+    cover: (56., 80.),
+    row: 128.,
+    small_row: 97.,
+    head_row: 96.,
+};
+
+impl Fit {
+    pub fn of(wide: f32) -> Self {
+        if wide >= ROOMY { LARGE } else { SNUG }
+    }
+}
+
 pub const BAR: f32 = 14.;
 pub const PAD: f32 = 16.;
 pub const TAP: f32 = 44.;
@@ -158,21 +199,22 @@ pub fn face(line: &Line, scene: &Scene, room: Option<&Cache>) -> Face {
     Face { card: Rc::new(card), notes: notes.into() }
 }
 
-pub fn text_tall(line: &Line, card: &Card, notes: usize) -> f32 {
+fn text_tall(line: &Line, card: &Card, notes: usize, fit: Fit) -> f32 {
     let one = |on: bool, tall: f32| if on { tall } else { 0. };
-    let heads = TITLE + one(!line.nested() && !card.episode.is_empty(), UNDER);
-    let status = one(!card.status.is_empty(), UNDER);
-    let details = one(!card.details.is_empty() || !card.seen.is_empty(), UNDER);
-    heads + one(card.percent.is_some(), BAR) + status + details + notes as f32 * UNDER
+    let under = fit.under.1;
+    let heads = fit.title.1 + one(!line.nested() && !card.episode.is_empty(), under);
+    let status = one(!card.status.is_empty(), under);
+    let details = one(!card.details.is_empty() || !card.seen.is_empty(), under);
+    heads + one(card.percent.is_some(), BAR) + status + details + notes as f32 * under
 }
 
-pub fn tall(line: &Line, card: &Card, notes: usize) -> f32 {
+pub fn tall(line: &Line, card: &Card, notes: usize, fit: Fit) -> f32 {
     let least = match &line.body {
-        Body::Entry(_) if line.nested() => SMALL_ROW,
-        Body::Run(..) | Body::Show(..) | Body::Pack(_) => HEAD_ROW,
-        _ => ROW,
+        Body::Entry(_) if line.nested() => fit.small_row,
+        Body::Run(..) | Body::Show(..) | Body::Pack(_) => fit.head_row,
+        _ => fit.row,
     };
-    (text_tall(line, card, notes) + PAD).max(least)
+    (text_tall(line, card, notes, fit) + PAD).max(least)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,17 +460,30 @@ mod tests {
         assert!(!repeats_the_show(&line, &card("")));
         let waits = Line::entry("b", wish(QueueState::Pending, "", ""));
         assert!(!repeats_the_show(&waits, &card("Frieren: Beyond Journey's End")));
-        assert_eq!(tall(&line, &card(""), 0), SMALL_ROW);
-        assert_eq!(tall(&line, &card(""), 1), 72.);
+        assert_eq!(tall(&line, &card(""), 0, SNUG), SMALL_ROW);
+        assert_eq!(tall(&line, &card(""), 1, SNUG), 72.);
     }
 
     #[test]
     fn rows_grow_with_their_words_and_never_shrink_below_their_size() {
         let line = Line::entry("a", wish(QueueState::Pending, "", ""));
         let bare = Card { episode: "Episode 1".into(), ..Card::default() };
-        assert_eq!(tall(&line, &bare, 0), ROW);
+        assert_eq!(tall(&line, &bare, 0, SNUG), ROW);
         let full = Card { percent: Some(3.), status: "a".into(), details: "b".into(), ..bare };
-        assert_eq!(tall(&line, &full, 0), 104.);
-        assert_eq!(tall(&line, &full, 2), 140.);
+        assert_eq!(tall(&line, &full, 0, SNUG), 104.);
+        assert_eq!(tall(&line, &full, 2, SNUG), 140.);
+        assert_eq!(tall(&line, &full, 2, LARGE), 154.);
+    }
+
+    #[test]
+    fn a_picture_always_fits_in_its_row() {
+        for fit in [SNUG, LARGE] {
+            for (picture, row) in
+                [(fit.picture, fit.row), (fit.offer, fit.row), (fit.nested, fit.small_row), (fit.cover, fit.head_row)]
+            {
+                assert!(picture.1 + PAD <= row, "{picture:?} in {row}");
+            }
+        }
+        assert_eq!((Fit::of(ROOMY - 1.), Fit::of(ROOMY)), (SNUG, LARGE));
     }
 }

@@ -4,6 +4,7 @@ mod about;
 mod acts;
 mod alike;
 pub mod bits;
+mod carry;
 mod cast;
 mod covers;
 mod credits;
@@ -79,7 +80,15 @@ struct Aim {
 
 struct Back {
     offset: f32,
+    row: Option<f32>,
+    there: bool,
     until: Instant,
+}
+
+impl Back {
+    fn wanted(&self, row: Option<f32>) -> f32 {
+        self.row.zip(row).map_or(self.offset, |(seen, top)| (top - seen).max(0.))
+    }
 }
 
 pub struct Show {
@@ -133,21 +142,28 @@ impl Show {
             episodes.update(cx, |list, cx| list.choose(window, cx));
         });
         let own = cx.weak_entity();
-        let offset = spot.scroll(cx).offset;
-        let top = cx.new(|cx| Top::new(whole.clone(), choose, go.clone(), cx));
+        let carried = carry::take(id, window, cx);
+        let offset = carried.map_or(spot.scroll(cx).offset, |carried| carried.page);
+        let open = carried.is_some_and(|carried| carried.open);
+        let about = cx.new(|cx| About::new(whole.clone(), follow.clone(), open, cx));
+        let seasons = cx.new(|cx| Seasons::new(whole.clone(), about.clone(), marks.clone(), spot, cx));
+        if let Some(carried) = carried {
+            seasons.update(cx, |seasons, _| seasons.start_at(carried.rail));
+        }
+        let top = cx.new(|cx| Top::new(whole.clone(), choose, about.clone(), cx));
         let getter = top.read(cx).getter();
         let show = Self {
             id,
             spot,
             top,
             note: cx.new(|cx| Note::new(whole.clone(), getter, cx)),
-            seasons: cx.new(|cx| Seasons::new(whole.clone(), cx)),
+            seasons,
             list,
             related: cx.new(|cx| Related::new(whole.clone(), cx)),
             cast: cx.new(|cx| Cast::new(whole.clone(), follow.clone(), cx)),
             credits: cx.new(|cx| Credits::new(whole.clone(), follow.clone(), cx)),
             alike: cx.new(|cx| Alike::new(id, cx)),
-            about: cx.new(|cx| About::new(whole.clone(), follow.clone(), cx)),
+            about,
             line: cx.new(|cx| Jump::new(whole.clone(), go, cx)),
             sight: cx.new(|_| Sight::new(own, scroll.clone(), marks.clone())),
             whole,
@@ -159,7 +175,12 @@ impl Show {
             doors: Part::SHOW.map(|part| (part, cx.focus_handle().tab_index(0).tab_stop(false))).to_vec(),
             seen: Seen::default(),
             aim: None,
-            back: (offset > 0.).then(|| Back { offset, until: Instant::now() + SETTLES }),
+            back: (offset > 0.).then(|| Back {
+                offset,
+                row: carried.and_then(|carried| carried.row),
+                there: false,
+                until: Instant::now() + SETTLES,
+            }),
         };
         cx.observe(&show.whole, |_, _, cx| cx.notify()).detach();
         cx.observe(&show.note, |_, _, cx| cx.notify()).detach();
@@ -180,7 +201,6 @@ impl Show {
             Part::Cast => self.cast.read(cx).there(cx),
             Part::Credits => self.credits.read(cx).there(cx),
             Part::Alike => self.alike.read(cx).there(cx),
-            Part::About => self.about.read(cx).there(cx),
         }
     }
 
@@ -201,7 +221,6 @@ impl Show {
             Part::Cast => "Cast",
             Part::Credits => self.credits.read(cx).title(cx),
             Part::Alike => self.alike.read(cx).title(cx),
-            Part::About => "About",
         };
         Stop { part, name: SharedString::from(name) }
     }
@@ -252,7 +271,7 @@ impl Show {
         for part in &seen.near {
             self.near(*part, cx);
         }
-        if self.back.is_none() {
+        if self.arrived() {
             self.spot.scrolled_to(Scroll { row: 0, offset }, cx);
         }
         let current = self.aim.as_ref().map(|aim| aim.part).or(seen.current);
@@ -278,15 +297,24 @@ impl Show {
     }
 
     fn put_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(back) = &self.back else { return };
-        let wanted = back.offset * one(window);
-        let most = f32::from(self.scroll.max_offset().y);
-        let now = self.scroll.offset();
-        self.scroll.set_offset(point(now.x, px(-wanted.min(most))));
-        if most >= wanted || Instant::now() > back.until {
+        let row = self.marks.top(Part::Seasons);
+        let Some(back) = &mut self.back else { return };
+        let late = Instant::now() > back.until;
+        if !(late && back.there) {
+            let wanted = back.wanted(row) * one(window);
+            let most = f32::from(self.scroll.max_offset().y);
+            let now = self.scroll.offset();
+            self.scroll.set_offset(point(now.x, px(-wanted.min(most))));
+            back.there |= most >= wanted;
+        }
+        if late || (back.there && back.row.is_none()) {
             self.back = None;
         }
         cx.notify();
+    }
+
+    fn arrived(&self) -> bool {
+        self.back.as_ref().is_none_or(|back| back.there)
     }
 
     fn step(&self, key: &str, window: &Window) -> Option<f32> {
@@ -349,7 +377,6 @@ impl Show {
             }
             Part::Cast => return self.cast.clone().into_any_element(),
             Part::Credits => return self.credits.clone().into_any_element(),
-            Part::About => return self.about.clone().into_any_element(),
             Part::Seasons => self.seasons.clone().into_any_element(),
             Part::Related => self.related.clone().into_any_element(),
             Part::Alike => self.alike.clone().into_any_element(),
@@ -431,6 +458,15 @@ impl Page for Show {
         }
     }
 
+    fn shown_again(&mut self, _: &Place, _: &mut Window, cx: &mut Context<Self>) {
+        self.seasons.update(cx, |seasons, cx| seasons.settled(cx));
+    }
+
+    fn ready(&self, cx: &App) -> bool {
+        let whole = self.whole.read(cx);
+        self.arrived() && whole.ready(cx) && is_in(&whole.seasons(cx))
+    }
+
     fn refresh(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.whole.update(cx, |whole, cx| whole.refresh(cx));
         self.cast.update(cx, |cast, cx| cast.refresh(cx));
@@ -493,7 +529,9 @@ impl Render for Show {
         }
         blocks.extend(parts.iter().map(|part| self.part(*part, window, cx).into_any_element()));
         let stage = self.follow.hold("stage", self.top.clone(), window, cx);
-        let content = div().relative().w_full().child(self.follow.root()).child(stage).children(broken).child(
+        let told = ready.then(|| self.about.clone());
+        let top = div().relative().w_full().child(self.follow.root()).child(stage).children(broken).children(told);
+        let content = top.child(
             div()
                 .pt(u(AFTER_TOP))
                 .pb(u(END + below(cx)))
@@ -504,7 +542,15 @@ impl Render for Show {
         );
         let page = look::of(cx).page;
         whole
-            .child(div().id("show-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(content))
+            .child(
+                div()
+                    .id("show-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.scroll)
+                    .child(content),
+            )
             .child(self.glide.wheel())
             .child(self.sight.clone())
             .when(stuck, |it| {
@@ -513,5 +559,19 @@ impl Render for Show {
             })
             .child(Scrollbar::vertical(&self.scroll))
             .test_support()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_season_keeps_the_seasons_row_where_it_was_clicked() {
+        let back = |row| Back { offset: 300., row, there: false, until: Instant::now() };
+        assert_eq!(back(Some(150.)).wanted(Some(520.)), 370.);
+        assert_eq!(back(Some(150.)).wanted(Some(100.)), 0.);
+        assert_eq!(back(Some(150.)).wanted(None), 300.);
+        assert_eq!(back(None).wanted(Some(520.)), 300.);
     }
 }

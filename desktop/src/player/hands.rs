@@ -243,7 +243,7 @@ impl Player {
     }
 
     pub fn step(&mut self, by: f64, cx: &mut Context<Self>) {
-        let status = self.core.read(cx).status();
+        let status = self.core.read(cx).seen();
         if status.length <= 0. {
             return;
         }
@@ -342,7 +342,7 @@ impl Player {
     }
 
     fn named_key(&mut self, press: &Press, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let length = self.core.read(cx).status().length;
+        let length = self.core.read(cx).seen().length;
         match press.key.as_str() {
             "PageUp" => self.step(MINUTE, cx),
             "PageDown" => self.step(-MINUTE, cx),
@@ -384,7 +384,7 @@ impl Player {
             Some(Heard::Do(action)) => self.act(action, window, cx),
             Some(Heard::HoldFast) => self.fast(true, cx),
             Some(Heard::Tenth(tenth)) => {
-                let length = self.core.read(cx).status().length;
+                let length = self.core.read(cx).seen().length;
                 if length > 0. {
                     self.seek_to(length * f64::from(tenth) / 10., cx);
                 }
@@ -443,7 +443,7 @@ impl Player {
         let Some(by) = self.hands.finger.as_mut().and_then(|finger| finger.moves(spot(event.position), wide)) else {
             return;
         };
-        let status = self.core.read(cx).status();
+        let status = self.core.read(cx).seen();
         if status.length > 1. {
             let to = (status.seconds + by).clamp(0., status.length - 1.);
             self.say(moved_words(by, to), cx);
@@ -462,7 +462,7 @@ impl Player {
         }
         match lift {
             Lift::Scrub(by) => {
-                let status = self.core.read(cx).status();
+                let status = self.core.read(cx).seen();
                 if status.length > 1. {
                     self.seek_to((status.seconds + by).clamp(0., status.length - 1.), cx);
                 }

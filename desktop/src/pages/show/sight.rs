@@ -11,10 +11,11 @@ use crate::nav;
 use crate::parts::BAR;
 
 const LINE: f32 = BAR + TALL + 40.;
-const MOVED: f32 = 8.;
+pub const MOVED: f32 = 8.;
+const ROOM: f32 = 16.;
 
 #[derive(Clone, Default)]
-pub struct Marks(Rc<[Cell<Option<f32>>; 7]>);
+pub struct Marks(Rc<[Cell<Option<f32>>; Part::SHOW.len()]>);
 
 impl Marks {
     pub fn top(&self, part: Part) -> Option<f32> {
@@ -69,11 +70,13 @@ impl Sight {
         let most = f32::from(self.scroll.max_offset().y) / one;
         let tops: Vec<(Part, f32)> =
             self.parts.iter().filter_map(|part| Some((*part, self.marks.top(*part)? - offset))).collect();
+        let first = self.parts.first().and_then(|part| self.marks.top(*part));
+        let after = first.map_or(self.after, |top| (top - ROOM).max(self.after));
         let view = View {
             line: LINE,
             bottom: f32::from(window.viewport_size().height) / one,
             at_end: offset >= most - 2.,
-            stuck: offset > self.after - BAR - TALL,
+            stuck: offset > after - BAR - TALL,
         };
         (Seen::of(&tops, view), offset)
     }

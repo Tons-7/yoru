@@ -380,6 +380,7 @@ impl Downloads {
                 .pt(u(20.))
                 .pb(u(self.below))
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .child(self.room.clone())
         });
         let none = self.columns.iter().all(|column| column.lines.is_empty());

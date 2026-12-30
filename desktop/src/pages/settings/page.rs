@@ -508,10 +508,24 @@ impl Settings {
                     }
                 }));
             let open = div().flex().ml(u(-16.)).child(open);
-            let groups = self.groups(parts, back, window, cx);
+            if back {
+                let rows = self.changed_rows(parts, window, cx);
+                made.push(stack().gap(u(4.)).child(open).child(rows).into_any_element());
+                continue;
+            }
+            let groups = self.groups(parts, false, window, cx);
             made.push(stack().gap(u(INSIDE)).child(open).children(groups).into_any_element());
         }
         made
+    }
+
+    fn changed_rows(&mut self, parts: Vec<Part>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let rows = parts.iter().flat_map(|part| &part.rows).map(|entry| {
+            let piece = self.piece(entry, window, cx);
+            draw::row(entry, &self.ground, piece, How { back: true, new: false }, cx).under(false)
+        });
+        let rows: Vec<_> = rows.collect();
+        setting_group("").rows(rows).into_any_element()
     }
 
     fn news_head(&self, from: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -794,6 +808,7 @@ impl Render for Settings {
                 .bottom_0()
                 .w(u(list))
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .track_scroll(&self.beside)
                 .pt(u(14.))
                 .pb(u(24. + below(cx)))
@@ -817,6 +832,7 @@ impl Render for Settings {
                             .id("settings-scroll")
                             .size_full()
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .track_scroll(&self.scroll)
                             .pl(u(8.))
                             .pr(u(side))

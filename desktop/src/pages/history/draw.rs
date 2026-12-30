@@ -457,6 +457,7 @@ impl Render for History {
                                     .pt(u(12.))
                                     .pb(u(12. + self.below))
                                     .overflow_y_scroll()
+                                    .restrict_scroll_to_axis()
                                     .child(time)
                             })),
                     ),

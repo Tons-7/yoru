@@ -233,6 +233,7 @@ impl Render for Info {
             .w(u(WIDTH))
             .max_h(most)
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .p(u(12.))
             .rounded(u(12.))
             .bg(look.float)

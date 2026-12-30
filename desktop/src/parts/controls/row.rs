@@ -4,7 +4,6 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, ElementId, Role, SharedString, Window, div};
 use gpui_kit::TestSupportExt as _;
 
-use super::super::button::button;
 use super::super::{TARGET, icon, ring_inside};
 use super::Did;
 use super::switch::track;
@@ -32,7 +31,7 @@ pub struct SettingRow {
     below: Vec<AnyElement>,
     error: Option<SharedString>,
     off: Option<SharedString>,
-    changed: Option<(SharedString, Press)>,
+    changed: Option<(SharedString, AnyElement)>,
     under: bool,
     first: bool,
     last: bool,
@@ -108,8 +107,8 @@ impl SettingRow {
         Self { off: why.into(), ..self }
     }
 
-    pub fn changed(self, usual: impl Into<SharedString>, reset: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Self { changed: Some((usual.into(), Rc::new(reset))), ..self }
+    pub fn changed(self, usual: impl Into<SharedString>, reset: impl IntoElement) -> Self {
+        Self { changed: Some((usual.into(), reset.into_any_element())), ..self }
     }
 }
 
@@ -144,6 +143,8 @@ impl RenderOnce for SettingRow {
         let ink = if self.off.is_some() { look.muted } else { look.text };
         let line = |words: SharedString| div().small_words().text_color(look.muted).child(words);
         let labelled = self.this_pc && !self.name.ends_with("this PC");
+        let (usual, reset) = self.changed.unzip();
+        let usual = usual.filter(|usual| !usual.is_empty());
         let words = div()
             .flex_1()
             .min_w(u(if self.help.is_empty() { 120. } else { 200. }))
@@ -161,6 +162,7 @@ impl RenderOnce for SettingRow {
                     .when(labelled, |all| all.child(div().tiny_words().text_color(look.quiet).child("This PC"))),
             )
             .when(!self.help.is_empty(), |all| all.child(line(self.help.clone())))
+            .children(usual.map(|usual| line(format!("Default: {usual}").into())))
             .children(self.off.filter(|why| !why.is_empty()).map(line))
             .children(self.error.map(|error| {
                 div()
@@ -182,6 +184,12 @@ impl RenderOnce for SettingRow {
             .when(still, |all| all.opacity(0.4))
             .children(self.control)
             .children(shown);
+        let side = match reset {
+            Some(reset) => {
+                div().flex().flex_none().max_w_full().items_center().gap(u(4.)).mr(u(-8.)).child(side).child(reset)
+            }
+            None => side,
+        };
         let whole = div()
             .id(self.id)
             .role(role)
@@ -213,13 +221,6 @@ impl RenderOnce for SettingRow {
                     .child(words)
                     .child(side),
             )
-            .children(self.changed.map(|(usual, reset)| {
-                div().flex().ml(u(-16.)).mt(u(-8.)).child(
-                    button("back-to-default", format!("Back to default ({usual})"))
-                        .plain()
-                        .on_click(move |_, window, cx| reset(window, cx)),
-                )
-            }))
             .children(self.below);
         whole
             .when(acts, |all| all.tab_index(0).focus_visible(move |all| all.shadow(ring)))

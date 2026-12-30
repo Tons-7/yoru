@@ -549,6 +549,7 @@ impl Render for TunePanel {
                             .id("tune")
                             .min_h_0()
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .track_scroll(&self.scroll)
                             .p(u(8.))
                             .child(content),

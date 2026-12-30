@@ -541,7 +541,15 @@ impl Render for TracksPanel {
             .flex()
             .flex_col()
             .min_h_0()
-            .child(div().id("tracks").min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(content))
+            .child(
+                div()
+                    .id("tracks")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.scroll)
+                    .child(content),
+            )
             .child(self.glide.wheel())
     }
 }

@@ -785,7 +785,12 @@ impl Render for Episodes {
         if !self.beside {
             return all.into_any_element();
         }
-        let roll = div().id("episodes-roll").size_full().overflow_y_scroll().track_scroll(&self.scroll);
+        let roll = div()
+            .id("episodes-roll")
+            .size_full()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.scroll);
         div().relative().size_full().child(roll.px(u(12.)).child(all)).child(self.glide.wheel()).into_any_element()
     }
 }

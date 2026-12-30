@@ -511,9 +511,24 @@ impl Render for Home {
             .on_key_down(cx.listener(|home, event, window, cx| home.key(event, window, cx)))
             .relative()
             .size_full()
-            .child(div().id("home-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(
-                div().relative().w_full().h(u(whole)).children(stage).child(top).children(rows).children(nothing),
-            ))
+            .child(
+                div()
+                    .id("home-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(u(whole))
+                            .children(stage)
+                            .child(top)
+                            .children(rows)
+                            .children(nothing),
+                    ),
+            )
             .children(beside_rail(space, look::of(cx).page))
             .child(self.glide.wheel())
             .child(Scrollbar::vertical(&self.scroll))

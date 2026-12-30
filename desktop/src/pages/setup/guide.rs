@@ -169,14 +169,15 @@ pub struct Note {
     pub warn: Option<String>,
 }
 
-pub const STEPS: [Step; 4] = [Step::Sources, Step::Account, Step::Watching, Step::Computer];
+pub const STEPS: [Step; 5] = [Step::Sources, Step::Account, Step::Watching, Step::Storage, Step::Computer];
 
 pub fn name(step: Step) -> &'static str {
     match step {
         Step::Welcome => "Welcome",
-        Step::Sources => "Where episodes come from",
+        Step::Sources => "Sources",
         Step::Account => "Your list",
-        Step::Watching => "How you watch",
+        Step::Watching => "Watching",
+        Step::Storage => "Storage",
         Step::Computer => "This PC",
         Step::Done => "Done",
     }
@@ -249,13 +250,19 @@ fn watching(facts: &Facts, passed: bool) -> Note {
     }
 }
 
-fn computer(facts: &Facts, passed: bool) -> Note {
+fn storage(facts: &Facts, passed: bool) -> Note {
     let budget: i64 = value(facts, "cache.budget_bytes").parse().unwrap_or_default();
     let room = if budget > 0 { format!("Up to {}", gigabytes(budget)) } else { "No limit set".into() };
-    let here = facts.startup.is_some_and(|startup| startup.on);
-    let start = if here { "starts when you sign in" } else { "starts when you open it" };
     let kept = chosen(&AFTER, value(facts, "cache.autodelete")).title;
-    Note { done: passed, value: format!("{room}, {start}"), about: kept.into(), warn: None }
+    Note { done: passed, value: room, about: kept.into(), warn: None }
+}
+
+fn computer(facts: &Facts, passed: bool) -> Note {
+    let here = facts.startup.is_some_and(|startup| startup.on);
+    let start = if here { "Starts when you sign in" } else { "Starts when you open it" };
+    let stays = value(facts, "window.on_close") == "tray";
+    let close = if stays { "Keeps running when its window closes" } else { "Exits when its window closes" };
+    Note { done: passed, value: start.into(), about: close.into(), warn: None }
 }
 
 pub fn note(step: Step, facts: &Facts, passed: &BTreeSet<String>) -> Note {
@@ -264,6 +271,7 @@ pub fn note(step: Step, facts: &Facts, passed: &BTreeSet<String>) -> Note {
         Step::Sources => sources(facts),
         Step::Account => account(facts),
         Step::Watching => watching(facts, passed),
+        Step::Storage => storage(facts, passed),
         Step::Computer => computer(facts, passed),
         Step::Welcome | Step::Done => Note::default(),
     }
@@ -465,6 +473,17 @@ mod tests {
         assert_eq!(after(Step::Done), Step::Done);
         assert_eq!(before(Step::Sources), Some(Step::Welcome));
         assert_eq!(before(Step::Welcome), None);
+        assert_eq!((after(Step::Watching), before(Step::Computer)), (Step::Storage, Some(Step::Storage)));
+    }
+
+    #[test]
+    fn every_step_says_what_was_chosen() {
+        let passed = words_of("storage");
+        for step in STEPS.into_iter().skip(1) {
+            let told = note(step, &Facts::default(), &passed);
+            assert!(!told.value.is_empty() && !told.about.is_empty(), "{step:?}");
+            assert_eq!(told.done, step == Step::Storage);
+        }
     }
 
     #[test]

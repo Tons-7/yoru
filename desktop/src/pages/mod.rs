@@ -33,6 +33,10 @@ pub trait Page: Render + Focusable {
 
     fn refresh(&mut self, _: &mut Window, _: &mut Context<Self>) {}
 
+    fn ready(&self, _: &App) -> bool {
+        true
+    }
+
     fn to_top(&mut self, _: &mut Window, _: &mut Context<Self>) -> bool {
         false
     }
@@ -59,6 +63,7 @@ enum Ask<'a> {
 
 type Asking = Rc<dyn Fn(Ask, &mut Window, &mut App) -> bool>;
 type Rolls = Rc<dyn Fn(&App) -> Vec<Glide>>;
+type Ready = Rc<dyn Fn(&App) -> bool>;
 
 #[derive(Clone)]
 pub struct Living {
@@ -66,6 +71,7 @@ pub struct Living {
     focus: FocusHandle,
     ask: Asking,
     rolls: Rolls,
+    ready: Ready,
 }
 
 impl Living {
@@ -93,8 +99,18 @@ impl Living {
                 }
             })
         };
-        let seen = page.clone();
-        Self { view: page.into(), focus, ask: Rc::new(ask), rolls: Rc::new(move |cx| seen.read(cx).rolls()) }
+        let (seen, here) = (page.clone(), page.clone());
+        Self {
+            view: page.into(),
+            focus,
+            ask: Rc::new(ask),
+            rolls: Rc::new(move |cx| seen.read(cx).rolls()),
+            ready: Rc::new(move |cx| here.read(cx).ready(cx)),
+        }
+    }
+
+    pub fn ready(&self, cx: &App) -> bool {
+        (self.ready)(cx)
     }
 
     pub fn view(&self) -> AnyView {

@@ -205,6 +205,7 @@ pub struct Core {
     run: Run,
     screen: Option<(Screen, AnyWindowHandle)>,
     last: Option<(LastPicture, AnyWindowHandle)>,
+    before: Status,
     from: Option<Source>,
     follow: Option<Follow>,
     seen: Option<Told>,
@@ -358,6 +359,7 @@ impl Core {
             run: Run::new(None, clock()),
             screen: None,
             last: None,
+            before: Status::default(),
             from: None,
             follow: None,
             seen: None,
@@ -1318,7 +1320,15 @@ impl Core {
     }
 
     pub fn plays(&self) -> bool {
-        if self.screen.is_some() { self.status().playing } else { self.run.wants_play }
+        if self.screen.is_some() && !self.switching() { self.status().playing } else { self.run.wants_play }
+    }
+
+    pub fn switching(&self) -> bool {
+        self.run.step != Step::Ready && self.keeps_last() && self.before.length > 0.
+    }
+
+    pub fn seen(&self) -> Status {
+        if self.switching() { Status { playing: self.run.wants_play, ..self.before.clone() } } else { self.status() }
     }
 
     pub fn slept(&self) -> bool {
@@ -1861,11 +1871,17 @@ impl Core {
     }
 
     pub fn seek(&mut self, to: f64, cx: &mut Context<Self>) {
-        let length = self.status().length;
+        let length = self.seen().length;
         let to = if length > 0. { to.clamp(0., length) } else { to.max(0.) };
         let was_over = self.run.ended.is_some();
         if was_over && facts::stays_over(to, length) {
             return;
+        }
+        if self.switching() {
+            (self.before.seconds, self.before.read_to) = (to, to);
+            if self.screen.is_none() {
+                self.run.from = Some(to);
+            }
         }
         if let Some(screen) = self.screen() {
             screen.seek(to);
@@ -2123,9 +2139,10 @@ impl Core {
     fn restart(&mut self, place: Option<Place>, change: impl FnOnce(&mut Run), carried: bool, cx: &mut Context<Self>) {
         let (raw, audio, outside) = (self.run.raw, self.run.audio, self.run.asks_outside);
         let from = self.live_place();
+        let before = Status { waiting: false, ..self.seen() };
         let last = self.rest(place.as_ref());
         self.leave(cx);
-        self.last = last;
+        (self.last, self.before) = (last, before);
         if let Some(place) = place.clone() {
             nav::yoru(cx).update(cx, |yoru, cx| {
                 yoru.desk.play_next(place);

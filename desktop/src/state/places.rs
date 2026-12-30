@@ -136,6 +136,7 @@ pub enum Step {
     Sources,
     Account,
     Watching,
+    Storage,
     Computer,
     Done,
 }
@@ -576,8 +577,8 @@ impl Tab {
 }
 
 impl Step {
-    pub const ALL: [Self; 6] =
-        [Self::Welcome, Self::Sources, Self::Account, Self::Watching, Self::Computer, Self::Done];
+    pub const ALL: [Self; 7] =
+        [Self::Welcome, Self::Sources, Self::Account, Self::Watching, Self::Storage, Self::Computer, Self::Done];
 
     pub fn word(self) -> &'static str {
         match self {
@@ -585,13 +586,13 @@ impl Step {
             Self::Sources => "sources",
             Self::Account => "account",
             Self::Watching => "watching",
+            Self::Storage => "storage",
             Self::Computer => "computer",
             Self::Done => "done",
         }
     }
 
     fn read(word: &str) -> Self {
-        let word = if word == "storage" { "computer" } else { word };
         Self::ALL.into_iter().find(|step| step.word() == word).unwrap_or_default()
     }
 }
@@ -811,7 +812,7 @@ mod tests {
             ("/settings?connected=anilist", "/settings?tab=Accounts"),
             ("/settings?q=download%20queue", "/settings?q=download%20queue"),
             ("/setup?step=essentials", "/setup"),
-            ("/setup?step=storage", "/setup?step=computer"),
+            ("/setup?step=storage", "/setup?step=storage"),
             ("/local?unmatched=1&missing=1", "/local?unmatched=1"),
         ] {
             assert_eq!(again(web), ours, "{web}");

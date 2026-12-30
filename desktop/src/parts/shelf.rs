@@ -20,7 +20,7 @@ const GAP: f32 = 16.;
 const HEAD: f32 = 44.;
 const UNDER_HEAD: f32 = 8.;
 const AROUND: f32 = 4.;
-const AHEAD: usize = 2;
+const AHEAD: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cards {
@@ -500,12 +500,12 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             shelf.update(cx, |shelf, cx| shelf.fill(500, cx));
             window.render_frame(cx);
-            assert_eq!(drawn.borrow().iter().max(), Some(&9));
+            assert_eq!(drawn.borrow().iter().max(), Some(&13));
             shelf.update(cx, |shelf, cx| shelf.land_on(200, cx));
             drawn.borrow_mut().clear();
             window.render_frame(cx);
-            assert_eq!(drawn.borrow().iter().min(), Some(&198));
-            assert!(drawn.borrow().iter().max() <= Some(&208));
+            assert_eq!(drawn.borrow().iter().min(), Some(&196));
+            assert!(drawn.borrow().iter().max() <= Some(&210));
         })
         .unwrap();
     }

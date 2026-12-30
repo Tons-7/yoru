@@ -173,7 +173,7 @@ impl Schedule {
             spot,
             place,
             coming,
-            weekly: own::get(LAYOUT, cx) == "week",
+            weekly: own::get(LAYOUT, cx) != "day",
             view: feed.read(cx).view(),
             feed,
             grid: Plan::default(),
@@ -903,6 +903,7 @@ impl Schedule {
                             .id("beside")
                             .size_full()
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .track_scroll(&self.beside)
                             .child(div().pb(u(24. + below(cx))).child(body)),
                     )
@@ -1052,9 +1053,25 @@ impl Render for Schedule {
             .on_key_down(cx.listener(Self::page_key))
             .relative()
             .size_full()
-            .child(div().id("schedule-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(
-                div().relative().w_full().flex().flex_col().child(start).child(holder).child(body).children(over),
-            ))
+            .child(
+                div()
+                    .id("schedule-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(start)
+                            .child(holder)
+                            .child(body)
+                            .children(over),
+                    ),
+            )
             .child(self.glide.wheel())
             .children(pane)
             .child(Scrollbar::vertical(&self.scroll))

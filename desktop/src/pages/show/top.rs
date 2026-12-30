@@ -1,15 +1,13 @@
-use std::rc::Rc;
-
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, SharedString, Window, div, linear_color_stop,
     linear_gradient,
 };
 
+use super::about::{About, paragraphs};
 use super::acts;
 use super::bits::{Letters, Where, held, link};
 use super::download::{Choose, Download, Shape};
-use super::jump::Part;
 use super::links;
 use super::more;
 use super::plan::{self, Fits, Plan, Told};
@@ -19,13 +17,13 @@ use crate::actions::Focus;
 use crate::images::picture;
 use crate::look::{self, Class, Look, Words, u};
 use crate::pages::home::room::faded;
-use crate::parts::button::{button, icon_button};
+use crate::parts::button::{Button, button, icon_button};
 use crate::parts::card::CORNER;
 use crate::parts::controls::skeleton;
 use crate::parts::flight::landing;
 use crate::parts::layers::At;
 use crate::parts::stage::{Art, Kind, Scene, chip};
-use crate::parts::{Space, tip};
+use crate::parts::{BAR, Space, tip};
 use crate::rules::show::{
     Fact, ThisShow, delay_hint, facts_line, list_label, list_spoken, other_titles, score_button, score_spoken, synopsis,
 };
@@ -35,7 +33,9 @@ use crate::state::fetching::PrefsOf;
 use crate::state::store::{Watch, watch};
 
 const NARROW: f32 = 1200.;
-const MORE: f32 = 56.;
+const MORE: f32 = 100.;
+const LINE: f32 = 20.;
+const APART: f32 = 8.;
 const LETTER: f32 = 7.6;
 const BETWEEN: f32 = 8.;
 const DOT: f32 = 12.;
@@ -56,8 +56,6 @@ fn glow(written: Option<&str>, tall: f32, from: f32, cx: &App) -> Option<Div> {
     Some(div().absolute().left_0().top_0().w_full().h(u(tall)).bg(across).child(shade))
 }
 
-pub type GoTo = Rc<dyn Fn(Part, &mut Window, &mut App)>;
-
 pub struct Top {
     whole: Entity<Whole>,
     scene: Entity<Scene>,
@@ -67,7 +65,7 @@ pub struct Top {
     list_at: Where,
     score_at: Where,
     more_at: Where,
-    go: GoTo,
+    about: Entity<About>,
 }
 
 impl Focusable for Top {
@@ -77,8 +75,9 @@ impl Focusable for Top {
 }
 
 impl Top {
-    pub fn new(whole: Entity<Whole>, choose: Choose, go: GoTo, cx: &mut Context<Self>) -> Self {
+    pub fn new(whole: Entity<Whole>, choose: Choose, about: Entity<About>, cx: &mut Context<Self>) -> Self {
         cx.observe(&whole, |_, _, cx| cx.notify()).detach();
+        cx.observe(&about, |_, _, cx| cx.notify()).detach();
         let (own, get) = (whole.clone(), whole.clone());
         Self {
             whole,
@@ -89,7 +88,7 @@ impl Top {
             list_at: Where::default(),
             score_at: Where::default(),
             more_at: Where::default(),
-            go,
+            about,
         }
     }
 
@@ -125,7 +124,7 @@ impl Top {
         ThisShow { follow: &page.notify, status: page.list_status, prefs: prefs.as_deref(), alerts_off }.summary()
     }
 
-    fn buttons(&self, page: &Page, space: Space, cx: &mut Context<Self>) -> Div {
+    fn buttons(&self, page: &Page, trailer: Option<Button>, space: Space, cx: &mut Context<Self>) -> Div {
         let class = space.class;
         let show = acts::show_of(page).now(cx);
         let tight = class == Class::L && space.page < NARROW;
@@ -149,7 +148,7 @@ impl Top {
             .flex()
             .items_center()
             .gap(u(8.))
-            .children(self.trailer(cx).filter(|_| class > Class::S))
+            .children(trailer.map(|trailer| div().flex_none().child(trailer)))
             .child(held(&self.list_at, status))
             .when(class > Class::S, |all| {
                 all.child(held(&self.score_at, rate)).when(gets, |all| all.child(self.download.clone()))
@@ -157,11 +156,11 @@ impl Top {
             .child(held(&self.more_at, more))
     }
 
-    fn trailer(&self, cx: &App) -> Option<Div> {
+    fn trailer(&self, cx: &App) -> Option<Button> {
         let whole = self.whole.clone();
-        let trailer =
-            button("trailer", "Trailer").icon("film").on_click(move |_, window, cx| acts::trailer(&whole, window, cx));
-        (!acts::videos(&self.whole, cx).is_empty()).then(|| div().flex_none().child(trailer))
+        let trailer = button("trailer", "Trailer").icon("play");
+        let trailer = trailer.on_click(move |_, window, cx| acts::trailer(&whole, window, cx));
+        (!acts::videos(&self.whole, cx).is_empty()).then_some(trailer)
     }
 }
 
@@ -211,28 +210,33 @@ fn laid(title: &str, others: bool, genres: bool, plan: Plan, window: &Window) ->
     (plan, title_lines, plan.fits(Told { title_lines, others, genres }))
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Shown {
-    pub genres: bool,
-    pub season: bool,
-    pub length: bool,
+fn told(page: &Page, plan: Plan, window: &Window) -> Fits {
+    let others = !other_titles(&page.facts, &page.title).is_empty();
+    laid(&page.title, others, !page.facts.genres.is_empty(), plan, window).2
 }
 
-impl Shown {
-    pub fn of(page: &Page, episodes: &[Episode], window: &Window) -> Self {
-        let space = Space::of(window);
-        let plan = Plan::new(space, plan::room(space));
-        let others = !other_titles(&page.facts, &page.title).is_empty();
-        let (plan, _, fits) = laid(&page.title, others, !page.facts.genres.is_empty(), plan, window);
-        let line = line_of(page, episodes, plan.free);
-        let has = |wanted: Fact| line.iter().any(|(kind, _)| *kind == wanted);
-        let names = page.facts.genres.iter().map(|name| name.chars().count() as f32 * LETTER + 2. * BETWEEN + DOT);
-        Self {
-            genres: fits.genres && names.sum::<f32>() <= plan.title_width,
-            season: has(Fact::Season),
-            length: has(Fact::Length),
-        }
-    }
+pub fn shows_genres(page: &Page, window: &Window) -> bool {
+    let space = Space::of(window);
+    let plan = Plan::new(space, plan::room(space));
+    let names = page.facts.genres.iter().map(|name| name.chars().count() as f32 * LETTER + 2. * BETWEEN + DOT);
+    told(page, plan, window).genres && names.sum::<f32>() <= plan.title_width
+}
+
+fn story_of(page: &Page) -> String {
+    let text = synopsis(&page.facts.description);
+    if text.trim().is_empty() { "No description yet.".into() } else { text }
+}
+
+fn in_a_row(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Fold {
+    lines: usize,
+    short: f32,
+    extra: f32,
+    shown: f32,
 }
 
 fn facts(page: &Page, episodes: &[Episode], free: f32, cx: &App) -> Div {
@@ -283,20 +287,25 @@ fn genres(page: &Page, cx: &App) -> Div {
 }
 
 impl Top {
-    fn story(&self, page: &Page, lines: usize, plan: Plan, window: &Window, cx: &App) -> Option<Div> {
+    fn story(&self, page: &Page, plan: Plan, fold: Fold, cx: &App) -> Option<Div> {
         let look = look::of(cx);
-        let text = synopsis(&page.facts.description);
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() || lines == 0 {
-            return None;
+        let wide = plan.about_width - MORE;
+        let text = if fold.shown > 0. {
+            let all = div().w(u(wide)).flex().flex_col().gap(u(APART)).children(paragraphs(&story_of(page)));
+            div().h(u(fold.short + fold.extra)).overflow_hidden().child(all)
+        } else {
+            div().line_clamp(fold.lines).text_ellipsis().child(in_a_row(&story_of(page)))
+        };
+        let text = text.w(u(wide)).flex_none();
+        if fold.lines == 0 {
+            let shown = div().mt(u(8.)).body_words().text_color(look.body).child(text);
+            return (fold.shown > 0.).then_some(shown);
         }
-        let long = Letters::BODY.lines(&text, plan.about_width - MORE, window) > lines;
-        let go = self.go.clone();
-        let more = long.then(|| {
-            button("read-more", "More")
-                .plain()
-                .name("Read the whole description")
-                .on_click(move |_, window, cx| go(Part::About, window, cx))
+        let open = self.about.read(cx).is_open();
+        let more = button("read-more", if open { "Less" } else { "More" }).plain().after(if open {
+            "chevron-up"
+        } else {
+            "chevron-down"
         });
         Some(
             div()
@@ -306,19 +315,40 @@ impl Top {
                 .items_end()
                 .body_words()
                 .text_color(look.body)
-                .child(div().flex_1().min_w_0().line_clamp(lines).text_ellipsis().child(text))
-                .children(more.map(|more| div().flex_none().my(u(-12.)).child(more))),
+                .child(text)
+                .child(div().flex_none().my(u(-12.)).child(self.turns(more, open))),
         )
     }
 
-    fn words(&self, plan: Plan, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn turns(&self, more: Button, open: bool) -> Button {
+        let about = self.about.clone();
+        more.name(if open { "Hide the description and facts" } else { "Show the whole description and facts" })
+            .opens(open)
+            .on_click(move |_, window, cx| about.update(cx, |about, cx| about.turn(window, cx)))
+    }
+
+    fn fold(&self, page: &Page, plan: Plan, window: &mut Window, cx: &mut Context<Self>) -> Fold {
+        let shown = self.about.clone().update(cx, |about, cx| about.shown("story", window, cx));
+        let lines = told(page, plan, window).synopsis;
+        if shown <= 0. {
+            return Fold { lines, ..Fold::default() };
+        }
+        let text = story_of(page);
+        let tall = |text: &str| Letters::BODY.lines(text, plan.about_width - MORE, window) as f32 * LINE;
+        let short = tall(&in_a_row(&text)).min(lines as f32 * LINE);
+        let all = paragraphs(&text);
+        let whole = all.iter().map(|text| tall(text)).sum::<f32>() + APART * (all.len().max(1) - 1) as f32;
+        Fold { lines, short, extra: (whole - short).max(0.) * shown, shown }
+    }
+
+    fn words(&self, plan: Plan, fold: Fold, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let look = look::of(cx).clone();
         let own = self.whole.read(cx);
         let (page, title) = (own.page(cx), own.known(cx).title);
         let others = page.as_ref().map(|page| other_titles(&page.facts, &page.title)).unwrap_or_default();
         let genred = page.as_ref().is_some_and(|page| !page.facts.genres.is_empty());
         let (plan, title_lines, fits) = laid(&title, !others.is_empty(), genred, plan, window);
-        let Fits { genres: with_genres, synopsis: lines } = fits;
+        let with_genres = fits.genres;
         let (size, line) = plan.title;
         let column =
             div().absolute().left(u(plan.left)).top(u(plan.top)).w(u(plan.title_width)).text_color(look.text).child(
@@ -360,7 +390,7 @@ impl Top {
             })
             .child(facts(&page, episodes, plan.free, cx))
             .when(with_genres, |it| it.child(genres(&page, cx)))
-            .children(self.story(&page, lines, plan, window, cx))
+            .children(self.story(&page, plan, fold, cx))
     }
 }
 
@@ -378,6 +408,7 @@ impl Render for Top {
         };
         let only_cover = art.as_ref().is_some_and(|art| art.kind == Kind::Cover);
         let art = art.filter(|_| !only_cover);
+        let has_art = art.is_some();
         let narrow = plan.title_width.min(plan.about_width.max(plan.title_width * 0.8));
         let wide = Letters::title(plan.title.0).lines(&known.title, narrow, window) > 1;
         let text_right = plan.left + if wide { plan.title_width } else { narrow };
@@ -395,26 +426,37 @@ impl Render for Top {
             .h(u(plan.cover.1))
             .rounded(u(CORNER))
             .shadow(look::of(cx).lifted());
-        let words = self.words(plan, window, cx);
-        let rest = page.as_ref().map(|page| self.buttons(page, space, cx));
+        let fold = page.as_ref().map(|page| self.fold(page, plan, window, cx)).unwrap_or_default();
+        let words = self.words(plan, fold, window, cx);
+        let trailer = self.trailer(cx).filter(|_| space.class > Class::S);
+        let (on_art, beside) = if has_art { (trailer, None) } else { (None, trailer) };
+        let on_art = on_art.map(|trailer| {
+            div().absolute().top(u(BAR + 12.)).right(u(space.class.side())).child(trailer.on_picture().pill())
+        });
+        let rest = page.as_ref().map(|page| self.buttons(page, beside, space, cx));
         let buttons = div()
             .absolute()
             .left(u(plan.buttons_left))
-            .top(u(room.buttons))
+            .top(u(room.buttons + fold.extra))
             .h(u(48.))
             .flex()
             .items_center()
             .gap(u(8.))
             .child(self.play.clone())
-            .children(rest);
+            .children(rest)
+            .children((page.is_some() && fold.lines == 0).then(|| {
+                let open = self.about.read(cx).is_open();
+                self.turns(icon_button("read-more", "info", "About").backed(), open)
+            }));
         div()
             .relative()
             .w_full()
-            .h(u(room.after))
+            .h(u(room.after + fold.extra))
             .child(self.scene.clone())
             .children(light)
             .child(landing(self.whole.read(cx).id, cover))
             .child(words)
+            .children(on_art)
             .child(buttons)
     }
 }

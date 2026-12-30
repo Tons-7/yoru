@@ -101,6 +101,9 @@ pub fn languages(entry: &Entry, ground: &Entity<Ground>, cx: &App) -> impl IntoE
     line().children(pills)
 }
 
+const ACROSS: f32 = 220.;
+const MOST_ACROSS: usize = 3;
+
 pub fn home_rows(entry: &Entry, ground: &Entity<Ground>, cx: &App) -> impl IntoElement + use<> {
     let look = look::of(cx);
     let hidden = options::hidden_home_rows(&entry.value);
@@ -113,7 +116,7 @@ pub fn home_rows(entry: &Entry, ground: &Entity<Ground>, cx: &App) -> impl IntoE
                 let (id, ground, value) = (entry.id, ground.clone(), entry.value.clone());
                 div()
                     .flex_1()
-                    .min_w(u(240.))
+                    .min_w(u(ACROSS))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -124,7 +127,8 @@ pub fn home_rows(entry: &Entry, ground: &Entity<Ground>, cx: &App) -> impl IntoE
                     ))
             })
             .collect();
-    div().w_full().flex().flex_wrap().gap_x(u(32.)).children(rows)
+    let fill = (1..MOST_ACROSS).map(|_| div().flex_1().min_w(u(ACROSS)).h_0());
+    div().w_full().flex().flex_wrap().gap_x(u(32.)).children(rows).children(fill)
 }
 
 pub struct Jimaku {
