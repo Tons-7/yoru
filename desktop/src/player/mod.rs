@@ -23,6 +23,8 @@ pub mod media;
 mod over;
 mod own;
 mod peeks;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub mod phone;
 mod rate;
 mod seek;
 pub mod small;
@@ -45,13 +47,14 @@ use crate::look::{Words as _, u};
 use crate::nav;
 use crate::parts::caption::show_lights;
 use crate::parts::layers::{self, At};
-use crate::parts::motion;
+use crate::parts::{motion, on_phone};
 use crate::rules::keys::Action;
 use crate::rules::skipping::Mark;
 use crate::state::fetching::LikeThis;
 use crate::state::places::{Place, Watch};
 use crate::state::store;
 use crate::state::tabs::Shape;
+use crate::system::shell::{self, Scene, Turn};
 use crate::video::{Pointer, Source};
 
 const TICK: Duration = Duration::from_millis(250);
@@ -102,6 +105,7 @@ impl Global for Here {}
 
 pub struct Player {
     turned: Turned,
+    asked: Option<phone::Asked>,
     core: Entity<Core>,
     desk: Entity<Desk>,
     panels: Entity<Panels>,
@@ -286,10 +290,16 @@ impl Player {
             }
         });
         cx.set_global(Here(cx.weak_entity()));
-        cx.on_release(|player, cx| player.close_own(cx)).detach();
-        let opens_full = device::of(cx).opens_full() && !window.is_fullscreen();
+        cx.on_release(|player, cx| {
+            player.close_own(cx);
+            shell::scene(Scene::Page);
+            shell::turn(Turn::Free);
+        })
+        .detach();
+        let opens_full = !on_phone() && device::of(cx).opens_full() && !window.is_fullscreen();
         Self {
             turned: if opens_full { turn_full(window) } else { Turned::Not },
+            asked: None,
             core,
             desk,
             panels,
@@ -574,6 +584,9 @@ impl Player {
     }
 
     pub fn full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if on_phone() {
+            return self.turn_phone(window, cx);
+        }
         let filled = filled(window, cx);
         device::keep_full(!filled, cx);
         if !filled {
@@ -590,13 +603,17 @@ impl Player {
     }
 
     fn end_full_screen(&mut self, window: &Window) {
+        if on_phone() {
+            self.asked = None;
+            return shell::turn(Turn::Free);
+        }
         if std::mem::take(&mut self.turned) != Turned::Not && window.is_fullscreen() {
             window.toggle_fullscreen();
         }
     }
 
     pub fn fill_again(&mut self, window: &Window, cx: &App) {
-        if device::of(cx).opens_full() && !window.is_fullscreen() {
+        if !on_phone() && device::of(cx).opens_full() && !window.is_fullscreen() {
             self.turned = turn_full(window);
         }
     }
@@ -643,7 +660,12 @@ impl Player {
         if self.core.read(cx).ended() {
             return self.dismiss("key", window, cx);
         }
-        if window.is_fullscreen() && self.turned == Turned::FromWindow {
+        let shrinks = if on_phone() {
+            self.goes_back(window)
+        } else {
+            window.is_fullscreen() && self.turned == Turned::FromWindow
+        };
+        if shrinks {
             return self.full_screen(window, cx);
         }
         if self.panels.read(cx).alone() {
@@ -679,7 +701,7 @@ impl Player {
             return Some(("start-place", steps));
         }
         let ready = *self.core.read(cx).step() == Step::Ready;
-        (ready && self.stands).then(|| ("play-place", self.big_play(cx)))
+        (ready && self.stands && !on_phone()).then(|| ("play-place", self.big_play(cx)))
     }
 
     fn glass(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -688,19 +710,26 @@ impl Player {
             .absolute()
             .inset_0()
             .occlude()
-            .on_mouse_move(cx.listener(|player, event, window, cx| player.glass_move(event, window, cx)))
+            .on_mouse_move(cx.listener(|player, event, _, cx| player.glass_hover(event, cx)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|player, event, window, cx| {
+                cx.listener(|player, event: &gpui::MouseDownEvent, window, cx| {
                     window.prevent_default();
-                    player.glass_down(event, window, cx);
+                    player.glass_down(event.position, false, window, cx);
                 }),
             )
-            .capture_any_mouse_up(cx.listener(|player, _, window, cx| player.glass_up(window, cx)))
+            .capture_any_mouse_up(cx.listener(|player, _, window, cx| {
+                if !player.hands.held_by_finger() {
+                    player.glass_up(window, cx);
+                }
+            }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|player, _, window, cx| player.glass_up(window, cx)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|player, event: &gpui::MouseDownEvent, window, cx| {
+                    if player.hands.held_by_finger() {
+                        return;
+                    }
                     cx.stop_propagation();
                     let at = event.position;
                     player.panels.update(cx, |panels, cx| panels.picture_menu(at, window, cx));
@@ -716,6 +745,12 @@ impl Player {
                 }
             }))
             .on_click(cx.listener(|player, event, window, cx| player.glass_click(event, window, cx)))
+            .child(self.hands.toucher.area({
+                let player = cx.weak_entity();
+                move |touch, window, cx| {
+                    player.update(cx, |player, cx| player.by_finger(touch, window, cx)).ok();
+                }
+            }))
     }
 
     fn over_picture(&mut self, room: Room, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -733,15 +768,30 @@ impl Player {
         let risen = if ended { risen } else { 1. };
         let ring = if (ready || last) && middle.is_none() { self.waiting(cx) } else { None };
         let corner = if ended || !ready { None } else { self.corner(cx) };
-        let above = EDGE + if shown && barred { room.bar() } else { 0. };
         let resumed = if ready { self.resumed_line(cx) } else { None };
         let notice = self.notice_line(cx);
-        let bars = div()
-            .absolute()
-            .inset_0()
-            .track_focus(&self.bars.clone().tab_stop(false))
-            .when(!alone || !ready, |it| it.child(self.top_bar(room, window, cx)))
-            .when(barred && !taken, |it| it.child(self.bottom_bar(room, window, cx)));
+        let upright = on_phone() && !self.fills(window);
+        let (aside, above) = match (shown && barred, upright) {
+            (true, true) => (phone::BESIDE_FULL, phone::OVER_SEEK),
+            (false, true) => (phone::CLOSE, phone::CLOSE),
+            (true, false) => (EDGE, EDGE + self.bar_height(room)),
+            (false, false) => (EDGE, EDGE),
+        };
+        let under_title = match upright {
+            true if shown => phone::UNDER_BUTTONS,
+            true => phone::CLOSE,
+            false => UNDER_TITLE,
+        };
+        let bars = div().absolute().inset_0().track_focus(&self.bars.clone().tab_stop(false));
+        let bars = if on_phone() {
+            bars.child(self.phone_bars(room, ring.is_none() && middle.is_none(), window, cx))
+        } else {
+            bars.when(!alone || !ready, |it| it.child(self.top_bar(room, window, cx)))
+                .when(barred && !taken, |it| it.child(self.bottom_bar(room, window, cx)))
+        };
+        let bars = shown.then_some(bars);
+        let (under, over) = if on_phone() { (bars, None) } else { (None, bars) };
+        let padded = if upright { phone::CLOSE } else { EDGE };
         let centre = || div().absolute().inset_0().flex().items_center().justify_center();
         div()
             .absolute()
@@ -749,16 +799,17 @@ impl Player {
             .child(self.glass(cx))
             .children(poster)
             .when(ended, |it| it.child(div().absolute().inset_0().bg(black().opacity(DIM))))
+            .children(under)
             .children(ring.map(|ring| centre().child(ring)))
             .children(middle.map(|(id, card)| {
                 let place = quiet(id).max_w_full().relative().top(u((1. - risen) * RISE)).opacity(risen);
-                centre().p(u(EDGE)).child(place.child(card))
+                centre().p(u(padded)).child(place.child(card))
             }))
-            .children(corner.map(|box_| div().absolute().right(u(EDGE)).bottom(u(above)).child(box_)))
+            .children(corner.map(|box_| div().absolute().right(u(aside)).bottom(u(above)).child(box_)))
             .child(
                 div()
                     .absolute()
-                    .top(u(UNDER_TITLE))
+                    .top(u(under_title))
                     .left_0()
                     .right_0()
                     .flex()
@@ -768,18 +819,32 @@ impl Player {
                     .children(notice)
                     .children(resumed),
             )
-            .when(shown, |it| it.child(bars))
+            .children(over)
+    }
+
+    fn bar_height(&self, room: Room) -> f32 {
+        if on_phone() { phone::BARS } else { room.bar() }
     }
 
     fn full(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let one = f32::from(window.rem_size()) / 16.;
         let beside = self.panels.read(cx).beside(window, cx);
         let size = window.viewport_size();
-        let room = Room { wide: f32::from(size.width) / one - beside, tall: f32::from(size.height) / one };
+        let whole = Room { wide: f32::from(size.width) / one - beside, tall: f32::from(size.height) / one };
+        let small = on_phone() && shell::is_small();
+        let upright = on_phone() && !small && !self.fills(window);
+        let room = match upright {
+            true => Room { tall: phone::picture_tall(whole.wide, whole.tall, self.has_card(cx)), ..whole },
+            false => whole,
+        };
+        self.hands.room = (room.wide * one, room.tall * one);
         let core = self.core.read(cx);
         let barred = *core.step() == Step::Ready || core.switching();
-        let covered = if self.controls && barred { room.bar() } else { 0. };
-        self.panels.update(cx, |panels, cx| panels.set_below(covered, cx));
+        let covered = if self.controls && barred && !small { self.bar_height(room) } else { 0. };
+        self.panels.update(cx, |panels, cx| {
+            panels.set_under(upright.then_some(room.tall), window, cx);
+            panels.set_below(if upright { 0. } else { covered }, cx);
+        });
         self.seek.update(cx, |seek, _| seek.scale = room.scale());
         let core = self.core.clone();
         let over = self.over_picture(room, window, cx);
@@ -827,8 +892,10 @@ impl Player {
                         .inset_0(),
                     ),
             )
-            .child(deferred(div().absolute().top_0().left_0().bottom_0().right(u(beside)).opacity(landed).child(over)))
-            .child(self.panels.clone())
+            .when(!small, |it| {
+                let over = div().absolute().top_0().left_0().right(u(beside)).h(u(room.tall)).child(over);
+                it.child(deferred(over.opacity(landed))).child(self.panels.clone())
+            })
             .into_any_element()
     }
 }
@@ -846,8 +913,12 @@ impl Render for Player {
                 cx,
             );
         }
+        if on_phone() {
+            self.tell_scene(window, cx);
+        }
         match shape {
             Shape::Full => self.full(window, cx),
+            Shape::Small if on_phone() => self.phone_small(window, cx),
             Shape::Small => self.small_player(window, cx),
             Shape::Own => {
                 self.forget_place();

@@ -22,12 +22,12 @@ use crate::nav;
 use crate::pages::library::views::{self, HEAD, View};
 use crate::parts::button::{button, icon_button};
 use crate::parts::card::Tone;
-use crate::parts::controls::{notice, segments, skeleton};
+use crate::parts::controls::{notice, page_tabs, skeleton};
 use crate::parts::empty::{BROKEN, empty};
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::rows::episode::tick_box;
-use crate::parts::{BAR, Space, icon, ring_inside, tip, toast};
+use crate::parts::{BAR, NARROW, Space, icon, ring_inside, tip, toast};
 use crate::rules::activity::size;
 use crate::rules::storage::{file_row, no_files_words};
 use crate::server::library::{LocalFile, LocalKind};
@@ -85,11 +85,10 @@ impl LocalFiles {
         self.width() >= WIDE
     }
 
-    fn head(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let look = look::of(cx);
+    fn head(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let seat: Seat = Rc::default();
         let place = seat.clone();
-        let more = div().relative().flex_none().child(measured(&seat)).child(
+        let more = div().relative().flex_none().mr(u(-12.)).child(measured(&seat)).child(
             icon_button("page-more", "ellipsis", "More for local files").opens(false).on_click(
                 cx.listener(move |page, _, window, cx| page.page_menu(At::UnderRight(place.get()), window, cx)),
             ),
@@ -99,18 +98,7 @@ impl LocalFiles {
             .flex_none()
             .flex()
             .items_center()
-            .gap(u(24.))
-            .child(
-                div()
-                    .id("page-title")
-                    .role(Role::Heading)
-                    .aria_level(1)
-                    .aria_label("Library, Local files")
-                    .flex_none()
-                    .title_words()
-                    .text_color(look.text)
-                    .child("Library"),
-            )
+            .child(views::title("Library, Local files", window, cx))
             .child(views::switcher(View::Local))
             .child(more)
     }
@@ -138,9 +126,9 @@ impl LocalFiles {
     fn tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let missing = self.missing(cx);
         let page = cx.weak_entity();
-        let mut kinds = segments("kind", "Which files", self.kind);
+        let mut kinds = page_tabs("kind", "Which files", self.kind);
         for (kind, words) in kind_of(self.kind, missing) {
-            kinds = kinds.part(kind, words);
+            kinds = kinds.tab(kind, words);
         }
         let kinds = kinds.on_change(move |kind, window, cx| {
             page.update(cx, |page, cx| page.show_kind(kind, window, cx)).ok();
@@ -151,14 +139,19 @@ impl LocalFiles {
                 .plain()
                 .on_click(move |_, window, cx| ask_to_forget(missing, window, cx))
         });
+        let narrow = self.width() < NARROW;
+        let made = |id: &'static str, sign: &'static str, words: &'static str| {
+            if narrow { icon_button(id, sign, words).usual() } else { button(id, words).icon(sign) }
+        };
         let again = self.may_scan(cx).then(|| {
-            button("scan", if self.scanning { "Scanning…" } else { "Scan again" })
-                .icon("refresh-cw")
+            made("scan", "refresh-cw", if self.scanning { "Scanning…" } else { "Scan again" })
                 .busy(self.scanning)
                 .on_click(|_, _, cx| scan(cx))
         });
         let folders = (!self.asks_for_a_folder(cx))
-            .then(|| button("folders", "Folders").icon("folder").on_click(|_, window, cx| open_folders(window, cx)));
+            .then(|| made("folders", "folder", "Folders").on_click(|_, window, cx| open_folders(window, cx)));
+        let note = (!words.is_empty()).then(|| views::note(words, cx));
+        let (beside, under) = if narrow { (None, note) } else { (note, None) };
         div()
             .flex_none()
             .pb(u(8.))
@@ -166,19 +159,20 @@ impl LocalFiles {
             .flex_wrap()
             .items_center()
             .gap(u(12.))
-            .child(kinds)
-            .when(!words.is_empty(), |line| line.child(views::note(words, cx)))
+            .child(div().flex_1().min_w(u(if narrow { 160. } else { 260. })).child(kinds))
             .child(
                 div()
                     .ml_auto()
                     .flex()
-                    .flex_none()
+                    .flex_wrap()
                     .items_center()
                     .gap(u(8.))
+                    .children(beside.map(|note| note.mr(u(4.))))
                     .children(forget)
                     .children(again)
                     .children(folders),
             )
+            .children(under.map(|note| note.w_full()))
     }
 
     fn header(&self, cx: &App) -> Option<AnyElement> {
@@ -233,7 +227,12 @@ impl LocalFiles {
         } else {
             format!("{words} of {}", file.show_title)
         };
-        let made = button("play", words).icon(if missing { "globe" } else { "play" }).name(name).wide();
+        let sign = if missing { "globe" } else { "play" };
+        let made = if self.width() < NARROW {
+            icon_button("play", sign, name)
+        } else {
+            button("play", words).icon(sign).name(name).wide()
+        };
         let why = if missing { "The file is gone, so this plays a release found online" } else { note };
         let made = if why.is_empty() { made } else { made.tip(why) };
         Some(
@@ -377,7 +376,7 @@ impl LocalFiles {
                 row.child(fixed(SIZE).child(size(file.size)))
                     .child(fixed(QUALITY).child(div().truncate().child(quality(file))))
             })
-            .child(div().flex_none().w(u(ACT)).child(act))
+            .child(div().flex_none().when(self.width() >= NARROW, |place| place.w(u(ACT))).child(act))
             .child(more)
             .test_support();
         div()
@@ -565,7 +564,7 @@ impl Render for LocalFiles {
                     .pr(u(space.class.side()))
                     .flex()
                     .flex_col()
-                    .child(self.head(cx))
+                    .child(self.head(window, cx))
                     .when(self.loaded(), |all| all.child(self.tools(cx)))
                     .children(stale.map(|stale| div().flex_none().pb(u(8.)).child(stale)))
                     .children(self.header(cx))

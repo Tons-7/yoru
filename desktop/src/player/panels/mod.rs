@@ -100,6 +100,7 @@ pub struct Panels {
     keeper: Entity<keeper::Keeper>,
     over: Entity<Over>,
     below: f32,
+    under: Option<f32>,
     alone: bool,
     home: Option<FocusHandle>,
     _step: Entity<step::Step>,
@@ -136,6 +137,7 @@ impl Panels {
             keeper,
             over,
             below: 0.,
+            under: None,
             alone: false,
             home: None,
             _step: step,
@@ -168,7 +170,7 @@ impl Panels {
     }
 
     pub fn dock_open(&self, cx: &App) -> bool {
-        self.dock.read(cx).open() && !self.alone
+        self.under.is_some() || self.dock.read(cx).open() && !self.alone
     }
 
     pub fn in_dock(&self, window: &Window, cx: &App) -> bool {
@@ -181,7 +183,18 @@ impl Panels {
     }
 
     pub fn beside(&self, window: &Window, cx: &App) -> f32 {
-        if self.dock_open(cx) && room_beside(window) { dock_width(window) } else { 0. }
+        if self.under.is_none() && self.dock_open(cx) && room_beside(window) { dock_width(window) } else { 0. }
+    }
+
+    pub fn set_under(&mut self, under: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.under == under {
+            return;
+        }
+        if self.under.is_some() != under.is_some() {
+            self.dock.update(cx, |dock, cx| dock.stay(under.is_some(), window, cx));
+        }
+        self.under = under;
+        cx.notify();
     }
 
     pub fn set_below(&mut self, height: f32, cx: &mut Context<Self>) {
@@ -260,7 +273,7 @@ impl Panels {
         if self.dock_open(cx) && self.dock.update(cx, |dock, cx| dock.escape(window, cx)) {
             return true;
         }
-        if self.in_dock(window, cx) || self.dock_open(cx) && !room_beside(window) {
+        if self.under.is_none() && (self.in_dock(window, cx) || self.dock_open(cx) && !room_beside(window)) {
             self.dock.update(cx, |dock, cx| dock.hide(window, cx));
             cx.notify();
             return true;
@@ -427,10 +440,11 @@ impl Render for Panels {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
         let beside = self.beside(window, cx);
-        let docked = self.dock_open(cx);
+        let docked = self.dock_open(cx) && self.under.is_none();
         let height = window.viewport_size().height;
-        let taken = window.rem_size() * ((GAP + self.below + UNDER_BUTTONS) / 16.);
-        let tall = (height * TALLEST).min(height - taken);
+        let above = self.under.unwrap_or(UNDER_BUTTONS);
+        let taken = window.rem_size() * ((GAP + self.below + above) / 16.);
+        let tall = (height * if self.under.is_some() { 1. } else { TALLEST }).min(height - taken);
         let widest = window.viewport_size().width - px(2. * GAP);
         let two = window_width(window) - beside >= 1000.;
         let come = docked.then(|| motion::here("dock-here", true, SLIDE, window, cx)).unwrap_or_default();
@@ -498,13 +512,27 @@ impl Render for Panels {
                     all.child(div().flex().flex_none().h(u(BAR)).child(drag).child(buttons))
                 })
                 .child(div().flex_1().min_h_0().w_full().child(self.dock.clone()))
+                .into_any_element()
+        });
+        let dock = dock.or_else(|| {
+            let under = self.under?;
+            let sheet = div()
+                .id("dock")
+                .occlude()
+                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                .absolute()
+                .top(u(under))
+                .left_0()
+                .right_0()
+                .bottom_0();
+            Some(sheet.bg(look.page).text_color(look.text).child(self.dock.clone()).into_any_element())
         });
         let say = self.say.clone().map(|say| {
             let spot = div().absolute().left(u(GAP)).right(u(GAP + beside)).bottom(u(GAP));
             spot.flex().justify_center().child(say)
         });
         let lift = if self.say.is_some() { 96. } else { GAP + self.below };
-        let quiet = docked && self.dock.read(cx).chatting();
+        let quiet = self.under.is_some() || docked && self.dock.read(cx).chatting();
         self.over.update(cx, |over, cx| over.quiet(quiet, cx));
         let over = div().absolute().left(u(GAP)).bottom(u(lift)).child(self.over.clone());
         div()

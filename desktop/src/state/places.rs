@@ -441,12 +441,12 @@ impl Library {
                 text: typed(asked.get("q")),
                 sort: word(asked.get("sort")),
                 favourites: status == FAVOURITES || asked.on("fav"),
-                format: word(asked.get("format")),
+                formats: known(asked.list("format").iter().map(|text| word(text))),
                 airing: asked.on("airing"),
                 on_disk: asked.on("disk"),
-                year: asked.year(),
-                season: season(asked.get("season")),
-                genre: typed(asked.get("genre")),
+                years: asked.years(),
+                seasons: known(asked.list("season").iter().map(|text| season(text))),
+                genres: asked.list("genre"),
             },
             page: asked.page(),
         }
@@ -459,10 +459,10 @@ impl Library {
             .text("q", &shelf.text)
             .text("sort", &shelf.sort)
             .flag("fav", shelf.favourites, "1")
-            .text("format", &shelf.format)
-            .text("season", &shelf.season)
-            .number("year", shelf.year)
-            .text("genre", &shelf.genre)
+            .list("format", &shelf.formats)
+            .list("season", &shelf.seasons)
+            .list("year", &shelf.years)
+            .list("genre", &shelf.genres)
             .flag("airing", shelf.airing, "1")
             .flag("disk", shelf.on_disk, "1")
             .number("page", self.page)
@@ -633,6 +633,11 @@ impl Asked {
         Some(self.number("year")).filter(|year| *year <= LAST_YEAR).unwrap_or(0)
     }
 
+    fn years(&self) -> Vec<i64> {
+        let fits = |year: &i64| (1..=LAST_YEAR).contains(year);
+        self.list("year").iter().filter_map(|year| year.parse().ok()).filter(fits).collect()
+    }
+
     fn list(&self, key: &str) -> Vec<String> {
         let parts =
             self.get(key).split(',').map(str::trim).filter(|part| !part.is_empty() && part.len() <= LONGEST_WORD);
@@ -668,6 +673,10 @@ fn word(text: &str) -> String {
 
 fn season(text: &str) -> String {
     SEASONS.iter().find(|(word, _)| word.eq_ignore_ascii_case(text)).map_or("", |(word, _)| word).into()
+}
+
+fn known(words: impl Iterator<Item = String>) -> Vec<String> {
+    words.filter(|word| !word.is_empty()).collect()
 }
 
 fn day(text: &str) -> String {
@@ -728,12 +737,12 @@ mod tests {
             text: "神".into(),
             sort: "airing".into(),
             favourites: true,
-            format: "TV_SHORT".into(),
+            formats: vec!["TV_SHORT".into(), "MOVIE".into()],
             airing: true,
             on_disk: true,
-            year: 1999,
-            season: "WINTER".into(),
-            genre: "Sci-Fi".into(),
+            years: vec![1999, 2004],
+            seasons: vec!["WINTER".into(), "FALL".into()],
+            genres: vec!["Sci-Fi".into(), "Slice of Life".into()],
         };
         let mut all = vec![
             Place::Home,

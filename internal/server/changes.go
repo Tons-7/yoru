@@ -72,8 +72,8 @@ func (s *Server) changeNow(ctx context.Context) changeView {
 			}
 		}
 	}
-	downloads := fmt.Sprintf("%s/%d-%d-%t-%t", st.DownloadsStamp(ctx), paused, finished,
-		s.downloader.Paused(), s.downloader.Watching())
+	downloads := fmt.Sprintf("%s/%d-%d-%t-%t-%t", st.DownloadsStamp(ctx), paused, finished,
+		s.downloader.Paused(), s.downloader.Watching(), s.downloader.Metered())
 	view.marks = map[string]string{
 		"releases":  st.ReleasesStamp(ctx) + "/" + st.ReadyStamp(ctx),
 		"list":      s.listMark(ctx),

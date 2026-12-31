@@ -57,6 +57,7 @@ build="$source-$processor"
 rm -rf "$build"
 cp -r "$source" "$build"
 mkdir -p "$build/tmp"
+patch -d "$build" -p1 --binary <"$here/ffmpeg-10-bit.patch"
 cd "$build"
 export TMPDIR="$build/tmp"
 export TMP="$TMPDIR" TEMP="$TMPDIR"
@@ -85,6 +86,8 @@ clang="$tools/clang.exe --target=$triple$level"
     --disable-debug \
     --disable-autodetect \
     --enable-zlib \
+    --enable-jni \
+    --enable-mediacodec \
     --disable-everything \
     --disable-avdevice \
     --disable-avfilter \
@@ -94,6 +97,7 @@ clang="$tools/clang.exe --target=$triple$level"
     --enable-parser=h264,hevc,av1,vp9,aac,aac_latm,opus,flac,ac3,vorbis,mpegaudio,dca \
     --enable-bsf=null,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe_split \
     --enable-decoder=h264,hevc,vp9 \
+    --enable-decoder=h264_mediacodec,hevc_mediacodec,vp9_mediacodec,av1_mediacodec \
     --enable-decoder=aac,aac_latm,opus,flac,ac3,eac3,vorbis,mp2,mp3,dca,truehd,alac \
     --enable-decoder=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le \
     --enable-decoder=ass,ssa,subrip,srt,webvtt,movtext,pgssub \
@@ -112,6 +116,7 @@ needed PROTOCOL "FILE HTTP TCP"
 needed DEMUXER "MATROSKA MOV MPEGTS"
 needed PARSER "H264 HEVC AV1 VP9 AAC AAC_LATM OPUS FLAC AC3 VORBIS MPEGAUDIO DCA"
 needed BSF "NULL H264_MP4TOANNEXB HEVC_MP4TOANNEXB EXTRACT_EXTRADATA VP9_SUPERFRAME_SPLIT"
+needed DECODER "H264_MEDIACODEC HEVC_MEDIACODEC VP9_MEDIACODEC AV1_MEDIACODEC"
 needed DECODER "H264 HEVC VP9 AAC AAC_LATM OPUS FLAC AC3 EAC3 VORBIS MP2 MP3 DCA TRUEHD ALAC"
 needed DECODER "PCM_S16LE PCM_S16BE PCM_S24LE PCM_S24BE PCM_S32LE PCM_F32LE"
 needed DECODER "ASS SSA SUBRIP SRT WEBVTT MOVTEXT PGSSUB"

@@ -1,17 +1,18 @@
 use std::time::Instant;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, DragMoveEvent, Role, SharedString, Window, canvas, div};
+use gpui::{AnyElement, App, ClickEvent, Context, DragMoveEvent, Role, SharedString, Window, canvas, div};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::v_virtual_list;
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::scroll::Scrollbar;
 
-use super::menus::{self, paces};
+use super::menus::{self, PARALLEL, paces};
 use super::row::{Carried, lane_id};
 use super::{Downloads, ROOM, ROOM_WIDE, acts, free, unit};
 use crate::actions::{self, Thing};
 use crate::frame::CloseTop;
+use crate::here::on_the_pc;
 use crate::look::{self, Class, Words, u};
 use crate::nav;
 use crate::parts::button::{button, icon_button};
@@ -21,16 +22,16 @@ use crate::parts::empty::{BROKEN, empty};
 use crate::parts::layers::At;
 use crate::parts::{BAR, Space};
 use crate::rules::activity::downloads_line;
-use crate::rules::downloads::{Moment, Notice, NoticeKind, Sort, View, empty_hint, pause_all_hint};
+use crate::rules::downloads::{Moment, Notice, NoticeKind, Sort, USE_MOBILE, View, empty_hint, pause_all_hint};
 use crate::state::places::{Place, Schedule, Settings, When};
 use crate::state::store::{Look, Why};
 
 const HEAD: f32 = 56.;
+const TALL_HEAD: f32 = 80.;
 const EDGE: f32 = 72.;
 const DRIFT: f32 = 24.;
 const ASIDE: f32 = 16.;
 const MORE: &str = "page-more";
-const PARALLEL: &str = "downloads.parallel";
 
 impl Downloads {
     fn has_search(&self) -> bool {
@@ -75,19 +76,21 @@ impl Downloads {
         let (words, hint) = pause_all_hint(paused);
         let pause = can_pause.then(|| {
             let short = if paused { "Resume" } else { "Pause all" };
-            button("pause-all", if roomy { words } else { short })
-                .icon(if paused { "play" } else { "pause" })
-                .name(words)
-                .tip(hint)
-                .on_click(cx.listener(move |page, _, _, cx| {
-                    acts::pause_all(!paused, cx);
-                    page.rebuild(cx);
-                }))
+            let icon = if paused { "play" } else { "pause" };
+            let made = if space.narrow() {
+                icon_button("pause-all", icon, words)
+            } else {
+                button("pause-all", if roomy { words } else { short }).icon(icon).name(words)
+            };
+            made.tip(hint).on_click(cx.listener(move |page, _, _, cx| {
+                acts::pause_all(!paused, cx);
+                page.rebuild(cx);
+            }))
         });
         let now = self.told.at_once();
         let choices: Vec<Choice> =
             paces(now).into_iter().map(|(count, words)| Choice::new(count.to_string(), words)).collect();
-        let pace = (self.told.prefs.is_some() && self.told.traffic.is_some()).then(|| {
+        let pace = (!space.narrow() && self.told.prefs.is_some() && self.told.traffic.is_some()).then(|| {
             select("pace", "At once", now.to_string(), choices)
                 .on_change(|value, _, cx| acts::set_pref(PARALLEL, value.to_string(), cx))
         });
@@ -107,7 +110,7 @@ impl Downloads {
             )),
         );
         div()
-            .h(u(HEAD))
+            .h(u(if space.narrow() { TALL_HEAD } else { HEAD }))
             .flex_none()
             .flex()
             .items_center()
@@ -125,6 +128,7 @@ impl Downloads {
                             .aria_level(1)
                             .aria_label("Downloads")
                             .flex_none()
+                            .whitespace_nowrap()
                             .title_words()
                             .text_color(look.text)
                             .child("Downloads"),
@@ -155,6 +159,7 @@ impl Downloads {
                     "Free space" => free::open(window, cx),
                     "Network setting" => menus::network(window, cx),
                     "Download anyway" => acts::download_anyway(cx),
+                    USE_MOBILE => acts::use_mobile_data(cx),
                     _ => {
                         let settings = Settings { text: "download queue".into(), ..Settings::default() };
                         nav::open(Place::Settings(settings), window, cx);
@@ -180,10 +185,10 @@ impl Downloads {
     }
 
     fn shelf_name(&self) -> &'static str {
-        if self.told.host() { concat!("On ", here!()) } else { "On the PC" }
+        if self.told.host() { concat!("On ", here!()) } else { on_the_pc() }
     }
 
-    pub(super) fn shelf_tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn shelf_tools(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let look = look::of(cx);
         let page = cx.weak_entity();
         let sorts = Sort::ALL
@@ -192,9 +197,19 @@ impl Downloads {
             .on_change(move |sort, _, cx| {
                 page.update(cx, |page, cx| page.set_sort(sort, cx)).ok();
             });
+        let sorts = if narrow {
+            let sort = icon_button("sort", "arrow-up-down", format!("Sort by {}", self.sort.label())).opens(false);
+            sort.on_click(cx.listener(|page, event: &ClickEvent, window, cx| {
+                page.sort_menu(At::Point(event.position()), window, cx);
+            }))
+            .into_any_element()
+        } else {
+            sorts.into_any_element()
+        };
         let nothing = self.pickable().is_empty();
         let picking = self.picked.on;
         let title = self.shelf_name();
+        let select = button("select", "Select").icon("square-check");
         div()
             .size_full()
             .pt(u(12.))
@@ -204,8 +219,7 @@ impl Downloads {
             .child(div().flex_1().min_w_0().truncate().section_words().text_color(look.text).child(title))
             .child(sorts)
             .child(
-                button("select", "Select")
-                    .icon("square-check")
+                if narrow { icon_button("select", "square-check", "Select").usual() } else { select }
                     .on(picking)
                     .off(nothing.then(|| SharedString::from("Nothing finished to select")))
                     .on_click(cx.listener(
@@ -397,7 +411,7 @@ impl Downloads {
         };
         let away = self.room.read(cx).away(cx).is_some();
         let said = away || self.notice().is_some_and(|told| told.kind == NoticeKind::NoRoom);
-        let slim = (!beside && !said).then(|| self.room.read(cx).slim(cx)).flatten();
+        let slim = (!beside && !said).then(|| self.room.read(cx).slim(self.narrow(), cx)).flatten();
         div()
             .flex_1()
             .min_h_0()

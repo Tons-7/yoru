@@ -378,16 +378,18 @@ WHERE (?1 = '' OR e.status = ?1)
          WHERE NOT (a.title_romaji LIKE w.value ESCAPE '\' OR coalesce(a.title_english, '') LIKE w.value ESCAPE '\'
                     OR coalesce(a.title_native, '') LIKE w.value ESCAPE '\' OR replace(a.synonyms, '\u0026', '&') LIKE w.value ESCAPE '\'))
        {fts})
-  AND (?5 = '' OR a.format = ?5 OR (?5 = 'TV' AND a.format = 'TV_SHORT'))
+  AND (?5 = '[]' OR replace(a.format, 'TV_SHORT', 'TV') IN (SELECT value FROM json_each(?5)))
   AND (?6 = 0 OR a.status = 'RELEASING')
   AND (?7 = 0
        OR EXISTS (SELECT 1 FROM torrent_file tf
                   JOIN cache_entry c ON c.info_hash = tf.info_hash AND c.file_index = tf.file_index
                   WHERE tf.anime_id = a.id AND c.complete = 1)
        OR EXISTS (SELECT 1 FROM local_file lf WHERE lf.anime_id = a.id AND lf.missing = 0))
-  AND (?8 = 0 OR a.season_year = ?8)
-  AND (?9 = '' OR a.season = ?9)
-  AND (?10 = '' OR EXISTS (SELECT 1 FROM json_each(a.genres) g WHERE g.value = ?10))`
+  AND (?8 = '[]' OR a.season_year IN (SELECT value FROM json_each(?8)))
+  AND (?9 = '[]' OR a.season IN (SELECT value FROM json_each(?9)))
+  AND (?10 = '[]' OR NOT EXISTS (
+         SELECT 1 FROM json_each(?10) w
+         WHERE w.value NOT IN (SELECT g.value FROM json_each(a.genres) g)))`
 
 const favouritesFrom = `
 FROM user_anime u
@@ -510,16 +512,29 @@ type LibraryFilter struct {
 	Query      string
 	Sort       string
 	Favourite  bool
-	Format     string
+	Formats    []string
 	Airing     bool
 	Downloaded bool
-	Year       int
-	Season     string
-	Genre      string
+	Years      []int
+	Seasons    []string
+	Genres     []string
 }
 
 func (f LibraryFilter) extras() []any {
-	return []any{f.Format, boolInt(f.Airing), boolInt(f.Downloaded), f.Year, f.Season, f.Genre}
+	return []any{
+		anyOf(f.Formats), boolInt(f.Airing), boolInt(f.Downloaded), anyOf(f.Years), anyOf(f.Seasons), anyOf(f.Genres),
+	}
+}
+
+func anyOf[T string | int](values []T) string {
+	if len(values) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
 }
 
 func (s *Store) Library(ctx context.Context, f LibraryFilter, p Paging) (Page[LibraryItem], error) {

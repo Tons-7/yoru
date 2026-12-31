@@ -3,87 +3,43 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, Pixels, Role, SharedString, WeakEntity,
-    Window, canvas, deferred, div,
+    AnyElement, App, Bounds, ClickEvent, Context, KeyDownEvent, Pixels, Role, SharedString, WeakEntity, Window, canvas,
+    deferred, div,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::input::{Escape, MoveDown};
 
 use super::feed::View;
-use super::ground::{FEW, LINE, MOST, Said, many, picked, title};
+use super::ground::{LINE, Said, many, picked, title};
 use super::{Browse, HIDE, recent};
 use crate::actions::clock;
 use crate::look::{self, Words, u};
 use crate::pages::settings::own;
 use crate::parts::button::{button, icon_button};
 use crate::parts::card::Tone;
-use crate::parts::controls::{Choice, Pill, field, notice, pill, select};
+use crate::parts::controls::{Choice, Pill, chip, field, filters, notice, page_tabs, pill, select};
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
-use crate::parts::{Space, TARGET, icon, ring, ring_inside};
-use crate::rules::search::{Filter, JAPANESE_ORDER, Query, SORTS, TOO_SHORT, link_in, sort_choices, too_short};
+use crate::parts::{Space, TARGET, icon, ring_inside};
+use crate::rules::search::{Chip, Filter, JAPANESE_ORDER, Query, SORTS, TOO_SHORT, link_in, sort_choices, too_short};
 use crate::state::{store, undo};
 
 const TOP: f32 = 48.;
 const FIELD: f32 = 640.;
 const UNDER_FIELD: f32 = TOP + 4.;
-const MORE_WIDTH: f32 = 360.;
 const COUNT_FROM: f32 = 700.;
-const QUICK: [&str; 5] = ["This season", "Next season", "Trending", "Highest rated", "Films"];
+const ONE_LINE: f32 = 1080.;
+const QUICK: [&str; 6] = ["All", "This season", "Next season", "Trending", "Highest rated", "Films"];
 const COVERS: [(&str, &str); 3] = [("small", "Small"), ("medium", "Medium"), ("large", "Large")];
 
 pub type Place = Rc<Cell<Bounds<Pixels>>>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Room {
-    Small,
-    Slim,
-    Middle,
-    Wide,
+pub fn stop_of_sort(narrow: bool) -> usize {
+    if narrow { 2 } else { 3 }
 }
 
-fn stops_of(filter: Filter, query: &Query) -> usize {
-    1 + usize::from(!picked(filter, query).is_empty())
-}
-
-impl Room {
-    pub fn of(space: Space) -> Self {
-        match space.content {
-            wide if wide >= 1480. => Self::Wide,
-            wide if wide >= 1120. => Self::Middle,
-            wide if wide >= 920. => Self::Slim,
-            _ => Self::Small,
-        }
-    }
-
-    fn line(self) -> &'static [Filter] {
-        match self {
-            Self::Wide => &LINE,
-            Self::Middle => &MOST,
-            Self::Slim => &FEW,
-            Self::Small => &[],
-        }
-    }
-
-    fn rest(self) -> Vec<Filter> {
-        LINE.into_iter().filter(|filter| !self.line().contains(filter)).collect()
-    }
-
-    fn shown(self, queries: &[&Query]) -> Vec<Filter> {
-        let set = |filter: &Filter| queries.iter().any(|query| !picked(*filter, query).is_empty());
-        LINE.into_iter().filter(|filter| self.line().contains(filter) || set(filter)).collect()
-    }
-
-    pub fn stops_before(self, filter: Filter, query: &Query) -> usize {
-        let line = self.shown(&[query]);
-        let pills: usize = line.iter().take_while(|own| **own != filter).map(|own| stops_of(*own, query)).sum();
-        usize::from(self != Self::Wide) + usize::from(self == Self::Small) + pills
-    }
-
-    pub fn stops_before_sort(self, query: &Query) -> usize {
-        let pills: usize = self.shown(&[query]).iter().map(|own| stops_of(*own, query)).sum();
-        2 * usize::from(self != Self::Wide) + pills + usize::from(query.filtered())
-    }
+pub fn stop_of_filters(narrow: bool) -> Option<usize> {
+    (!narrow).then_some(2)
 }
 
 pub fn count_fits(space: Space) -> bool {
@@ -94,9 +50,12 @@ fn is_quick(words: &str, query: &Query) -> bool {
     quick_query(words) == query.with_text("").on_page(0)
 }
 
-fn offers_quick(typed: &str, query: &Query) -> bool {
-    let plain = || *query == Query::default() || QUICK.iter().any(|words| is_quick(words, query));
-    typed.trim().is_empty() && plain()
+fn own_filters(query: &Query) -> Vec<Chip> {
+    if QUICK.iter().any(|words| is_quick(words, query)) { Vec::new() } else { query.chips() }
+}
+
+fn quick_of(query: &Query) -> &'static str {
+    QUICK.into_iter().find(|words| is_quick(words, query)).unwrap_or(QUICK[0])
 }
 
 fn offers_recent(typed: &str, shut: bool, seen: f32) -> bool {
@@ -116,6 +75,7 @@ fn quick_query(words: &str) -> Query {
         query
     };
     match words {
+        "All" => Query::default(),
         "This season" => season(clock.season()),
         "Next season" => season(clock.next_season()),
         "Trending" => Query::sorted("trending"),
@@ -133,7 +93,10 @@ impl Browse {
         let (retry, change) = (page.clone(), page.clone());
         let (shown, said) = if filter == Filter::Studio {
             let (studios, said) = self.ground.studios(cx);
-            let items: Vec<Choice> = studios.iter().map(|studio| Choice::same(studio.name.clone())).collect();
+            let kept = Some(query.studio_name.clone()).filter(|name| studios.is_empty() && !name.is_empty());
+            let said = if kept.is_some() { Said::Ready } else { said };
+            let names = studios.iter().map(|studio| studio.name.clone()).chain(kept);
+            let items: Vec<Choice> = names.map(Choice::same).collect();
             let shown = shown.choices(items).search_words("Search studios…").nothing("No studio by that name");
             let ask = move |words: SharedString, _: &mut Window, cx: &mut App| {
                 typed.update(cx, |page, cx| page.ground.ask_studios(&words, cx)).ok();
@@ -163,36 +126,34 @@ impl Browse {
         })
     }
 
-    pub(super) fn top_line(&self, room: Room, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn top_line(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let ink = look::of(cx).text;
         let picking = self.luck.busy().cloned();
+        let narrow = Space::of(window).narrow();
         let title = div()
             .id("page-title")
             .role(Role::Heading)
             .aria_level(1)
             .aria_label("Browse")
             .flex_none()
-            .h(u(TOP))
-            .pr(u(8.))
-            .flex()
-            .items_center()
-            .title_words()
-            .text_color(ink)
-            .child("Browse");
+            .when(narrow, |title| title.absolute().size_0())
+            .when(!narrow, |title| {
+                title.h(u(TOP)).pr(u(8.)).flex().items_center().title_words().text_color(ink).child("Browse")
+            });
         let surprise = button("surprise", picking.clone().unwrap_or("Surprise me".into()))
             .icon("shuffle")
             .busy(picking.is_some())
             .tip("A random anime that matches your filters")
             .on_click(cx.listener(|page, _, window, cx| page.surprise(window, cx)));
-        let quick = (room == Room::Wide && offers_quick(&self.typed, self.query_now())).then(|| self.quick(cx));
         let search = self.search(window, cx);
         let under = self.under_field(cx);
         let aside = || div().tab_group().tab_index(1).flex_none().h(u(TOP)).flex().items_center();
+        let end = if narrow { self.filters_button(true, cx).into_any_element() } else { surprise.into_any_element() };
         div()
             .w_full()
             .flex()
             .items_start()
-            .gap(u(16.))
+            .gap(u(if narrow { 8. } else { 16. }))
             .child(title)
             .child(
                 div()
@@ -207,8 +168,7 @@ impl Browse {
                     .child(search)
                     .children(under),
             )
-            .children(quick.map(|quick| aside().child(quick)))
-            .child(aside().ml_auto().child(surprise))
+            .child(aside().ml_auto().child(end))
     }
 
     fn search(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -350,43 +310,15 @@ impl Browse {
     }
 
     fn quick(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let query = self.query_now();
-        let one = |words: &'static str| {
-            let on = is_quick(words, query);
-            let name = if on { format!("{words}, chosen") } else { words.to_string() };
-            button(SharedString::from(words.to_lowercase().replace(' ', "-")), words)
-                .plain()
-                .on(on)
-                .name(name)
-                .on_click(cx.listener(move |page, _, window, cx| page.pick_quick(words, window, cx)))
-        };
-        let buttons: Vec<_> = QUICK.into_iter().map(one).collect();
-        div().id("quick-picks").role(Role::Group).aria_label("Quick picks").flex().items_center().children(buttons)
-    }
-
-    fn quick_items(&self, cx: &mut Context<Self>) -> Vec<Item> {
-        let (own, query) = (cx.weak_entity(), self.query_now());
-        let one = |words: &'static str| {
-            let own = own.clone();
-            let pick = move |window: &mut Window, cx: &mut App| {
-                own.update(cx, |page, cx| page.pick_quick(words, window, cx)).ok();
-            };
-            Item::run(words, pick).ticked(is_quick(words, query))
-        };
-        QUICK.into_iter().map(one).collect()
-    }
-
-    fn quick_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let at = self.quick_at.clone();
-        let place = measured(&at);
-        let open = cx.listener(move |page, _, window, cx| {
-            let filtered = page.query_now().filtered();
-            let title = if filtered { "Quick picks, instead of your filters" } else { "Quick picks" };
-            let items = page.quick_items(cx);
-            layers::menu(title, items, At::Under(at.get()), window, cx);
-        });
-        let quick = button("quick-picks", "Quick picks").icon("zap").after("chevron-down").plain().pill();
-        div().relative().flex_none().child(place).child(quick.opens(false).on_click(open))
+        let page = cx.weak_entity();
+        QUICK
+            .into_iter()
+            .fold(page_tabs("quick-picks", "Quick picks", quick_of(self.query_now())), |all, words| {
+                all.tab(words, words)
+            })
+            .on_change(move |words, window, cx| {
+                page.update(cx, |page, cx| page.pick_quick(words, window, cx)).ok();
+            })
     }
 
     fn recent(&self, recent: Vec<String>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -504,22 +436,14 @@ impl Browse {
         cx.notify();
     }
 
-    fn more(&self, room: Room, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let at = self.more_at.clone();
-        let place = measured(&at);
-        let name = if room == Room::Small { "Filters" } else { "More filters" };
-        let open = cx.listener(move |_, _, window, cx| {
-            let own = cx.entity();
-            let panel = cx.new(|cx| MoreFilters::new(own, room.rest(), cx));
-            layers::panel(name, panel, At::Under(at.get()), MORE_WIDTH, window, cx);
+    fn filters_button(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let page = cx.weak_entity();
+        let clear = page.clone();
+        let given = own_filters(self.query_now()).is_empty();
+        let all = filters("open-filters").small(narrow).given(given).on_clear(move |window, cx| {
+            clear.update(cx, |page, cx| page.clear_filters(window, cx)).ok();
         });
-        let more = if room == Room::Small {
-            button("more-filters", "Filters").icon("list-filter")
-        } else {
-            button("more-filters", "More").plain()
-        };
-        let more = more.after("chevron-down").pill().name(name).opens(false).on_click(open);
-        div().relative().flex_none().child(place).child(more)
+        LINE.into_iter().fold(all, |all, filter| all.part(self.pill_of(filter, &page, cx)))
     }
 
     pub(super) fn count(&self, view: &View, cx: &App) -> Option<AnyElement> {
@@ -541,14 +465,9 @@ impl Browse {
     }
 
     pub(super) fn filter_line(&self, view: &View, space: Space, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let page = cx.weak_entity();
-        let room = Room::of(space);
         let query = self.query_now();
-        let shown = room.shown(&[&self.query, query]);
-        let pills: Vec<Pill> = shown.iter().map(|filter| self.pill_of(*filter, &page, cx)).collect();
-        let quick = (room != Room::Wide).then(|| self.quick_menu(cx));
-        let more = (room != Room::Wide).then(|| self.more(room, cx));
-        let (lead, more) = if room == Room::Small { (more, None) } else { (None, more) };
+        let narrow = space.narrow();
+        let under = if own_filters(query).is_empty() { Vec::new() } else { self.chips(cx) };
         let clear = query.filtered().then(|| {
             button("clear-filters", "Clear filters").plain().on_click(cx.listener(|page, _, window, cx| {
                 page.clear_filters(window, cx);
@@ -565,21 +484,34 @@ impl Browse {
             .collect();
         let sort = select("sort", "Sort", value.to_string(), sorts)
             .icon("arrow-up-down")
-            .round()
             .on_change(cx.processor(move |page, value: SharedString, window, cx| page.sort(&value, window, cx)));
         let count = if count_fits(space) { self.count(view, cx) } else { None };
         let view_at = self.view_at.clone();
+        let one_line = space.content >= ONE_LINE;
         let tools = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(u(4.))
-            .children(count.map(|count| div().min_w(u(80.)).pr(u(8.)).flex().justify_end().child(count)))
+            .gap(u(8.))
+            .children(count.map(|count| {
+                let count = div().min_w(u(80.)).pr(u(8.)).flex().child(count);
+                if one_line { count.justify_end() } else { count.flex_1() }
+            }))
+            .children((!narrow).then(|| self.filters_button(false, cx)))
             .child(sort)
+            .when(narrow, |tools| tools.child(div().flex_1()))
             .child(div().relative().flex_none().mr(u(-12.)).child(measured(&view_at)).child(
                 icon_button("view", "ellipsis", "View").opens(false).on_click(cx.listener(
                     move |page, _, window, cx| {
-                        let items = page.view_items(cx);
+                        let mut items = page.view_items(cx);
+                        if narrow {
+                            let own = cx.weak_entity();
+                            let pick = move |window: &mut Window, cx: &mut App| {
+                                own.update(cx, |page, cx| page.surprise(window, cx)).ok();
+                            };
+                            let note = "A random anime that matches your filters";
+                            items.insert(0, Item::run("Surprise me", pick).icon("shuffle").note(note));
+                        }
                         layers::menu("View", items, At::UnderRight(view_at.get()), window, cx);
                     },
                 )),
@@ -591,23 +523,20 @@ impl Browse {
             .track_focus(&self.tools_focus)
             .py(u(4.))
             .flex()
-            .items_start()
-            .gap(u(4.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_x(u(8.))
-                    .children(quick)
-                    .children(lead)
-                    .children(pills)
-                    .children(more)
-                    .children(clear),
-            )
-            .child(tools)
+            .flex_col()
+            .gap(u(8.))
+            .map(|all| {
+                let quick = div().min_w_0().child(self.quick(cx));
+                if one_line {
+                    let line = div().w_full().flex().items_center().gap(u(16.));
+                    return all.child(line.child(quick.flex_1()).child(tools));
+                }
+                all.child(quick.w_full()).child(tools.w_full())
+            })
+            .when(!under.is_empty(), |all| {
+                let line = div().w_full().flex().flex_wrap().items_center().gap_x(u(8.));
+                all.child(line.children(under).children(clear))
+            })
     }
 
     fn view_items(&self, cx: &App) -> Vec<Item> {
@@ -682,45 +611,12 @@ impl Browse {
     }
 
     pub(super) fn chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let look = look::of(cx).clone();
-        let one = |(at, chip): (usize, crate::rules::search::Chip)| {
-            let ring = ring(&look);
-            let over = look.accent.opacity(0.28);
-            let ink = if look.plain { look.on_accent } else { look.accent_text };
-            div()
-                .id(("chip", at))
-                .group("chip")
-                .role(Role::Button)
-                .aria_label(SharedString::from(format!("Remove {}", chip.label)))
-                .tab_index(0)
-                .h(u(TARGET))
-                .flex()
-                .items_center()
-                .rounded_full()
-                .cursor_pointer()
-                .focus_visible(move |it| it.shadow(ring))
-                .on_click(cx.listener(move |page, _, window, cx| {
-                    let query = page.query_now().toggled(chip.filter, &chip.value);
-                    page.go(query, Some(1), window, cx);
-                }))
-                .child(
-                    div()
-                        .h(u(36.))
-                        .pl(u(14.))
-                        .pr(u(10.))
-                        .flex()
-                        .items_center()
-                        .gap(u(8.))
-                        .rounded_full()
-                        .bg(if look.plain { look.accent } else { look.tint_strong })
-                        .when(!look.plain, |it| it.group_hover("chip", move |it| it.bg(over)))
-                        .label_words()
-                        .text_color(ink)
-                        .child(SharedString::from(chip.label.clone()))
-                        .child(icon("x").size(u(16.)).text_color(ink)),
-                )
-                .test_support()
-                .into_any_element()
+        let one = |(at, own): (usize, Chip)| {
+            let remove = cx.listener(move |page, _: &ClickEvent, window, cx| {
+                let query = page.query_now().toggled(own.filter, &own.value);
+                page.go(query, Some(1), window, cx);
+            });
+            chip(("chip", at), own.label, remove, cx)
         };
         self.query_now().chips().into_iter().enumerate().map(one).collect()
     }
@@ -732,52 +628,14 @@ pub fn keep_own(key: &str, value: &str, cx: &mut App) {
     }
 }
 
-struct MoreFilters {
-    page: gpui::Entity<Browse>,
-    rest: Vec<Filter>,
-    focus: FocusHandle,
-}
-
-impl MoreFilters {
-    fn new(page: gpui::Entity<Browse>, rest: Vec<Filter>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&page, |_, _, cx| cx.notify()).detach();
-        Self { page, rest, focus: cx.focus_handle() }
-    }
-}
-
-impl Focusable for MoreFilters {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
-}
-
-impl Render for MoreFilters {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = look::of(cx).clone();
-        let own = self.page.downgrade();
-        let page = self.page.read(cx);
-        let one = |filter: &Filter| {
-            div()
-                .min_h(u(52.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(u(12.))
-                .child(div().flex_none().body_words().text_color(look.body).child(title(*filter)))
-                .child(div().min_w_0().child(page.pill_of(*filter, &own, cx).unset("Any")))
-        };
-        let rows: Vec<_> = self.rest.iter().map(one).collect();
-        div().id("more-panel").track_focus(&self.focus).p(u(16.)).flex().flex_col().children(rows)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_five_buttons_only_set_filters_or_the_order() {
-        for words in QUICK {
+    fn the_tabs_only_set_filters_or_the_order() {
+        assert_eq!(quick_query("All"), Query::default());
+        for words in &QUICK[1..] {
             let query = quick_query(words);
             assert_ne!(query, Query::default(), "{words}");
             assert!(query.wanted.text.is_empty());
@@ -788,46 +646,26 @@ mod tests {
     }
 
     #[test]
-    fn a_set_pill_has_one_more_stop() {
-        let query = Query::default().toggled(Filter::Genres, "Action");
-        assert_eq!(Room::Wide.stops_before(Filter::Genres, &query), 0);
-        assert_eq!(Room::Wide.stops_before(Filter::Tags, &query), 2);
-        assert_eq!(Room::Slim.stops_before(Filter::Year, &query), 4);
-        assert_eq!(Room::Slim.stops_before(Filter::Year, &Query::default()), 3);
-        assert_eq!(Room::Small.stops_before(Filter::Genres, &query), 2);
-        assert_eq!(Room::Wide.stops_before_sort(&Query::default()), LINE.len());
-        assert_eq!(Room::Slim.stops_before_sort(&query), FEW.len() + 4);
-        assert_eq!(Room::Small.stops_before_sort(&query), 5);
+    fn the_filters_come_before_the_order() {
+        assert_eq!((stop_of_filters(false), stop_of_sort(false)), (Some(2), 3));
+        assert_eq!((stop_of_filters(true), stop_of_sort(true)), (None, 2));
     }
 
     #[test]
-    fn the_width_decides_how_many_filters_stand_in_the_line() {
-        let room = |content: f32| Room::of(Space { content, ..Space::new(1360., 860.) });
-        assert_eq!([640., 772., 920.].map(room), [Room::Small, Room::Small, Room::Slim]);
-        assert_eq!([1200., 1280., 1547., 2352.].map(room), [Room::Middle, Room::Middle, Room::Wide, Room::Wide]);
-        for room in [Room::Small, Room::Slim, Room::Middle, Room::Wide] {
-            assert_eq!(room.line().len() + room.rest().len(), LINE.len());
-            assert!(room.rest().iter().all(|filter| !room.line().contains(filter)));
-        }
+    fn filters_the_tab_already_names_are_not_told_twice() {
+        assert!(own_filters(&quick_query("This season")).is_empty());
+        assert!(own_filters(&quick_query("Films").with_text("magic")).is_empty());
+        assert_eq!(own_filters(&quick_query("Films").toggled(Filter::Genres, "Action")).len(), 2);
     }
 
     #[test]
-    fn a_filter_in_use_is_never_hidden() {
-        let (none, set) = (Query::default(), Query::default().toggled(Filter::Season, "FALL"));
-        assert!(Room::Small.shown(&[&none]).is_empty());
-        assert_eq!(Room::Small.shown(&[&set, &none]), [Filter::Season]);
-        assert_eq!(Room::Slim.shown(&[&none, &set]), [Filter::Genres, Filter::Statuses, Filter::Year, Filter::Season]);
-        assert_eq!(Room::Wide.shown(&[&set]), LINE);
-    }
-
-    #[test]
-    fn quick_picks_know_the_one_in_use_and_step_aside_for_other_filters() {
+    fn the_chosen_tab_is_all_once_other_filters_are_set() {
         let films = quick_query("Films");
         assert!(is_quick("Films", &films) && is_quick("Films", &films.with_text("magic").on_page(3)));
         assert!(!is_quick("Trending", &films) && !is_quick("Films", &Query::default()));
-        assert!(offers_quick(" ", &Query::default()) && offers_quick("", &films));
-        assert!(!offers_quick("magic", &films));
-        assert!(!offers_quick("", &films.toggled(Filter::Genres, "Action")));
+        assert_eq!(quick_of(&Query::default()), "All");
+        assert_eq!(quick_of(&films), "Films");
+        assert_eq!(quick_of(&films.toggled(Filter::Genres, "Action")), "All");
     }
 
     #[test]

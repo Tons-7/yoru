@@ -12,7 +12,7 @@ use crate::parts::caption::{lights_room, moves_window, window_buttons};
 use crate::parts::controls::slider;
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
-use crate::parts::{BAR, ring, tip};
+use crate::parts::{BAR, on_phone, ring, tip};
 use crate::player::panels::{self, Which, keymap};
 use crate::rules::keys::Action;
 use crate::rules::library::clock_time;
@@ -487,9 +487,11 @@ impl Player {
                         .off(facts.previous.is_none().then(|| SharedString::from("This is the first episode"))),
                 );
             }
-            if fit == Fit::Small {
+            if fit == Fit::Small || on_phone() {
                 let (sign, name) = facts.panel();
-                items.push(act(name, |player, window, cx| player.toggle_dock(window, cx)).icon(sign));
+                if !on_phone() {
+                    items.push(act(name, |player, window, cx| player.toggle_dock(window, cx)).icon(sign));
+                }
                 items.push(
                     act("Picture in picture", |player, window, cx| player.own_window(window, cx))
                         .icon("picture-in-picture-2")
@@ -508,13 +510,15 @@ impl Player {
             );
         }
         items.push(act("From the start", |player, _, cx| player.seek_to(0., cx)).icon("rotate-ccw"));
-        items.push(
-            act("Focus", |player, window, cx| player.focus_only(window, cx))
-                .icon("eye")
-                .note("Hides the title and the panel")
-                .keys(keys.hint(Action::Focus))
-                .ticked(self.panels.read(cx).alone()),
-        );
+        if !on_phone() {
+            items.push(
+                act("Focus", |player, window, cx| player.focus_only(window, cx))
+                    .icon("eye")
+                    .note("Hides the title and the panel")
+                    .keys(keys.hint(Action::Focus))
+                    .ticked(self.panels.read(cx).alone()),
+            );
+        }
         items.push(
             act("Screenshot", |player, _, cx| player.screenshot(cx))
                 .icon("camera")
@@ -542,9 +546,11 @@ impl Player {
                 false => act(words, |player, _, cx| player.open_outside(cx)).icon("external-link"),
             });
         }
-        items.push(Item::line());
-        items
-            .push(act("Keyboard shortcuts", |_, window, cx| panels::keys::open(window, cx)).icon("keyboard").keys("?"));
+        if !on_phone() {
+            items.push(Item::line());
+            let keys = act("Keyboard shortcuts", |_, window, cx| panels::keys::open(window, cx));
+            items.push(keys.icon("keyboard").keys("?"));
+        }
         layers::menu("", items, At::Above(self.more.get()), window, cx);
     }
 

@@ -15,7 +15,7 @@ use crate::nav;
 use crate::parts::button::{Button, button, icon_button};
 use crate::parts::layers::{self, At};
 use crate::parts::shelf::heading;
-use crate::parts::{Space, icon, ring_inside};
+use crate::parts::{NARROW, Space, icon, ring_inside};
 use crate::rules::schedule::{
     ALERTS_SHOWN, Clock, Control, coming, control, day_date, day_eps, day_name, day_tab, row_facts, same,
 };
@@ -27,6 +27,7 @@ pub const ASIDE: f32 = 300.;
 pub const REACH: f32 = 12.;
 pub const INSET: f32 = 8.;
 const ALERT_WIDE: f32 = 116.;
+const DAY_WIDE: f32 = 92.;
 pub const ALERTS_OFF: &str = "Alerts are off for every show.";
 const NEAR: i64 = 86_400;
 const SLIM: f32 = 1100.;
@@ -44,21 +45,20 @@ pub fn aside(show: i64) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static
     }
 }
 
-fn alert_button(item: &Aired, alerts_off: bool, cx: &App) -> Button {
+fn alert_button(item: &Aired, alerts_off: bool, slim: bool, cx: &App) -> Button {
     let show = Show::from(item);
     let on = show.now(cx).alert == Some(true);
     let words = if on { "Alert on" } else { "Alert" };
     let thing = Thing::from(show);
-    button("alert", words)
-        .plain()
-        .icon(if on { "bell-ring" } else { "bell" })
-        .name(format!("{words} for {}", item.title))
+    let (sign, name) = (if on { "bell-ring" } else { "bell" }, format!("{words} for {}", item.title));
+    let bell = if slim { icon_button("alert", sign, name) } else { button("alert", words).icon(sign).name(name) };
+    bell.plain()
         .on(on)
         .off(alerts_off.then(|| ALERTS_OFF.into()))
         .on_click(move |_, window, cx| actions::run(Action::Alert, &thing, window, cx))
 }
 
-fn control_of(item: &Aired, view: &View, look: &Look, cx: &App) -> AnyElement {
+fn control_of(item: &Aired, view: &View, slim: bool, look: &Look, cx: &App) -> AnyElement {
     match control(item, &view.clock) {
         Control::Watched => div()
             .id("watched")
@@ -76,8 +76,9 @@ fn control_of(item: &Aired, view: &View, look: &Look, cx: &App) -> AnyElement {
                 .on_click(move |_, window, cx| nav::play(watch.clone(), window, cx));
             if ready { play.main() } else { play.usual() }.into_any_element()
         }
+        Control::Alert if slim => alert_button(item, view.alerts_off, true, cx).into_any_element(),
         Control::Alert => {
-            div().min_w(u(ALERT_WIDE)).flex().child(alert_button(item, view.alerts_off, cx)).into_any_element()
+            div().min_w(u(ALERT_WIDE)).flex().child(alert_button(item, view.alerts_off, false, cx)).into_any_element()
         }
     }
 }
@@ -88,7 +89,8 @@ impl Schedule {
         let focused = self.strip_focus.is_focused(window) && window.last_input_was_keyboard();
         let today = days.iter().find(|day| day.today).map(|day| day.date.clone());
         let count = days.len();
-        let slim = Space::of(window).content < SLIM;
+        let space = Space::of(window);
+        let (slim, narrow) = (space.content < SLIM, space.narrow());
         let detail = |day: &Day, whole: String| match (slim, day.missing) {
             (true, false) => day_eps(day),
             (true, true) => day_date(&day.date),
@@ -114,8 +116,7 @@ impl Schedule {
                     .aria_selected(chosen)
                     .aria_position_in_set(at + 1)
                     .aria_size_of_set(count)
-                    .flex_1()
-                    .min_w_0()
+                    .map(|tab| if narrow { tab.flex_none().w(u(DAY_WIDE)) } else { tab.flex_1().min_w_0() })
                     .h(u(STRIP))
                     .px(u(10.))
                     .flex()
@@ -133,14 +134,12 @@ impl Schedule {
                     .when(!chosen, |tab| tab.hover(move |tab| tab.bg(over)))
                     .when(chosen && focused, |tab| tab.aria_active_descendant().shadow(ring))
                     .on_click(cx.listener(move |page, _, window, cx| page.pick_day(at, window, cx)))
-                    .child(
-                        div()
-                            .label_words()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .text_color(ink)
-                            .child(SharedString::from(told.name)),
-                    )
+                    .child(div().label_words().font_weight(FontWeight::SEMIBOLD).truncate().text_color(ink).child(
+                        SharedString::from(match slim && !narrow {
+                            true => day_name(day, today.as_deref(), true),
+                            false => told.name,
+                        }),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -167,6 +166,7 @@ impl Schedule {
             .w_full()
             .flex()
             .gap(u(8.))
+            .when(narrow, |strip| strip.overflow_x_scroll().restrict_scroll_to_axis())
             .children(tabs)
             .into_any_element()
     }
@@ -348,7 +348,13 @@ impl Schedule {
                     )
                     .child(div().pt(u(2.)).flex().gap(u(5.)).overflow_hidden().small_words().children(words)),
             )
-            .child(div().flex_none().min_w(u(44.)).flex().justify_end().child(control_of(item, view, &look, cx)))
+            .child(div().flex_none().min_w(u(44.)).flex().justify_end().child(control_of(
+                item,
+                view,
+                width < NARROW,
+                &look,
+                cx,
+            )))
             .test_support()
             .into_any_element()
     }

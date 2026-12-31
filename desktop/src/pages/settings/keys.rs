@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{App, Context, FocusHandle, Focusable, KeystrokeEvent, Role, SharedString, Subscription, Window, div};
+use gpui::{App, Context, Div, FocusHandle, Focusable, KeystrokeEvent, Role, SharedString, Subscription, Window, div};
 use gpui_kit::TestSupportExt as _;
 use serde_json::Value;
 
@@ -9,6 +9,7 @@ use crate::look::{self, Look, Words, u};
 use crate::parts::button::button;
 use crate::parts::controls::segments;
 use crate::parts::{TARGET, layers, ring};
+use crate::player::panels::keys::boxed;
 use crate::rules::keys::{self, Action, GROUPS, Group, Keymap, LEAD, Modifiers, Pick, Press, RESET, keycaps};
 use crate::state::undo;
 
@@ -109,7 +110,7 @@ impl Keys {
         cx.notify();
     }
 
-    fn action(&self, action: Action, keymap: &Keymap, look: &Look, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn action(&self, action: Action, keymap: &Keymap, look: &Look, cx: &mut Context<Self>) -> Div {
         let asked = self.asking == Some(action);
         let key = keymap.key(action);
         let hint = if key.is_empty() { "no key".to_string() } else { keymap.hint(action) };
@@ -147,17 +148,20 @@ impl Keys {
     }
 
     fn group(&self, group: &Group, keymap: &Keymap, look: &Look, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let actions: Vec<_> = group.actions.iter().map(|action| self.action(*action, keymap, look, cx)).collect();
-        let still = group
-            .unchangeable
-            .iter()
-            .map(|(does, key)| row(does, look).child(div().px(u(8.)).small_words().text_color(look.muted).child(*key)));
-        stack()
-            .gap(u(0.))
-            .pb(u(16.))
-            .child(div().pb(u(4.)).label_words().text_color(look.muted).child(group.title))
-            .children(actions)
-            .children(still)
+        let mut rows: Vec<_> = group.actions.iter().map(|action| self.action(*action, keymap, look, cx)).collect();
+        rows.extend(group.unchangeable.iter().map(|(does, key)| {
+            row(does, look).child(div().px(u(8.)).small_words().text_color(look.muted).child(*key))
+        }));
+        let rows = rows.into_iter().enumerate().map(|(at, row)| if at == 0 { row.border_t_0() } else { row });
+        let title = div()
+            .id(group.title)
+            .role(Role::Heading)
+            .aria_level(2)
+            .aria_label(group.title)
+            .strong_words()
+            .text_color(look.text)
+            .child(group.title);
+        stack().gap(u(8.)).pb(u(20.)).child(title).child(boxed(look).pl(u(16.)).children(rows))
     }
 }
 

@@ -16,6 +16,7 @@ mod lists;
 mod live;
 pub mod own;
 mod page;
+pub mod pc;
 mod preview;
 mod qr;
 mod side;
@@ -27,6 +28,7 @@ use gpui::{App, Entity, Window};
 #[allow(unused_imports)]
 pub use self::{
     account::sign_in_trouble,
+    act::put,
     bits::save_as,
     facts::{Entry, Ground, Shown},
     keys::Keys,

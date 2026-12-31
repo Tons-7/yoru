@@ -114,9 +114,6 @@ impl Status {
                 if self.held {
                     parts.push("held drawings smoothed".into());
                 }
-                if self.shown > 0 {
-                    parts.push(format!("{} frames a second on screen", self.shown));
-                }
                 if self.late > 0 {
                     parts.push(format!("{} not ready in time", self.late));
                 }
@@ -1312,7 +1309,7 @@ mod tests {
         status.precise = true;
         assert_eq!(status.text(), "On · 120 fps · precise · Card");
         (status.shown, status.held, status.precise, status.late) = (118, true, false, 3);
-        let all = "On · 120 fps · held drawings smoothed · 118 frames a second on screen · 3 not ready in time · Card";
+        let all = "On · 120 fps · held drawings smoothed · 3 not ready in time · Card";
         assert_eq!(status.text(), all);
         status.stage = Stage::Missing("flyhigh.dll".into());
         assert_eq!(status.text(), "Off, flyhigh.dll is missing");

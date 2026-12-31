@@ -1,12 +1,13 @@
 use std::sync::OnceLock;
 
 use gpui::prelude::*;
-use gpui::{App, FocusHandle, Global, SharedString, Window, div};
+use gpui::{App, FocusHandle, Global, Role, SharedString, Window, div};
 
-use crate::look::{self, Words};
+use crate::look::{self, Words, u};
 use crate::nav;
 use crate::pages::settings::own;
-use crate::parts::controls::page_tabs;
+use crate::parts::Space;
+use crate::parts::controls::segments;
 use crate::rules::schedule::Clock;
 use crate::state::places::{Library, Place};
 use crate::system::motion;
@@ -85,13 +86,26 @@ pub fn land(focus: &FocusHandle, window: &mut Window, cx: &mut App) {
 }
 
 pub fn switcher(now: View) -> impl IntoElement {
-    div().flex_1().min_w_0().child(
-        page_tabs("library-view", "Library", now)
-            .tab(View::Mine, "My list")
-            .tab(View::History, "History")
-            .tab(View::Local, "Local files")
+    div().flex_1().min_w_0().flex().child(
+        segments("library-view", "Library", now)
+            .part(View::Mine, "My list")
+            .part(View::History, "History")
+            .part(View::Local, "Local files")
             .on_change(|view, window, cx| go(view, window, cx)),
     )
+}
+
+pub fn title(spoken: &'static str, window: &Window, cx: &App) -> impl IntoElement + use<> {
+    let narrow = Space::of(window).narrow();
+    div()
+        .id("page-title")
+        .role(Role::Heading)
+        .aria_level(1)
+        .aria_label(spoken)
+        .flex_none()
+        .title_words()
+        .text_color(look::of(cx).text)
+        .when(!narrow, |title| title.mr(u(20.)).child("Library"))
 }
 
 pub fn note(words: impl Into<SharedString>, cx: &App) -> gpui::Div {

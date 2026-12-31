@@ -40,6 +40,9 @@ struct Held(Entity<Own>);
 impl Global for Held {}
 
 fn usual_file() -> Option<PathBuf> {
+    if cfg!(target_os = "android") {
+        return crate::state::folder("this-pc.json");
+    }
     let named = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     let folder = if cfg!(windows) {
         named("LOCALAPPDATA")?

@@ -14,7 +14,7 @@ use crate::parts::button::icon_button;
 use crate::parts::caption::{lights_room, moves_window, window_buttons};
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
-use crate::parts::{BAR, RAIL, Space, icon, rail, ring};
+use crate::parts::{BAR, RAIL, Space, icon, on_phone, rail, ring};
 use crate::rules::keys::as_written_here;
 use crate::state::places::Place;
 
@@ -129,7 +129,10 @@ impl Frame {
                             .text_color(look.muted)
                             .child(if class == Class::M { "Search" } else { "Search shows, episodes, settings" }),
                     )
-                    .child(div().flex_none().tiny_words().text_color(look.quiet).child(as_written_here("Ctrl K"))),
+                    .when(!on_phone(), |field| {
+                        let keys = as_written_here("Ctrl K");
+                        field.child(div().flex_none().tiny_words().text_color(look.quiet).child(keys))
+                    }),
             )
             .test_support()
     }
@@ -226,20 +229,24 @@ impl Frame {
                         nav::open(Place::Home, window, cx);
                     }),
             )
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .pl(u(4.))
-                    .occlude()
-                    .child(self.step_button(false, back, cx))
-                    .child(self.step_button(true, ahead, cx)),
-            )
+            .when(!room.narrow(), |bar| {
+                bar.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .pl(u(4.))
+                        .occlude()
+                        .child(self.step_button(false, back, cx))
+                        .child(self.step_button(true, ahead, cx)),
+                )
+            })
             .map(|bar| {
-                if count > 1 {
+                if room.narrow() {
+                    bar.child(space().flex_1()).child(div().relative().child(search))
+                } else if count > 1 {
                     bar.child(div().relative().flex_none().occlude().child(search))
-                        .child(self.tab_row(class, cx))
+                        .child(self.tab_row(class, window, cx))
                         .child(space().when(matches!(class, Class::S | Class::M), |space| space.flex_1()))
                 } else if room.page >= CENTRED {
                     let middle = div().absolute().inset_0().flex().items_center().justify_center();

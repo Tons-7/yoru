@@ -154,9 +154,15 @@ impl Letters {
     }
 
     pub fn balanced(&self, text: &str, width: f32, window: &Window) -> f32 {
-        even(width, |width| self.lines(text, width, window))
+        let longest = text.split_whitespace().max_by_key(|word| word.chars().count()).unwrap_or_default();
+        let split = |width| self.lines(longest, width, window).saturating_sub(1);
+        let evened = even(width, |width| self.lines(text, width, window) + SPLIT * split(width));
+        (evened + self.size * SPACE).min(width)
     }
 }
+
+const SPLIT: usize = 8;
+const SPACE: f32 = 0.3;
 
 fn even(width: f32, lines: impl Fn(f32) -> usize) -> f32 {
     let most = lines(width);

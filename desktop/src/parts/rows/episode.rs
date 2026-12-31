@@ -21,6 +21,8 @@ const FACT_LETTER: f32 = 7.;
 const BETWEEN_FACTS: f32 = 14.;
 const LINE: f32 = 19.;
 const ROOM_FOR_STILL: f32 = 620.;
+const SLIM: f32 = 480.;
+const SLIM_STILL: (f32, f32) = (112., 63.);
 const CARD_WORDS: f32 = 8. + 40. + 2. + 18.;
 pub const LEAST_CARD: f32 = 280.;
 
@@ -132,7 +134,7 @@ pub struct EpisodeLook {
 
 fn said(fact: Fact, text: &str) -> SharedString {
     match fact {
-        Fact::Downloaded | Fact::LocalFile => "On the PC".into(),
+        Fact::Downloaded | Fact::LocalFile => if crate::here::alone() { "Saved" } else { "On the PC" }.into(),
         Fact::Mixed => "Part filler".into(),
         _ => text.to_string().into(),
     }
@@ -178,13 +180,25 @@ impl EpisodeLook {
         self.size == Size::Card && !self.tile
     }
 
+    fn slim(&self) -> bool {
+        !matches!(self.size, Size::Small | Size::Card) && self.width > 0. && self.width < SLIM
+    }
+
+    fn ticks(&self) -> bool {
+        self.tick.is_some() && !self.slim()
+    }
+
+    fn still_size(&self) -> (f32, f32) {
+        if self.slim() { SLIM_STILL } else { self.size.still() }
+    }
+
     pub fn height(&self) -> f32 {
         if self.card() { card_height(self.width) } else { self.size.height(self.tile) }
     }
 
     pub fn stops(&self) -> Vec<Stop> {
         let get = self.size != Size::Small && matches!(self.get, Get::Offer(_) | Get::Again);
-        let there = [(self.tick.is_some(), Stop::Tick), (get, Stop::Download), (self.more, Stop::More)];
+        let there = [(self.ticks(), Stop::Tick), (get, Stop::Download), (self.more, Stop::More)];
         there.into_iter().filter(|(there, _)| *there).map(|(_, stop)| stop).collect()
     }
 
@@ -192,14 +206,14 @@ impl EpisodeLook {
         if self.card() {
             return self.width;
         }
-        let picture = if self.tile { TARGET } else { self.size.still().0 };
+        let picture = if self.tile { TARGET } else { self.still_size().0 };
         let buttons = if self.picked.is_some() { 0. } else { self.buttons() as f32 * TARGET };
         self.width - picture - buttons - 30.
     }
 
     fn buttons(&self) -> usize {
         let get = !(self.size == Size::Small || self.get == Get::Nothing && self.width < 560.);
-        usize::from(self.tick.is_some()) + usize::from(get) + usize::from(self.more)
+        usize::from(self.ticks()) + usize::from(get) + usize::from(self.more)
     }
 
     fn lines(&self) -> usize {
@@ -214,6 +228,12 @@ impl EpisodeLook {
             (self.text_width(), &[Fact::Length, Fact::Score])
         };
         let mut kept = self.facts.clone();
+        for fact in kept.iter_mut().filter(|(fact, _)| *fact == Fact::NotFound) {
+            if fact_width(fact) > room {
+                let short = fact.1.split(" · ").next().unwrap_or_default().to_string();
+                fact.1 = short.into();
+            }
+        }
         if self.card() && self.tick.is_some() && self.picked.is_none() {
             kept.retain(|(fact, _)| *fact != Fact::Watched);
         }
@@ -415,7 +435,7 @@ impl EpisodeRow {
         let own = &self.look;
         let number = SharedString::from(own.shown.to_string());
         let digits = number.len();
-        let (wide, high) = if own.tile { (TARGET, TARGET) } else { own.size.still() };
+        let (wide, high) = if own.tile { (TARGET, TARGET) } else { own.still_size() };
         let ink = match own.watched {
             true if !own.playing => look.good,
             _ => look.muted,
@@ -550,7 +570,7 @@ impl EpisodeRow {
         } else {
             (look.quiet, look.body)
         };
-        let tick = own.tick.clone().map(|name| {
+        let tick = own.tick.clone().filter(|_| own.ticks()).map(|name| {
             let face = match ticked {
                 true => icon("circle-check").size(u(large)).text_color(look.good),
                 false => icon("circle").size(u(large)).text_color(quiet),
@@ -937,6 +957,17 @@ mod tests {
         assert_eq!((look.height(), look.text_width()), (180. + 68., 320.));
         let bare = EpisodeLook { tile: true, ..look };
         assert_eq!(bare.height(), 64.);
+    }
+
+    #[test]
+    fn a_missing_episode_drops_when_it_was_checked_before_its_words_are_cut() {
+        let facts = vec![(Fact::NotFound, "Not found yet · checked 10h ago".to_string())];
+        let said = |width: f32| {
+            let look = EpisodeLook { width, ..EpisodeLook::of(&row(facts.clone(), None), None, true, Size::Usual) };
+            look.facts_that_fit().remove(0).1.to_string()
+        };
+        assert_eq!(said(353.), "Not found yet");
+        assert_eq!(said(1200.), "Not found yet · checked 10h ago");
     }
 
     #[test]

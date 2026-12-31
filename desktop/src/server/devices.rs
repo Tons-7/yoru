@@ -144,6 +144,20 @@ impl Client {
         self.post::<Done>("/api/access/approval", json!({ "mode": mode })).map(|_| ())
     }
 
+    pub fn push_key(&self) -> Reply<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Told {
+            public_key: String,
+        }
+        self.get::<Told>("/api/push").map(|told| told.public_key)
+    }
+
+    pub fn push_to(&self, endpoint: &str, point: &str, auth: &str) -> Reply<()> {
+        let keys = json!({ "p256dh": point, "auth": auth });
+        self.post::<Done>("/api/push/subscribe", json!({ "endpoint": endpoint, "keys": keys })).map(|_| ())
+    }
+
     pub fn change_link(&self) -> Reply<Rotated> {
         self.poke("/api/access/rotate")
     }

@@ -134,6 +134,25 @@ mod platform;
 #[path = "afloat/linux.rs"]
 mod platform;
 
+#[cfg(target_os = "android")]
+mod platform {
+    use super::Spot;
+
+    pub fn spot(_: isize) -> Option<Spot> {
+        None
+    }
+
+    pub fn put(_: isize, _: Spot) {}
+
+    pub fn pointer() -> Option<(f32, f32)> {
+        None
+    }
+
+    pub fn room(_: (f32, f32)) -> Option<Spot> {
+        None
+    }
+}
+
 #[cfg(any(unix, test))]
 fn nearest(screens: &[Spot], (across, down): (f32, f32)) -> Option<usize> {
     let holds = |screen: &Spot| {

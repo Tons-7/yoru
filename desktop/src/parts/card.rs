@@ -11,7 +11,7 @@ use gpui_kit::TestSupportExt as _;
 use super::flight;
 use super::layers::{self, At};
 use super::menu::Item;
-use super::{TARGET, icon, tip};
+use super::{TARGET, icon, on_phone, tip};
 use crate::images::picture;
 use crate::look::{self, Look, Words, u};
 
@@ -19,6 +19,7 @@ pub const CORNER: f32 = 8.;
 const LEAST_PLACE: f32 = 0.04;
 const LIFT: f32 = 6.;
 const BESIDE: f32 = 28.;
+const TIGHT: f32 = 130.;
 
 type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type Menu = Rc<dyn Fn(&mut Window, &mut App) -> Vec<Item>>;
@@ -286,9 +287,18 @@ fn two_lines(title: &SharedString, width: f32, window: &Window) -> (SharedString
     let end = wrapper.wrap_line(&fragments, px(width * one), IndentAdjustment::NoIndent).next();
     match end.and_then(|end| title.split_at_checked(end.ix)) {
         Some((first, rest)) if !rest.trim().is_empty() => {
-            (first.trim_end().to_string().into(), Some(rest.trim().to_string().into()))
+            let (first, rest) = number_with_its_word(first.trim_end(), rest.trim());
+            (first.to_string().into(), Some(rest.into()))
         }
         _ => (title.clone(), None),
+    }
+}
+
+fn number_with_its_word<'a>(first: &'a str, rest: &str) -> (&'a str, String) {
+    let lonely = rest.len() <= 4 && rest.chars().all(|letter| letter.is_ascii_digit() || "IVX".contains(letter));
+    match first.rsplit_once(' ') {
+        Some((before, word)) if lonely => (before.trim_end(), format!("{word} {rest}")),
+        _ => (first, rest.to_string()),
     }
 }
 
@@ -396,6 +406,10 @@ fn more_button(title: SharedString, menu: Menu, look: &Look) -> impl IntoElement
 }
 
 impl Card {
+    fn tight(&self) -> bool {
+        on_phone() && self.cover() && self.width < TIGHT
+    }
+
     fn art(&mut self, look: &Look) -> AnyElement {
         let cover = self.cover();
         let title = self.title.clone();
@@ -444,7 +458,9 @@ impl Card {
             (Some((words, _)), false) => format!("{words}, {title}"),
             _ => format!("Open {title}"),
         };
-        let mark = self.mark.take().map(|(on, click)| mark_button(on, &title, click, look));
+        let crowded = self.tight() && self.badge.is_some();
+        let mark = self.mark.take().filter(|(on, _)| !self.tight() || *on && !crowded);
+        let mark = mark.map(|(on, click)| mark_button(on, &title, click, look));
         let play = self.play.take().map(|(words, click)| play_button(words, &title, cover, click));
         let edge = if look.plain { look.accent } else { look.accent_text.opacity(0.5) };
         let rest = if look.plain { look.line } else { gpui::white().opacity(0.08) };
@@ -509,7 +525,7 @@ impl Card {
                 .child(icon("star-fill").size(u(12.)).text_color(ink))
                 .child(score)
         });
-        let beside = self.menu.is_some();
+        let beside = self.menu.is_some() && !self.tight();
         let (first, rest) = if cover {
             two_lines(&self.title, self.width - if beside { BESIDE } else { 0. }, window)
         } else {
@@ -558,7 +574,8 @@ impl RenderOnce for Card {
         let title = self.title.clone();
         let spoken = self.spoken();
         let menu = self.menu.clone();
-        let more = self.menu.clone().map(|menu| more_button(title.clone(), menu, &look));
+        let more = self.menu.clone().filter(|_| !self.tight());
+        let more = more.map(|menu| more_button(title.clone(), menu, &look));
         let plate = self.plate(ring, &look, cx);
         let words = self.words(&look, window, cx);
         div()
@@ -607,6 +624,13 @@ mod tests {
         let card = cover_card("a", "Frieren", 150.).line("Ep 7 next · 3 new").badge("New Ep 9", Tone::Air);
         assert_eq!(card.spoken(), "Frieren, New Ep 9, Ep 7 next · 3 new");
         assert_eq!(wide_card("b", "Bleach", 200.).score("8.5", true).spoken(), "Bleach, your score 8.5");
+    }
+
+    #[test]
+    fn a_number_never_stands_alone_on_the_second_line() {
+        assert_eq!(number_with_its_word("Black Clover Season", "2"), ("Black Clover", "Season 2".into()));
+        assert_eq!(number_with_its_word("Overlord", "IV"), ("Overlord", "IV".into()));
+        assert_eq!(number_with_its_word("Even the Student", "Council"), ("Even the Student", "Council".into()));
     }
 
     #[test]

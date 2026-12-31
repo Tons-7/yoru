@@ -5,6 +5,7 @@ use gpui::{
 use gpui_kit::TestSupportExt as _;
 
 use super::Downloads;
+use crate::here::on_the_pc;
 use crate::images::picture;
 use crate::look::{self, Words, u};
 use crate::nav;
@@ -334,7 +335,7 @@ impl Downloads {
         self.side.as_ref()?;
         let page = cx.weak_entity();
         let sides = segments("device-side", "Where the episodes are", self.on_this_device(cx))
-            .part(false, "On the PC")
+            .part(false, on_the_pc())
             .part(true, "This device")
             .on_change(move |here, _, cx| {
                 page.update(cx, |page, cx| page.turn_to(here, cx)).ok();

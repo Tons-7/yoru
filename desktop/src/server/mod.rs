@@ -58,6 +58,7 @@ pub mod fault;
 pub mod freshness;
 pub mod library;
 pub mod live;
+pub mod owner;
 pub mod people;
 pub mod room_board;
 pub mod room_feed;
@@ -115,6 +116,12 @@ impl Place {
 
     pub fn paired(base: &str, token: &str, device: &str) -> Self {
         Self { token: some(token), device: some(device), ..Self::at(base) }
+    }
+
+    pub fn headers(&self) -> Vec<(String, String)> {
+        let token = self.token.as_ref().map(|token| ("Authorization".to_string(), format!("Bearer {token}")));
+        let device = self.device.as_ref().map(|device| ("Cookie".to_string(), format!("yoru_device={device}")));
+        token.into_iter().chain(device).collect()
     }
 }
 
@@ -413,7 +420,7 @@ impl Client {
         let link = self.link(path);
         let ours =
             link.strip_prefix(&self.place.base).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']));
-        let mut request = Request::builder().method(method).uri(link);
+        let mut request = Request::builder().method(method).uri(&link);
         if !ours {
             return request;
         }
@@ -422,6 +429,9 @@ impl Client {
         }
         if let Some(device) = &self.place.device {
             request = request.header("Cookie", format!("yoru_device={device}"));
+        }
+        if let Some(key) = owner::key_for(&link) {
+            request = request.header(owner::HEADER, key);
         }
         request
     }
@@ -433,6 +443,9 @@ impl Client {
     }
 
     fn send(&self, method: Method, path: &str, load: Load) -> Reply<Response<ureq::Body>> {
+        if owner::too_early(&self.link(path)) {
+            return Err(Fault::unreachable("this phone's server is starting"));
+        }
         let request = self.request(method, path);
         match load {
             Load::Nothing => self.run(request.body(())),

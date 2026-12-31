@@ -31,6 +31,7 @@ type Downloader struct {
 
 	wake chan struct{}
 
+	stopping   sync.Mutex
 	mu         sync.Mutex
 	running    map[string]*inFlight
 	forced     map[store.EpisodeRef]bool
@@ -40,6 +41,7 @@ type Downloader struct {
 	through    map[string]struct{}
 	arrived    func(ctx context.Context, session string) bool
 	paused     bool
+	metered    bool
 	dir        string
 	short      int64
 	shortDrive string
@@ -343,7 +345,7 @@ func (d *Downloader) Watching() bool {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return !d.paused && d.holding()
+	return !d.stopped() && d.holding()
 }
 
 func (d *Downloader) holding() bool {
@@ -402,19 +404,72 @@ func (d *Downloader) SetPaused(ctx context.Context, paused bool) error {
 	if d == nil {
 		return nil
 	}
+	d.stopping.Lock()
+	defer d.stopping.Unlock()
 	if err := d.store.SetSetting(ctx, pausedSetting, fmt.Sprint(paused)); err != nil {
 		return err
 	}
 	d.mu.Lock()
 	d.paused = paused
-	running := d.runningLocked()
+	metered := d.metered
 	d.mu.Unlock()
 
-	if !paused {
-		d.resumeLoose(ctx)
-		d.Wake()
+	if metered {
 		return nil
 	}
+	d.carryOut(ctx, paused)
+	return nil
+}
+
+func (d *Downloader) Metered() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.metered
+}
+
+func (d *Downloader) SetMetered(ctx context.Context, metered bool) {
+	if d == nil {
+		return
+	}
+	d.stopping.Lock()
+	defer d.stopping.Unlock()
+	d.mu.Lock()
+	changed := d.metered != metered
+	d.metered = metered
+	paused := d.paused
+	d.mu.Unlock()
+	if !changed {
+		return
+	}
+	d.log.Info("mobile data for downloads", "waits", metered)
+	if !paused {
+		d.carryOut(ctx, metered)
+	}
+}
+
+func (d *Downloader) stopped() bool { return d.paused || d.metered }
+
+func (d *Downloader) Stopped() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stopped()
+}
+
+func (d *Downloader) carryOut(ctx context.Context, stop bool) {
+	if !stop {
+		d.resumeLoose(ctx)
+		d.Wake()
+		return
+	}
+	d.mu.Lock()
+	running := d.runningLocked()
+	d.mu.Unlock()
 	queued := d.queuedHashes(ctx, running)
 	if len(running) > 0 {
 		d.log.Info("download queue paused")
@@ -424,7 +479,6 @@ func (d *Downloader) SetPaused(ctx context.Context, paused bool) error {
 	}
 	d.pauseLoose(ctx, queued)
 	awaitStopped(ctx, running)
-	return nil
 }
 
 const pauseShows = time.Second
@@ -600,7 +654,7 @@ func NewDownloader(s *store.Store, p *Prefetcher, prefs func(context.Context, in
 	if p != nil {
 		p.WhenSlow(d.markSlow)
 		p.RankLeads(d.leadRank)
-		p.linePaused = d.Paused
+		p.linePaused = d.Stopped
 	}
 	return d
 }
@@ -699,7 +753,7 @@ func (d *Downloader) held() bool {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.paused || d.holding()
+	return d.stopped() || d.holding()
 }
 
 func (d *Downloader) Wake() {
@@ -811,7 +865,7 @@ func (d *Downloader) startResumed(ctx context.Context) {
 		if stats, err := d.prefetch.torrent.Stats(ctx, id); err != nil || stats.Finished || stats.State != "paused" {
 			continue
 		}
-		if allPaused == "true" {
+		if allPaused == "true" || d.Metered() {
 			d.setAside([]string{hash})
 			continue
 		}
@@ -849,7 +903,7 @@ func (d *Downloader) quiet(ctx context.Context, only map[string]bool) (map[strin
 			return true
 		}
 		wanted := started[hash] || resumed[strings.ToLower(hash)] || d.prefetch.Claimed(hash)
-		if wanted && allPaused == "true" {
+		if wanted && (allPaused == "true" || d.Metered()) {
 			loose = append(loose, hash)
 			return false
 		}
@@ -894,7 +948,7 @@ func (d *Downloader) Run(ctx context.Context) {
 			d.log.Info("paused episodes had downloaded already; taken out of the line", "episodes", n)
 		}
 		d.requeueStray(ctx)
-		if !d.Paused() && d.engineAnswers(ctx) && d.roomy() {
+		if !d.Stopped() && d.engineAnswers(ctx) && d.roomy() {
 			d.fill(ctx)
 		}
 		if ctx.Err() != nil {
@@ -1098,7 +1152,7 @@ func (d *Downloader) launch(parent context.Context, next store.QueuedDownload, h
 	d.turns++
 	f.turn = d.turns
 	d.running[key] = f
-	if d.paused || (d.holding() && !whileWatching) {
+	if d.stopped() || (d.holding() && !whileWatching) {
 		stop()
 	}
 	d.mu.Unlock()

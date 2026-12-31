@@ -1,40 +1,55 @@
+#[cfg(not(feature = "app"))]
 mod controls;
 mod dispatcher;
 mod fonts;
 mod gpu;
+mod letters;
+#[cfg(not(feature = "app"))]
 mod look;
 mod platform;
 mod rules;
+#[cfg(not(feature = "app"))]
+#[path = "trial.rs"]
+mod shown;
+mod under;
 mod window;
+#[cfg(feature = "app")]
+#[path = "yoru.rs"]
+mod shown;
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use gpui::prelude::*;
 use gpui::{
-    Application, ApplicationHandle, ForegroundExecutor, Instant, PlatformTextSystem, TouchEvent, TouchId, TouchPhase,
-    WindowBackgroundAppearance, WindowHandle, WindowOptions, point, px,
+    App, Application, ApplicationHandle, ForegroundExecutor, Instant, Keystroke, Modifiers, PlatformTextSystem,
+    TouchEvent, TouchId, TouchPhase, point, px,
 };
-use gpui_renderer_wgpu::CosmicTextSystem;
 use ndk::native_window::NativeWindow;
 
-use controls::Controls;
 use dispatcher::Dispatcher;
 use gpu::Glass;
+use letters::Letters;
 use platform::Phone;
 use rules::{Fingers, Step};
+use shown::Inside;
 use window::Pane;
+
+const SYSTEM_FONT: &str = "Roboto";
+const HOLD: Duration = Duration::from_millis(420);
+
+pub const IS_APP: bool = cfg!(feature = "app");
 
 struct Ui {
     app: ApplicationHandle,
     pane: Rc<Pane>,
     fingers: RefCell<Fingers>,
-    window: Rc<Cell<Option<WindowHandle<Controls>>>>,
-    opening: Rc<Cell<bool>>,
+    inside: Rc<Inside>,
+    open: Rc<Cell<bool>>,
 }
 
 thread_local! {
@@ -46,49 +61,41 @@ fn ui() -> Option<Rc<Ui>> {
 }
 
 impl Ui {
-    fn new(fonts: &std::path::Path) -> Result<Self> {
-        let text: Arc<dyn PlatformTextSystem> = Arc::new(CosmicTextSystem::new_without_system_fonts(look::SYSTEM));
-        fonts::load(fonts, &*text)?;
+    fn new(fonts: &Path) -> Result<Self> {
+        let text: Arc<dyn PlatformTextSystem> = Arc::new(Letters::new(SYSTEM_FONT));
+        fonts::load((!shown::OWN_FONTS).then_some(fonts), &*text)?;
         let pane = Rc::new(Pane::default());
         let executor = ForegroundExecutor::new(Arc::new(Dispatcher::new()?));
         let phone = Rc::new(Phone { pane: pane.clone(), executor, text });
-        let app = Application::with_platform(phone).with_assets(look::Icons).run_embedded(|_| {});
-        Ok(Self { app, pane, fingers: RefCell::default(), window: Rc::default(), opening: Rc::default() })
+        let inside = Rc::new(Inside::default());
+        let app = Application::with_platform(phone).with_assets(shown::ASSETS).run_embedded({
+            let inside = inside.clone();
+            move |cx| inside.begin(cx)
+        });
+        Ok(Self { app, pane, fingers: RefCell::default(), inside, open: Rc::default() })
     }
 
     fn open(&self) {
-        if self.window.get().is_some() || self.opening.replace(true) {
+        if self.open.replace(true) {
             return;
         }
-        let options = WindowOptions {
-            titlebar: None,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..WindowOptions::default()
-        };
-        let (window, opening, pane) = (self.window.clone(), self.opening.clone(), self.pane.clone());
-        self.app.update(|cx| {
-            let opened = cx.open_window(options, {
-                let pane = pane.clone();
-                move |window, cx| cx.new(|cx| Controls::new(pane.words(), pane.solid(), window, cx))
-            });
+        let (open, pane) = (self.open.clone(), self.pane.clone());
+        self.with(|inside, cx| {
+            let opened = inside.open(pane.clone(), cx);
             cx.spawn(async move |_| {
-                match opened.await {
-                    Ok(handle) => window.set(Some(handle)),
-                    Err(error) => {
-                        log::error!("controls: the window did not open: {error:#}");
-                        crate::say("The controls can't be shown on this phone.");
-                    }
+                if let Err(error) = opened.await {
+                    open.set(false);
+                    log::error!("the window did not open: {error:#}");
+                    crate::say("Yoru can't be shown on this phone.");
                 }
-                opening.set(false);
                 pane.ask();
             })
             .detach();
         });
     }
 
-    fn controls<R: Default>(&self, work: impl FnOnce(&mut Controls, &mut gpui::Context<Controls>) -> R) -> R {
-        let Some(window) = self.window.get() else { return R::default() };
-        self.app.update(|cx| window.update(cx, |controls, _, cx| work(controls, cx))).unwrap_or_default()
+    fn with<R>(&self, work: impl FnOnce(&Inside, &mut App) -> R) -> R {
+        self.app.update(|cx| work(&self.inside, cx))
     }
 }
 
@@ -107,7 +114,7 @@ pub fn begin(fonts: PathBuf) {
     }
     match Ui::new(&fonts) {
         Ok(made) => UI.set(Some(Rc::new(made))),
-        Err(error) => log::error!("controls: did not start: {error:#}"),
+        Err(error) => log::error!("the app did not start: {error:#}"),
     }
 }
 
@@ -116,15 +123,12 @@ pub fn attach(window: NativeWindow, width: u32, height: u32, density: f32) {
     let scale = if density > 0. { density } else { 1. };
     ui.pane.attach(Glass(window), (width.max(1), height.max(1)), scale);
     ui.open();
-    ui.controls(|controls, cx| controls.look(cx));
+    ui.with(Inside::look);
 }
 
 pub fn detach() {
     let Some(ui) = ui() else { return };
-    ui.controls(|controls, cx| {
-        controls.give_up(cx);
-        controls.rest();
-    });
+    ui.with(Inside::rest);
     ui.pane.detach();
 }
 
@@ -148,6 +152,16 @@ pub fn touch(action: i32, pointer: i32, x: f32, y: f32, time_ms: i64) {
             force: None,
             timestamp,
         });
+        if matches!(step, Step::Down) {
+            let (pane, press) = (ui.pane.clone(), ui.pane.press_number());
+            ui.with(|_, cx| {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(HOLD).await;
+                    pane.rests(press, TouchId(id));
+                })
+                .detach();
+            });
+        }
     }
 }
 
@@ -157,19 +171,85 @@ pub fn insets(left: f32, top: f32, right: f32, bottom: f32) {
     }
 }
 
+#[cfg(feature = "app")]
+pub fn keyboard(open: bool) {
+    if let Some(ui) = ui() {
+        ui.with(|inside, cx| inside.keyboard(open, cx));
+        ui.pane.ask();
+    }
+}
+
+#[cfg(not(feature = "app"))]
+pub fn keyboard(_: bool) {}
+
 pub fn frame(_nanos: i64) {
     let Some(ui) = ui() else { return };
     if !ui.pane.frame() && ui.pane.ready() {
-        ui.controls(|controls, cx| controls.look(cx));
+        ui.with(Inside::look);
     }
 }
 
 pub fn press(key: i32) {
     if let Some(ui) = ui() {
-        ui.controls(|controls, cx| controls.press(key, cx));
+        ui.with(|inside, cx| inside.press(key, cx));
     }
 }
 
+pub fn small(small: bool) {
+    if let Some(ui) = ui() {
+        ui.with(|inside, cx| inside.small(small, cx));
+        ui.pane.ask();
+    }
+}
+
+pub fn left() {
+    if let Some(ui) = ui() {
+        ui.with(Inside::left);
+    }
+}
+
+pub fn run(on: bool) {
+    if let Some(ui) = ui() {
+        ui.inside.run(on);
+    }
+}
+
+pub fn seek(to: i64) {
+    if let Some(ui) = ui() {
+        ui.inside.seek(to);
+    }
+}
+
+pub fn write(place: Range<usize>, text: &str, whole: (String, usize, usize)) {
+    if let Some(ui) = ui() {
+        ui.pane.write(place, text, whole);
+    }
+}
+
+pub fn key(name: String, letter: String, held: i32) {
+    let Some(ui) = ui() else { return };
+    let modifiers =
+        Modifiers { shift: held & 1 != 0, control: held & 2 != 0, alt: held & 4 != 0, ..Modifiers::default() };
+    ui.pane.key(Keystroke { modifiers, key: name, key_char: Some(letter).filter(|letter| !letter.is_empty()) });
+}
+
 pub fn back() -> bool {
-    ui().is_some_and(|ui| ui.controls(|controls, cx| controls.give_up(cx)))
+    ui().is_some_and(|ui| ui.with(Inside::back))
+}
+
+#[cfg(feature = "app")]
+pub fn link(link: String) {
+    if let Some(ui) = ui() {
+        ui.with(|inside, cx| inside.link(link, cx));
+    }
+}
+
+pub fn elsewhere() -> bool {
+    ui().is_some_and(|ui| ui.with(Inside::elsewhere))
+}
+
+pub fn served(started: Result<String, String>) {
+    if let Some(ui) = ui() {
+        ui.with(|inside, cx| inside.served(started, cx));
+    }
 }

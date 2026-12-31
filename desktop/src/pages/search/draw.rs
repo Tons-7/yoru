@@ -15,8 +15,9 @@ use crate::parts::layers::At;
 use crate::parts::{Space, TARGET, icon};
 use crate::rules::keys::as_written_here;
 
-const SHOW_ROW: f32 = 64.;
-const COVER: (f32, f32) = (36., 54.);
+const SHOW_ROW: f32 = 76.;
+const LINE_ROW: f32 = 48.;
+const COVER: (f32, f32) = (42., 63.);
 
 struct Ink {
     text: Hsla,
@@ -141,8 +142,8 @@ impl Search {
             div()
                 .flex_1()
                 .min_w_0()
-                .child(div().label_words().truncate().text_color(ink.text).child(row.words.clone()))
-                .child(div().small_words().truncate().text_color(ink.quiet).child(row.note.clone()))
+                .child(div().strong_words().truncate().text_color(ink.text).child(row.words.clone()))
+                .child(div().pt(u(2.)).body_words().truncate().text_color(ink.quiet).child(row.note.clone()))
         } else {
             div()
                 .flex_1()
@@ -150,9 +151,17 @@ impl Search {
                 .flex()
                 .items_center()
                 .gap(u(10.))
-                .child(div().min_w_0().label_words().truncate().text_color(ink.text).child(row.words.clone()))
                 .child(
-                    div().flex_1().min_w(u(60.)).small_words().truncate().text_color(ink.quiet).child(row.note.clone()),
+                    div()
+                        .min_w_0()
+                        .label_words()
+                        .text_size(u(15.))
+                        .truncate()
+                        .text_color(ink.text)
+                        .child(row.words.clone()),
+                )
+                .child(
+                    div().flex_1().min_w(u(60.)).body_words().truncate().text_color(ink.quiet).child(row.note.clone()),
                 )
         };
         let (key, what) = (row.key.clone(), row.what.clone());
@@ -163,7 +172,7 @@ impl Search {
             .aria_selected(here)
             .when(here, |row| row.aria_active_descendant())
             .flex_none()
-            .h(u(if row.tall() { SHOW_ROW } else { TARGET }))
+            .h(u(if row.tall() { SHOW_ROW } else { LINE_ROW }))
             .pl(u(12.))
             .pr(u(if matches!(row.what, What::Recent(_)) { 0. } else { 12. }))
             .flex()
@@ -380,7 +389,6 @@ impl Render for Search {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(look.float)
             .child(div().flex_none().p(u(8.)).child(field("search-words", &self.words, "Search").search().tall()))
             .children(self.for_magnet(cx))
             .children(self.above(cx))

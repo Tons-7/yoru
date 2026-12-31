@@ -119,6 +119,7 @@ fn facts(page: &Page, cx: &App) -> Vec<Div> {
 fn sites(page: &Page) -> Vec<impl IntoElement + use<>> {
     let one = |(name, link): (&'static str, String)| {
         button(SharedString::from(format!("site-{name}")), name)
+            .icon(if name == "AniList" { "anilist" } else { "myanimelist" })
             .after("external-link")
             .name(format!("Open on {name}"))
             .tip("Opens in your browser")

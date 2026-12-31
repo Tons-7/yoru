@@ -17,7 +17,7 @@ fn show(shown: bool) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn show(_: bool) {}
 
 impl Pointer {

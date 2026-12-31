@@ -176,12 +176,12 @@ pub struct Shelf {
     pub text: String,
     pub sort: String,
     pub favourites: bool,
-    pub format: String,
+    pub formats: Vec<String>,
     pub airing: bool,
     pub on_disk: bool,
-    pub year: i64,
-    pub season: String,
-    pub genre: String,
+    pub years: Vec<i64>,
+    pub seasons: Vec<String>,
+    pub genres: Vec<String>,
 }
 
 impl Shelf {
@@ -191,12 +191,12 @@ impl Shelf {
             .text("q", &self.text)
             .text("sort", &self.sort)
             .flag("fav", self.favourites, "1")
-            .text("format", &self.format)
+            .list("format", &self.formats)
             .flag("airing", self.airing, "1")
             .flag("disk", self.on_disk, "1")
-            .number("year", self.year)
-            .text("season", &self.season)
-            .text("genre", &self.genre)
+            .list("year", &self.years)
+            .list("season", &self.seasons)
+            .list("genre", &self.genres)
     }
 }
 

@@ -182,7 +182,7 @@ pub fn place_not_saved(fault: &Fault) -> Option<String> {
         return Some(format!("{lost} {}.", fault.details.full_drive));
     }
     let failed = fault.status == 502 && !fault.details.error.is_empty();
-    failed.then(|| format!("{lost} Check the free space on the PC."))
+    failed.then(|| format!("{lost} Check the free space on {}.", crate::here::the_pc()))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -6,17 +7,22 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use futures::channel::oneshot::Receiver;
 use gpui::{
-    Bounds, Capslock, DevicePixels, DispatchEventResult, Edges, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, Scene, Size, TouchEvent, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowVisibility, px, size,
+    Bounds, Capslock, ComposedScene, DevicePixels, DispatchEventResult, Edges, GpuSpecs, KeyDownEvent, KeyUpEvent,
+    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformCompositionSurface,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformSurfaceAttachment, PlatformWindow, Point,
+    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputStateChange, TouchEvent, TouchId, TouchPhase,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets, WindowVisibility, px,
+    size,
 };
 use gpui_renderer_wgpu::{GpuContext, WgpuRenderer};
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 
 use super::gpu::{self, Glass};
+use super::under::Under;
 
 const TRIES: u32 = 60;
+const STILL: f32 = 8.;
+const NEAR_THE_LINE: f32 = 28.;
 
 pub struct Slot<T>(RefCell<Option<T>>);
 
@@ -50,12 +56,19 @@ struct Drawing {
 pub struct Pane {
     glass: RefCell<Option<Glass>>,
     drawing: RefCell<Option<Drawing>>,
+    under: Under,
     words: RefCell<String>,
     solid: Cell<bool>,
     pixels: Cell<(u32, u32)>,
     scale: Cell<f32>,
     edges: Cell<[f32; 4]>,
     finger: Cell<Point<Pixels>>,
+    pressed: Cell<Point<Pixels>>,
+    press: Cell<u64>,
+    held: Cell<bool>,
+    typing: RefCell<Option<PlatformInputHandler>>,
+    writing: Cell<bool>,
+    written: RefCell<Option<(String, usize, usize)>>,
     whole: Cell<bool>,
     asked: Cell<bool>,
     refused: Cell<bool>,
@@ -72,12 +85,19 @@ impl Default for Pane {
         Self {
             glass: RefCell::default(),
             drawing: RefCell::default(),
+            under: Under::default(),
             words: RefCell::default(),
             solid: Cell::new(false),
             pixels: Cell::new((1, 1)),
             scale: Cell::new(1.),
             edges: Cell::default(),
             finger: Cell::default(),
+            pressed: Cell::default(),
+            press: Cell::new(0),
+            held: Cell::new(false),
+            typing: RefCell::default(),
+            writing: Cell::new(false),
+            written: RefCell::default(),
             whole: Cell::new(true),
             asked: Cell::new(false),
             refused: Cell::new(false),
@@ -147,6 +167,7 @@ impl Pane {
             }
         }
         self.glass.replace(Some(glass));
+        self.under.lay_again();
         self.failed.set(0);
         self.asked.set(false);
         if turned || scaled {
@@ -174,8 +195,50 @@ impl Pane {
     }
 
     pub fn touch(&self, event: TouchEvent) {
-        self.finger.set(event.position);
+        let (at, phase) = (event.position, event.phase);
+        if phase == TouchPhase::Started {
+            self.pressed.set(at);
+        }
+        let away = at - self.pressed.get();
+        let still = away.x.abs().max(away.y.abs()) < px(STILL);
+        if phase != TouchPhase::Moved || !still {
+            self.press.set(self.press.get().wrapping_add(1));
+        }
+        if self.held.get() {
+            self.held.set(phase == TouchPhase::Moved);
+            if phase != TouchPhase::Started {
+                return;
+            }
+        }
+        let tapped = phase == TouchPhase::Ended && still;
+        self.finger.set(at);
         self.on_input.with(|call| call(PlatformInput::Touch(event)));
+        if tapped {
+            self.raise_the_keyboard(at);
+        }
+    }
+
+    pub fn press_number(&self) -> u64 {
+        self.press.get()
+    }
+
+    pub fn rests(&self, press: u64, id: TouchId) {
+        if self.press.get() != press {
+            return;
+        }
+        let (button, position) = (MouseButton::Right, self.pressed.get());
+        let down = MouseDownEvent { button, position, click_count: 1, ..MouseDownEvent::default() };
+        let up = MouseUpEvent { button, position, click_count: 1, ..MouseUpEvent::default() };
+        let opened = self.on_input.with(|call| call(PlatformInput::MouseDown(down))).is_some_and(|told| !told.propagate);
+        self.on_input.with(|call| call(PlatformInput::MouseUp(up)));
+        if opened {
+            let phase = TouchPhase::Cancelled;
+            let lost = TouchEvent { id, phase, position, predicted_position: None, force: None, timestamp: None };
+            self.on_input.with(|call| call(PlatformInput::Touch(lost)));
+            self.held.set(true);
+            crate::buzz();
+        }
+        self.ask();
     }
 
     pub fn frame(&self) -> bool {
@@ -186,7 +249,71 @@ impl Pane {
         self.mend();
         let force_render = self.whole.replace(false);
         self.on_frame.with(|call| call(RequestFrameOptions { force_render, ..RequestFrameOptions::default() }));
+        self.follow_the_field();
         asked
+    }
+
+    fn with_typing<R>(&self, work: impl FnOnce(&mut PlatformInputHandler) -> R) -> Option<R> {
+        let mut typing = self.typing.take()?;
+        let result = work(&mut typing);
+        self.typing.borrow_mut().get_or_insert(typing);
+        Some(result)
+    }
+
+    fn writes(&self, on: bool) {
+        self.writing.set(on);
+        self.written.take();
+        if !on {
+            crate::field(false, "", 0, 0);
+        }
+        self.ask();
+    }
+
+    fn follow_the_field(&self) {
+        if !self.writing.get() {
+            return;
+        }
+        let now = self.with_typing(|typing| {
+            let caret = typing.selected_text_range(true)?.range;
+            let text = typing.text_for_range(0..usize::MAX, &mut None).unwrap_or_default();
+            Some((text, caret.start, caret.end))
+        });
+        let Some(now) = now.flatten() else { return };
+        if self.written.borrow().as_ref() != Some(&now) {
+            crate::field(true, &now.0, now.1, now.2);
+            self.written.replace(Some(now));
+        }
+    }
+
+    pub fn write(&self, place: Range<usize>, text: &str, whole: (String, usize, usize)) {
+        if self.writing.get() && self.with_typing(|typing| typing.replace_text_in_range(Some(place), text)).is_some() {
+            self.written.replace(Some(whole));
+            self.ask();
+        }
+    }
+
+    pub fn key(&self, keystroke: Keystroke) {
+        let letter = keystroke.key_char.clone();
+        let press = KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false };
+        let passed = self.on_input.with(|call| call(PlatformInput::KeyDown(press))).is_some_and(|told| told.propagate);
+        if let Some(letter) = letter.filter(|_| passed && self.writing.get()) {
+            self.with_typing(|typing| typing.replace_text_in_range(None, &letter));
+        }
+        self.on_input.with(|call| call(PlatformInput::KeyUp(KeyUpEvent { keystroke })));
+        self.ask();
+    }
+
+    fn raise_the_keyboard(&self, tap: Point<Pixels>) {
+        if !self.writing.get() {
+            return;
+        }
+        let line = self.with_typing(|typing| {
+            let caret = typing.selected_text_range(true)?.range;
+            typing.bounds_for_range(caret)
+        });
+        if line.flatten().is_some_and(|line| (line.center().y - tap.y).abs() < px(NEAR_THE_LINE)) {
+            crate::raise();
+        }
     }
 
     fn mend(&self) {
@@ -199,6 +326,7 @@ impl Pane {
             }
             return;
         }
+        self.under.forget();
         match drawing.renderer.recover(&glass) {
             Ok(()) => {
                 self.refused.set(false);
@@ -242,7 +370,6 @@ impl Drawing {
 pub struct PhoneWindow {
     pane: Rc<Pane>,
     atlas: Arc<dyn PlatformAtlas>,
-    typing: Option<PlatformInputHandler>,
 }
 
 impl PhoneWindow {
@@ -253,7 +380,7 @@ impl PhoneWindow {
         pane.words.replace(words);
         pane.solid.set(solid);
         pane.drawing.replace(Some(Drawing { context, renderer }));
-        Ok(Self { pane: pane.clone(), atlas, typing: None })
+        Ok(Self { pane: pane.clone(), atlas })
     }
 }
 
@@ -313,11 +440,23 @@ impl PlatformWindow for PhoneWindow {
     }
 
     fn set_input_handler(&mut self, handler: PlatformInputHandler) {
-        self.typing = Some(handler);
+        self.pane.typing.replace(Some(handler));
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.typing.take()
+        self.pane.typing.take()
+    }
+
+    fn text_input_state_changed(&self, change: TextInputStateChange) {
+        match change {
+            TextInputStateChange::FocusGained => self.pane.writes(true),
+            TextInputStateChange::FocusLost => self.pane.writes(false),
+            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => self.pane.ask(),
+        }
+    }
+
+    fn show_soft_keyboard(&self) {
+        crate::raise();
     }
 
     fn prompt(&self, _: PromptLevel, _: &str, _: Option<&str>, _: &[PromptButton]) -> Option<Receiver<usize>> {
@@ -407,6 +546,28 @@ impl PlatformWindow for PhoneWindow {
         } else if self.pane.ready() {
             self.pane.again();
         }
+    }
+
+    fn draw_composed(&self, scene: ComposedScene<'_>) {
+        let top = match &*self.pane.drawing.borrow() {
+            Some(drawing) => self.pane.under.split(&scene, &drawing.renderer, self.pane.pixels.get()),
+            None => return,
+        };
+        self.draw(top.as_ref().unwrap_or(scene.scene()));
+    }
+
+    fn enable_window_composition(&self) -> Result<()> {
+        anyhow::ensure!(!self.pane.solid(), "this phone can't lay a film under the page");
+        Ok(())
+    }
+
+    fn create_native_surface(&self) -> Result<Rc<dyn PlatformSurfaceAttachment>> {
+        self.pane.under.film()
+    }
+
+    fn set_composition_order(&self, surfaces: &[PlatformCompositionSurface]) -> Result<()> {
+        self.pane.under.arrange(surfaces);
+        Ok(())
     }
 
     fn schedule_frame(&self) {

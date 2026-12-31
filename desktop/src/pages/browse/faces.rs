@@ -53,7 +53,7 @@ fn as_card(item: &Shelved) -> Card {
 impl Face {
     pub fn of(card: &Card, page: usize, clock: &Clock) -> Self {
         let poster = Poster::of(card, clock);
-        let score = poster.score.map(|score| (SharedString::from(score.trim_start_matches("★ ").to_string()), false));
+        let score = poster.score.map(|score| (SharedString::from(score), false));
         let waiting = card.status.as_deref() == Some(WAITING);
         Self {
             show: Show::from(card).spot("browse"),

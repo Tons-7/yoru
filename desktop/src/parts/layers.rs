@@ -9,7 +9,7 @@ use gpui::{
 use gpui_kit::base::FocusTrapElement as _;
 
 use super::button::{button, icon_button};
-use super::grow::{Face, Place, grow};
+use super::grow::{self, Face, Place, grow};
 use super::menu::{Item, Menu};
 use super::motion;
 use crate::look::{self, Class, Words, u};
@@ -21,6 +21,7 @@ const WIDEST_BUTTON: f32 = 420.;
 const TALLEST_BUTTON: f32 = 80.;
 const ABOVE_ALL: usize = 100;
 const TALLEST_TOP: f32 = 0.7;
+const TALLEST_SHEET: f32 = 0.85;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum At {
@@ -152,6 +153,7 @@ pub fn top<V: Render + gpui::Focusable>(
     window: &mut Window,
     cx: &mut App,
 ) -> u64 {
+    close_search(window, cx);
     let focus = view.focus_handle(cx);
     show(Kind::Top(width), title.into(), view.into(), focus, window, cx)
 }
@@ -231,6 +233,12 @@ pub fn close_one(id: u64, window: &mut Window, cx: &mut App) -> bool {
         closed(window, cx);
     }
     true
+}
+
+pub fn close_search(window: &mut Window, cx: &mut App) -> bool {
+    let Some(layers) = here(window, cx) else { return false };
+    let open = layers.read(cx).list.iter().find(|layer| matches!(layer.kind, Kind::Top(_))).map(|layer| layer.id);
+    open.is_some_and(|id| close_one(id, window, cx))
 }
 
 pub fn close_all(window: &mut Window, cx: &mut App) {
@@ -328,7 +336,7 @@ impl Layers {
         let id = layer.id;
         let quick = layer.quick();
         let shown = if layer.sudden() { 1. } else { motion::grown(("layer-here", id as usize), stays, window, cx) };
-        let words = if stays { (shown * 2. - 0.6).clamp(0., 1.) } else { (shown * 2. - 1.).clamp(0., 1.) };
+        let words = grow::words(shown, stays);
         let shield = || (!stays).then(|| div().absolute().inset_0().occlude());
         let size = window.viewport_size();
         let body = div()
@@ -341,7 +349,7 @@ impl Layers {
         let grown = |place: Place, round: f32, shadow: Vec<gpui::BoxShadow>, from, body: AnyElement| {
             let round = window.rem_size() * (round / 16.);
             let face = Face { fill: look.float, line: look.line, round, shadow };
-            grow(("grow", id as usize), place, shown, face, body).from(from).into_any_element()
+            grow(("grow", id as usize), place, shown, face, body).from(from).stays(stays).into_any_element()
         };
         let close = cx.listener(move |_, _: &gpui::MouseDownEvent, window, cx| {
             cx.stop_propagation();
@@ -400,7 +408,28 @@ impl Layers {
                         .child(view),
                 )
         };
+        let from_below = super::Space::of(window).narrow() && matches!(layer.kind, Kind::Menu(_) | Kind::Panel(..));
         let layer_in = match layer.kind {
+            Kind::Menu(_) | Kind::Panel(..) if from_below => body
+                .role(if matches!(layer.kind, Kind::Menu(_)) { Role::Menu } else { Role::Dialog })
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(-size.height * TALLEST_SHEET * (1. - shown.min(1.)) * 0.5)
+                .opacity(shown.clamp(0., 1.))
+                .max_h(size.height * TALLEST_SHEET)
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .bg(look.float)
+                .border_t_1()
+                .border_color(look.line)
+                .rounded_t(u(20.))
+                .shadow(look.lifted())
+                .pt(u(8.))
+                .pb(u(12.))
+                .child(layer.view.clone())
+                .children(shield())
+                .into_any_element(),
             Kind::Menu(at) | Kind::Panel(at, _) => {
                 let gap = window.rem_size() * (4. / 16.);
                 let (anchor, place, from) = match at {
@@ -471,10 +500,10 @@ impl Layers {
                     .child(layer.view.clone())
                     .children(shield());
                 let gap = window.rem_size() / 16.;
-                grown(Place::Top { gap }, 12., look.lifted(), None, body.into_any_element())
+                grown(Place::Top { gap }, if whole { 0. } else { 18. }, look.lifted(), None, body.into_any_element())
             }
         };
-        let dims = !quick || matches!(layer.kind, Kind::Top(_));
+        let dims = !quick || from_below || matches!(layer.kind, Kind::Top(_));
         let under = if !dims { under } else { under.bg(gpui::black().opacity(0.5 * shown.clamp(0., 1.))) };
         let whole = div().absolute().inset_0().child(under).child(layer_in);
         if top {

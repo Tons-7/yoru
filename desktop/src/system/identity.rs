@@ -126,6 +126,13 @@ mod platform {
 #[path = "identity/linux.rs"]
 mod platform;
 
+#[cfg(target_os = "android")]
+mod platform {
+    pub fn settle(_: &std::path::Path, _: Option<&std::path::Path>) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use std::io;

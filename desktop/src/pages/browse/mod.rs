@@ -25,7 +25,6 @@ use self::feed::{Feed, Tail, View, searching};
 use self::going::Going;
 use self::ground::Ground;
 use self::plan::{ACROSS, Plan, covers};
-use self::tools::Room;
 use super::Page;
 use super::settings::own;
 use crate::frame::glow::glow;
@@ -38,7 +37,7 @@ use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
 use crate::parts::layers;
 use crate::parts::shelf::heading;
-use crate::parts::{BAR, Space, below};
+use crate::parts::{BAR, Space, below, on_phone};
 use crate::rules::search::{Filter, PAGE_WAIT, Query, link_in, searches};
 use crate::server::browse::Studio;
 use crate::state::places::{self, Place};
@@ -93,8 +92,6 @@ pub struct Browse {
     recent_focus: [FocusHandle; 5],
     recent_panel: FocusHandle,
     shut: bool,
-    quick_at: tools::Place,
-    more_at: tools::Place,
     view_at: tools::Place,
     scroll: ScrollHandle,
     glide: Glide,
@@ -178,6 +175,7 @@ impl Browse {
         let first_focus = match (handed, been) {
             (true, _) => tools_focus.clone(),
             (_, true) => focus.clone(),
+            _ if on_phone() => focus.clone(),
             _ => words.read(cx).presentation().focus_handle().clone(),
         };
         let scroll = ScrollHandle::new();
@@ -211,8 +209,6 @@ impl Browse {
             recent_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             recent_panel: cx.focus_handle(),
             shut: !handed && !been,
-            quick_at: Rc::default(),
-            more_at: Rc::default(),
             view_at: Rc::default(),
             glide: Glide::new(scroll.clone(), Axis::Vertical),
             scroll,
@@ -417,12 +413,16 @@ impl Browse {
     fn filter(&mut self, filter: Filter, values: &[SharedString], window: &mut Window, cx: &mut Context<Self>) {
         let studios: Vec<Studio> = self.ground.studios(cx).0;
         let query = ground::with(self.query_now(), filter, values, &studios);
-        let stops = 1 + Room::of(Space::of(window)).stops_before(filter, &query);
+        self.sift(query, window, cx);
+    }
+
+    fn sift(&mut self, query: Query, window: &mut Window, cx: &mut Context<Self>) {
+        let stops = tools::stop_of_filters(Space::of(window).narrow());
         if !layers::any(window, cx) {
-            return self.go(query, Some(stops), window, cx);
+            return self.go(query, stops, window, cx);
         }
         self.pending = Some(query);
-        self.stops = Some(stops);
+        self.stops = stops;
         self.show(1, cx);
         self.closing = cx.spawn_in(window, async move |page, cx| {
             loop {
@@ -451,13 +451,13 @@ impl Browse {
     fn sort(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         let value = if value == "popular" && !searching(self.query_now()) { "" } else { value };
         let query = self.query_now().with_sort(value);
-        let stops = 1 + Room::of(Space::of(window)).stops_before_sort(&query);
+        let stops = tools::stop_of_sort(Space::of(window).narrow());
         self.go(query, Some(stops), window, cx);
     }
 
     fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query_now().without_filters();
-        self.go(query, Some(1), window, cx);
+        self.sift(query, window, cx);
     }
 
     fn follow_address(&mut self, place: &Place, window: &mut Window, cx: &mut Context<Self>) {
@@ -813,7 +813,7 @@ impl Render for Browse {
         } else {
             (holder.child(line), None)
         };
-        let top_line = self.top_line(Room::of(space), window, cx);
+        let top_line = self.top_line(window, cx);
         let troubles = self.troubles(cx);
         let count = if tools::count_fits(space) { None } else { self.count(&view, cx) };
         let notes = self.notes(&view, cx);
@@ -845,20 +845,6 @@ impl Render for Browse {
             .child(div().relative().w_full().child(self.measure(|laid, top, _| laid.grid_top = top, page)))
             .when(!view.faces.is_empty(), |body| body.child(self.grid(drawn, space, window, cx)))
             .children(self.tail(window, cx));
-        let to_top = (seen > 3. * space.height).then(|| {
-            let back = cx.listener(|page, _, window, cx| {
-                page.glide_to(0., window, cx);
-                page.tools_focus.focus(window, cx);
-            });
-            div()
-                .absolute()
-                .right(u(space.class.side()))
-                .bottom(u(24. + below(cx)))
-                .block_mouse_except_scroll()
-                .rounded(u(12.))
-                .shadow(look.floating())
-                .child(button("back-to-top", "Back to top").icon("arrow-up").on_click(back))
-        });
         div()
             .id("browse")
             .tab_group()
@@ -887,7 +873,6 @@ impl Render for Browse {
             )
             .child(self.glide.wheel())
             .child(Scrollbar::vertical(&self.scroll))
-            .children(to_top)
             .child(LiveRegion::new("browse-spoken", self.spoken.clone()))
             .test_support()
     }

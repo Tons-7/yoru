@@ -3,6 +3,7 @@ use gpui::{AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, Role, 
 
 use super::acts;
 use super::lead::{Main, Play};
+use super::plan;
 use super::whole::Whole;
 use crate::actions::Action;
 use crate::look::{self, Words, u};
@@ -19,6 +20,7 @@ const NOT_CERTAIN: &str = "Yoru is still looking which episode is next";
 pub struct PlayButton {
     whole: Entity<Whole>,
     focus: FocusHandle,
+    least: f32,
 }
 
 impl Focusable for PlayButton {
@@ -119,11 +121,17 @@ pub fn small(whole: &Entity<Whole>, cx: &App) -> AnyElement {
 impl PlayButton {
     pub fn new(whole: Entity<Whole>, cx: &mut Context<Self>) -> Self {
         cx.observe(&whole, |_, _, cx| cx.notify()).detach();
-        Self { whole, focus: cx.focus_handle() }
+        Self { whole, focus: cx.focus_handle(), least: LEAST }
     }
 
     fn wide(&self, button: Button) -> Div {
-        div().relative().flex().flex_col().flex_none().min_w(u(LEAST)).child(button.tall().wide().focus(&self.focus))
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_w(u(self.least))
+            .child(button.tall().wide().focus(&self.focus))
     }
 
     fn playing(&self, play: &Play, slim: bool) -> Div {
@@ -143,7 +151,9 @@ impl PlayButton {
 impl Render for PlayButton {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main = self.whole.read(cx).main(cx);
-        let slim = Space::of(window).content < SLIM;
+        let space = Space::of(window);
+        let slim = space.content < SLIM;
+        self.least = if plan::under(space) { space.content } else { LEAST };
         let line = div().flex().flex_none().items_center().gap(u(8.));
         match main {
             Main::Unsure => {
@@ -169,7 +179,7 @@ impl Render for PlayButton {
                         .aria_label(SharedString::from(spoken))
                         .track_focus(&self.focus)
                         .h(u(48.))
-                        .min_w(u(LEAST))
+                        .min_w(u(self.least))
                         .pr(u(16.))
                         .flex()
                         .items_center()

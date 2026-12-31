@@ -56,6 +56,8 @@ struct yv_decoder {
     int64_t offset;
     struct SwsContext *convert;
     int32_t hard_only;
+    int32_t on_chip;
+    int32_t wants_key;
     int32_t dolby_only;
     int32_t transfer;
     int32_t primaries;
@@ -360,32 +362,61 @@ static int32_t dolby_only(const AVCodecParameters *has) {
     return lone ? about->dv_profile : 0;
 }
 
+#ifdef __ANDROID__
+static const AVCodec *chip_for(const AVCodecParameters *has) {
+    if (has->codec_type != AVMEDIA_TYPE_VIDEO) return NULL;
+    int even = has->format == AV_PIX_FMT_YUV420P || has->format == AV_PIX_FMT_YUV420P10LE;
+    if (!even) return NULL;
+    switch (has->codec_id) {
+    case AV_CODEC_ID_H264:
+        return has->format == AV_PIX_FMT_YUV420P ? avcodec_find_decoder_by_name("h264_mediacodec") : NULL;
+    case AV_CODEC_ID_HEVC: return avcodec_find_decoder_by_name("hevc_mediacodec");
+    case AV_CODEC_ID_VP9: return avcodec_find_decoder_by_name("vp9_mediacodec");
+    case AV_CODEC_ID_AV1: return avcodec_find_decoder_by_name("av1_mediacodec");
+    default: return NULL;
+    }
+}
+#endif
+
+static int open_codec(yv_decoder *decoder, const AVStream *stream, const AVCodec *codec, void *device) {
+    decoder->codec = avcodec_alloc_context3(codec);
+    if (!decoder->codec) return AVERROR(ENOMEM);
+    int code = avcodec_parameters_to_context(decoder->codec, stream->codecpar);
+    if (code < 0) return code;
+    decoder->codec->pkt_timebase = stream->time_base;
+    decoder->codec->get_format = pick_format;
+    decoder->codec->thread_count = stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO ? 1 : 0;
+    if (device && stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+        decoder->codec->hw_device_ctx = share_device(device);
+        decoder->codec->extra_hw_frames = EXTRA_SURFACES;
+        decoder->hard_only = stream->codecpar->codec_id == AV_CODEC_ID_AV1;
+    }
+    return avcodec_open2(decoder->codec, codec, NULL);
+}
+
 int yv_decoder_new(yv_decoder **out, yv_media *media, int index, void *device, char *why, int room) {
     *out = NULL;
     if (index < 0 || index >= (int)media->format->nb_streams) return say("no such track", why, room);
     const AVStream *stream = media->format->streams[index];
-    const AVCodec *codec = NULL;
-    if (stream->codecpar->codec_id == AV_CODEC_ID_AV1 && device) codec = avcodec_find_decoder_by_name("av1");
-    if (!codec) codec = avcodec_find_decoder(stream->codecpar->codec_id);
-    if (!codec) return say("no decoder for this format", why, room);
     yv_decoder *decoder = av_mallocz(sizeof(*decoder));
     if (!decoder) return say("out of memory", why, room);
-    decoder->codec = avcodec_alloc_context3(codec);
-    if (!decoder->codec) {
-        yv_decoder_free(decoder);
-        return say("out of memory", why, room);
-    }
-    int code = avcodec_parameters_to_context(decoder->codec, stream->codecpar);
-    if (code >= 0) {
-        decoder->codec->pkt_timebase = stream->time_base;
-        decoder->codec->get_format = pick_format;
-        decoder->codec->thread_count = stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO ? 1 : 0;
-        if (device && stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-            decoder->codec->hw_device_ctx = share_device(device);
-            decoder->codec->extra_hw_frames = EXTRA_SURFACES;
-            decoder->hard_only = stream->codecpar->codec_id == AV_CODEC_ID_AV1;
+    int code = AVERROR_DECODER_NOT_FOUND;
+#ifdef __ANDROID__
+    const AVCodec *chip = device ? chip_for(stream->codecpar) : NULL;
+    if (chip) code = open_codec(decoder, stream, chip, NULL);
+    decoder->on_chip = chip && code >= 0;
+    if (!decoder->on_chip) avcodec_free_context(&decoder->codec);
+    device = NULL;
+#endif
+    if (code < 0) {
+        const AVCodec *codec = NULL;
+        if (stream->codecpar->codec_id == AV_CODEC_ID_AV1 && device) codec = avcodec_find_decoder_by_name("av1");
+        if (!codec) codec = avcodec_find_decoder(stream->codecpar->codec_id);
+        if (!codec) {
+            yv_decoder_free(decoder);
+            return say("no decoder for this format", why, room);
         }
-        code = avcodec_open2(decoder->codec, codec, NULL);
+        code = open_codec(decoder, stream, codec, device);
     }
     if (code < 0) {
         yv_decoder_free(decoder);
@@ -435,8 +466,20 @@ static int go_soft(yv_decoder *decoder) {
     return 1;
 }
 
+static int leave_chip(yv_decoder *decoder) {
+    if (!decoder->on_chip) return 0;
+    decoder->on_chip = 0;
+    decoder->wants_key = go_soft(decoder);
+    return decoder->wants_key;
+}
+
 int yv_send(yv_decoder *decoder, const yv_packet *packet) {
+    if (decoder->wants_key && packet) {
+        if (!(packet->flags & AV_PKT_FLAG_KEY)) return YV_OK;
+        decoder->wants_key = 0;
+    }
     int code = avcodec_send_packet(decoder->codec, packet);
+    if (code < 0 && code != AVERROR(EAGAIN) && code != AVERROR_EOF && leave_chip(decoder)) return yv_send(decoder, packet);
     if (code == AVERROR(ENOSYS) && decoder->hard_only && go_soft(decoder)) code = avcodec_send_packet(decoder->codec, packet);
     if (code == AVERROR(EAGAIN)) return YV_WAIT;
     if (code == AVERROR_EOF) return YV_END;
@@ -451,6 +494,7 @@ int yv_receive(yv_decoder *decoder, yv_frame **out) {
     if (code < 0) {
         av_frame_free(&frame);
         if (code == AVERROR(EAGAIN)) return YV_WAIT;
+        if (code != AVERROR_EOF && leave_chip(decoder)) return YV_WAIT;
         return code == AVERROR_EOF ? YV_END : YV_FAIL;
     }
     *out = frame;
@@ -553,8 +597,8 @@ int yv_look(const yv_decoder *decoder, yv_frame **held, yv_picture *out) {
         av_frame_free(&frame);
         frame = made;
         *held = made;
-        ready = frame->format == AV_PIX_FMT_NV12 || frame->format == AV_PIX_FMT_P010LE;
     }
+    ready = frame->format == AV_PIX_FMT_NV12 || frame->format == AV_PIX_FMT_P010LE;
 #endif
     if (!ready && !plain(frame->format)) {
         AVFrame *made = made_plain((yv_decoder *)decoder, frame);

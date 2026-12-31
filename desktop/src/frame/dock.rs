@@ -6,10 +6,12 @@ use super::Frame;
 use super::rail::{lit, round};
 use crate::look::{self, u};
 use crate::parts::motion::Spot;
-use crate::parts::{DOCK, DOCK_ROOM, DOCK_UNDER, toast};
+use crate::parts::{DOCK, DOCK_ROOM, DOCK_UNDER, Space, keyboard_open, on_phone, toast};
 use crate::state::places::Section;
 
 const FADE: f32 = 36.;
+const BESIDE: f32 = 12.;
+const PHONE_WIDE: f32 = 480.;
 
 pub struct Dock {
     frame: gpui::WeakEntity<Frame>,
@@ -22,16 +24,18 @@ impl Dock {
 }
 
 impl Render for Dock {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if toast::raised(cx) > 0. {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if toast::raised(cx) > 0. || keyboard_open() {
             return div();
         }
-        self.frame.update(cx, |frame, cx| frame.dock(cx)).unwrap_or_else(|_| div())
+        let page = Space::of(window).page;
+        self.frame.update(cx, |frame, cx| frame.dock(page, cx)).unwrap_or_else(|_| div())
     }
 }
 
 impl Frame {
-    fn dock(&self, cx: &mut Context<Self>) -> Div {
+    fn dock(&self, wide: f32, cx: &mut Context<Self>) -> Div {
+        let phone = on_phone();
         let spot = Spot::default();
         let look = look::of(cx).clone();
         let (page, plain) = (look.page, look.plain);
@@ -61,8 +65,17 @@ impl Frame {
             .child(spot.mark(lit(&look), round()))
             .children(main)
             .children(self.room_item(false, cx))
-            .child(div().w(gpui::px(1.)).h(u(28.)).mx(u(4.)).bg(look.line))
-            .child(self.rail_item(Section::Settings, false, &spot, cx))
+            .map(|bar| {
+                if phone {
+                    return bar.w(u((wide - 2. * BESIDE).min(PHONE_WIDE)));
+                }
+                bar.child(div().w(gpui::px(1.)).h(u(28.)).mx(u(4.)).bg(look.line)).child(self.rail_item(
+                    Section::Settings,
+                    false,
+                    &spot,
+                    cx,
+                ))
+            })
             .test_support();
         let row = div().absolute().left_0().right_0().bottom(u(DOCK_UNDER)).flex().justify_center().child(bar);
         div()

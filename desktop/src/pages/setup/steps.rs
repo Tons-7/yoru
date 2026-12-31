@@ -6,11 +6,12 @@ use super::guide::{self, AFTER, Choice, GB, NAMES, PICTURE, SOUND, STEPS, chosen
 use super::{Setup, Told, badge, passed, picks, sign};
 use crate::look::{self, Words, u};
 use crate::nav;
-use crate::pages::settings::own;
 use crate::pages::settings::shared::{How, bar, commit, panel, part, piece, row, set};
+use crate::pages::settings::{own, pc};
 use crate::parts::button::button;
 use crate::parts::card::Tone;
 use crate::parts::controls::{notice, segments, setting_group, setting_row};
+use crate::parts::on_phone;
 use crate::parts::ring;
 use crate::parts::settle::settle;
 use crate::server::system::Component;
@@ -190,6 +191,15 @@ impl Setup {
         });
         column()
             .children(warning(&setup).map(|words| notice("setup-warning", Tone::Wait, words)))
+            .when(on_phone(), |all| {
+                all.child(
+                    setting_group("").row(
+                        setting_row("setup-pc", "Yoru on your PC?")
+                            .help("Use its list and episodes here instead of starting fresh.")
+                            .control(button("setup-pc-open", "Connect").on_click(|_, window, cx| pc::open(window, cx))),
+                    ),
+                )
+            })
             .children(points)
             .child(self.parts(&setup, cx))
             .child(self.rows(&["restore-backup"], window, cx))

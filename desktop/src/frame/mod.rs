@@ -15,7 +15,7 @@ mod video;
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -53,6 +53,7 @@ use crate::system::motion::minimised;
 
 const MINIMISING: Duration = Duration::from_millis(400);
 const GLOWS: Duration = Duration::from_millis(260);
+const REPEATS: Duration = Duration::from_millis(if cfg!(target_os = "macos") { 120 } else { 1100 });
 
 actions!(
     yoru,
@@ -160,6 +161,7 @@ pub struct Frame {
     player: Option<Entity<Player>>,
     trailer: Option<Entity<Trailer>>,
     looking: Task<()>,
+    pressed: Option<Instant>,
     _watching: [Subscription; 4],
 }
 
@@ -239,6 +241,7 @@ impl Frame {
             player: None,
             trailer: None,
             looking: Task::ready(()),
+            pressed: None,
             _watching: [seen, lost, minimised, room],
         };
         pages::settings::fit(window, cx);
@@ -400,6 +403,11 @@ impl Frame {
         nav::open_as(place, how, window, cx);
     }
 
+    fn pressed_anew(&mut self) -> bool {
+        let before = self.pressed.replace(Instant::now());
+        before.is_none_or(|before| before.elapsed() > REPEATS)
+    }
+
     fn by_letter(&mut self, run: impl FnOnce(&mut Self, &mut Window, &mut App), window: &mut Window, cx: &mut App) {
         if pages::settings::here("own.letters", cx) == "false" {
             return cx.propagate();
@@ -491,13 +499,22 @@ impl Render for Frame {
             .on_action(cx.listener(|_, _: &GoForward, window, cx| {
                 nav::forward(window, cx);
             }))
-            .on_action(cx.listener(|_, _: &OpenSearch, window, cx| pages::search::open(window, cx)))
+            .capture_key_up(cx.listener(|frame, _, _, _| frame.pressed = None))
+            .on_action(cx.listener(|frame, _: &OpenSearch, window, cx| {
+                if frame.pressed_anew() {
+                    pages::search::turn(window, cx);
+                }
+            }))
             .on_action(cx.listener(|frame, _: &Refresh, window, cx| {
                 if let Some(page) = frame.page() {
                     page.refresh(window, cx);
                 }
             }))
-            .on_action(cx.listener(|_, _: &FullScreen, window, _| crate::turn_full_screen(window)))
+            .on_action(cx.listener(|frame, _: &FullScreen, window, _| {
+                if frame.pressed_anew() {
+                    crate::turn_full_screen(window);
+                }
+            }))
             .on_action(cx.listener(|frame, _: &CloseTop, window, cx| frame.escape(window, cx)))
             .on_action(cx.listener(|_, _: &NewTab, window, cx| {
                 nav::tabs(window, cx, |tabs| tabs.blank());
@@ -520,14 +537,16 @@ impl Render for Frame {
             }))
             .on_action(cx.listener(|frame, _: &ShowMoving, window, cx| {
                 let show = |frame: &mut Self, window: &mut Window, cx: &mut App| {
-                    frame.moving.update(cx, |moving, cx| moving.panel(window, cx));
+                    if frame.pressed_anew() {
+                        frame.moving.update(cx, |moving, cx| moving.panel(window, cx));
+                    }
                 };
                 frame.by_letter(show, window, cx);
             }))
             .on_action(cx.listener(|frame, _: &NextArea, window, cx| frame.next_area(window, cx)))
             .on_action(cx.listener(|frame, _: &ShowKeys, window, cx| {
-                let show = |_: &mut Self, window: &mut Window, cx: &mut App| {
-                    if !keys::close(window, cx) && !layers::any(window, cx) {
+                let show = |frame: &mut Self, window: &mut Window, cx: &mut App| {
+                    if frame.pressed_anew() && !keys::close(window, cx) && !layers::any(window, cx) {
                         keys::open(window, cx);
                     }
                 };

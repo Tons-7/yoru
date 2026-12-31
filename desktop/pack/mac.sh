@@ -152,18 +152,29 @@ codesign --verify --deep --strict "$app"
 cat >"$work/pack/Read me first.txt" <<TEXT
 Yoru $version for Mac
 
-It needs macOS ${oldest%%.*} or later and a Mac with $chip.
+For macOS ${oldest%%.*} or later, on a Mac with $chip.
 
-1. Drag Yoru.app into Applications.
-2. Open it. macOS says it can't check Yoru for malicious software, because Yoru
-   is not signed with a paid Apple account. Choose Done.
-3. Open System Settings, then Privacy & Security. Scroll down, choose
-   Open Anyway and confirm. You need this once for each version you download.
+INSTALL
+1. Have an older Yoru? Quit it first (Command Q).
+2. Drag Yoru.app into Applications. If it asks, choose Replace.
+3. Open Terminal, paste this line and press Return:
 
-Or do step 3 with one line in Terminal, before you open Yoru:
-    xattr -dr com.apple.quarantine /Applications/Yoru.app
+pkill -INT -x yoru; sleep 3; xattr -dr com.apple.quarantine /Applications/Yoru.app && open /Applications/Yoru.app
 
-Yoru keeps its files in ~/Library/Application Support/Yoru.
+Yoru opens. From now on, open it like any other app.
+
+WHY THE LINE
+Yoru is not signed with a paid Apple account, so macOS blocks it once per
+download. The line closes what is left of an older Yoru, allows this one and
+opens it.
+
+WITHOUT TERMINAL
+Open Yoru, choose Done, then go to System Settings > Privacy & Security, scroll
+down and choose Open Anyway.
+
+YOUR OLDER YORU
+Your list, settings and downloads stay and show up in the new one. To go back,
+install the older Yoru again the way you did before.
 TEXT
 
 mkdir -p "$out"

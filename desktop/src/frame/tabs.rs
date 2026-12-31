@@ -2,19 +2,25 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{Bounds, ClickEvent, Context, Pixels, Role, SharedString, Window, div};
+use gpui::{AnyElement, Bounds, ClickEvent, Context, Hsla, Pixels, Role, SharedString, Window, div};
 use gpui_kit::TestSupportExt as _;
 
 use super::Frame;
 use super::bar::measured;
-use crate::look::{self, Class, Words, u};
+use crate::images::picture;
+use crate::look::{self, Class, Look, Words, u};
 use crate::nav;
 use crate::parts::button::{button, icon_button};
 use crate::parts::caption::moves_window;
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::{icon, ring_inside, tip};
-use crate::state::tabs::Tab;
+use crate::state::tabs::{Entry, Tab};
+
+const COVER: f32 = 22.;
+const NARROWEST: f32 = 132.;
+const WIDEST: f32 = 220.;
+const TIGHT: f32 = 190.;
 
 #[derive(Clone)]
 struct Dragged {
@@ -84,8 +90,27 @@ fn tab_menu(id: u64, pinned: bool, alone: bool) -> Vec<Item> {
     items
 }
 
+fn sign(entry: &Entry, ink: Hsla, look: &Look) -> AnyElement {
+    if entry.cover.is_empty() {
+        return icon(entry.place.icon()).flex_none().size(u(16.)).text_color(ink).into_any_element();
+    }
+    picture(SharedString::from(entry.cover.clone()))
+        .at(0.5, 0.2)
+        .flex_none()
+        .size(u(COVER))
+        .rounded(u(5.))
+        .bg(look.control)
+        .into_any_element()
+}
+
 impl Frame {
-    fn tab(&self, at: usize, tab: &Tab, open: bool, alone: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn tab(
+        &self,
+        at: usize,
+        tab: &Tab,
+        (open, alone, tight): (bool, bool, bool),
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let look = look::of(cx);
         let (id, pinned) = (tab.id, tab.pinned());
         let title = SharedString::from(tab.entry().title());
@@ -95,8 +120,11 @@ impl Frame {
         let (fill, over) = (look.control, look.hover_row);
         let dragged = Dragged { id, title: title.clone() };
         let edge = look.accent_text;
+        let tucked = tight && !open;
+        let group = SharedString::from(format!("tab-{id}"));
         div()
             .id(("tab", id as usize))
+            .group(group.clone())
             .role(Role::Tab)
             .aria_label(title.clone())
             .aria_selected(open)
@@ -114,7 +142,8 @@ impl Frame {
                 if pinned {
                     it.flex_none().w(u(44.)).justify_center()
                 } else {
-                    it.flex_1().min_w(u(120.)).max_w(u(200.)).pl(u(12.))
+                    let end = if tucked { 10. } else { 0. };
+                    it.flex_1().min_w(u(NARROWEST)).max_w(u(WIDEST)).pl(u(10.)).pr(u(end))
                 }
             })
             .when(open, |it| it.bg(fill))
@@ -136,7 +165,7 @@ impl Frame {
             .on_drop(cx.listener(move |_, dragged: &Dragged, window, cx| {
                 nav::tabs(window, cx, |tabs| tabs.move_to(dragged.id, at));
             }))
-            .child(icon(tab.entry().place.icon()).size(u(16.)).text_color(ink))
+            .child(sign(tab.entry(), ink, look))
             .when(!pinned, |it| {
                 it.child(div().flex_1().min_w_0().truncate().label_words().text_color(words).child(title.clone()))
                     .child(
@@ -151,8 +180,19 @@ impl Frame {
                             .items_center()
                             .justify_center()
                             .rounded(u(10.))
+                            .when(tucked, |it| {
+                                it.absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .bg(over)
+                                    .opacity(0.)
+                                    .group_hover(group, |it| it.opacity(1.))
+                            })
                             .hover(move |it| it.bg(fill))
                             .on_click(cx.listener(move |_, _, window, cx| {
+                                if tucked && window.last_input_was_touch() {
+                                    return;
+                                }
                                 cx.stop_propagation();
                                 nav::tabs(window, cx, |tabs| tabs.close(id));
                             }))
@@ -164,7 +204,7 @@ impl Frame {
             .into_any_element()
     }
 
-    pub fn tab_row(&self, class: Class, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub fn tab_row(&self, class: Class, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let yoru = nav::yoru(cx);
         let (list, open) = {
             let tabs = yoru.read(cx).tabs(self.id);
@@ -215,8 +255,10 @@ impl Frame {
                 .into_any_element();
         }
         let alone = list.len() < 2;
+        let room = f32::from(self.tab_scroll.bounds().size.width) / (f32::from(window.rem_size()) / 16.);
+        let tight = room > 0. && room / (list.len() as f32) < TIGHT;
         let tabs: Vec<_> =
-            list.iter().enumerate().map(|(at, tab)| self.tab(at, tab, tab.id == open, alone, cx)).collect();
+            list.iter().enumerate().map(|(at, tab)| self.tab(at, tab, (tab.id == open, alone, tight), cx)).collect();
         if self.tab_seen.replace((open, list.len())) != (open, list.len())
             && let Some(at) = list.iter().position(|tab| tab.id == open)
         {

@@ -14,8 +14,8 @@ $phone = $PSScriptRoot
 $yoru = Split-Path $phone -Parent
 $target = Join-Path $phone 'target'
 $stage = Join-Path $target 'apk'
-$tools = Join-Path $Sdk 'build-tools/36.1.0'
-$android = Join-Path $Sdk 'platforms/android-36/android.jar'
+$tools = Join-Path $Sdk 'build-tools/37.0.0'
+$android = Join-Path $Sdk 'platforms/android-37.2/android.jar'
 $llvm = "$Ndk/toolchains/llvm/prebuilt/windows-x86_64" -replace '\\', '/'
 $readelf = Join-Path $llvm 'bin/llvm-readelf.exe'
 $key = Join-Path $target 'debug.keystore'
@@ -75,12 +75,10 @@ function Build-Server([string]$Name) {
 function Build-Library([string]$Name) {
     $before = $env:YORU_FFMPEG
     $arguments = 'build', '--release', '--offline', '--target', $processors[$Name].Rust
-    if ($Film) {
-        $folder = Get-Ffmpeg $Name
-        if (-not (Test-Path (Join-Path $folder 'lib'))) { throw "FFmpeg for $Name is missing. Make it with ffmpeg.sh." }
-        $env:YORU_FFMPEG = $folder
-        $arguments += '--features', 'film'
-    }
+    $folder = Get-Ffmpeg $Name
+    if (-not (Test-Path (Join-Path $folder 'lib'))) { throw "FFmpeg for $Name is missing. Make it with ffmpeg.sh." }
+    if ($Film) { $arguments += '--no-default-features', '--features', 'film' }
+    $env:YORU_FFMPEG = $folder
     Push-Location $phone
     try { Invoke-Tool 'cargo' $arguments } finally {
         $env:YORU_FFMPEG = $before
@@ -95,7 +93,7 @@ function Get-Needed([string]$File) {
 function Copy-Libraries([string]$Name, [string]$Folder) {
     $rust = $processors[$Name].Rust
     Copy-Item (Get-Server $Name), (Join-Path $target "$rust/release/libyoruphone.so") $Folder
-    if ($Film) { Copy-Item (Join-Path (Get-Ffmpeg $Name) 'lib/*.so') $Folder }
+    Copy-Item (Join-Path (Get-Ffmpeg $Name) 'lib/*.so') $Folder
     if (Get-ChildItem $Folder | ForEach-Object { Get-Needed $_.FullName } | Where-Object { $_ -eq 'libc++_shared.so' }) {
         Copy-Item (Join-Path $llvm "sysroot/usr/lib/$rust/libc++_shared.so") $Folder
     }
@@ -116,9 +114,18 @@ function Test-Libraries([string]$Folder) {
     }
 }
 
+function Build-Resources {
+    $aapt = Join-Path $tools 'aapt2.exe'
+    $resources = Join-Path $stage 'resources.zip'
+    Invoke-Tool $aapt @('compile', '--dir', (Join-Path $phone 'res'), '-o', $resources)
+    Invoke-Tool $aapt @('link', '-I', $android, '--manifest', (Join-Path $phone 'AndroidManifest.xml'),
+        '--java', (New-Folder (Join-Path $stage 'java')), '-o', (Join-Path $stage 'loose.apk'), $resources)
+}
+
 function Build-Classes {
     $classes = New-Folder (Join-Path $stage 'classes')
-    $sources = Get-ChildItem (Join-Path $phone 'java') -Recurse -Filter *.java | ForEach-Object FullName
+    $folders = (Join-Path $phone 'java'), (Join-Path $stage 'java')
+    $sources = Get-ChildItem $folders -Recurse -Filter *.java | ForEach-Object FullName
     Invoke-Tool 'javac' (@('--release', '17', '-encoding', 'UTF-8', '-Xlint:all,-options', '-Werror',
             '-classpath', $android, '-d', $classes) + $sources)
     $jar = Join-Path $stage 'classes.jar'
@@ -133,15 +140,10 @@ function Build-Package {
     $licenses = New-Folder (Join-Path $assets 'licenses')
     Copy-Item (Join-Path $fonts '*.ttf') (New-Folder (Join-Path $assets 'fonts'))
     Copy-Item (Join-Path $fonts '*.txt') $licenses
-    if ($Film) { Copy-Item (Join-Path (Get-Ffmpeg $For[0]) 'licenses/*') $licenses }
+    Copy-Item (Join-Path (Get-Ffmpeg $For[0]) 'licenses/*') $licenses
 
-    $aapt = Join-Path $tools 'aapt2.exe'
-    $resources = Join-Path $stage 'resources.zip'
     $loose = Join-Path $stage 'loose.apk'
     $aligned = Join-Path $stage 'aligned.apk'
-    Invoke-Tool $aapt @('compile', '--dir', (Join-Path $phone 'res'), '-o', $resources)
-    Invoke-Tool $aapt @('link', '-I', $android, '--manifest', (Join-Path $phone 'AndroidManifest.xml'),
-        '-o', $loose, $resources)
     Invoke-Tool 'jar' @('--update', '--file', $loose, '--no-manifest', '--no-compress', '-C', $pack, '.')
     Invoke-Tool (Join-Path $tools 'zipalign.exe') @('-P', '16', '-f', '4', $loose, $aligned)
 
@@ -179,6 +181,7 @@ foreach ($name in $For) {
     Copy-Libraries $name $libraries
     Test-Libraries $libraries
 }
+Build-Resources
 Build-Classes
 Build-Package
 Test-Package

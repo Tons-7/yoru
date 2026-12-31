@@ -7,6 +7,8 @@ const LINE: f32 = 20.;
 const VERY_LOW: f32 = 440.;
 const LIFT: f32 = 58.;
 const WIDER: f32 = 1.2;
+const TOO_NARROW: f32 = 320.;
+const LINES_UNDER: usize = 3;
 
 fn low(space: Space) -> bool {
     space.class <= Class::M && space.height < VERY_LOW
@@ -23,6 +25,7 @@ pub struct Plan {
     pub lines: usize,
     pub about_width: f32,
     pub buttons_left: f32,
+    pub under: bool,
     tall: f32,
     most: usize,
 }
@@ -38,6 +41,15 @@ pub struct Told {
 pub struct Fits {
     pub genres: bool,
     pub synopsis: usize,
+}
+
+fn beside(space: Space) -> f32 {
+    let cover = if low(space) { 94. } else { 120. };
+    (space.content - cover - BESIDE).max(0.)
+}
+
+pub fn under(space: Space) -> bool {
+    beside(space) < TOO_NARROW
 }
 
 pub fn room(space: Space) -> Room {
@@ -66,6 +78,8 @@ impl Plan {
         let left = space.left() + cover.0 + BESIDE;
         let free = (space.content - cover.0 - BESIDE).max(0.);
         let top = bottom - cover.1;
+        let under = under(space);
+        let beside = free.min(if space.class == Class::XL { 720. } else { 600. });
         Self {
             cover,
             top,
@@ -74,8 +88,9 @@ impl Plan {
             title_width: room.words.min(free),
             title,
             lines: 2,
-            about_width: free.min(if space.class == Class::XL { 720. } else { 600. }),
+            about_width: if under { space.content } else { beside },
             buttons_left: if small { space.left() } else { left },
+            under,
             tall: room.buttons - 12. - top,
             most,
         }
@@ -102,7 +117,7 @@ impl Plan {
         let genres = told.genres && told.title_lines < 2 && used + 28. <= self.tall;
         let left = self.tall - used - if genres { 28. } else { 0. } - 8.;
         let synopsis = ((left / LINE).floor().max(0.) as usize).min(self.most);
-        Fits { genres, synopsis }
+        Fits { genres, synopsis: if self.under { LINES_UNDER } else { synopsis } }
     }
 }
 
@@ -165,6 +180,14 @@ mod tests {
         }
         let smallest = room(Space::new(507., 347.));
         assert!(smallest.buttons + 48. <= 347. - crate::parts::DOCK_ROOM);
+    }
+
+    #[test]
+    fn on_a_phone_the_story_stands_under_the_buttons() {
+        let phone = plan(393., 805.);
+        assert!(phone.under && phone.about_width > phone.title_width + 100.);
+        assert_eq!(phone.fits(Told { title_lines: 2, others: true, genres: true }).synopsis, LINES_UNDER);
+        assert!(!plan(873., 393.).under && !plan(900., 700.).under && !plan(1707., 1067.).under);
     }
 
     #[test]

@@ -46,6 +46,7 @@ pub struct Monitor {
     pub peak: f64,
     pub whole: f64,
     pub rate: f64,
+    pub best: f64,
 }
 
 pub fn sane(nits: f64, usual: f64) -> f64 {
@@ -61,7 +62,8 @@ impl Monitor {
 #[cfg(any(test, not(windows)))]
 impl Monitor {
     pub fn plain(rate: f64) -> Self {
-        Self { hdr: Hdr::Unsure, white: USUAL_WHITE, peak: USUAL_PEAK, whole: USUAL_PEAK, rate: sane(rate, 0.) }
+        let rate = sane(rate, 0.);
+        Self { hdr: Hdr::Unsure, white: USUAL_WHITE, peak: USUAL_PEAK, whole: USUAL_PEAK, rate, best: 0. }
     }
 
     pub fn over_paper(rate: f64, headroom: f64) -> Self {
@@ -77,7 +79,7 @@ mod tests {
 
     #[test]
     fn only_an_hdr_screen_is_bright() {
-        let screen = Monitor { hdr: Hdr::Off, white: 200., peak: 600., whole: 400., rate: 60. };
+        let screen = Monitor { hdr: Hdr::Off, white: 200., peak: 600., whole: 400., rate: 60., best: 0. };
         for hdr in [Hdr::Off, Hdr::Cannot, Hdr::Unsure] {
             assert_eq!(Monitor { hdr, ..screen }.bright(), None);
         }

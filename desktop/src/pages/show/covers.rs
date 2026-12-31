@@ -66,14 +66,16 @@ pub fn of_season(season: &Season, kind: Option<&'static str>, width: f32, curren
 
 pub fn of_card(card: &Card, width: f32, current: bool, cx: &App) -> AnyElement {
     let poster = Poster::of(card, &clock());
-    let line = poster.score.as_ref().map_or(poster.line.clone(), |score| format!("{} · {score}", poster.line));
     let (show, id) = (alike(card), card.id);
     let mut face = cover_card(("alike", id as u64), card.title.clone(), width)
-        .line(line)
+        .line(poster.line)
         .image(shared(card.cover.as_ref()))
         .large(shared(card.cover_large.as_ref()))
         .colour(shared(card.color.as_ref()))
         .current(current);
+    if let Some(score) = poster.score {
+        face = face.score(score, false);
+    }
     if let Some(badge) = poster.badge {
         face = face.badge(badge, Tone::Air);
     }

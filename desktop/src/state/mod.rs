@@ -1,9 +1,11 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 pub mod fetching;
 pub mod links;
+pub mod pc;
 pub mod places;
 pub mod restart;
 pub mod saved;
@@ -11,7 +13,16 @@ pub mod store;
 pub mod tabs;
 pub mod undo;
 
+static HOME: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn live_in(home: PathBuf) {
+    HOME.set(home).ok();
+}
+
 pub fn folder(name: &str) -> Option<PathBuf> {
+    if let Some(home) = HOME.get() {
+        return Some(home.join("yoru-desktop").join(name));
+    }
     let named = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     let home = if cfg!(windows) {
         named("LOCALAPPDATA")?

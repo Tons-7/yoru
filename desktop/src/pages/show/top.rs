@@ -34,6 +34,7 @@ use crate::state::store::{Watch, watch};
 
 const NARROW: f32 = 1200.;
 const MORE: f32 = 100.;
+const ROW: f32 = 56.;
 const LINE: f32 = 20.;
 const APART: f32 = 8.;
 const LETTER: f32 = 7.6;
@@ -126,6 +127,7 @@ impl Top {
 
     fn buttons(&self, page: &Page, trailer: Option<Button>, space: Space, cx: &mut Context<Self>) -> Div {
         let class = space.class;
+        let under = plan::under(space);
         let show = acts::show_of(page).now(cx);
         let tight = class == Class::L && space.page < NARROW;
         let gets = !self.download.read(cx).nothing_out(cx);
@@ -149,7 +151,8 @@ impl Top {
             .items_center()
             .gap(u(8.))
             .children(trailer.map(|trailer| div().flex_none().child(trailer)))
-            .child(held(&self.list_at, status))
+            .when(under, |all| all.w_full())
+            .child(if under { held(&self.list_at, status.wide()).flex_1() } else { held(&self.list_at, status) })
             .when(class > Class::S, |all| {
                 all.child(held(&self.score_at, rate)).when(gets, |all| all.child(self.download.clone()))
             })
@@ -234,6 +237,10 @@ fn story_of(page: &Page) -> String {
     if text.trim().is_empty() { "No description yet.".into() } else { text }
 }
 
+fn story_width(plan: Plan) -> f32 {
+    plan.about_width - if plan.under { 0. } else { MORE }
+}
+
 fn in_a_row(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -271,10 +278,21 @@ fn facts(page: &Page, episodes: &[Episode], free: f32, cx: &App) -> Div {
         .children(all)
 }
 
-fn genres(page: &Page, cx: &App) -> Div {
+fn genres_that_fit(names: &[String], room: f32) -> usize {
+    let mut filled = 0.;
+    let fits = names.iter().take_while(|name| {
+        filled += name.chars().count() as f32 * LETTER;
+        let on = filled <= room;
+        filled += 2. * BETWEEN + DOT;
+        on
+    });
+    fits.count().max(1)
+}
+
+fn genres(page: &Page, room: f32, cx: &App) -> Div {
     let look = look::of(cx);
     let mut all: Vec<AnyElement> = Vec::new();
-    for (at, name) in page.facts.genres.iter().enumerate() {
+    for (at, name) in page.facts.genres.iter().take(genres_that_fit(&page.facts.genres, room)).enumerate() {
         if at > 0 {
             all.push(div().child("·").into_any_element());
         }
@@ -296,7 +314,7 @@ fn genres(page: &Page, cx: &App) -> Div {
 impl Top {
     fn story(&self, page: &Page, plan: Plan, fold: Fold, cx: &App) -> Option<Div> {
         let look = look::of(cx);
-        let wide = plan.about_width - MORE;
+        let wide = story_width(plan);
         let text = if fold.shown > 0. {
             let all = div().w(u(wide)).flex().flex_col().gap(u(APART)).children(paragraphs(&story_of(page)));
             div().h(u(fold.short + fold.extra)).overflow_hidden().child(all)
@@ -314,6 +332,11 @@ impl Top {
         } else {
             "chevron-down"
         });
+        if plan.under {
+            let more = div().mt(u(-8.)).ml(u(-16.)).flex().child(self.turns(more, open));
+            let all = div().mt(u(8.)).w(u(wide)).flex().flex_col().body_words().text_color(look.body);
+            return Some(all.child(text).child(more));
+        }
         Some(
             div()
                 .mt(u(8.))
@@ -337,11 +360,11 @@ impl Top {
     fn fold(&self, page: &Page, plan: Plan, window: &mut Window, cx: &mut Context<Self>) -> Fold {
         let shown = self.about.clone().update(cx, |about, cx| about.shown("story", window, cx));
         let lines = told(page, plan, window).synopsis;
-        if shown <= 0. {
+        if shown <= 0. && !plan.under {
             return Fold { lines, ..Fold::default() };
         }
         let text = story_of(page);
-        let tall = |text: &str| Letters::BODY.lines(text, plan.about_width - MORE, window) as f32 * LINE;
+        let tall = |text: &str| Letters::BODY.lines(text, story_width(plan), window) as f32 * LINE;
         let short = tall(&in_a_row(&text)).min(lines as f32 * LINE);
         let all = paragraphs(&text);
         let whole = all.iter().map(|text| tall(text)).sum::<f32>() + APART * (all.len().max(1) - 1) as f32;
@@ -400,8 +423,8 @@ impl Top {
                 )
             })
             .child(facts(&page, episodes, plan.free, cx))
-            .when(with_genres, |it| it.child(genres(&page, cx)))
-            .children(self.story(&page, plan, fold, cx))
+            .when(with_genres, |it| it.child(genres(&page, plan.title_width, cx)))
+            .children((!plan.under).then(|| self.story(&page, plan, fold, cx)).flatten())
     }
 }
 
@@ -448,33 +471,51 @@ impl Render for Top {
         let buttons = div()
             .absolute()
             .left(u(plan.buttons_left))
-            .top(u(room.buttons + fold.extra))
-            .h(u(48.))
+            .top(u(room.buttons + if plan.under { 0. } else { fold.extra }))
             .flex()
-            .items_center()
-            .gap(u(8.))
+            .map(|all| match plan.under {
+                true => all.w(u(space.content)).flex_col().gap(u(12.)),
+                false => all.h(u(48.)).items_center().gap(u(8.)),
+            })
             .child(self.play.clone())
             .children(rest)
             .children((page.is_some() && fold.lines == 0).then(|| {
                 let open = self.about.read(cx).is_open();
                 self.turns(icon_button("read-more", "info", "About").backed(), open)
             }));
+        let under = page.as_ref().filter(|_| plan.under).and_then(|page| self.story(page, plan, fold, cx));
+        let below = match (plan.under, page.is_some()) {
+            (true, true) => fold.short.max(LINE) + 40. + ROW,
+            (true, false) => 3. * LINE + 40. + ROW,
+            _ => 0.,
+        };
         div()
             .relative()
             .w_full()
-            .h(u(room.after + fold.extra))
+            .h(u(room.after + below + fold.extra))
             .child(self.scene.clone())
             .children(light)
             .child(landing(self.whole.read(cx).id, cover))
             .child(words)
             .children(on_art)
             .child(buttons)
+            .children(
+                under.map(|story| div().absolute().left(u(space.left())).top(u(room.buttons + 56. + ROW)).child(story)),
+            )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_whole_genres_are_shown() {
+        let names = ["Action", "Drama", "Fantasy", "Mystery"].map(String::from);
+        assert_eq!(genres_that_fit(&names, 600.), 4);
+        assert_eq!(genres_that_fit(&names, 209.), 3);
+        assert_eq!(genres_that_fit(&names, 10.), 1);
+    }
 
     #[test]
     fn a_narrow_window_keeps_the_facts_that_matter_most() {

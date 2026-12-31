@@ -11,8 +11,11 @@ use windows::Win32::Devices::Display::{
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6};
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
-use windows::core::Interface;
+use windows::Win32::Graphics::Gdi::{
+    DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsW, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+};
+use windows::core::{Interface, PCWSTR};
 
 use super::monitor_facts::{Hdr, LOOK_AGAIN, Monitor, USUAL_PEAK, USUAL_WHITE, sane};
 
@@ -30,7 +33,7 @@ struct Depth {
 pub struct Watch {
     window: isize,
     factory: Option<IDXGIFactory1>,
-    output: Option<(HMONITOR, DXGI_OUTPUT_DESC1)>,
+    output: Option<(HMONITOR, DXGI_OUTPUT_DESC1, f64)>,
     seen: Option<Monitor>,
     next: Option<Instant>,
 }
@@ -105,7 +108,7 @@ fn output(factory: &IDXGIFactory1, monitor: HMONITOR) -> Option<DXGI_OUTPUT_DESC
         .find(|about| about.Monitor == monitor)
 }
 
-fn read(about: &DXGI_OUTPUT_DESC1) -> Monitor {
+fn read(about: &DXGI_OUTPUT_DESC1, best: f64) -> Monitor {
     let hdr = about.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     let peak = sane(about.MaxLuminance as f64, USUAL_PEAK);
     let path = paths().into_iter().find(|path| is_on(path, &about.DeviceName));
@@ -120,7 +123,19 @@ fn read(about: &DXGI_OUTPUT_DESC1) -> Monitor {
         peak,
         whole: sane(about.MaxFullFrameLuminance as f64, peak),
         rate: path.as_ref().map_or(0., rate),
+        best,
     }
+}
+
+fn best_rate(screen: &[u16; 32]) -> f64 {
+    let mode = |which| {
+        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        unsafe { EnumDisplaySettingsW(PCWSTR(screen.as_ptr()), which, &mut mode) }.as_bool().then_some(mode)
+    };
+    let Some(now) = mode(ENUM_CURRENT_SETTINGS) else { return 0. };
+    let same = |mode: &DEVMODEW| (mode.dmPelsWidth, mode.dmPelsHeight) == (now.dmPelsWidth, now.dmPelsHeight);
+    let all = (0..).map_while(|at| mode(ENUM_DISPLAY_SETTINGS_MODE(at))).filter(same);
+    all.map(|mode| f64::from(mode.dmDisplayFrequency)).fold(0., f64::max)
 }
 
 impl Watch {
@@ -143,10 +158,11 @@ impl Watch {
             self.factory = unsafe { CreateDXGIFactory1() }.ok();
             self.output = None;
         }
-        if self.output.as_ref().is_none_or(|(known, _)| *known != monitor) {
-            self.output = output(self.factory.as_ref()?, monitor).map(|about| (monitor, about));
+        if self.output.as_ref().is_none_or(|(known, ..)| *known != monitor) {
+            let about = output(self.factory.as_ref()?, monitor);
+            self.output = about.map(|about| (monitor, about, best_rate(&about.DeviceName)));
         }
-        self.output.as_ref().map(|(_, about)| read(about))
+        self.output.as_ref().map(|(_, about, best)| read(about, *best))
     }
 }
 
@@ -161,5 +177,6 @@ mod tests {
         eprintln!("{screen:?}");
         assert_eq!(screen.bright().is_some(), screen.hdr == Hdr::On);
         assert!((0. ..1000.).contains(&screen.rate), "{screen:?}");
+        assert!(screen.best == 0. || screen.best + 1. >= screen.rate, "{screen:?}");
     }
 }

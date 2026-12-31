@@ -268,6 +268,10 @@ mod platform;
 #[path = "motion/linux.rs"]
 mod platform;
 
+#[cfg(target_os = "android")]
+#[path = "motion/android.rs"]
+mod platform;
+
 #[cfg(test)]
 mod tests {
     use super::*;

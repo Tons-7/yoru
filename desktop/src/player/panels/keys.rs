@@ -249,10 +249,22 @@ impl Shortcuts {
 }
 
 fn titled(title: &'static str, rows: Vec<Div>, look: &Look) -> Option<Div> {
-    (!rows.is_empty()).then(|| {
-        let title = div().px(u(8.)).pb(u(2.)).small_words().text_color(look.muted).child(title);
-        div().pb(u(16.)).child(title).children(rows)
-    })
+    let last = rows.len().checked_sub(1)?;
+    let rows = rows.into_iter().enumerate().map(|(at, row)| if at == last { row.border_b_0() } else { row });
+    let title = div()
+        .id(title)
+        .role(Role::Heading)
+        .aria_level(2)
+        .aria_label(title)
+        .pb(u(8.))
+        .strong_words()
+        .text_color(look.text)
+        .child(title);
+    Some(div().pb(u(20.)).child(title).child(boxed(look).children(rows)))
+}
+
+pub fn boxed(look: &Look) -> Div {
+    div().px(u(8.)).rounded(u(12.)).border_1().border_color(look.line).bg(look.control.opacity(0.35))
 }
 
 fn cap(key: String, look: &Look) -> Div {

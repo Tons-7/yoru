@@ -164,7 +164,7 @@ impl Notifications {
         }
     }
 
-    fn head(&self, notes: Option<&Notes>, look: &Look) -> impl IntoElement + use<> {
+    fn head(&self, notes: Option<&Notes>, narrow: bool, look: &Look) -> impl IntoElement + use<> {
         let unread = notes.map_or(0, |notes| notes.unread);
         let last = notes.map_or(0, |notes| notes.last);
         let any = !self.rows.is_empty();
@@ -174,7 +174,7 @@ impl Notifications {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(u(12.))
+            .gap(u(if narrow { 4. } else { 12. }))
             .child(
                 div()
                     .id("page-title")
@@ -348,7 +348,7 @@ impl Render for Notifications {
             _ if space.content >= 1500. => 340.,
             _ => 300.,
         };
-        let head = self.head(notes.as_deref(), &look);
+        let head = self.head(notes.as_deref(), space.narrow(), &look);
         let foot = self.foot(&got, &look, cx).map(|foot| self.track.hold("foot", foot, window, cx).pt(u(16.)));
         let main = div().child(self.main(&got, &clock, &look, window, cx)).children(foot);
         let body = if two {

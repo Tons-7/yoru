@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
+mod chip;
 mod choices;
 mod field;
+mod filters;
 mod notice;
 mod pill;
 mod pull;
@@ -22,8 +24,10 @@ use gpui::{App, Context, ElementId, Entity, Window};
 
 #[allow(unused_imports)]
 pub use self::{
+    chip::chip,
     choices::Choice,
     field::{Field, field},
+    filters::{Filters, filters},
     notice::{Notice, notice},
     pill::{Pill, TogglePill, pill, toggle_pill},
     row::{SettingGroup, SettingRow, setting_group, setting_row},

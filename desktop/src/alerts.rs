@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use futures::StreamExt as _;
 use gpui::prelude::*;
@@ -19,6 +20,9 @@ use crate::system::{News, post};
 const NEWEST: i64 = 100;
 const TEST: &str = "yoru-test";
 const NOTE: &str = "note=";
+const SEEN: &str = "alerts-seen";
+const LOOKS: usize = 24;
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 
 struct Ready {
     notice: Notice,
@@ -125,6 +129,40 @@ pub fn show_without_window(place: &Place, ids: &[i64]) -> bool {
         && ready
             .iter()
             .all(|ready| notices.show(&ready.notice).inspect_err(|error| eprintln!("alert: {error}")).is_ok())
+}
+
+fn since(notes: &[Note], seen: Option<i64>) -> (Vec<i64>, i64) {
+    let newest = notes.iter().map(|note| note.id).max().or(seen).unwrap_or_default();
+    let after = seen.unwrap_or(i64::MAX);
+    (notes.iter().filter(|note| note.id > after && !note.read).map(|note| note.id).collect(), newest)
+}
+
+fn newest(yoru: &Client, wait: bool) -> Reply<Vec<Note>> {
+    for _ in 0..if wait { LOOKS } else { 0 } {
+        std::thread::sleep(LOOK_AGAIN);
+        let notes = yoru.notes(NEWEST, false)?;
+        if !notes.checking {
+            return Ok(notes.items.to_vec());
+        }
+    }
+    yoru.notes(NEWEST, false).map(|notes| notes.items.to_vec())
+}
+
+pub fn check(place: &Place, show: bool) -> bool {
+    let Some(file) = crate::state::folder(SEEN) else { return false };
+    let notes = match newest(&Client::new(place.clone()), show) {
+        Ok(notes) => notes,
+        Err(fault) => {
+            eprintln!("alerts not checked: {fault}");
+            return false;
+        }
+    };
+    let seen = std::fs::read_to_string(&file).ok().and_then(|seen| seen.trim().parse().ok());
+    let (ids, newest) = since(&notes, seen);
+    if show && !ids.is_empty() && own::alerts_kept() && !(allowed() && show_without_window(place, &ids)) {
+        return false;
+    }
+    seen == Some(newest) || std::fs::write(&file, newest.to_string()).is_ok()
 }
 
 fn marked(link: &str, read: &[i64]) -> String {
@@ -343,6 +381,16 @@ mod tests {
             assert_eq!(unmarked(&marked(link, &[])), (link, None));
         }
         assert_eq!(unmarked("https://anilist.co/anime/21"), ("https://anilist.co/anime/21", None));
+    }
+
+    #[test]
+    fn only_what_is_new_since_the_last_look_is_told() {
+        let notes = [Note { read: true, ..note(9) }, note(8), note(7)];
+        assert_eq!(since(&notes, None), (vec![], 9));
+        assert_eq!(since(&notes, Some(6)), (vec![8, 7], 9));
+        assert_eq!(since(&notes, Some(9)), (vec![], 9));
+        assert_eq!(since(&notes, Some(40)), (vec![], 9));
+        assert_eq!((since(&[], None), since(&[], Some(4))), ((vec![], 0), (vec![], 4)));
     }
 
     #[test]

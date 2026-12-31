@@ -23,6 +23,7 @@ pub struct Segments<T: Clone + PartialEq + 'static> {
     value: T,
     parts: Vec<Part<T>>,
     wide: bool,
+    light: bool,
     off: Option<SharedString>,
     change: Option<Did<T>>,
 }
@@ -32,7 +33,8 @@ pub fn segments<T: Clone + PartialEq + 'static>(
     name: impl Into<SharedString>,
     value: T,
 ) -> Segments<T> {
-    Segments { id: id.into(), name: name.into(), value, parts: Vec::new(), wide: false, off: None, change: None }
+    let (id, name) = (id.into(), name.into());
+    Segments { id, name, value, parts: Vec::new(), wide: false, light: false, off: None, change: None }
 }
 
 impl<T: Clone + PartialEq + 'static> Segments<T> {
@@ -57,6 +59,10 @@ impl<T: Clone + PartialEq + 'static> Segments<T> {
         Self { wide: true, ..self }
     }
 
+    pub fn light(self) -> Self {
+        Self { light: true, ..self }
+    }
+
     pub fn off(self, why: impl Into<Option<SharedString>>) -> Self {
         Self { off: why.into(), ..self }
     }
@@ -75,6 +81,8 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segments<T> {
         let change = self.change.filter(|_| !off);
         let values: Vec<T> = self.parts.iter().map(|part| part.value.clone()).collect();
         let count = values.len();
+        let light = self.light;
+        let (tall, sides, round) = if light { (30., 12., 15.) } else { (34., 14., 8.) };
         let (fill, chosen_ink) =
             if look.plain { (look.accent, look.on_accent) } else { (look.control, look.control_text) };
         let spot = Spot::default();
@@ -84,7 +92,11 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segments<T> {
             .enumerate()
             .map(|(index, part)| {
                 let chosen = at == Some(index);
-                let ink = if chosen { chosen_ink } else { look.body };
+                let ink = match chosen {
+                    true => chosen_ink,
+                    false if light => look.muted,
+                    false => look.body,
+                };
                 let over = if chosen || look.plain { chosen_ink } else { look.text };
                 let press = change.clone().filter(|_| !chosen);
                 let value = part.value.clone();
@@ -108,14 +120,14 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segments<T> {
                     .child(
                         div()
                             .relative()
-                            .h(u(34.))
+                            .h(u(tall))
                             .w_full()
-                            .px(u(if part.only_icon { 11. } else { 14. }))
+                            .px(u(if part.only_icon { 11. } else { sides }))
                             .flex()
                             .items_center()
                             .justify_center()
                             .gap(u(8.))
-                            .rounded(u(8.))
+                            .rounded(u(round))
                             .whitespace_nowrap()
                             .label_words()
                             .when(chosen, |it| it.child(spot.here()))
@@ -152,19 +164,23 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segments<T> {
                     }
                 })
             })
+            .when(!light, |all| {
+                all.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(u(2.))
+                        .h(u(40.))
+                        .rounded(u(10.))
+                        .bg(look.card)
+                        .border_1()
+                        .border_color(look.line),
+                )
+            })
             .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(u(2.))
-                    .h(u(40.))
-                    .rounded(u(10.))
-                    .bg(look.card)
-                    .border_1()
-                    .border_color(look.line),
+                div().relative().when(!light, |all| all.px(u(3.))).flex().child(spot.mark(fill, round)).children(parts),
             )
-            .child(div().relative().px(u(3.)).flex().child(spot.mark(fill, 8.)).children(parts))
             .test_support()
     }
 }

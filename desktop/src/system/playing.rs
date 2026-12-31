@@ -357,6 +357,10 @@ mod platform;
 #[path = "playing/linux.rs"]
 mod platform;
 
+#[cfg(target_os = "android")]
+#[path = "playing/android.rs"]
+mod platform;
+
 #[cfg(test)]
 mod tests {
     use super::*;

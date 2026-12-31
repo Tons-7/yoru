@@ -631,6 +631,35 @@ func TestTurningOffThePauseWhileWatchingFreesTheQueue(t *testing.T) {
 	}
 }
 
+func TestDownloadsWaitForWiFiUnlessMobileDataIsAllowed(t *testing.T) {
+	h, _ := downloadsHarness(t)
+	ask := func(method, path, body string) map[string]any {
+		t.Helper()
+		code, got := h.call(t, method, path, body)
+		if code != http.StatusOK {
+			t.Fatalf("%s %s: HTTP %d %v", method, path, code, got)
+		}
+		return got
+	}
+	if ask("POST", "/api/network/mobile", `{"mobile":true}`)["mobile"] != true {
+		t.Fatal("downloads don't wait on mobile data")
+	}
+	if queue := ask("GET", "/api/download/queue", ""); queue["mobile"] != true || queue["paused"] != false {
+		t.Fatalf("the queue doesn't say what it waits for: %v", queue)
+	}
+	ask("POST", "/api/prefs", `{"key":"downloads.on_mobile_data","value":"continue"}`)
+	if h.server.downloader.Held() {
+		t.Error("the queue still waits after mobile data was allowed")
+	}
+	ask("POST", "/api/prefs", `{"key":"downloads.on_mobile_data","value":"wait"}`)
+	if !h.server.downloader.Held() {
+		t.Error("the queue goes on after mobile data was taken back")
+	}
+	if ask("POST", "/api/network/mobile", `{"mobile":false}`)["mobile"] != false || h.server.downloader.Held() {
+		t.Error("the queue still waits on Wi-Fi")
+	}
+}
+
 func TestArrangeQueueMovesAndPauses(t *testing.T) {
 	h, _ := downloadsHarness(t)
 	arrange := func(body string) int {

@@ -20,12 +20,12 @@ use crate::parts::layers;
 use crate::rules::search::{BOX_WAIT, forget, keeps_old_rows, long_enough, read_recent, remember};
 use crate::server::browse::Wanted;
 use crate::state::fetching::{BrowsePage, ContinueWatching, SearchMine, UpNext};
-use crate::state::links::{Magnet, Meaning, Site};
+use crate::state::links::{Episodes, Magnet, Meaning, Site};
 use crate::state::places::Place;
 use crate::state::store::{self, Look, Watch, Why, watch};
 use crate::state::tabs::How;
 
-const WIDTH: f32 = 720.;
+const WIDTH: f32 = 760.;
 const FROM_AFAR: i64 = 8;
 const RECENT: &str = "yoru.search.recent";
 const HINT: &str = "Search shows, episodes, settings";
@@ -39,6 +39,7 @@ pub struct Search {
     next: Watch<UpNext>,
     resuming: Watch<ContinueWatching>,
     cards: Option<(String, Watch<BrowsePage>)>,
+    named: Option<(String, Watch<BrowsePage>)>,
     saved: Option<Watch<SearchMine>>,
     wait: Task<()>,
     groups: Vec<Group>,
@@ -66,6 +67,12 @@ fn place_here(window: &Window, cx: &App) -> Place {
 pub fn open(window: &mut Window, cx: &mut App) {
     let text = if let Place::Browse(browse) = place_here(window, cx) { browse.wanted.text } else { String::new() };
     open_with(&text, window, cx);
+}
+
+pub fn turn(window: &mut Window, cx: &mut App) {
+    if !layers::close_search(window, cx) {
+        open(window, cx);
+    }
 }
 
 pub fn open_link(link: &str, window: &mut Window, cx: &mut App) {
@@ -124,6 +131,7 @@ impl Search {
             next: watch(UpNext, cx),
             resuming: watch(ContinueWatching, cx),
             cards: None,
+            named: None,
             saved: None,
             wait: Task::ready(()),
             groups: Vec::new(),
@@ -245,10 +253,39 @@ impl Search {
         Some((show, episode, film))
     }
 
+    fn ask_the_name(&mut self, typed: &str, cx: &mut Context<Self>) {
+        let answer = self.cards.as_ref().filter(|(asked, _)| asked == typed).map(|(_, cards)| cards.look(cx));
+        let name = match &answer {
+            Some(Look::Shown(found)) => {
+                let shelf = self.shelf.read(cx);
+                rows::name_to_ask(typed, &found.items, |name| !shelf.find(name, 1).is_empty())
+            }
+            _ => {
+                let name = Episodes::after_name(typed).map(|(name, _)| name);
+                return self.named = self.named.take().filter(|(asked, _)| Some(asked) == name.as_ref());
+            }
+        };
+        if self.named.as_ref().map(|(asked, _)| asked) != name.as_ref() {
+            self.named = name.map(|name| {
+                let wanted = Wanted { text: name.clone(), ..Wanted::default() };
+                (name, watch(BrowsePage(wanted, 1, FROM_AFAR), cx))
+            });
+        }
+    }
+
+    pub(super) fn words_for_all(&self, typed: &str, cx: &App) -> String {
+        let asked = self.cards.as_ref().filter(|(asked, _)| asked == typed);
+        let none = asked.and_then(|(_, cards)| cards.data(cx)).is_some_and(|found| found.items.is_empty());
+        let name = self.named.as_ref().filter(|_| none).map(|(name, _)| name.clone());
+        name.unwrap_or_else(|| typed.to_string())
+    }
+
     fn learn(&mut self, cx: &mut Context<Self>) {
         let raw = self.typed(cx);
         let meaning = self.meaning(&raw, cx);
         let typed = if let Meaning::Search(words) = &meaning { words.clone() } else { raw.clone() };
+        self.ask_the_name(&typed, cx);
+        let named = self.named.as_ref().map(|(_, cards)| cards.look(cx));
         let look = self.cards.as_ref().map(|(_, cards)| cards.look(cx));
         let failed = matches!(look, Some(Look::Failed(_) | Look::Away));
         if failed && self.saved.is_none() {
@@ -257,6 +294,15 @@ impl Search {
         let old = matches!(look, Some(Look::Old(_, Why::Before)))
             || self.cards.as_ref().is_some_and(|(asked, _)| *asked != typed);
         let cards = look.as_ref().and_then(Look::data).cloned();
+        let cards = match &named {
+            Some(Look::Loading) if cards.as_ref().is_some_and(|found| found.items.is_empty()) => None,
+            Some(Look::Shown(by_name)) if cards.as_ref().is_some_and(|found| found.items.is_empty()) => {
+                Some(by_name.clone())
+            }
+            _ => cards,
+        };
+        let named = named.as_ref().and_then(Look::data).cloned();
+        let see_all = self.words_for_all(&typed, cx);
         let saved = self.saved.as_ref().and_then(|saved| saved.data(cx));
         let saved_failed =
             self.saved.as_ref().is_some_and(|saved| matches!(saved.look(cx), Look::Failed(_) | Look::Away));
@@ -271,6 +317,8 @@ impl Search {
             recent: &recent,
             cards: cards.as_ref().map(|found| found.items.as_slice()),
             cards_old: old,
+            named: named.as_ref().map(|found| found.items.as_slice()).unwrap_or_default(),
+            see_all: &see_all,
             failed,
             saved: saved.as_ref().map(|list| list.as_slice()),
             saved_failed,

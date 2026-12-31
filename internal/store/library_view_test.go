@@ -297,13 +297,17 @@ func TestLibraryFiltersByFormatAiringSeasonGenreAndDisk(t *testing.T) {
 		f    LibraryFilter
 		want []int
 	}{
-		{"TV takes short TV too", LibraryFilter{Format: "TV"}, []int{1}},
-		{"films", LibraryFilter{Format: "MOVIE"}, []int{2}},
+		{"TV takes short TV too", LibraryFilter{Formats: []string{"TV"}}, []int{1}},
+		{"films", LibraryFilter{Formats: []string{"MOVIE"}}, []int{2}},
+		{"either format", LibraryFilter{Formats: []string{"MOVIE", "OVA"}}, []int{2, 3}},
 		{"airing now", LibraryFilter{Airing: true}, []int{1}},
-		{"a season", LibraryFilter{Year: 2025, Season: "FALL"}, []int{1, 3}},
-		{"a genre", LibraryFilter{Genre: "Drama"}, []int{2, 3}},
+		{"a season", LibraryFilter{Years: []int{2025}, Seasons: []string{"FALL"}}, []int{1, 3}},
+		{"either year", LibraryFilter{Years: []int{2024, 2025}}, []int{1, 2, 3}},
+		{"either season", LibraryFilter{Seasons: []string{"SPRING", "WINTER"}}, []int{2}},
+		{"a genre", LibraryFilter{Genres: []string{"Drama"}}, []int{2, 3}},
+		{"every genre", LibraryFilter{Genres: []string{"Drama", "Action"}}, []int{3}},
 		{"on disk", LibraryFilter{Downloaded: true}, []int{3}},
-		{"with a status", LibraryFilter{Genre: "Action", Status: "CURRENT"}, []int{1, 3}},
+		{"with a status", LibraryFilter{Genres: []string{"Action"}, Status: "CURRENT"}, []int{1, 3}},
 	} {
 		tc.f.Sort = "title"
 		page, err := s.Library(ctx, tc.f, all)

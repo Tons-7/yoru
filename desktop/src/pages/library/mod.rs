@@ -70,7 +70,6 @@ struct Carry {
     place: places::Library,
     picked: Picked<i64>,
     order: Option<Arc<Vec<i64>>>,
-    filters: bool,
 }
 
 #[derive(Default)]
@@ -143,7 +142,6 @@ pub struct Library {
     lane: usize,
     picked: Picked<i64>,
     pull: Option<Pull>,
-    filters: bool,
     restore: Option<f32>,
     scrolled: f32,
     sizing: Option<(Col, f32, f32)>,
@@ -242,7 +240,6 @@ impl Library {
             lane: 0,
             picked: carry.picked,
             pull: None,
-            filters: carry.filters,
             restore: Some(spot.scroll(cx).offset).filter(|offset| *offset > 0.),
             scrolled: 0.,
             sizing: None,
@@ -332,7 +329,7 @@ impl Library {
             return;
         }
         let place = places::Library { shelf, page: 0 };
-        if window.last_input_was_keyboard() {
+        if window.last_input_was_keyboard() || layers::any(window, cx) {
             self.write_text(&place.shelf.text, window, cx);
             self.take(place.shelf, cx);
             return self.write_place(window, cx);
@@ -341,7 +338,6 @@ impl Library {
             place: place.clone(),
             picked: std::mem::take(&mut self.picked),
             order: self.told.order.clone().or(self.carried.clone()),
-            filters: self.filters,
         };
         cx.default_global::<Carried>().0 = Some(carry);
         nav::change(Place::Library(place), window, cx);

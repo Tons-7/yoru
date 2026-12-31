@@ -6,6 +6,7 @@ use gpui_kit::TestSupportExt as _;
 
 use super::Episodes;
 use super::doing::{self, Done, Failed};
+use crate::here::the_pc;
 use crate::look::{self, Words, u};
 use crate::parts::button::{Button, button, icon_button};
 use crate::parts::toast;
@@ -293,7 +294,7 @@ impl Episodes {
             false => self.picks.download_label(self.to_get().len(), self.told.guest),
         });
         let nothing = !none && self.to_get().is_empty();
-        let no_get = why().or(nothing.then(|| "They are on the PC or already queued".into()));
+        let no_get = why().or(nothing.then(|| format!("They are on {} or already queued", the_pc()).into()));
         let mark = self.told.through.as_ref().filter(|_| !none).map(|mark| {
             button("mark-picked", mark.label.clone())
                 .plain()

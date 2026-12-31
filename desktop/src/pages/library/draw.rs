@@ -10,10 +10,10 @@ use gpui_kit::component::scroll::Scrollbar;
 
 use super::sift::{self, Line};
 use super::views::{self, HEAD, View};
-use super::{ACROSS, HEADING, Library, RIM, least_cover};
+use super::{ACROSS, HEADING, Library, RIM, least_cover, line};
 use crate::actions::{self, Thing};
 use crate::frame::CloseTop;
-use crate::look::{self, Words, u};
+use crate::look::{self, u};
 use crate::nav;
 use crate::parts::button::{button, icon_button};
 use crate::parts::card::Tone;
@@ -32,13 +32,16 @@ use crate::state::store::Look;
 const ASIDE: f32 = 16.;
 
 impl Library {
-    fn head(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let look = look::of(cx);
+    fn head(&self, bare: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let space = Space::of(window);
+        let finds = (!bare && line::roomy(space)).then(|| self.finds(space, cx));
+        let finds = finds.map(|finds| div().flex().flex_none().items_center().gap(u(8.)).mr(u(4.)).children(finds));
         let place = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let measured = place.clone();
         let more = div()
             .relative()
             .flex_none()
+            .mr(u(-12.))
             .child(canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {}).absolute().size_full())
             .child(icon_button("page-more", "ellipsis", "More for the library").opens(false).on_click(
                 cx.listener(move |page, _, window, cx| page.page_menu(At::UnderRight(place.get()), window, cx)),
@@ -48,19 +51,9 @@ impl Library {
             .flex_none()
             .flex()
             .items_center()
-            .gap(u(24.))
-            .child(
-                div()
-                    .id("page-title")
-                    .role(Role::Heading)
-                    .aria_level(1)
-                    .aria_label("Library")
-                    .flex_none()
-                    .title_words()
-                    .text_color(look.text)
-                    .child("Library"),
-            )
+            .child(views::title("Library", window, cx))
             .child(views::switcher(View::Mine))
+            .children(finds)
             .child(more)
     }
 
@@ -306,7 +299,7 @@ impl Render for Library {
                     .pr(u(space.class.side()))
                     .flex()
                     .flex_col()
-                    .child(self.head(cx))
+                    .child(self.head(bare, window, cx))
                     .children(lines.map(|lines| div().flex_none().child(lines)))
                     .children(stale.map(|stale| div().flex_none().pb(u(8.)).child(stale)))
                     .child(body),

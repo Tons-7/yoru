@@ -44,6 +44,15 @@ pub fn download_anyway(cx: &mut App) {
         .send(cx);
 }
 
+pub fn use_mobile_data(cx: &mut App) {
+    const KEY: &str = "downloads.on_mobile_data";
+    change(|yoru| yoru.set_pref(0, KEY, "continue"))
+        .show::<DownloadsNow>(|_, traffic| queue(traffic, |queue| queue.mobile = false))
+        .show::<PrefsOf>(|_, prefs| crate::pages::settings::put(prefs, KEY, "continue"))
+        .failing("Couldn't start downloading")
+        .send(cx);
+}
+
 fn reorder(items: &mut [Queued], order: &[String]) {
     let rank = |wish: &Queued| order.iter().position(|id| *id == line_id(wish));
     let mut spots: Vec<(usize, usize)> =

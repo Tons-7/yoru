@@ -291,7 +291,7 @@ impl Player {
         layers::menu("Small player", items, at, window, cx);
     }
 
-    fn small_lines(&self, end: Option<&EndWords>, cx: &Context<Self>) -> (SharedString, SharedString, bool) {
+    pub fn small_lines(&self, end: Option<&EndWords>, cx: &Context<Self>) -> (SharedString, SharedString, bool) {
         let core = self.core.read(cx);
         let facts = core.facts();
         if let Some(end) = end {

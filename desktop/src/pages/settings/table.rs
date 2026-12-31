@@ -1,4 +1,4 @@
-use super::own;
+use super::{own, pc};
 use crate::rules::options::Kind;
 use crate::state::places::Tab;
 
@@ -89,7 +89,17 @@ pub fn icon(tab: Tab) -> &'static str {
     }
 }
 
-pub const OWN: [OwnRow; 7] = [
+pub const OWN: [OwnRow; 8] = [
+    OwnRow {
+        id: pc::ROW,
+        key: pc::ROW,
+        kind: Kind::Action,
+        default: "",
+        choices: &[],
+        title: "Yoru on your PC",
+        about: "",
+        words: "computer connect pair wifi server address remote",
+    },
     OwnRow {
         id: "own.menu",
         key: own::MENU,
@@ -190,7 +200,7 @@ pub const SAID: [(&str, &str); 23] = [
     ("Until then the QR code uses the plain link.", "Until then the code uses the plain link."),
 ];
 
-pub static GROUPS: [Group; 44] = [
+pub static GROUPS: [Group; 45] = [
     group(
         Tab::Playback,
         "When an episode ends",
@@ -350,7 +360,12 @@ pub static GROUPS: [Group; 44] = [
         "Picked by Quality and releases.",
         &[it("autodownload.enabled"), it("autodownload.wait_hours"), it("auto-download-preview")],
     ),
-    group(Tab::Downloads, "Queue", "", &[it("downloads.while_watching"), it("downloads.parallel")]),
+    group(
+        Tab::Downloads,
+        "Queue",
+        "",
+        &[it("downloads.on_mobile_data"), it("downloads.while_watching"), it("downloads.parallel")],
+    ),
     group(
         Tab::Downloads,
         "Connection",
@@ -378,6 +393,7 @@ pub static GROUPS: [Group; 44] = [
     ),
     group(Tab::Storage, "Clean up", "", &[it("in-use"), it("orphaned-files")]),
     group(Tab::Storage, "Where things go", "", &[it("folders")]),
+    group(Tab::Devices, "Your PC", "", &[it(pc::ROW)]),
     group(
         Tab::Devices,
         "Watch on your phone or TV",
@@ -430,6 +446,24 @@ pub static GROUPS: [Group; 44] = [
         &[it("sources")],
     ),
     folded(Tab::About, "Background jobs", "Syncing, release checks and data mirrors.", &[it("jobs")]),
+];
+
+pub const NOT_ON_A_PHONE: [&str; 15] = [
+    "allow-devices",
+    "pairing-link",
+    "pair-device",
+    "proxy",
+    "https",
+    "firewall",
+    "approval",
+    "known-devices",
+    "paired-devices",
+    "window.mode",
+    "window.on_close",
+    "start-at-sign-in",
+    "start-menu",
+    "power.awake_watching",
+    "power.awake_downloading",
 ];
 
 pub const PHONES_PLAY: &str = "On mobile data and Streaming quality are set on each phone, in its own Yoru.";
@@ -522,7 +556,8 @@ mod tests {
     #[test]
     fn own_rows_offer_their_default() {
         for row in &OWN {
-            let known = row.kind == Kind::Switch || row.choices.iter().any(|(value, _)| *value == row.default);
+            let known = matches!(row.kind, Kind::Switch | Kind::Action)
+                || row.choices.iter().any(|(value, _)| *value == row.default);
             assert!(known, "{}", row.id);
             assert!(ids().contains(&row.id), "{}", row.id);
         }

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     Anchor, AnyElement, App, Bounds, Context, DispatchPhase, Div, Entity, FocusHandle, Focusable, Global, Hsla,
-    MouseMoveEvent, Pixels, Point, Role, SharedString, Size, Subscription, Task, WeakEntity, Window, WindowId,
-    anchored, canvas, deferred, div, linear_color_stop, linear_gradient, point, px,
+    MouseMoveEvent, Pixels, Point, Role, SharedString, Size, StyledText, Subscription, Task, WeakEntity, Window,
+    WindowId, canvas, deferred, div, linear_color_stop, linear_gradient, point, px,
 };
 use gpui_kit::TestSupportExt as _;
 
@@ -15,11 +15,11 @@ use crate::images::picture;
 use crate::look::{self, Look, Words, u};
 use crate::nav;
 use crate::pages::settings::own;
-use crate::parts::button::button;
+use crate::parts::button::{button, icon_button};
 use crate::parts::card::{Tone, badge};
 use crate::parts::controls::skeleton;
-use crate::parts::icon;
 use crate::parts::layers::{self, At};
+use crate::parts::{grow, icon, motion};
 use crate::rules::downloads::Row;
 use crate::rules::library::play_label;
 use crate::rules::show::Hover;
@@ -38,6 +38,8 @@ const MOVED: f32 = 4.;
 const MOST_SPOTS: usize = 600;
 const LOW: f32 = 120.;
 const OVER_PAGE: usize = 50;
+const BEGINS: f32 = 0.7;
+const GONE: f32 = 0.02;
 
 #[derive(Default)]
 struct Infos {
@@ -87,6 +89,7 @@ struct Rest {
     bounds: Option<Bounds<Pixels>>,
     placed: Option<Bounds<Pixels>>,
     face: Option<Entity<Face>>,
+    leaves: Option<(Bounds<Pixels>, Entity<Face>)>,
     by_key: bool,
     on_item: bool,
     on_card: bool,
@@ -127,6 +130,7 @@ impl Rest {
             bounds: None,
             placed: None,
             face: None,
+            leaves: None,
             by_key: false,
             on_item: false,
             on_card: false,
@@ -205,7 +209,7 @@ impl Rest {
         if self.face.is_none() {
             self.fill(cx);
         }
-        (self.placed, self.by_key) = (Some(bounds), by_key);
+        (self.placed, self.by_key, self.leaves) = (Some(bounds), by_key, None);
         self.wait = None;
         let here = id_of(window);
         let rest = cx.weak_entity();
@@ -221,12 +225,15 @@ impl Rest {
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
-        let was = self.placed.take().is_some();
+        let was = self.placed.take();
+        if let Some(placed) = was {
+            self.leaves = self.face.take().filter(|_| !self.by_key).map(|face| (placed, face));
+        }
         (self.face, self.wait, self.by_key, self.on_card) = (None, None, false, false);
         if self.keys.take().is_some() && open_one(cx).is_some_and(|open| open == cx.entity()) {
             cx.default_global::<Infos>().open = None;
         }
-        if was {
+        if was.is_some() {
             cx.notify();
         }
     }
@@ -288,29 +295,55 @@ fn place(item: Bounds<Pixels>, window: Size<Pixels>, one: Pixels, anywhere: bool
     })
 }
 
-fn floating(rest: &Entity<Rest>, window: &Window, cx: &App) -> Option<AnyElement> {
+fn beside(item: Bounds<Pixels>, anchor: Anchor, at: Point<Pixels>, one: Pixels) -> Option<Bounds<Pixels>> {
+    let own = Size { width: one * WIDTH * BEGINS, height: item.size.height };
+    match anchor {
+        Anchor::TopLeft if at.x > item.right() => Some(Bounds::new(point(at.x, item.top()), own)),
+        Anchor::TopRight if at.x < item.left() => Some(Bounds::new(point(at.x - own.width, item.top()), own)),
+        _ => None,
+    }
+}
+
+fn floating(rest: &Entity<Rest>, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let own = rest.read(cx);
-    let (item, face) = (own.placed?, own.face.clone()?);
+    let by_key = own.by_key;
+    let (item, face, stays) = match (own.placed, own.face.clone(), own.leaves.clone()) {
+        (Some(item), Some(face), _) => (item, face, true),
+        (_, _, Some((item, face))) => (item, face, false),
+        _ => return None,
+    };
+    let shown = if by_key { 1. } else { motion::grown("info-here", stays, window, cx) };
+    if !stays && shown < GONE {
+        rest.update(cx, |rest, _| rest.leaves = None);
+        return None;
+    }
     let one = window.rem_size() / 16.;
     let (anchor, at) = place(item, window.viewport_size(), one, true)?;
+    let own = rest.read(cx);
     let look = look::of(cx);
-    let (hovering, leaving) = (rest.downgrade(), rest.downgrade());
-    let card = div()
-        .id("info-card")
-        .role(Role::Group)
-        .aria_label(format!("About {}", own.thing.title()))
-        .occlude()
+    let body = div()
         .w(u(WIDTH))
         .max_h(window.viewport_size().height - one * GAP * 2.)
+        .p(px(1.))
         .flex()
         .flex_col()
         .overflow_hidden()
         .rounded(u(16.))
-        .bg(look.float)
-        .border_1()
-        .border_color(look.line)
-        .shadow(look.floating())
         .text_color(look.text)
+        .opacity(grow::words(shown, stays));
+    let place = grow::Place::Beside { anchor, at, margin: one * GAP };
+    let fill = grow::Face { fill: look.float, line: look.line, round: one * 16., shadow: look.floating() };
+    if !stays {
+        let card = body.child(face);
+        let over = grow::grow("info-grow", place, shown, fill, card).from(beside(item, anchor, at, one)).stays(false);
+        return Some(deferred(over).with_priority(OVER_PAGE).into_any_element());
+    }
+    let (hovering, leaving) = (rest.downgrade(), rest.downgrade());
+    let card = body
+        .id("info-card")
+        .role(Role::Group)
+        .aria_label(format!("About {}", own.thing.title()))
+        .occlude()
         .on_hover(move |on, _, cx| {
             hovering
                 .update(cx, |rest, cx| {
@@ -328,7 +361,7 @@ fn floating(rest: &Entity<Rest>, window: &Window, cx: &App) -> Option<AnyElement
         })
         .child(face)
         .test_support();
-    let over = anchored().anchor(anchor).position(at).snap_to_window_with_margin(one * GAP).child(card);
+    let over = grow::grow("info-grow", place, shown, fill, card).from(beside(item, anchor, at, one));
     Some(deferred(over).with_priority(OVER_PAGE).into_any_element())
 }
 
@@ -418,9 +451,11 @@ fn state_tone(status: Option<&str>) -> Tone {
     }
 }
 
-fn outside(id: i64, mal: Option<i64>) -> Vec<(&'static str, String)> {
-    let mal = mal.filter(|mal| *mal > 0).map(|mal| ("MyAnimeList", format!("https://myanimelist.net/anime/{mal}")));
-    let anilist = (id > 0).then(|| ("AniList", format!("https://anilist.co/anime/{id}")));
+fn outside(id: i64, mal: Option<i64>) -> Vec<(&'static str, &'static str, String)> {
+    let mal = mal
+        .filter(|mal| *mal > 0)
+        .map(|mal| ("MyAnimeList", "myanimelist", format!("https://myanimelist.net/anime/{mal}")));
+    let anilist = (id > 0).then(|| ("AniList", "anilist", format!("https://anilist.co/anime/{id}")));
     mal.into_iter().chain(anilist).collect()
 }
 
@@ -445,6 +480,13 @@ fn later(run: impl Fn(&mut Window, &mut App) + Clone + 'static) -> impl Fn(&gpui
 
 fn small(words: impl Into<SharedString>, ink: Hsla) -> Div {
     div().small_words().text_color(ink).child(words.into())
+}
+
+fn starred(facts: &[&str], ink: Hsla) -> StyledText {
+    let line = facts.join(" · ").replace("★ ", "★\u{a0}");
+    let gold =
+        line.find('★').map(|from| (from..line[from..].find(" · ").map_or(line.len(), |to| from + to), ink.into()));
+    StyledText::new(line).with_highlights(gold)
 }
 
 impl Face {
@@ -481,34 +523,32 @@ impl Face {
         }
     }
 
-    fn foot(&self, show: &Show, plays: Option<(i64, String)>, look: &Look) -> Div {
+    fn links(show: &Show) -> Div {
+        let links = outside(show.id, show.mal).into_iter().map(|(name, sign, link)| {
+            icon_button(name, sign, format!("Open on {name}")).on_click(move |_, _, cx| cx.open_url(&link))
+        });
+        div().ml_auto().mr(u(-8.)).my(u(-9.)).flex().flex_none().children(links)
+    }
+
+    fn foot(show: &Show, plays: Option<(i64, String)>, look: &Look) -> Div {
         let id = show.id;
-        let links = outside(id, show.mal).into_iter().map(|(name, link)| {
-            button(name, name).plain().after("external-link").on_click(move |_, _, cx| cx.open_url(&link))
+        let own = plays.is_none();
+        let details = button("details", "Details").on_click(later(move |window, cx| go(Place::Show(id), window, cx)));
+        let main = plays.map(|(episode, words)| {
+            let main = button("play", words).main().icon("play").wide();
+            div().flex_1().min_w_0().child(main.on_click(later(move |window, cx| play(id, episode, window, cx))))
         });
         div()
             .flex_none()
             .px(u(16.))
-            .pt(u(8.))
-            .pb(u(8.))
+            .py(u(10.))
             .border_t_1()
             .border_color(look.line)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(u(8.))
-                    .children(plays.map(|(episode, words)| {
-                        button("play", words)
-                            .main()
-                            .icon("play")
-                            .on_click(later(move |window, cx| play(id, episode, window, cx)))
-                    }))
-                    .child(button("details", "Details").on_click(later(move |window, cx| {
-                        go(Place::Show(id), window, cx);
-                    }))),
-            )
-            .child(div().ml(u(-16.)).flex().flex_wrap().children(links))
+            .flex()
+            .items_center()
+            .gap(u(8.))
+            .children(main)
+            .child(if own { div().flex_1().child(details.wide()) } else { div().flex_none().child(details) })
     }
 
     fn picture(&self, hover: &Hover, look: &Look, cx: &App) -> Div {
@@ -546,7 +586,7 @@ impl Face {
             )
     }
 
-    fn numbers(hover: &Hover, look: &Look) -> Option<Div> {
+    fn numbers(hover: &Hover, show: &Show, look: &Look) -> Div {
         let chip = |words: SharedString| {
             div()
                 .h(u(26.))
@@ -565,8 +605,8 @@ impl Face {
             chip(SharedString::default()).child(star).child(score)
         });
         let rest = [&hover.episodes, &hover.length].into_iter().flatten().cloned().map(|words| chip(words.into()));
-        let all: Vec<Div> = score.into_iter().chain(rest).collect();
-        (!all.is_empty()).then(|| div().flex().flex_wrap().gap(u(6.)).children(all))
+        let chips = div().flex_1().min_w_0().flex().flex_wrap().gap(u(6.)).children(score).children(rest);
+        div().min_h(u(26.)).flex().items_center().gap(u(6.)).child(chips).child(Self::links(show))
     }
 
     fn whole_show(&self, look: &Look, cx: &App) -> Div {
@@ -609,6 +649,7 @@ impl Face {
         let waiting = matches!(told, Known::Loading).then(|| skeleton("waiting").block(None, 80.));
         let failed = matches!(told, Known::Failed(_) | Known::Away)
             .then(|| small("Couldn't load more about this show.", look.muted));
+        let known = Show { mal: card.mal_id.or(show.mal), ..show };
         let words = div()
             .id("words")
             .flex_1()
@@ -634,14 +675,13 @@ impl Face {
                         all.child(small(hover.other_title.clone(), look.muted).truncate())
                     }),
             )
-            .children(Self::numbers(&hover, look))
+            .child(Self::numbers(&hover, &known, look))
             .children(coming)
             .children(synopsis)
             .children(waiting)
             .children(failed)
             .when(!hover.rows.is_empty(), |all| all.child(div().flex().flex_col().gap(u(4.)).children(rows)))
             .children(watched);
-        let known = Show { mal: card.mal_id.or(show.mal), ..show };
         let plays = self.plays(&known, &hover);
         div()
             .flex()
@@ -649,7 +689,7 @@ impl Face {
             .min_h_0()
             .child(self.picture(&hover, look, cx))
             .child(words)
-            .child(self.foot(&known, plays, look))
+            .child(Self::foot(&known, plays, look))
     }
 
     fn one_episode(&self, it: &Episode, look: &Look, cx: &App) -> Div {
@@ -658,6 +698,7 @@ impl Face {
         let still = if it.spoiler { still.soft() } else { still };
         let named = !it.title.is_empty() && it.title != format!("Episode {}", it.shown);
         let facts: Vec<&str> = it.facts.iter().map(String::as_str).filter(|words| !words.is_empty()).collect();
+        let known = Show { mal: self.show.mal, ..self.show.now(cx) };
         let words = div()
             .id("words")
             .flex_1()
@@ -671,10 +712,18 @@ impl Face {
             .gap(u(8.))
             .child(
                 div()
-                    .child(small(format!("Episode {}", it.shown), look.muted))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(small(format!("Episode {}", it.shown), look.muted).flex_1().min_w_0())
+                            .child(Self::links(&known)),
+                    )
                     .when(named, |all| all.child(div().strong_words().text_color(look.text).child(it.title.clone()))),
             )
-            .when(!facts.is_empty(), |all| all.child(small(facts.join(" · ").replace("★ ", "★\u{a0}"), look.muted)))
+            .when(!facts.is_empty(), |all| {
+                all.child(div().small_words().text_color(look.muted).child(starred(&facts, look.wait)))
+            })
             .when(!it.synopsis.is_empty(), |all| {
                 all.child(div().body_words().text_color(look.body).child(it.synopsis.clone()))
             })
@@ -682,14 +731,13 @@ impl Face {
         let art = div().relative().flex_none().w_full().h(u(191.)).rounded_t(u(15.)).bg(look.card);
         let art = art.child(still.size_full().rounded_t(u(15.)));
         let plays = it.out.then(|| (it.number, play_label(it.number, it.started, it.show.film())));
-        let known = Show { mal: self.show.mal, ..self.show.now(cx) };
         div()
             .flex()
             .flex_col()
             .min_h_0()
             .when(it.picture.is_some(), |all| all.child(art))
             .child(words)
-            .child(self.foot(&known, plays, look))
+            .child(Self::foot(&known, plays, look))
     }
 }
 
@@ -733,8 +781,9 @@ mod tests {
     fn links_only_where_the_show_is_known() {
         assert!(outside(-3, None).is_empty());
         let both = outside(5, Some(7));
-        assert_eq!(both[0].1, "https://myanimelist.net/anime/7");
-        assert_eq!(both[1].1, "https://anilist.co/anime/5");
+        assert_eq!(both[0].2, "https://myanimelist.net/anime/7");
+        assert_eq!(both[1].2, "https://anilist.co/anime/5");
+        assert!(both.iter().all(|(_, sign, _)| crate::assets::has_icon(sign)));
         assert_eq!(outside(5, Some(0)).len(), 1);
     }
 }

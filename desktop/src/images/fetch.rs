@@ -6,6 +6,7 @@ use std::time::Duration;
 use ureq::http::{HeaderMap, Request, StatusCode};
 
 use super::shelf::Stamp;
+use crate::server::owner;
 
 const LARGEST: u64 = 20 << 20;
 const PIECE: usize = 64 << 10;
@@ -135,9 +136,15 @@ impl Web {
         let base = place.base.trim_end_matches('/');
         let ours = !base.is_empty() && url.strip_prefix(base).is_some_and(|rest| rest.starts_with(['/', '?']));
         let mut request = Request::get(url);
+        if ours && owner::too_early(url) {
+            return Err(Miss::Later(RETRY));
+        }
         if ours {
             for (name, value) in &place.headers {
                 request = request.header(name, value);
+            }
+            if let Some(key) = owner::key_for(url) {
+                request = request.header(owner::HEADER, key);
             }
         }
         if let Some(before) = before {

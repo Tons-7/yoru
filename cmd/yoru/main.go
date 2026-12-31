@@ -671,6 +671,10 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	} else if noted > 0 {
 		log.Info("episodes that share a file with another one", "count", noted)
 	}
+	if os.Getenv("YORU_MOBILE_DATA") == "1" {
+		prefs, err := st.Prefs(ctx, 0)
+		downloader.SetMetered(ctx, err != nil || prefs.String("downloads.on_mobile_data") != "continue")
+	}
 	downloader.Quiet(ctx)
 
 	watcher.WithDownloader(downloader)

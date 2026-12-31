@@ -282,6 +282,7 @@ fn facts(core: &Core, status: &Status, wish: smooth::Wish, mode: &str) -> Facts 
         fps,
         shown_fps: (motion.shown > 0).then_some(f64::from(motion.shown)),
         screen: wish.screen,
+        best_screen: core.screen().map_or(0., |screen| screen.best_rate()),
         method: core.made().map_or_else(|| METHOD.into(), |made| converted::method(&made.plan, core.asked()).into()),
         source: source_words(status).into(),
         picture: core.screen().map(|screen| softened_words(&screen.softening())).unwrap_or_default(),

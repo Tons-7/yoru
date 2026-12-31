@@ -1,14 +1,20 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Axis, CursorStyle, DispatchPhase, EntityId, Hitbox, HitboxBehavior, MouseButton, MouseDownEvent,
+    App, Axis, Bounds, CursorStyle, DispatchPhase, EntityId, Hitbox, HitboxBehavior, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, TouchPhase, Window, canvas,
-    point, px,
+    fill, point, px, relative, size,
 };
 
+use crate::look::{self, u};
+
+const BAR: f32 = 20.;
+const THIN: f32 = 3.;
+const BUSY: f32 = 8.;
+const SHORTEST: f32 = 48.;
 const SPEED: f32 = 16.;
 const LONGEST: f32 = 0.05;
 const SIDEWAYS: f32 = 2.;
@@ -34,6 +40,13 @@ pub struct Glide {
     trip: Rc<RefCell<Option<Trip>>>,
     grab: Rc<RefCell<Option<Grab>>>,
     swipe: Rc<RefCell<Swipe>>,
+    bar: Rc<Cell<Bar>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Bar {
+    grip: Option<f32>,
+    over: bool,
 }
 
 #[derive(Default)]
@@ -103,7 +116,7 @@ fn near(from: f32, to: f32, most: f32) -> f32 {
 
 impl Glide {
     pub fn new(handle: ScrollHandle, axis: Axis) -> Self {
-        Self { handle, axis, trip: Rc::default(), grab: Rc::default(), swipe: Rc::default() }
+        Self { handle, axis, trip: Rc::default(), grab: Rc::default(), swipe: Rc::default(), bar: Rc::default() }
     }
 
     fn along(&self, x: Pixels, y: Pixels) -> f32 {
@@ -320,6 +333,95 @@ impl Glide {
         .left_0()
         .size_full()
     }
+
+    fn thumb(&self, track: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+        let (from, long) = thumb(f32::from(track.size.width), self.seen(), self.room(), self.window(), scale);
+        Bounds::new(point(track.left() + px(from), track.top()), size(px(long), track.size.height))
+    }
+
+    fn pulled(&self, x: Pixels, grip: f32, track: Bounds<Pixels>, scale: f32) -> f32 {
+        let free = f32::from(track.size.width - self.thumb(track, scale).size.width);
+        let along = f32::from(x - track.left()) - grip;
+        if free <= 0. { 0. } else { -(along / free).clamp(0., 1.) * self.room() }
+    }
+
+    fn holds(&self, hitbox: &Hitbox, scale: f32, view: EntityId, window: &mut Window) {
+        let (glide, own) = (self.clone(), hitbox.clone());
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !own.is_hovered(window) {
+                return;
+            }
+            cx.stop_propagation();
+            let (thumb, x) = (glide.thumb(own.bounds, scale), event.position.x);
+            let on = x >= thumb.left() && x <= thumb.right();
+            let grip = f32::from(if on { x - thumb.left() } else { thumb.size.width / 2. });
+            glide.bar.set(Bar { grip: Some(grip), over: true });
+            if !on {
+                glide.go(glide.pulled(x, grip, own.bounds, scale), view, window, cx);
+            }
+            cx.notify(view);
+        });
+        let (glide, own) = (self.clone(), hitbox.clone());
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let before = glide.bar.get();
+            let grip = before.grip.filter(|_| event.pressed_button == Some(MouseButton::Left));
+            let now = Bar { grip, over: own.is_hovered(window) };
+            if now != before {
+                glide.bar.set(now);
+                cx.notify(view);
+            }
+            if let Some(grip) = grip {
+                cx.stop_propagation();
+                glide.trip.borrow_mut().take();
+                glide.place(glide.pulled(event.position.x, grip, own.bounds, scale));
+                cx.notify(view);
+            }
+        });
+        let glide = self.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            let held = glide.bar.get();
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Left && held.grip.is_some() {
+                glide.bar.set(Bar { grip: None, ..held });
+                cx.stop_propagation();
+                cx.notify(view);
+            }
+        });
+    }
+
+    pub fn bar(&self, left: f32, right: f32) -> impl IntoElement + use<> {
+        let glide = self.clone();
+        let place = canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, cx| {
+                if glide.room() <= 1. {
+                    glide.bar.take();
+                    return;
+                }
+                let (scale, bar) = (f32::from(window.rem_size()) / 16., glide.bar.get());
+                let look = look::of(cx);
+                let busy = bar.over || bar.grip.is_some();
+                let high = px(if busy { BUSY } else { THIN } * scale);
+                let line = |across: Bounds<Pixels>| {
+                    let top = across.top() + (across.size.height - high) / 2.;
+                    Bounds::new(point(across.left(), top), size(across.size.width, high))
+                };
+                let mark = if busy { look.muted } else { look.edge };
+                window.paint_quad(fill(line(bounds), look.line).corner_radii(high / 2.));
+                window.paint_quad(fill(line(glide.thumb(bounds, scale)), mark).corner_radii(high / 2.));
+                glide.holds(&hitbox, scale, window.current_view(), window);
+            },
+        );
+        place.absolute().top(relative(1.)).left(u(left)).right(u(right)).h(u(BAR))
+    }
+}
+
+fn thumb(track: f32, seen: f32, room: f32, window: f32, scale: f32) -> (f32, f32) {
+    let long = (track * window / (window + room).max(1.)).max(SHORTEST * scale).min(track);
+    let along = if room > 0. { (seen / room).clamp(0., 1.) } else { 0. };
+    ((track - long) * along, long)
 }
 
 #[cfg(test)]
@@ -331,6 +433,15 @@ mod tests {
         assert_eq!(near(0., -90_000., 1500.), -88_500.);
         assert_eq!(near(-90_000., 0., 1500.), -1500.);
         assert_eq!(near(-900., 0., 1500.), -900.);
+    }
+
+    #[test]
+    fn the_bar_shows_how_much_is_seen_and_where() {
+        assert_eq!(thumb(1000., 0., 1000., 1000., 1.), (0., 500.));
+        assert_eq!(thumb(1000., 1000., 1000., 1000., 1.), (500., 500.));
+        assert_eq!(thumb(1000., 500., 1000., 1000., 1.), (250., 500.));
+        assert_eq!(thumb(1000., 99_000., 99_000., 1000., 1.), (1000. - SHORTEST, SHORTEST));
+        assert_eq!(thumb(1000., 0., 0., 1000., 1.), (0., 1000.));
     }
 
     #[test]

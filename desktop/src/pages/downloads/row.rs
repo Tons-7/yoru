@@ -15,7 +15,7 @@ use crate::look::{self, Look, Words, u};
 use crate::nav;
 use crate::parts::button::button;
 use crate::parts::card::place_line;
-use crate::parts::{TARGET, icon, ring_inside, tip};
+use crate::parts::{NARROW, TARGET, icon, ring_inside, tip};
 use crate::rules::downloads::{Card, GroupKind, Item, Moment, Row};
 use crate::server::downloads::QueueState;
 use crate::state::places::{Place, Settings, Tab};
@@ -196,7 +196,7 @@ impl Downloads {
         let shell = div().w(u(wide)).h(size.height);
         match &line.body {
             Body::Group(head) => shell.child(self.group(head, cx)).into_any_element(),
-            Body::Tools => shell.child(self.shelf_tools(cx)).into_any_element(),
+            Body::Tools => shell.child(self.shelf_tools(wide < NARROW, cx)).into_any_element(),
             Body::End => shell.into_any_element(),
             _ => {
                 let place = count_words(&own.lines, at);

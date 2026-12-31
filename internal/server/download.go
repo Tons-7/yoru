@@ -199,7 +199,7 @@ func (s *Server) downloadQueue(w http.ResponseWriter, r *http.Request) {
 		inLine = inLine || q.State == "pending"
 	}
 	out := map[string]any{"items": items, "waiting": waiting, "paused": s.downloader.Paused(),
-		"watching": s.downloader.Watching()}
+		"watching": s.downloader.Watching(), "mobile": s.downloader.Metered()}
 	if free, drive := s.downloader.Short(); free > 0 && inLine {
 		out["short"] = map[string]any{"freeBytes": free, "drive": drive, "needBytes": library.MinFree}
 	}
@@ -218,6 +218,24 @@ func (s *Server) downloadEpisodeFacts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) proceedQueue(w http.ResponseWriter, r *http.Request) {
 	s.downloader.Proceed()
 	send(w, http.StatusOK, map[string]any{"watching": s.downloader.Watching()})
+}
+
+func (s *Server) setMobile(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Mobile bool `json:"mobile"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.onMobile.Store(body.Mobile)
+	s.applyMobile(context.WithoutCancel(r.Context()))
+	send(w, http.StatusOK, map[string]any{"mobile": s.downloader.Metered()})
+}
+
+func (s *Server) applyMobile(ctx context.Context) {
+	prefs, err := s.store.Prefs(ctx, 0)
+	waits := err != nil || prefs.String("downloads.on_mobile_data") != "continue"
+	s.downloader.SetMetered(ctx, waits && s.onMobile.Load())
 }
 
 func (s *Server) pauseQueue(w http.ResponseWriter, r *http.Request) { s.setQueuePaused(w, r, true) }

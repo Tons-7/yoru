@@ -16,7 +16,9 @@ pub mod settle;
 pub mod shelf;
 pub mod stage;
 pub mod toast;
+pub mod touch;
 
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::prelude::*;
@@ -28,12 +30,22 @@ use crate::look::{self, Class, Look};
 pub const RAIL: f32 = 80.;
 pub const BAR: f32 = 48.;
 pub const TARGET: f32 = 44.;
+pub const NARROW: f32 = 600.;
 pub const DOCK: f32 = 64.;
 pub const DOCK_WIDE: f32 = 540.;
 pub const DOCK_UNDER: f32 = 14.;
 pub const DOCK_ROOM: f32 = DOCK + DOCK_UNDER + 10.;
 
 static DOCKED: AtomicBool = AtomicBool::new(false);
+static KEYBOARD: AtomicBool = AtomicBool::new(false);
+
+pub fn keyboard_open() -> bool {
+    KEYBOARD.load(Ordering::Relaxed)
+}
+
+pub fn keyboard(open: bool) -> bool {
+    KEYBOARD.swap(open, Ordering::Relaxed) != open
+}
 
 pub fn docked() -> bool {
     DOCKED.load(Ordering::Relaxed)
@@ -45,6 +57,13 @@ pub fn dock(at_the_bottom: bool) {
 
 pub fn rail() -> f32 {
     if docked() { 0. } else { RAIL }
+}
+
+pub fn on_phone() -> bool {
+    static PHONE: LazyLock<bool> = LazyLock::new(|| {
+        cfg!(target_os = "android") || cfg!(feature = "driver") && std::env::var_os("YORU_PHONE").is_some()
+    });
+    *PHONE
 }
 
 pub fn typing(window: &Window) -> bool {
@@ -106,6 +125,8 @@ pub fn keep_below(room: f32, cx: &mut App) {
     }
 }
 
+const LOW: f32 = 500.;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Space {
     pub class: Class,
@@ -123,8 +144,12 @@ impl Space {
 
     pub fn new(width: f32, height: f32) -> Self {
         let page = (width - rail()).max(0.);
-        let class = Class::of(page);
+        let class = if on_phone() && height < LOW { Class::S } else { Class::of(page) };
         Self { class, page, content: (page - 2. * class.side()).max(0.), height }
+    }
+
+    pub fn narrow(self) -> bool {
+        self.page < NARROW
     }
 
     pub fn left(self) -> f32 {

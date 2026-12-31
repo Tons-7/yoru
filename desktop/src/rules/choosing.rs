@@ -4,6 +4,7 @@ use super::activity::size;
 use super::downloads::{Growth, episode_rows};
 use super::episodes::{Ask, Found, Listed, Stock, not_out_numbers, not_out_yet, passed_over, shown_number};
 use super::library;
+use crate::here::{alone, on_the_pc, the_pc};
 use crate::server::downloads::{Cache, Download};
 use crate::server::episodes::Episode;
 
@@ -352,7 +353,7 @@ impl Get {
             _ => Left::NoList,
         };
         let bytes = (count as f64 * episode_bytes).round() as i64;
-        let room = drive.and_then(|drive| Some((drive.free_bytes?, drive.drive.clone())));
+        let room = drive.and_then(|drive| Some((drive.free_bytes?, crate::here::drive(&drive.drive).into())));
         let too_big = room.as_ref().is_some_and(|(free, _)| bytes > *free);
         let can_skip = fillers > 0 && (no_filler || fillers < wanted.len());
         Self {
@@ -388,7 +389,7 @@ impl Get {
             Left::ToGet => format!("Download {}", self.what),
             Left::Unfinished => format!("{} unfinished", self.unfinished),
             Left::OnlyFiller => "Only filler left".into(),
-            Left::Nothing => "All on the PC".into(),
+            Left::Nothing => format!("All on {}", the_pc()),
             Left::Failed => "Couldn't load".into(),
             Left::NotOut => "Nothing out yet".into(),
             Left::NoList => "No episodes yet".into(),
@@ -399,7 +400,7 @@ impl Get {
         match self.left {
             Left::ToGet => self.what.replacen("all", "All", 1),
             Left::OnlyFiller => "Only filler".into(),
-            Left::Nothing => "All on PC".into(),
+            Left::Nothing => if alone() { "All saved" } else { "All on PC" }.into(),
             Left::NotOut => "Not out yet".into(),
             Left::NoList => "No episodes".into(),
             _ => self.label(),
@@ -415,7 +416,7 @@ impl Get {
             Left::Queued => "Queued",
             Left::ToGet | Left::OnlyFiller => "Download",
             Left::Unfinished => "Not finished",
-            Left::Nothing => "On the PC",
+            Left::Nothing => on_the_pc(),
             Left::Failed => "Couldn't load",
             Left::NotOut | Left::NoList => "Not out yet",
         }
@@ -425,6 +426,7 @@ impl Get {
         Some(match self.left {
             Left::Queued | Left::ToGet | Left::OnlyFiller => return None,
             Left::Unfinished => "The download isn't finished yet",
+            Left::Nothing if alone() => "The film is on this phone",
             Left::Nothing => "The film is on the PC",
             Left::Failed => "Couldn't load the film.",
             Left::NotOut | Left::NoList => "The film isn't out yet.",
@@ -432,19 +434,19 @@ impl Get {
     }
 
     pub fn queued_line(&self) -> Option<String> {
-        (self.waiting > 0).then(|| format!("{} queued on the PC", self.waiting))
+        (self.waiting > 0).then(|| format!("{} queued on {}", self.waiting, the_pc()))
     }
 
     pub fn line(&self) -> Option<String> {
         if !self.numbers.is_empty() {
-            return Some(format!("Download {} to the PC", self.what));
+            return Some(format!("Download {} to {}", self.what, the_pc()));
         }
         Some(match self.left {
             Left::Queued | Left::ToGet => return None,
             Left::Unfinished if self.unfinished == 1 => "1 episode is not finished yet".into(),
             Left::Unfinished => format!("{} episodes are not finished yet", self.unfinished),
-            Left::OnlyFiller => "Only filler isn't on the PC.".into(),
-            Left::Nothing => "Every episode out is on the PC".into(),
+            Left::OnlyFiller => format!("Only filler isn't on {}.", the_pc()),
+            Left::Nothing => format!("Every episode out is on {}", the_pc()),
             Left::Failed => "Couldn't load the episodes.".into(),
             _ if self.listed => {
                 "Nothing is out yet. Auto-download in This show gets each episode as it comes out.".into()

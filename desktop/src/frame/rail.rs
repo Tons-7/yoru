@@ -6,7 +6,7 @@ use super::Frame;
 use crate::look::{self, Look, Words, u};
 use crate::nav;
 use crate::parts::motion::Spot;
-use crate::parts::{BAR, RAIL, docked, icon, ring_inside};
+use crate::parts::{BAR, RAIL, docked, icon, on_phone, ring_inside};
 use crate::state::places::Section;
 
 const SHADE: f32 = 116.;
@@ -48,7 +48,7 @@ impl Frame {
             .aria_label(name)
             .aria_selected(open)
             .tab_index(0)
-            .w(u(72.))
+            .map(|item| if on_phone() { item.flex_1().min_w_0() } else { item.w(u(72.)) })
             .h(u(if docked() { 52. } else { 60. }))
             .flex()
             .flex_col()

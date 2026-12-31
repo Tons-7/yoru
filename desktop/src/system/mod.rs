@@ -10,6 +10,7 @@ pub mod motion;
 pub mod notify;
 pub mod playing;
 pub mod server;
+pub mod shell;
 pub mod single;
 pub mod web;
 

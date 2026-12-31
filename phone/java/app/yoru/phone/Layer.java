@@ -5,6 +5,8 @@ import android.content.Context;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 
 @SuppressLint("ViewConstructor")
 final class Layer extends SurfaceView implements SurfaceHolder.Callback {
@@ -16,11 +18,32 @@ final class Layer extends SurfaceView implements SurfaceHolder.Callback {
     private static final Layer[] OWNERS = new Layer[CONTROLS + 1];
 
     private final int layer;
+    private final Writing writing;
 
     Layer(Context context, int layer) {
         super(context);
         this.layer = layer;
+        writing = new Writing(this);
         getHolder().addCallback(this);
+        if (layer == CONTROLS && Main.isApp()) {
+            setFocusable(true);
+            setFocusableInTouchMode(true);
+            setDefaultFocusHighlightEnabled(false);
+        }
+    }
+
+    Writing writing() {
+        return writing;
+    }
+
+    @Override
+    public boolean onCheckIsTextEditor() {
+        return writing.isOpen();
+    }
+
+    @Override
+    public InputConnection onCreateInputConnection(EditorInfo about) {
+        return writing.connect(about);
     }
 
     @Override
@@ -29,6 +52,9 @@ final class Layer extends SurfaceView implements SurfaceHolder.Callback {
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         OWNERS[layer] = this;
+        if (layer == CONTROLS) {
+            Under.follow(getSurfaceControl());
+        }
         Main.surface(layer, holder.getSurface(), width, height, getResources().getDisplayMetrics().density);
     }
 

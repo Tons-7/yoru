@@ -20,10 +20,12 @@ use super::small::{End, eased};
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::button::{button, spinner};
+use crate::parts::on_phone;
 use crate::rules::keys::Action;
 use crate::rules::watching::By;
 use crate::state::tabs::Shape;
 use crate::system::afloat::{self, Spot};
+use crate::system::shell;
 
 const WIDTH: f32 = 480.;
 const EDGE: f32 = 12.;
@@ -127,6 +129,10 @@ impl Player {
         if self.shape(cx) == Shape::Own {
             return self.from_own(true, cx);
         }
+        if on_phone() {
+            shell::float();
+            return;
+        }
         self.end_full_screen(window);
         self.panels.update(cx, |panels, cx| panels.close(window, cx));
         nav::shape(Shape::Own, window, cx);
@@ -208,7 +214,7 @@ impl Player {
     }
 }
 
-fn shape_of(core: &Core) -> Option<f32> {
+pub fn shape_of(core: &Core) -> Option<f32> {
     let shape = core.screen()?.shape()? as f32;
     Some(shape.clamp(*SHAPES.start(), *SHAPES.end()))
 }

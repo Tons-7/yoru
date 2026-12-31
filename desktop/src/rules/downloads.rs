@@ -471,7 +471,7 @@ pub fn visible_items<'a>(items: &'a [Download], hidden: &BTreeSet<String>) -> Ve
 }
 
 pub fn all_stopped(queue: &Queue) -> bool {
-    queue.paused || queue.short.is_some() || queue.watching
+    queue.paused || queue.short.is_some() || queue.watching || queue.mobile
 }
 
 pub fn retry_note(wish: Option<&Queued>, stopped: bool, clock: Clock) -> String {
@@ -504,12 +504,15 @@ pub fn engine_words(engine: &Engine, paused: bool) -> String {
     if paused { what } else { format!("{what} {then}") }
 }
 
+pub const USE_MOBILE: &str = "Use mobile data";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
     Engine,
     NoRoom,
     Paused,
     Watching,
+    Mobile,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -529,7 +532,7 @@ pub fn notices(engine: Option<&Engine>, queue: &Queue, sections: &Sections, host
     }
     let going = !queue.paused && engine.is_none();
     if let Some(short) = queue.short.as_ref().filter(|_| going) {
-        let place = if host { &short.drive } else { "the PC" };
+        let place = if host { crate::here::drive(&short.drive) } else { "the PC" };
         let (free, needed) = (size(short.free_bytes), size(short.need_bytes));
         let brief = format!("Downloads wait for room: {place} has {free} free, and they need {needed}.");
         let text = format!("{brief} They carry on once there's space.");
@@ -543,6 +546,12 @@ pub fn notices(engine: Option<&Engine>, queue: &Queue, sections: &Sections, host
             brief: "Paused".into(),
             buttons: vec!["Resume downloads"],
         });
+    }
+    if queue.mobile && !queue.paused && !(sections.line.is_empty() && sections.held.is_empty()) {
+        let brief = "Downloads wait for Wi-Fi".to_string();
+        let text = format!("{brief}, so they don't use your mobile data.");
+        let buttons = if host { vec![USE_MOBILE] } else { Vec::new() };
+        notices.push(Notice { kind: NoticeKind::Mobile, text, brief: format!("{brief}."), buttons });
     }
     if going && queue.watching && sections.line.iter().any(Item::pending) {
         let brief = "Waiting until the episode being watched has downloaded".to_string();
@@ -1652,7 +1661,7 @@ pub fn download_card(row: &Row, position: Option<usize>, next: bool, nested: Nes
     }
     if unfinished && !row.warning.is_empty() {
         let short = row.free_bytes.filter(|free| *free < DISK_FULL_BELOW);
-        let drive = if scene.host { row.drive.as_str() } else { "the PC" };
+        let drive = if scene.host { crate::here::drive(&row.drive) } else { "the PC" };
         card.disk_full = short.is_some();
         card.error = short.map_or_else(
             || capital(&row.warning),
@@ -1891,7 +1900,7 @@ pub fn offer_card(offer: &Better, room: Option<&Cache>, host: bool) -> Card {
     let mut note = "Each kept copy goes once its replacement is complete.".to_string();
     if let Some((room, free)) = room.and_then(|room| Some((room, room.free_bytes?))).filter(|(_, f)| more > *f as f64) {
         let place = match (host, room.drive.is_empty()) {
-            (true, false) => room.drive.as_str(),
+            (true, false) => crate::here::drive(&room.drive),
             (true, true) => "the drive",
             (false, _) => "the PC",
         };
@@ -2494,6 +2503,20 @@ mod tests {
         assert!(undo.hidden().contains("pc:a"));
         undo.settled(&gone[0].keys);
         assert!(undo.hidden().is_empty());
+    }
+
+    #[test]
+    fn a_line_on_mobile_data_says_what_it_waits_for() {
+        let queue = Queue { mobile: true, ..Queue::default() };
+        let waits = sorted(&[], &[wish(1, QueueState::Pending)]);
+        let told = |queue: &Queue, host| notices(None, queue, &waits, host);
+        assert!(all_stopped(&queue));
+        assert!(notices(None, &queue, &sorted(&[], &[]), true).is_empty());
+        assert_eq!(told(&queue, true).iter().map(|told| told.kind).collect::<Vec<_>>(), [NoticeKind::Mobile]);
+        assert_eq!(told(&queue, true)[0].buttons, [USE_MOBILE]);
+        assert!(told(&queue, false)[0].buttons.is_empty());
+        let paused = Queue { paused: true, ..queue };
+        assert_eq!(told(&paused, true).iter().map(|told| told.kind).collect::<Vec<_>>(), [NoticeKind::Paused]);
     }
 
     #[test]

@@ -9,7 +9,10 @@ use gpui::{App, Context, Entity, SharedString, Subscription, Task};
 
 use super::follow::Follow;
 use super::own::{self, Own};
-use super::table::{self, GROUPS, Group, NEXT, Named, OwnRow, own_row, said};
+use super::pc;
+use super::table::{self, GROUPS, Group, NEXT, NOT_ON_A_PHONE, Named, OwnRow, own_row, said};
+use crate::here::alone;
+use crate::parts::on_phone;
 use crate::rules::keys::Keymap;
 use crate::rules::options::{self, Amount, Choice, Facts, Item, Kept, Kind, Line, Note, Row};
 use crate::rules::schedule::Clock;
@@ -434,6 +437,7 @@ fn shown(facts: &Facts, own: &Own, which: &Which, waits: &dyn Fn(&str) -> Option
         }
     };
     let mut all = Vec::new();
+    let alone = alone();
     for group in &GROUPS {
         let whole = match which {
             Which::All => true,
@@ -441,6 +445,9 @@ fn shown(facts: &Facts, own: &Own, which: &Which, waits: &dyn Fn(&str) -> Option
         };
         let mut rows = Vec::new();
         for named in group.rows {
+            if named.id == pc::ROW && !on_phone() || alone && NOT_ON_A_PHONE.contains(&named.id) {
+                continue;
+            }
             let mut entry = match own_row(named.id) {
                 Some(row) => own_entry(row, named, group, own),
                 None => match items.remove(named.id) {
@@ -579,7 +586,7 @@ fn own_entry(row: &'static OwnRow, named: &Named, group: &'static Group, own: &O
         group: group.title,
         kind: row.kind,
         title: title.into(),
-        about: row.about.into(),
+        about: if row.id == pc::ROW { pc::about() } else { row.about.into() },
         default_words: words_for(row.kind, row.default, &choices),
         changed: value != row.default,
         value,
@@ -587,7 +594,7 @@ fn own_entry(row: &'static OwnRow, named: &Named, group: &'static Group, own: &O
         default: Some(row.default.into()),
         amount: None,
         example: "",
-        this_pc: true,
+        this_pc: row.id != pc::ROW,
         under: false,
         since: NEXT,
         off: None,

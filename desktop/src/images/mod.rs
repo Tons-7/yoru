@@ -57,6 +57,9 @@ impl Default for Setup {
 }
 
 fn usual_folder() -> Option<PathBuf> {
+    if cfg!(target_os = "android") {
+        return crate::state::folder("pictures");
+    }
     let named = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     let caches = if cfg!(windows) {
         named("LOCALAPPDATA")?

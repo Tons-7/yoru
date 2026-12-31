@@ -14,7 +14,7 @@ const FACE: f32 = 36.;
 #[derive(IntoElement)]
 pub struct Pill {
     id: ElementId,
-    told: Told,
+    pub(super) told: Told,
     icon: Option<&'static str>,
     unset: Option<SharedString>,
     off: Option<SharedString>,

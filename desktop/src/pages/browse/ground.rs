@@ -11,8 +11,6 @@ use crate::state::store::{Look, Watch, Why, watch};
 
 pub const LINE: [Filter; 7] =
     [Filter::Genres, Filter::Tags, Filter::Formats, Filter::Statuses, Filter::Studio, Filter::Year, Filter::Season];
-pub const MOST: [Filter; 5] = [Filter::Genres, Filter::Tags, Filter::Formats, Filter::Statuses, Filter::Year];
-pub const FEW: [Filter; 3] = [Filter::Genres, Filter::Statuses, Filter::Year];
 
 #[derive(Clone)]
 pub enum Said {
@@ -233,11 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn shorter_lines_keep_the_order_of_the_whole_line() {
-        for short in [&MOST[..], &FEW[..]] {
-            let kept: Vec<Filter> = LINE.into_iter().filter(|filter| short.contains(filter)).collect();
-            assert_eq!(kept, short);
-        }
+    fn every_filter_has_its_own_name() {
         let mut names: Vec<_> = LINE.iter().map(|filter| title(*filter)).collect();
         names.sort_unstable();
         names.dedup();

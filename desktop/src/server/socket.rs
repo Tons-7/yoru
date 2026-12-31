@@ -6,7 +6,7 @@ use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::time;
 use ureq::unversioned::transport::{ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
 
-use super::{Fault, Reply, Trouble, settings_for};
+use super::{Fault, Reply, Trouble, owner, settings_for};
 
 const LARGEST: usize = 4 << 20;
 const LARGEST_HEAD: usize = 32 << 10;
@@ -176,12 +176,16 @@ fn line_to(link: &str) -> Reply<Line> {
 
 impl Socket {
     pub fn open(link: &str) -> Reply<Self> {
+        if owner::too_early(link) {
+            return Err(Fault::unreachable("this phone's server is starting"));
+        }
         let (host, path) = place_of(link);
         let mut key = Vec::new();
         (0..4).for_each(|_| key.extend(four()));
+        let owner = owner::key_for(link).map(|key| format!("{}: {key}\r\n", owner::HEADER)).unwrap_or_default();
         let ask = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {}\r\n\r\n",
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {}\r\n{owner}\r\n",
             base64(&key)
         );
         let mut socket = Self { line: line_to(link)?, held: Vec::new(), parts: Vec::new() };

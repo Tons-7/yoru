@@ -54,12 +54,17 @@ impl Player {
         )
     }
 
-    pub fn starts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn shows_steps(&self, cx: &Context<Self>) -> bool {
         let core = self.core.read(cx);
-        let starting = core.starting(cx)?;
-        if core.waited_here() < STEPS_AFTER || core.keeps_last() {
+        core.starting(cx).is_some() && core.waited_here() >= STEPS_AFTER && !core.keeps_last()
+    }
+
+    pub fn starts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.shows_steps(cx) {
             return None;
         }
+        let core = self.core.read(cx);
+        let starting = core.starting(cx)?;
         let look = look::of(cx).clone();
         let still = cx.reduce_motion();
         let line = |on: bool, at: usize| {
@@ -80,17 +85,26 @@ impl Player {
         let steps = STARTING_STEPS.iter().enumerate().map(|(at, name)| {
             let (done, on) = (at < starting.step, at == starting.step);
             let ink = if on || done { white() } else { glass(0.6) };
-            div().w(u(140.)).flex().flex_col().gap(u(8.)).child(line(on, at).when(done, |it| it.bg(look.accent))).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(u(6.))
-                    .label_words()
-                    .text_color(ink)
-                    .when(done, |it| it.child(icon("check").size(u(14.)).text_color(white())))
-                    .child(*name),
-            )
+            div()
+                .flex_1()
+                .min_w_0()
+                .max_w(u(140.))
+                .flex()
+                .flex_col()
+                .gap(u(8.))
+                .child(line(on, at).when(done, |it| it.bg(look.accent)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(u(6.))
+                        .label_words()
+                        .whitespace_nowrap()
+                        .text_color(ink)
+                        .when(done, |it| it.child(icon("check").size(u(14.)).text_color(white())))
+                        .child(*name),
+                )
         });
         let clock = shown_clock(&starting, core.waited_here() / 1000);
         let instead = core.offers_download();
@@ -115,7 +129,7 @@ impl Player {
                 .gap(u(20.))
                 .max_w(u(560.))
                 .px(u(24.))
-                .child(div().flex().flex_wrap().justify_center().gap(u(12.)).children(steps))
+                .child(div().w_full().flex().justify_center().gap(u(12.)).children(steps))
                 .child(
                     column()
                         .gap(u(4.))

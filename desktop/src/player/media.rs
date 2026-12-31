@@ -7,11 +7,12 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use super::Player;
 use super::core::{Core, Step};
 use super::errands::away;
+use super::own::shape_of;
 use crate::images::fetch_once;
 use crate::rules::watching::By;
 use crate::state::store::here;
 use crate::system::playing::{Awake, Beat, Controls, Now, Press, Progress, Taskbar};
-use crate::system::post;
+use crate::system::{post, shell};
 use crate::video::Status;
 
 pub struct Media {
@@ -29,6 +30,9 @@ struct Cover {
 }
 
 pub fn number_of(window: &Window) -> Option<isize> {
+    if cfg!(target_os = "android") {
+        return Some(0);
+    }
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr() as isize),
@@ -104,6 +108,9 @@ impl Media {
             let beat =
                 Beat { playing: status.playing, position: status.seconds, length: status.length, speed: core.speed() };
             told("media controls", controls.show(&now).and_then(|()| controls.beat(beat)));
+        }
+        if let Some(shape) = shell::get().and_then(|_| shape_of(core)) {
+            shell::shape((shape * 1000.).round() as u32, 1000);
         }
         if let Some(taskbar) = &mut self.taskbar {
             told("taskbar", taskbar.show(progress(core.step(), &status)));

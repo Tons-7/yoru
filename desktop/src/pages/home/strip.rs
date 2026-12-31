@@ -16,7 +16,7 @@ use crate::parts::glide::Glide;
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::shelf::Cards;
-use crate::parts::{Space, icon, ring};
+use crate::parts::{Space, icon, on_phone, ring};
 use crate::rules::home::{Period, Row};
 
 const GAP: f32 = 16.;
@@ -318,7 +318,11 @@ impl Strip {
             Row::UpNext => {
                 let words = if self.view.empty_list { "Line up episodes" } else { "Edit list" };
                 let open = self.tell(|home, window, cx| home.edit_list(window, cx));
-                let edit = button("edit-list", words).plain().icon("list-video");
+                let edit = if on_phone() {
+                    icon_button("edit-list", "list-video", words)
+                } else {
+                    button("edit-list", words).plain().icon("list-video")
+                };
                 let edit = if self.view.empty_list { edit.tip(LINE_UP) } else { edit };
                 Some(edit.on_click(move |_, window, cx| open(window, cx)))
             }
@@ -370,20 +374,36 @@ impl Strip {
             .items_center()
             .justify_between()
             .gap(u(16.))
-            .child(div().flex().flex_1().min_w_0().h_full().items_center().gap(u(12.)).child(name).when(
-                !note.is_empty(),
-                |it| {
-                    let words = div().min_w_0().pt(u(4.)).small_words().text_color(look.muted).truncate();
-                    it.child(words.child(note))
-                },
-            ))
-            .when(!start, |it| it.child(self.tools(space, cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .gap(u(12.))
+                    .child(name)
+                    .children(self.chooser(space))
+                    .when(!note.is_empty(), |it| {
+                        let words = div().min_w_0().pt(u(4.)).small_words().text_color(look.muted).truncate();
+                        it.child(words.child(note))
+                    }),
+            )
+            .when(!start, |it| it.child(self.tools(cx)))
     }
 
-    fn tools(&self, space: Space, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn chooser(&self, space: Space) -> Option<impl IntoElement + use<>> {
+        let there = self.row == Row::TopTen && self.view.body != Body::Folded && space.content >= PERIODS_FROM;
+        let turn = self.home.clone();
+        let periods = segments("period", "Top 10 period", self.view.period).light().on_change(move |period, _, cx| {
+            let _ = turn.update(cx, |home, cx| home.turn(period, cx));
+        });
+        there.then(|| Period::ALL.into_iter().fold(periods, |all, period| all.part(period, period.label())))
+    }
+
+    fn tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let row = self.row;
         let folded = self.view.body == Body::Folded;
-        let chooses = row == Row::TopTen && !folded && space.content >= PERIODS_FROM;
         let (offset, most) = (self.scroll.offset().x, self.scroll.max_offset().x);
         let (before, after) = (offset < px(-1.), -offset < most - px(1.));
         let moves = matches!(self.view.body, Body::Cards(_));
@@ -391,16 +411,10 @@ impl Strip {
             icon_button(id, sign, name).off((!there || !moves).then(SharedString::default))
         };
         let unfold = self.tell(move |home, _, cx| home.fold(row, false, cx));
-        let turn = self.home.clone();
-        let periods = segments("period", "Top 10 period", self.view.period).on_change(move |period, _, cx| {
-            let _ = turn.update(cx, |home, cx| home.turn(period, cx));
-        });
-        let periods = Period::ALL.into_iter().fold(periods, |all, period| all.part(period, period.label()));
         div()
             .flex()
             .flex_none()
             .items_center()
-            .when(chooses, |it| it.child(div().pr(u(4.)).child(periods)))
             .children(self.own_button().filter(|_| !folded))
             .when(folded, |it| {
                 it.child(
@@ -411,7 +425,7 @@ impl Strip {
                 )
             })
             .child(self.more(cx))
-            .when(!folded, |it| {
+            .when(!folded && !on_phone(), |it| {
                 it.child(
                     arrow("earlier", "chevron-left", "Earlier in this row", before)
                         .on_click(cx.listener(|strip, _, window, cx| strip.page(false, window, cx))),
@@ -548,6 +562,7 @@ impl Strip {
                     ),
             )
             .child(self.glide.wheel())
+            .child(self.glide.bar(space.left(), space.class.side()))
             .test_support()
             .into_any_element()
     }

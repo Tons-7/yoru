@@ -441,6 +441,11 @@ func (c *Client) streamClient() *http.Client {
 	return http.DefaultClient
 }
 
+func (c *Client) readStream(req *http.Request) (*http.Response, error) {
+	c.Sign(req)
+	return c.streamClient().Do(req)
+}
+
 func (c *Client) readRange(ctx context.Context, stream, spec string, window int64) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, stream, nil)
 	if err != nil {
@@ -448,7 +453,7 @@ func (c *Client) readRange(ctx context.Context, stream, spec string, window int6
 	}
 	req.Header.Set("Range", spec)
 
-	res, err := c.streamClient().Do(req)
+	res, err := c.readStream(req)
 	if err != nil {
 		return fmt.Errorf("prewarm %s: %w", spec, err)
 	}
@@ -492,11 +497,14 @@ func (c *Client) PrioritiseAt(ctx context.Context, id, fileIndex int, fraction f
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+window-1))
 
-	res, err := c.streamClient().Do(req)
+	res, err := c.readStream(req)
 	if err != nil {
 		return err
 	}
 	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return fmt.Errorf("prioritise: engine answered %s", res.Status)
+	}
 	io.Copy(io.Discard, io.LimitReader(res.Body, window))
 	return nil
 }

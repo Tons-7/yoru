@@ -77,6 +77,7 @@ type Server struct {
 	watching         map[string]watching
 	castSubsMu       sync.Mutex
 	castSubs         map[string][]byte
+	onMobile         atomic.Bool
 	linkReads        atomic.Int32
 	linkReadAt       atomic.Int64
 	linkSentAt       atomic.Int64
@@ -437,6 +438,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/download/queue/pause", s.pauseQueue)
 	mux.HandleFunc("POST /api/download/queue/resume", s.resumeQueue)
 	mux.HandleFunc("POST /api/download/queue/proceed", s.proceedQueue)
+	mux.HandleFunc("POST /api/network/mobile", hostOnly(s.setMobile))
 	mux.HandleFunc("DELETE /api/download/all/{anime}", s.cancelDownloadAll)
 	mux.HandleFunc("GET /api/downloads", s.downloads)
 	mux.HandleFunc("DELETE /api/downloads/{hash}", s.removeDownload)
@@ -606,16 +608,21 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) library(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	year, _ := strconv.Atoi(q.Get("year"))
+	var years []int
+	for _, word := range csv(q.Get("year")) {
+		if year, err := strconv.Atoi(word); err == nil && year > 0 {
+			years = append(years, year)
+		}
+	}
 	page, err := s.store.Library(r.Context(), store.LibraryFilter{
 		Status: q.Get("status"), Query: q.Get("q"), Sort: q.Get("sort"),
 		Favourite:  q.Get("fav") == "1" || q.Get("fav") == "true",
-		Format:     q.Get("format"),
+		Formats:    csv(q.Get("format")),
 		Airing:     q.Get("airing") == "1",
 		Downloaded: q.Get("disk") == "1",
-		Year:       year,
-		Season:     q.Get("season"),
-		Genre:      q.Get("genre"),
+		Years:      years,
+		Seasons:    csv(q.Get("season")),
+		Genres:     csv(q.Get("genre")),
 	}, store.ParsePaging(q, 60, 200))
 	if err != nil {
 		s.fail(w, "library", err)

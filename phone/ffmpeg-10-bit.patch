@@ -1,0 +1,108 @@
+diff -ru a/libavcodec/mediacodec_sw_buffer.c b/libavcodec/mediacodec_sw_buffer.c
+--- a/libavcodec/mediacodec_sw_buffer.c	2026-12-31 02:07:38.111296900 +0200
++++ b/libavcodec/mediacodec_sw_buffer.c	2026-12-31 02:07:52.450406300 +0200
+@@ -24,6 +24,7 @@
+ #include <sys/types.h>
+ 
+ #include "libavutil/frame.h"
++#include "libavutil/imgutils.h"
+ #include "libavutil/mem.h"
+ 
+ #include "avcodec.h"
+@@ -337,3 +338,28 @@
+         height -= QCOM_TILE_HEIGHT;
+     }
+ }
++
++int ff_mediacodec_sw_buffer_copy_p010(AVCodecContext *avctx,
++                                      MediaCodecDecContext *s,
++                                      const uint8_t *data,
++                                      size_t size,
++                                      const FFAMediaCodecBufferInfo *info,
++                                      AVFrame *frame)
++{
++    const size_t luma = (size_t)s->slice_height * s->stride;
++    const size_t starts[2] = {
++        info->offset + (size_t)s->crop_top * s->stride + s->crop_left * 2,
++        info->offset + luma + (size_t)(s->crop_top / 2) * s->stride + s->crop_left / 2 * 4,
++    };
++    const int widths[2]  = { avctx->width * 2, (avctx->width + 1) / 2 * 4 };
++    const int heights[2] = { avctx->height, (avctx->height + 1) / 2 };
++
++    for (int i = 0; i < 2; i++) {
++        if (starts[i] + (size_t)(heights[i] - 1) * s->stride + widths[i] > size)
++            return AVERROR_INVALIDDATA;
++        av_image_copy_plane(frame->data[i], frame->linesize[i],
++                            data + starts[i], s->stride, widths[i], heights[i]);
++    }
++
++    return 0;
++}
+diff -ru a/libavcodec/mediacodec_sw_buffer.h b/libavcodec/mediacodec_sw_buffer.h
+--- a/libavcodec/mediacodec_sw_buffer.h	2026-12-31 02:07:38.123624800 +0200
++++ b/libavcodec/mediacodec_sw_buffer.h	2026-12-31 02:07:52.450406300 +0200
+@@ -59,4 +59,11 @@
+                                                      FFAMediaCodecBufferInfo *info,
+                                                      AVFrame *frame);
+ 
++int ff_mediacodec_sw_buffer_copy_p010(AVCodecContext *avctx,
++                                      MediaCodecDecContext *s,
++                                      const uint8_t *data,
++                                      size_t size,
++                                      const FFAMediaCodecBufferInfo *info,
++                                      AVFrame *frame);
++
+ #endif /* AVCODEC_MEDIACODEC_SW_BUFFER_H */
+diff -ru a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+--- a/libavcodec/mediacodecdec.c	2026-12-31 02:07:38.096749400 +0200
++++ b/libavcodec/mediacodecdec.c	2026-12-31 02:07:52.450406300 +0200
+@@ -436,6 +436,8 @@
+     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+         ff_AMediaFormat_setInt32(format, "width", avctx->width);
+         ff_AMediaFormat_setInt32(format, "height", avctx->height);
++        if (!avctx->hw_device_ctx && avctx->pix_fmt == AV_PIX_FMT_YUV420P10)
++            ff_AMediaFormat_setInt32(format, "color-format", 0x36);
+     } else {
+         ff_AMediaFormat_setInt32(format, "channel-count", avctx->ch_layout.nb_channels);
+         ff_AMediaFormat_setInt32(format, "sample-rate", avctx->sample_rate);
+diff -ru a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+--- a/libavcodec/mediacodecdec_common.c	2026-12-31 02:07:38.103255800 +0200
++++ b/libavcodec/mediacodecdec_common.c	2026-12-31 02:07:52.449402800 +0200
+@@ -192,6 +192,7 @@
+     COLOR_FormatYUV420Planar                              = 0x13,
+     COLOR_FormatYUV420SemiPlanar                          = 0x15,
+     COLOR_FormatYCbYCr                                    = 0x19,
++    COLOR_FormatYUVP010                                   = 0x36,
+     COLOR_FormatAndroidOpaque                             = 0x7F000789,
+     COLOR_QCOM_FormatYUV420SemiPlanar                     = 0x7fa30c00,
+     COLOR_QCOM_FormatYUV420SemiPlanar32m                  = 0x7fa30c04,
+@@ -214,6 +215,7 @@
+     { COLOR_QCOM_FormatYUV420PackedSemiPlanar64x32Tile2m8ka, AV_PIX_FMT_NV12    },
+     { COLOR_TI_FormatYUV420PackedSemiPlanar,                 AV_PIX_FMT_NV12    },
+     { COLOR_TI_FormatYUV420PackedSemiPlanarInterlaced,       AV_PIX_FMT_NV12    },
++    { COLOR_FormatYUVP010,                                   AV_PIX_FMT_P010LE  },
+     { 0 }
+ };
+ 
+@@ -494,6 +496,12 @@
+     case COLOR_QCOM_FormatYUV420SemiPlanar32m:
+         ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(avctx, s, data, size, info, frame);
+         break;
++    case COLOR_FormatYUVP010:
++        if (ff_mediacodec_sw_buffer_copy_p010(avctx, s, data, size, info, frame) < 0) {
++            ret = AVERROR_EXTERNAL;
++            goto done;
++        }
++        break;
+     case COLOR_TI_FormatYUV420PackedSemiPlanar:
+     case COLOR_TI_FormatYUV420PackedSemiPlanarInterlaced:
+         ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar(avctx, s, data, size, info, frame);
+@@ -590,6 +598,8 @@
+     }
+ 
+     AMEDIAFORMAT_GET_INT32(s->color_format, "color-format", 1);
++    if (s->color_format == COLOR_FormatYUVP010 && s->stride < s->width * 2)
++        s->stride = s->width * 2;
+     avctx->pix_fmt = mcdec_map_color_format(avctx, s, s->color_format);
+     if (avctx->pix_fmt == AV_PIX_FMT_NONE) {
+         av_log(avctx, AV_LOG_ERROR, "Output color format is not supported\n");

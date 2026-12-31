@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 
+use crate::here::{self, the_pc};
 use crate::server::downloads::{Cache, Cleared, Download, Full, Remove, Short};
 use crate::server::episodes::{Release, Releases, Search};
 use crate::server::library::{Folder, Local, LocalFile, LocalKind, Scan, Shelved};
 use crate::server::settings::Range;
 
-use super::activity::{episode_count, joined, place_word, rounded, size, time_left, trimmed, when};
+use super::activity::{capital, episode_count, joined, place_word, rounded, size, time_left, trimmed, when};
 use super::downloads::{Row, Sections, episodes_in, size_in, visible_items};
 
 const GIGABYTE: i64 = 1 << 30;
@@ -80,8 +81,8 @@ impl Space<'_> {
     }
 
     fn line(&self, used: i64, known: bool, free: Option<i64>, low: bool) -> String {
-        let drive = self.cache.map(|cache| cache.drive.as_str()).filter(|drive| self.host && !drive.is_empty());
-        let place = drive.map_or_else(|| "on the PC".into(), |drive| format!("on {drive}"));
+        let drive = self.cache.map(|cache| here::drive(&cache.drive)).filter(|drive| self.host && !drive.is_empty());
+        let place = drive.map_or_else(|| format!("on {}", the_pc()), |drive| format!("on {drive}"));
         let yoru = match (known, used > 0) {
             (false, _) => String::new(),
             (true, true) => format!("Yoru {}", size(used)),
@@ -271,7 +272,7 @@ pub fn no_room_words(full: &Full, host: bool) -> Option<String> {
     if !full.full && !measured {
         return None;
     }
-    let drive = if host { full.drive.as_str() } else { "The PC" };
+    let drive = capital(if host { here::drive(&full.drive) } else { "the PC" });
     let first = if measured {
         format!("{drive} has only {} free. When that runs out, episodes stop loading.", size(full.free_bytes))
     } else {

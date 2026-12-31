@@ -59,7 +59,9 @@ impl Platform for Phone {
         launched();
     }
 
-    fn quit(&self) {}
+    fn quit(&self) {
+        crate::leave();
+    }
 
     fn restart(&self, _: Option<PathBuf>, _: Vec<OsString>) {}
 
@@ -93,7 +95,11 @@ impl Platform for Phone {
         WindowAppearance::Dark
     }
 
-    fn open_url(&self, _: &str) {}
+    fn open_url(&self, link: &str) {
+        if link.starts_with("https://") || link.starts_with("http://") {
+            crate::browse(link);
+        }
+    }
 
     fn on_open_urls(&self, _: Box<dyn FnMut(Vec<String>)>) {}
 
@@ -166,10 +172,14 @@ impl Platform for Phone {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        None
+        crate::pasted().map(ClipboardItem::new_string)
     }
 
-    fn write_to_clipboard(&self, _: ClipboardItem) {}
+    fn write_to_clipboard(&self, item: ClipboardItem) {
+        if let Some(text) = item.text() {
+            crate::copy(&text);
+        }
+    }
 
     fn write_credentials(&self, _: &str, _: &str, _: &[u8]) -> Task<Result<()>> {
         Task::ready(missing("saving a password"))

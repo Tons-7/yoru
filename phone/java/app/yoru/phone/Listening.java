@@ -4,12 +4,15 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import java.util.Arrays;
 
 final class Listening {
     private static final long CAN = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
@@ -31,6 +34,8 @@ final class Listening {
     private boolean playing;
     private boolean ours;
     private boolean again;
+    private byte[] painted;
+    private Bitmap picture;
 
     Listening(Context app) {
         this.app = app;
@@ -50,7 +55,8 @@ final class Listening {
         this.shown = shown;
     }
 
-    void tell(boolean open, boolean playing, boolean waiting, long at, long length, String title) {
+    void tell(boolean open, boolean playing, boolean waiting, long at, long length, float speed, String title,
+            String show, boolean previous, boolean next, byte[] cover) {
         if (playing != this.playing) {
             this.playing = playing;
             if (playing) {
@@ -65,7 +71,33 @@ final class Listening {
         } else if (!open) {
             letGo();
         }
-        show(open, playing, waiting, at, length, title);
+        paint(cover);
+        int now = !open ? PlaybackState.STATE_NONE
+                : !playing ? PlaybackState.STATE_PAUSED
+                : waiting ? PlaybackState.STATE_BUFFERING
+                : PlaybackState.STATE_PLAYING;
+        session.setPlaybackState(new PlaybackState.Builder()
+                .setActions(CAN | (previous ? PlaybackState.ACTION_SKIP_TO_PREVIOUS : 0)
+                        | (next ? PlaybackState.ACTION_SKIP_TO_NEXT : 0))
+                .setState(now, at, playing && !waiting ? speed : 0f)
+                .build());
+        MediaMetadata.Builder about = new MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, show)
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, length);
+        if (picture != null) {
+            about.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, picture);
+        }
+        session.setMetadata(about.build());
+        session.setActive(open);
+    }
+
+    private void paint(byte[] cover) {
+        if (Arrays.equals(cover, painted)) {
+            return;
+        }
+        painted = cover;
+        picture = cover == null ? null : BitmapFactory.decodeByteArray(cover, 0, cover.length);
     }
 
     private void ask() {
@@ -110,22 +142,6 @@ final class Listening {
         }
     }
 
-    private void show(boolean open, boolean playing, boolean waiting, long at, long length, String title) {
-        int now = !open ? PlaybackState.STATE_NONE
-                : !playing ? PlaybackState.STATE_PAUSED
-                : waiting ? PlaybackState.STATE_BUFFERING
-                : PlaybackState.STATE_PLAYING;
-        session.setPlaybackState(new PlaybackState.Builder()
-                .setActions(CAN)
-                .setState(now, at, playing && !waiting ? 1f : 0f)
-                .build());
-        session.setMetadata(new MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                .putLong(MediaMetadata.METADATA_KEY_DURATION, length)
-                .build());
-        session.setActive(open);
-    }
-
     private final class Buttons extends MediaSession.Callback {
         @Override
         public void onPlay() {
@@ -142,6 +158,16 @@ final class Listening {
         @Override
         public void onSeekTo(long to) {
             Main.seek(to);
+        }
+
+        @Override
+        public void onSkipToNext() {
+            Main.press(Main.NEXT_KEY);
+        }
+
+        @Override
+        public void onSkipToPrevious() {
+            Main.press(Main.PREVIOUS_KEY);
         }
 
         @Override

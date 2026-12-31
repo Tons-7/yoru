@@ -379,6 +379,26 @@ fn a_socket_hears_split_frames_and_answers_pings() {
 }
 
 #[test]
+fn the_phones_key_reaches_its_own_server_and_no_other() {
+    let greets = |_: usize, _: &str, line: &mut TcpStream| greet(line);
+    let (own, friend) = (Fake::start(greets), Fake::start(greets));
+    owner::expect(&own.base);
+    let early = Client::new(Place::at(&own.base)).get::<serde_json::Value>("/early");
+    assert!(early.unwrap_err().away() && Socket::open(&format!("{}/early", own.base)).is_err());
+    assert!(own.asked().is_empty());
+    owner::hold(&own.base, "secret");
+    drop(Socket::open(&format!("{}/a", own.base)));
+    drop(Socket::open(&format!("{}/a", friend.base)));
+    let _ = Client::new(Place::at(&own.base)).get::<serde_json::Value>("/b");
+    let _ = Client::new(Place::at(&friend.base)).get::<serde_json::Value>("/b");
+    owner::hold("", "");
+    let carries = |fake: &Fake| fake.asked().iter().map(|ask| ask.contains("secret")).collect::<Vec<_>>();
+    let (ours, theirs) = (carries(&own), carries(&friend));
+    assert!(ours.len() >= 2 && ours.iter().all(|carried| *carried));
+    assert!(theirs.len() >= 2 && theirs.iter().all(|carried| !carried));
+}
+
+#[test]
 fn a_quiet_socket_gives_the_turn_back() {
     let fake = Fake::start(|_, _, line| {
         greet(line);

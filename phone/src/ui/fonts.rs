@@ -31,8 +31,8 @@ fn ours(folder: &Path) -> Vec<PathBuf> {
     files
 }
 
-pub fn load(folder: &Path, text: &dyn PlatformTextSystem) -> Result<()> {
-    let files = ours(folder).into_iter().chain(SYSTEM.map(PathBuf::from));
+pub fn load(folder: Option<&Path>, text: &dyn PlatformTextSystem) -> Result<()> {
+    let files = folder.map(ours).unwrap_or_default().into_iter().chain(SYSTEM.map(PathBuf::from));
     let mut fonts = Vec::new();
     for path in files {
         match mapped(&path) {

@@ -129,6 +129,8 @@ var Defaults = map[string]string{
 
 	"downloads.while_watching": "pause",
 
+	"downloads.on_mobile_data": "wait",
+
 	"downloads.limit_bytes": "0",
 
 	"downloads.parallel": "1",

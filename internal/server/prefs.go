@@ -31,6 +31,7 @@ var allowed = map[string][]string{
 	"playback.voice":           sound.Levels,
 	"playback.boost":           sound.Levels,
 	"downloads.while_watching": {"pause", "continue"},
+	"downloads.on_mobile_data": {"wait", "continue"},
 	"downloads.parallel":       {"1", "2", "3", "5"},
 	"display.speed":            {"mbps", "mbs"},
 	"quality.prefer":           {"best", "720p", "480p"},
@@ -193,6 +194,9 @@ func (s *Server) setPref(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.AnimeID == 0 && body.Key == "downloads.while_watching" && body.Value == "continue" {
 		s.downloader.Proceed()
+	}
+	if body.AnimeID == 0 && body.Key == "downloads.on_mobile_data" {
+		s.applyMobile(context.WithoutCancel(r.Context()))
 	}
 	if names, ok := retimes[body.Key]; ok && body.AnimeID == 0 && s.jobs != nil {
 		s.jobs.Retime(names...)

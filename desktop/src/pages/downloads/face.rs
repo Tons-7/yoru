@@ -4,6 +4,7 @@ use gpui::{App, SharedString};
 
 use super::board::{Body, HEAD_ROW, Line, ROW, SMALL_ROW, plain_reason};
 use crate::actions::{self, Action, Download, Loaded, Thing};
+use crate::parts::{NARROW, on_phone};
 use crate::rules::activity::{capital, episode_count, size};
 use crate::rules::downloads::{
     Card, Entry, Item, Nested, Scene, entry_card, episodes_in, hold_card, offer_card, run_card, show_card, size_in,
@@ -47,9 +48,15 @@ const LARGE: Fit = Fit {
     head_row: 96.,
 };
 
+const TIGHT: Fit = Fit { picture: (96., 54.), nested: (80., 45.), ..SNUG };
+
 impl Fit {
     pub fn of(wide: f32) -> Self {
-        if wide >= ROOMY { LARGE } else { SNUG }
+        match wide {
+            _ if wide >= ROOMY => LARGE,
+            _ if wide >= PHONE => SNUG,
+            _ => TIGHT,
+        }
     }
 }
 
@@ -58,6 +65,7 @@ pub const PAD: f32 = 16.;
 pub const TAP: f32 = 44.;
 pub const LONGEST: usize = 4;
 const ROOMY: f32 = 800.;
+const PHONE: f32 = 480.;
 const VIDEOS: [&str; 6] = [".mkv", ".mp4", ".avi", ".webm", ".m4v", ".mov"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +163,7 @@ fn repeats_the_show(line: &Line, card: &Card) -> bool {
 }
 
 fn replaces(kept: &str) -> String {
-    let kept = if kept.is_empty() { "what you kept" } else { kept };
+    let kept = if kept.is_empty() || on_phone() { "what you kept" } else { kept };
     format!("Replaces {kept} once it is complete")
 }
 
@@ -267,6 +275,7 @@ pub fn thing(line: &Line, card: &Card) -> Option<Thing> {
 
 fn worded(action: Action, failed: bool, wide: f32) -> Option<f32> {
     match action {
+        _ if wide < NARROW => None,
         Action::TryAgain => Some(116.),
         Action::TakeBest => Some(148.),
         Action::Replace => Some(112.),
@@ -291,23 +300,28 @@ pub fn taps(line: &Line, card: &Card, wide: f32, cx: &App) -> Vec<Tap> {
         return Vec::new();
     }
     if let Body::Done(one) = &line.body {
-        let play = (one.anime_id != 0 && one.ep_key.parse::<i64>().is_ok_and(|at| at > 0))
-            .then(|| Tap { width: 88., ..plain("play-done", "play", "Play", Press::Play, format!("Play {name}")) });
+        let play = (one.anime_id != 0 && one.ep_key.parse::<i64>().is_ok_and(|at| at > 0)).then(|| {
+            let (words, width) = if wide < NARROW { ("", TAP) } else { ("Play", 88.) };
+            Tap { width, ..plain("play-done", "play", words, Press::Play, format!("Play {name}")) }
+        });
         let hide = plain("dismiss", "x", "", Press::Dismiss, format!("Hide {name} from this list"));
         return play.into_iter().chain([hide]).collect();
     }
     let Some(thing) = thing(line, card) else { return Vec::new() };
     let failed = matches!(line.item(), Some(Item::Wish(wish, _)) if wish.state == QueueState::Failed);
     let going = matches!(line.item(), Some(Item::Download(row, _)) if !row.finished());
+    let slim = wide < NARROW;
     let mut taps = Vec::new();
     if card.disk_full {
-        let free = plain("free-space", "hard-drive", "Free space", Press::FreeSpace, "Free space".into());
-        taps.push(Tap { width: 130., ..free });
+        let words = if slim { "" } else { "Free space" };
+        let free = plain("free-space", "hard-drive", words, Press::FreeSpace, "Free space".into());
+        taps.push(Tap { width: if slim { TAP } else { 130. }, ..free });
     }
     for action in SHOWN {
         let hidden = match action {
             Action::Release => !failed,
-            Action::Keep => going && wide < ROOMY,
+            Action::Now => wide < PHONE,
+            Action::Keep => wide < PHONE || (going && wide < ROOMY),
             _ => false,
         };
         let Some(offer) = actions::offer(action, &thing, cx).filter(|_| !hidden) else { continue };
@@ -329,6 +343,9 @@ pub fn taps(line: &Line, card: &Card, wide: f32, cx: &App) -> Vec<Tap> {
             on: icon == "pin-fill",
             off: !offer.works(),
         });
+    }
+    if slim {
+        taps.truncate(1);
     }
     taps.push(plain("more", "ellipsis", "", Press::Menu, format!("More for {name}")));
     let fold = |open: bool| {
@@ -477,7 +494,7 @@ mod tests {
 
     #[test]
     fn a_picture_always_fits_in_its_row() {
-        for fit in [SNUG, LARGE] {
+        for fit in [TIGHT, SNUG, LARGE] {
             for (picture, row) in
                 [(fit.picture, fit.row), (fit.offer, fit.row), (fit.nested, fit.small_row), (fit.cover, fit.head_row)]
             {
@@ -485,5 +502,6 @@ mod tests {
             }
         }
         assert_eq!((Fit::of(ROOMY - 1.), Fit::of(ROOMY)), (SNUG, LARGE));
+        assert_eq!((Fit::of(PHONE - 1.), Fit::of(PHONE)), (TIGHT, SNUG));
     }
 }

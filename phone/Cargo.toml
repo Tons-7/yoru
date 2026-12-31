@@ -10,6 +10,8 @@ name = "yoruphone"
 crate-type = ["cdylib"]
 
 [features]
+default = ["app"]
+app = ["dep:yoru-desktop"]
 film = ["dep:cpal"]
 
 [dependencies]
@@ -35,6 +37,7 @@ ndk-context = "0.1.1"
 ndk-sys = "0.6"
 parking_lot = "0.12"
 raw-window-handle = "0.6"
+yoru-desktop = { path = "../desktop", optional = true }
 
 [build-dependencies]
 cc = "1"

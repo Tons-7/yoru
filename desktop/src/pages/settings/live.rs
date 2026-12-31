@@ -8,7 +8,7 @@ use gpui_kit::component::Theme;
 use super::own::{self, Own};
 use super::table::own_row;
 use crate::parts::button::{Button, button};
-use crate::parts::{dock, docked};
+use crate::parts::{dock, docked, on_phone};
 
 const SIZES: std::ops::RangeInclusive<f32> = 0.5..=2.;
 const ALERTS: &str = "alerts-here";
@@ -81,7 +81,7 @@ pub fn size(cx: &App) -> f32 {
 }
 
 fn at_the_bottom(cx: &App) -> bool {
-    here("own.menu", cx) == "bottom"
+    on_phone() || here("own.menu", cx) == "bottom"
 }
 
 pub fn fit(window: &mut Window, cx: &App) {

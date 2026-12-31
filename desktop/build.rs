@@ -49,6 +49,7 @@ const HARFBUZZ_WITHOUT: [&str; 15] = [
     "HB_NO_STYLE",
 ];
 
+const PHONE_FONTS: &str = "../phone/native/fonts.c";
 const FONT_FINDERS: [&str; 3] = ["ass_directwrite.c", "ass_coretext.c", "ass_fontconfig.c"];
 
 fn has_headers(folder: &Path) -> bool {
@@ -138,6 +139,10 @@ fn link_file(from: &Path, to: &Path, name: &str, file: &str) {
 
 fn target_is(what: &str, value: &str) -> bool {
     env::var(what).as_deref() == Ok(value)
+}
+
+fn on_android() -> bool {
+    target_is("CARGO_CFG_TARGET_OS", "android")
 }
 
 fn inside(folder: &Path) -> Vec<PathBuf> {
@@ -233,6 +238,10 @@ fn libass() -> cc::Build {
     let mut files = sources("libass/libass");
     files.retain(|file| file.ends_with(finder) || !FONT_FINDERS.iter().any(|other| file.ends_with(other)));
     files.extend(sources("libass/libass/c"));
+    if on_android() {
+        files.retain(|file| !file.ends_with(finder));
+        files.push(PHONE_FONTS.into());
+    }
     let (allocating, others): (Vec<_>, _) = files.into_iter().partition(|file| file.ends_with("ass_utils.c"));
     let limited = libass_settings().define("YORU_LIMIT_MEMORY", None).files(allocating).compile_intermediates();
     let mut build = libass_settings();
@@ -294,6 +303,9 @@ fn titles(made: &Path) {
         println!("cargo:rustc-link-lib=framework=CoreText");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
         println!("cargo:rustc-link-lib=dylib=c++");
+    } else if on_android() {
+        println!("cargo:rerun-if-changed={PHONE_FONTS}");
+        println!("cargo:rustc-link-lib=dylib=m");
     } else {
         println!("cargo:rustc-link-lib=dylib=fontconfig");
         println!("cargo:rustc-link-lib=dylib=m");
@@ -524,7 +536,9 @@ fn main() {
     let msvc = target_is("CARGO_CFG_TARGET_ENV", "msvc");
     if !msvc {
         println!("cargo:rustc-link-search=native={}", ffmpeg.libraries.display());
-        find_at_run_time(&ffmpeg.libraries);
+        if !on_android() {
+            find_at_run_time(&ffmpeg.libraries);
+        }
     }
     for name in LIBRARIES {
         println!("cargo:rustc-link-lib=dylib={name}");

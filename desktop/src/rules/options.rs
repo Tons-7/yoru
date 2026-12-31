@@ -660,7 +660,7 @@ fn item(row: &'static Row, facts: &Facts, which: &Which, whole: bool) -> Option<
     };
     match row.native {
         Native::Gone(_) => return None,
-        Native::OnlyAway(_) if facts.host() => return None,
+        Native::OnlyAway(_) if facts.host() && !(row.id == "on-mobile-data" && crate::here::alone()) => return None,
         _ => {}
     }
     let (title, about, mut lines) = (row.title(facts), row.about(facts), row.lines(facts));
@@ -1321,6 +1321,12 @@ fn pair_hint(facts: &Facts) -> String {
     }
     let address = pair_address(facts).unwrap_or_default();
     format!("On a TV or console, open {address}: it shows a code to type here.")
+}
+
+fn mobile_choices(alone: bool) -> Vec<Choice> {
+    let all = [("ask", "Ask first"), ("saver", "Data saver"), ("full", "Full quality"), ("wifi", "Wi-Fi only")];
+    let fits = |(value, _): &(&str, &str)| !alone || *value != "saver";
+    all.into_iter().filter(fits).map(|(value, words)| pick(value, words)).collect()
 }
 
 fn allow_hint(facts: &Facts) -> String {
@@ -2706,6 +2712,16 @@ pub static GROUPS: [Group; 42] = [
                 text(f.on("cache.prefetch_next"), shares, alone)
             }),
             choice(
+                "downloads.on_mobile_data",
+                "wait",
+                &[("wait", "Wait for Wi-Fi"), ("continue", "Download anyway")],
+                "Downloads on mobile data",
+                "Episodes you play still load.",
+                "cellular wifi metered data",
+            )
+            .open(|_| if crate::here::alone() { Open::Yes } else { Open::No("Only on a phone.") })
+            .since("2026.12.30"),
+            choice(
                 "downloads.parallel",
                 "1",
                 &[
@@ -3134,12 +3150,13 @@ pub static GROUPS: [Group; 42] = [
             )
             .kept(Kept::Device("yoru.mobileData"))
             .default("ask")
-            .fixed(&[
-                ("ask", "Ask first"),
-                ("saver", "Data saver"),
-                ("full", "Full quality"),
-                ("wifi", "Wi-Fi only"),
-            ])
+            .live(|_| mobile_choices(crate::here::alone()))
+            .told(|_| {
+                let known = "Ask first shows the episode's size before it plays.";
+                let unsure = "Ask first shows the episode's size before it plays. Applies whenever this device is \
+                              away from home.";
+                text(crate::parts::on_phone(), known, unsure)
+            })
             .since("2026.10.25")
             .marked(Native::OnlyAway("On its own computer Yoru never streams over a phone network.")),
             row(
@@ -3932,15 +3949,30 @@ pub struct Streaming {
     pub card: Option<AwayCard>,
 }
 
-pub fn streaming(facts: &Facts, away: bool, sitting: Option<Sitting>, lowered: Option<&str>) -> Streaming {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Net {
+    pub alone: bool,
+    pub away: bool,
+    pub mobile: Option<bool>,
+}
+
+pub fn streaming(facts: &Facts, net: Net, sitting: Option<Sitting>, lowered: Option<&str>) -> Streaming {
     let read = |id: &str| Row::find(id).map(|row| row.value(facts)).unwrap_or_default();
     let (quality, on_mobile) = (read("streaming-quality"), read("on-mobile-data"));
+    if net.alone {
+        let card = match (net.mobile, sitting, on_mobile.as_str()) {
+            (Some(true), None, "wifi") => Some(AwayCard::WifiOnly),
+            (Some(true), None, "ask" | "saver") => Some(AwayCard::Ask),
+            _ => None,
+        };
+        return Streaming { step: None, card };
+    }
     let step = match quality.as_str() {
         "original" => None,
-        "auto" => lowered.filter(|_| away).map(String::from),
+        "auto" => lowered.filter(|_| net.away).map(String::from),
         _ => Some(quality),
     };
-    match (away, sitting, on_mobile.as_str()) {
+    match (net.mobile.unwrap_or(net.away), sitting, on_mobile.as_str()) {
         (true, Some(Sitting::Saver), _) | (true, None, "saver") => {
             Streaming { step: Some(DATA_SAVER.into()), card: None }
         }
@@ -3956,29 +3988,32 @@ pub struct AwayWords {
     pub buttons: Vec<(&'static str, Option<Sitting>)>,
 }
 
-pub fn away_words(card: AwayCard, original: f64, seconds: f64, paused: bool) -> AwayWords {
-    const UNSURE: &str = "This device doesn't say whether it's on mobile data.";
+pub fn away_words(card: AwayCard, net: Net, original: f64, seconds: f64) -> AwayWords {
+    let known = net.mobile == Some(true);
+    let title = if known { "You're on mobile data" } else { "You're away from home" };
+    let unsure = if known { "" } else { "This device doesn't say whether it's on mobile data." };
     let saver = step_bytes(DATA_SAVER, seconds);
-    let saves = original <= 0. || saver < original * 0.8;
-    let (text, full, small, cancel) = match card {
+    let saves = !net.alone && (original <= 0. || saver < original * 0.8);
+    let file = if original > 0. { format!("The file is about {}.", size(original)) } else { String::new() };
+    let (parts, full, small, cancel) = match card {
         AwayCard::Ask => {
-            let file = if original > 0. { format!("The file is about {}. ", size(original)) } else { String::new() };
             let small =
-                if saves { format!("Data saver plays it at 480p, about {}. ", size(saver)) } else { String::new() };
-            (format!("{file}{small}{UNSURE}"), "Play", "Play with data saver", "Cancel")
+                if saves { format!("Data saver plays it at 480p, about {}.", size(saver)) } else { String::new() };
+            ([file, small], "Play", "Play with data saver", "Cancel")
         }
         AwayCard::WifiOnly => {
-            let paused = if paused { "Paused. " } else { "" };
-            let text = "This device streams on Wi-Fi only. Change it under Settings › Devices.";
-            (format!("{paused}{text} {UNSURE}"), "Play once anyway", "Play once with data saver", "Not now")
+            let only = "You set episodes to play on Wi-Fi only.".to_string();
+            ([only, file], "Play once anyway", "Play once with data saver", "Not now")
         }
     };
+    let parts = parts.iter().map(String::as_str).chain([unsure]).filter(|part| !part.is_empty());
+    let text = parts.collect::<Vec<_>>().join(" ");
     let mut buttons = vec![(full, Some(Sitting::Full))];
     if saves {
         buttons.insert(usize::from(card == AwayCard::Ask), (small, Some(Sitting::Saver)));
     }
     buttons.push((cancel, None));
-    AwayWords { title: "You're away from home", text, buttons }
+    AwayWords { title, text, buttons }
 }
 
 pub fn restart_lines(fresh: Option<&Update>) -> Vec<String> {
@@ -4263,12 +4298,30 @@ mod tests {
     fn away_from_home_the_device_decides() {
         let device = BTreeMap::from([("yoru.mobileData".to_string(), "saver".to_string())]);
         let facts = Facts { device: Some(&device), ..Facts::default() };
-        assert_eq!(streaming(&facts, true, None, None).step.as_deref(), Some("480"));
-        assert_eq!(streaming(&facts, false, None, Some("720")), Streaming::default());
-        assert_eq!(streaming(&Facts::default(), true, None, None).card, Some(AwayCard::Ask));
+        let (away, home) = (Net { away: true, ..Net::default() }, Net::default());
+        assert_eq!(streaming(&facts, away, None, None).step.as_deref(), Some("480"));
+        assert_eq!(streaming(&facts, home, None, Some("720")), Streaming::default());
+        assert_eq!(streaming(&Facts::default(), away, None, None).card, Some(AwayCard::Ask));
+        let wifi = Net { mobile: Some(false), ..away };
+        assert_eq!(streaming(&Facts::default(), wifi, None, Some("720")).card, None);
+        assert_eq!(streaming(&Facts::default(), wifi, None, Some("720")).step.as_deref(), Some("720"));
         assert_eq!(lower_step(None, 1080, 2_000_000., None), Some("720"));
         assert_eq!(lower_step(Some("480"), 0, 0., None), None);
         assert_eq!(higher_step("480", 1080, 8_000_000., 5_000_000.), Some("720"));
+    }
+
+    #[test]
+    fn a_phone_on_its_own_asks_only_on_mobile_data() {
+        let net = |mobile| Net { alone: true, away: false, mobile };
+        let card = |mobile, sitting| streaming(&Facts::default(), net(mobile), sitting, None).card;
+        assert_eq!((card(None, None), card(Some(false), None)), (None, None));
+        assert_eq!(card(Some(true), None), Some(AwayCard::Ask));
+        assert_eq!(card(Some(true), Some(Sitting::Full)), None);
+        let said = away_words(AwayCard::Ask, net(Some(true)), 1.5e9, 1440.);
+        assert_eq!((said.title, said.buttons.len()), ("You're on mobile data", 2));
+        assert!(said.text.starts_with("The file is about") && !said.text.contains("saver"), "{}", said.text);
+        let away = away_words(AwayCard::Ask, Net { away: true, ..Net::default() }, 1.5e9, 1440.);
+        assert_eq!((away.title, away.buttons.len()), ("You're away from home", 3));
     }
 
     #[test]

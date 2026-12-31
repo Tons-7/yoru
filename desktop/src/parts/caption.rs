@@ -5,7 +5,7 @@ use gpui::{
     App, Decorations, Hsla, MouseButton, MouseMoveEvent, Pixels, Point, Role, Window, WindowControlArea, div, point, px,
 };
 
-use super::{BAR, icon};
+use super::{BAR, icon, on_phone};
 use crate::look::{self, u};
 
 const LIGHTS: f32 = 80.;
@@ -33,7 +33,7 @@ pub fn show_lights(there: bool, window: &Window) {
 pub fn show_lights(_: bool, _: &Window) {}
 
 fn draws_buttons(window: &Window) -> bool {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") || on_phone() {
         return false;
     }
     cfg!(windows) || window.is_fullscreen() || matches!(window.window_decorations(), Decorations::Client { .. })

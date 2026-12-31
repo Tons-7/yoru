@@ -1,25 +1,29 @@
 use std::time::Duration;
 
 use gpui::{
-    ClickEvent, Context, Focusable as _, KeyDownEvent, KeyUpEvent, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    SharedString, Task, Window,
+    ClickEvent, Context, Focusable as _, KeyDownEvent, KeyUpEvent, MouseMoveEvent, Pixels, Point, SharedString, Task,
+    Window,
 };
 
 use super::Player;
 use super::core::clock;
 use crate::pages;
-use crate::parts::layers;
+use crate::parts::touch::{Touch, Toucher};
+use crate::parts::{layers, on_phone};
 use crate::player::panels::{Answer, Did, Words, keymap};
 use crate::rules::keys::{Action, Heard, Modifiers, Press};
 use crate::rules::library::clock_time;
 use crate::rules::watching::By;
 use crate::state::places::{Downloads, Place};
+use crate::system::shell;
 
 const HOLD: Duration = Duration::from_millis(450);
 const LONGEST_HOLD: Duration = Duration::from_secs(60);
 const SLOP: f32 = 12.;
 const SWIPE: f32 = 70.;
 const ACROSS: f32 = 120.;
+const EDGE: f32 = 0.33;
+const SLIDE: f32 = 0.7;
 const TAP_AGAIN: i64 = 300;
 const RUN: i64 = 700;
 const ADDS_UP: i64 = 900;
@@ -39,8 +43,19 @@ enum Does {
     Nothing,
     Fast,
     Scrub(f64),
+    Slide {
+        left: bool,
+        at: f32,
+    },
     Swipe,
     Spent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Moves {
+    Nothing,
+    Scrub(f64),
+    Slide { left: bool, by: f32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,27 +72,46 @@ pub struct Finger {
     from: Spot,
     at: Spot,
     touch: bool,
+    slides: bool,
     does: Does,
 }
 
 impl Finger {
     pub fn new(at: Spot, touch: bool) -> Self {
-        Self { from: at, at, touch, does: Does::Nothing }
+        Self { from: at, at, touch, slides: false, does: Does::Nothing }
     }
 
-    pub fn moves(&mut self, at: Spot, wide: f32) -> Option<f64> {
+    pub fn with_slides(self, slides: bool) -> Self {
+        Self { slides, ..self }
+    }
+
+    fn slide(&self, wide: f32) -> Option<Does> {
+        let part = self.from.0 / wide.max(1.);
+        let edge = self.slides && !(EDGE..1. - EDGE).contains(&part);
+        edge.then_some(Does::Slide { left: part < 0.5, at: self.at.1 })
+    }
+
+    pub fn moves(&mut self, at: Spot, room: Spot) -> Moves {
         self.at = at;
         let (across, down) = (at.0 - self.from.0, at.1 - self.from.1);
         if self.does == Does::Nothing && across.hypot(down) > SLOP {
             self.does = match self.touch {
                 true if across.abs() > down.abs() * 1.5 => Does::Scrub(0.),
-                true if down.abs() > across.abs() * 1.5 => Does::Swipe,
+                true if down.abs() > across.abs() * 1.5 => self.slide(room.0).unwrap_or(Does::Swipe),
                 _ => Does::Spent,
             };
         }
-        let Does::Scrub(by) = &mut self.does else { return None };
-        *by = f64::from(across / wide.max(1.) * ACROSS);
-        Some(*by)
+        match &mut self.does {
+            Does::Scrub(by) => {
+                *by = f64::from(across / room.0.max(1.) * ACROSS);
+                Moves::Scrub(*by)
+            }
+            Does::Slide { left, at: was } => {
+                let by = (std::mem::replace(was, at.1) - at.1) / (room.1.max(1.) * SLIDE);
+                Moves::Slide { left: *left, by }
+            }
+            _ => Moves::Nothing,
+        }
     }
 
     pub fn is_held(&mut self) -> bool {
@@ -214,9 +248,18 @@ pub struct Hands {
     tapping: Option<Task<()>>,
     taps: Taps,
     pub steps: Steps,
+    pub toucher: Toucher,
+    pub room: Spot,
+    pub shrinks: bool,
     pointer: Option<Point<Pixels>>,
     swallows: bool,
     fast: bool,
+}
+
+impl Hands {
+    pub fn held_by_finger(&self) -> bool {
+        self.toucher.is_held()
+    }
 }
 
 pub fn press_of(event: &KeyDownEvent) -> Press {
@@ -413,12 +456,28 @@ impl Player {
         }
     }
 
-    pub fn glass_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn by_finger(&mut self, touch: Touch, window: &mut Window, cx: &mut Context<Self>) {
+        match touch {
+            Touch::Down(at) => self.glass_down(at, true, window, cx),
+            Touch::Move(at) => self.glass_move(at, cx),
+            Touch::Up(_) => {
+                self.glass_up(window, cx);
+                self.hands.swallows = false;
+            }
+            Touch::Lost => {
+                self.hands.finger = None;
+                self.lets_go(cx);
+            }
+        }
+    }
+
+    pub fn glass_down(&mut self, at: Point<Pixels>, touch: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.touched(cx);
         let volume = std::mem::take(&mut self.volume_open);
         self.hands.swallows = self.panels.update(cx, |panels, cx| panels.close(window, cx)) || volume;
-        self.hands.finger = Some(Finger::new(spot(event.position), by_touch()));
+        let slides = on_phone() && self.fills(window);
+        self.hands.finger = Some(Finger::new(spot(at), touch || by_touch()).with_slides(slides));
         self.hands.holding = Some(cx.spawn(async move |player, cx| {
             cx.background_executor().timer(HOLD).await;
             player
@@ -433,20 +492,34 @@ impl Player {
         cx.notify();
     }
 
-    pub fn glass_move(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+    pub fn glass_hover(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         self.seek.update(cx, |seek, cx| seek.drag(event.position.x, cx));
         let touched = self.hands.finger.is_some_and(|finger| finger.touch);
         if !touched {
             self.moved(event, cx);
         }
-        let wide = f32::from(window.viewport_size().width);
-        let Some(by) = self.hands.finger.as_mut().and_then(|finger| finger.moves(spot(event.position), wide)) else {
-            return;
-        };
-        let status = self.core.read(cx).seen();
-        if status.length > 1. {
-            let to = (status.seconds + by).clamp(0., status.length - 1.);
-            self.say(moved_words(by, to), cx);
+        self.glass_move(event.position, cx);
+    }
+
+    fn glass_move(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let room = self.hands.room;
+        let Some(moves) = self.hands.finger.as_mut().map(|finger| finger.moves(spot(at), room)) else { return };
+        match moves {
+            Moves::Nothing => {}
+            Moves::Scrub(by) => {
+                let status = self.core.read(cx).seen();
+                if status.length > 1. {
+                    let to = (status.seconds + by).clamp(0., status.length - 1.);
+                    self.say(moved_words(by, to), cx);
+                }
+            }
+            Moves::Slide { left, by } => {
+                let (name, level) =
+                    if left { ("Brightness", shell::brighter(by)) } else { ("Volume", shell::louder(by)) };
+                if let Some(level) = level {
+                    self.say(format!("{name} {}%", (level * 100.).round()), cx);
+                }
+            }
         }
     }
 
@@ -456,6 +529,9 @@ impl Player {
         let Some(finger) = self.hands.finger.take() else { return };
         self.fast(false, cx);
         let lift = finger.lifts();
+        if finger.touch && self.hands.swallows && lift == Lift::Tap {
+            return;
+        }
         self.hands.swallows |= finger.touch || lift != Lift::Tap;
         if !finger.touch {
             return;
@@ -467,12 +543,15 @@ impl Player {
                     self.seek_to((status.seconds + by).clamp(0., status.length - 1.), cx);
                 }
             }
-            Lift::Swipe { down } => match (super::filled(window, cx), down) {
-                (true, true) | (false, false) => self.full_screen(window, cx),
-                (false, true) => self.leave(window, cx),
-                (true, false) => {}
-            },
-            Lift::Tap => self.tap(finger.at.0 / f32::from(window.viewport_size().width).max(1.), cx),
+            Lift::Swipe { down } => {
+                let filled = if on_phone() { self.fills(window) } else { super::filled(window, cx) };
+                match (filled, down) {
+                    (true, true) | (false, false) => self.full_screen(window, cx),
+                    (false, true) => self.leave(window, cx),
+                    (true, false) => {}
+                }
+            }
+            Lift::Tap => self.tap(finger.at.0 / self.hands.room.0.max(1.), cx),
             Lift::Fast | Lift::Nothing => {}
         }
     }
@@ -519,10 +598,28 @@ fn spot(at: Point<Pixels>) -> Spot {
 mod tests {
     use super::*;
 
+    const ROOM: Spot = (1200., 500.);
+
     fn dragged(touch: bool, to: Spot) -> (Option<f64>, Lift) {
         let mut finger = Finger::new((500., 300.), touch);
-        let scrubbed = finger.moves(to, 1200.);
+        let scrubbed = match finger.moves(to, ROOM) {
+            Moves::Scrub(by) => Some(by),
+            _ => None,
+        };
         (scrubbed, finger.lifts())
+    }
+
+    #[test]
+    fn a_finger_at_the_sides_turns_the_light_and_the_sound() {
+        let mut finger = Finger::new((100., 300.), true).with_slides(true);
+        assert_eq!(finger.moves((101., 280.), ROOM), Moves::Slide { left: true, by: 0. });
+        assert_eq!(finger.moves((101., 245.), ROOM), Moves::Slide { left: true, by: 0.1 });
+        assert_eq!(finger.lifts(), Lift::Nothing);
+        let mut finger = Finger::new((1100., 300.), true).with_slides(true);
+        assert_eq!(finger.moves((1100., 320.), ROOM), Moves::Slide { left: false, by: 0. });
+        let mut finger = Finger::new((600., 300.), true).with_slides(true);
+        assert_eq!(finger.moves((600., 400.), ROOM), Moves::Nothing);
+        assert_eq!(finger.lifts(), Lift::Swipe { down: true });
     }
 
     #[test]
@@ -543,7 +640,7 @@ mod tests {
     fn a_mouse_never_scrubs_and_still_clicks_after_a_small_slide() {
         assert_eq!(dragged(false, (620., 305.)), (None, Lift::Tap));
         let mut finger = Finger::new((0., 0.), false);
-        finger.moves((30., 0.), 1000.);
+        finger.moves((30., 0.), ROOM);
         assert!(!finger.is_held());
         let mut finger = Finger::new((0., 0.), false);
         assert!(finger.is_held());

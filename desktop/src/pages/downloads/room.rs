@@ -18,6 +18,8 @@ use crate::state::fetching::{AccessNow, DownloadsNow, DriveSpace, PrefsOf};
 use crate::state::places::{Place, Settings, Tab};
 use crate::state::store::{Look, Watch, watch};
 
+const FREE_UP: &str = "Free up space";
+
 const CUSTOM: &str = "custom";
 
 pub struct Room {
@@ -234,9 +236,11 @@ impl Room {
         )
     }
 
-    pub fn slim(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+    pub fn slim(&self, narrow: bool, cx: &App) -> Option<impl IntoElement + use<>> {
         let look = look::of(cx);
         let storage = self.storage(&self.sections(cx), cx)?;
+        let line = if narrow { fact(&storage.line) } else { storage.line.to_string() };
+        let free = free_button("free-up-slim", if narrow { "Free up" } else { FREE_UP }, &storage);
         let ink = if storage.low { look.wait } else { look.body };
         Some(
             div()
@@ -252,14 +256,15 @@ impl Room {
                 .bg(look.card)
                 .when(look.outline > 0., |all| all.border_1().border_color(look.line))
                 .child(icon("hard-drive").size(u(20.)).text_color(if storage.low { look.wait } else { look.muted }))
-                .child(div().flex_1().min_w_0().small_words().text_color(ink).child(storage.line.clone()))
-                .child(free_button("free-up-slim", &storage)),
+                .child(div().flex_1().min_w_0().small_words().text_color(ink).child(line))
+                .child(free),
         )
     }
 }
 
-fn free_button(id: &'static str, storage: &Storage) -> Button {
-    button(id, "Free up space")
+fn free_button(id: &'static str, words: &'static str, storage: &Storage) -> Button {
+    button(id, words)
+        .name(FREE_UP)
         .off((!storage.can_free).then(|| SharedString::from("Nothing finished to remove yet")))
         .on_click(|_, window, cx| free::open(window, cx))
 }
@@ -308,7 +313,7 @@ impl Render for Room {
                         ),
                 )
                 .children(storage.bar.map(|shares| bar(shares, storage.low, cx)))
-                .child(free_button("free-up", &storage).wide()),
+                .child(free_button("free-up", FREE_UP, &storage).wide()),
             None if failed => div().child(about("Couldn't check the drive.", look.muted)),
             None => div().child(about("Checking the drive…", look.muted)),
         };

@@ -27,6 +27,7 @@ const NARROW: f32 = 260.;
 const WIDE: f32 = 432.;
 const TALLEST: f32 = 374.;
 const NOTED: f32 = 56.;
+const AROUND: f32 = 6.;
 const TYPING: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -124,6 +125,10 @@ impl Told {
     }
 }
 
+fn columns_for(told: &Told, wide: bool) -> usize {
+    if wide && told.many && told.items.len() >= SEARCH_FROM { 2 } else { 1 }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Line {
     Head(SharedString),
@@ -201,6 +206,8 @@ pub(super) struct Choices {
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     glide: Glide,
+    inside: bool,
+    tallest: f32,
     asking: Option<Task<()>>,
     _typing: Option<Subscription>,
 }
@@ -237,6 +244,8 @@ impl Choices {
             search,
             focus: cx.focus_handle(),
             glide: Glide::new(base, Axis::Vertical),
+            inside: false,
+            tallest: TALLEST,
             scroll,
             asking: None,
             _typing: typing,
@@ -251,6 +260,19 @@ impl Choices {
         choices
     }
 
+    pub fn inside(told: Told, wide: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let columns = columns_for(&told, wide);
+        let mut choices = Self::new(told, columns, window, cx);
+        choices.focus = choices.focus.clone().tab_stop(choices.search.is_none());
+        choices.inside = true;
+        choices
+    }
+
+    pub fn fit(&mut self, height: f32) {
+        let search = if self.search.is_some() { TARGET + 4. } else { 0. };
+        self.tallest = height - 2. * AROUND - search;
+    }
+
     fn words(&self, cx: &App) -> SharedString {
         self.search.as_ref().map(|search| search.read(cx).value()).unwrap_or_default()
     }
@@ -261,7 +283,7 @@ impl Choices {
         self.at = self.at.filter(|at| found(&self.lines, *at).is_some());
     }
 
-    fn tell(&mut self, told: Told, cx: &mut Context<Self>) {
+    pub fn tell(&mut self, told: Told, cx: &mut Context<Self>) {
         if !self.told.same(&told) {
             let kept = self.at.and_then(|at| self.told.items.get(at)).map(|item| item.value.clone());
             self.at = kept.and_then(|value| told.items.iter().position(|item| item.value == value));
@@ -317,6 +339,7 @@ impl Choices {
 
     fn pick(&mut self, picked: Vec<SharedString>, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         let moved = picked != self.told.picked;
+        let close = close && !self.inside;
         self.told.picked = picked.clone();
         cx.notify();
         let change = self.told.change.clone().filter(|_| moved);
@@ -485,10 +508,10 @@ impl Render for Choices {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
         let height = self.row_height();
-        let list_height = (self.lines.len() as f32 * height).min(TALLEST);
-        let tall = self.lines.len() as f32 * height > TALLEST;
+        let list_height = (self.lines.len() as f32 * height).min(self.tallest);
+        let tall = self.lines.len() as f32 * height > self.tallest;
         let title = self.told.title.clone();
-        let clear = (self.told.clears && !self.told.picked.is_empty()).then(|| {
+        let clear = (self.told.clears && !self.inside && !self.told.picked.is_empty()).then(|| {
             button("clear-all", format!("Clear {}", title.to_lowercase())).plain().on_click(cx.listener(
                 |choices, _, window, cx| {
                     let close = !choices.told.many;
@@ -533,7 +556,7 @@ impl Render for Choices {
             }))
             .capture_action(cx.listener(|choices, _: &MoveRight, _, cx| choices.across("right", cx)))
             .capture_action(cx.listener(|choices, _: &MoveLeft, _, cx| choices.across("left", cx)))
-            .p(u(6.))
+            .p(u(AROUND))
             .flex()
             .flex_col()
             .gap(u(4.))
@@ -595,7 +618,7 @@ pub(super) fn refresh(seat: &Entity<Seat>, told: &Told, window: &Window, cx: &mu
 pub(super) fn open(seat: &Entity<Seat>, told: Told, least: f32, window: &mut Window, cx: &mut App) {
     let place = seat.read(cx).place.get();
     let one = f32::from(window.rem_size()) / 16.;
-    let columns = if told.items.len() >= SEARCH_FROM && told.many { 2 } else { 1 };
+    let columns = columns_for(&told, true);
     let usual = if columns > 1 { WIDE } else { NARROW };
     let width = usual.max(least).max(f32::from(place.size.width) / one);
     let title = told.title.clone();

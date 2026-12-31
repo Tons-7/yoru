@@ -51,12 +51,12 @@ fn trace(seconds: f64) -> bool {
 fn season_place(name: &str) -> Option<Place> {
     let (season, year) = name.split_once(' ')?;
     let year = year.parse().ok()?;
-    let shelf = Shelf { season: season.into(), year, ..Shelf::default() };
+    let shelf = Shelf { seasons: vec![season.into()], years: vec![year], ..Shelf::default() };
     Some(Place::Library(Library { shelf, ..Library::default() }))
 }
 
 fn genre_place(name: &str) -> Place {
-    let shelf = Shelf { genre: name.into(), ..Shelf::default() };
+    let shelf = Shelf { genres: vec![name.into()], ..Shelf::default() };
     Place::Library(Library { shelf, ..Library::default() })
 }
 
@@ -468,13 +468,13 @@ mod tests {
     #[test]
     fn a_season_opens_its_shelf() {
         let Some(Place::Library(library)) = season_place("FALL 2023") else { panic!("no shelf") };
-        assert_eq!((library.shelf.season.as_str(), library.shelf.year), ("FALL", 2023));
+        assert_eq!((library.shelf.seasons, library.shelf.years), (vec!["FALL".to_string()], vec![2023]));
         assert!(season_place("Unknown").is_none() && season_place("FALL x").is_none());
     }
 
     #[test]
     fn a_genre_opens_its_shelf() {
         let Place::Library(library) = genre_place("Drama") else { panic!("no shelf") };
-        assert_eq!(library.shelf.genre, "Drama");
+        assert_eq!(library.shelf.genres, ["Drama"]);
     }
 }

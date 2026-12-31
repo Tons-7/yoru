@@ -2,10 +2,11 @@ use gpui::{App, Bounds, ClipboardItem, Context, Pixels, Point, SharedString, Win
 
 use super::board::Body;
 use super::row::show_of;
-use super::{Downloads, SORT, clock, unit};
+use super::{Downloads, SORT, acts, clock, unit};
 use crate::actions::{self, Action, Thing};
 use crate::nav;
 use crate::pages::settings::own;
+use crate::parts::Space;
 use crate::parts::layers::{self, At, Question};
 use crate::parts::menu::Item;
 use crate::rules::downloads::{PACES, Row, Sections, Sort, all_stopped, episodes_in, pick_bar, report, size_in};
@@ -14,6 +15,7 @@ use crate::server::settings::Prefs;
 use crate::state::places::{Place, Settings, Tab};
 use crate::state::undo;
 
+pub const PARALLEL: &str = "downloads.parallel";
 const NETWORK: &str = "downloads.adapter";
 
 pub fn network(window: &mut Window, cx: &mut App) {
@@ -130,13 +132,33 @@ impl Downloads {
         let page = cx.weak_entity();
         let sections = self.sections.clone();
         let (queue, prefs) = (self.told.queue().cloned().unwrap_or_default(), self.told.prefs.clone());
-        let items = page_items(
+        let mut items = page_items(
             move |_, cx| copy(&sections, &queue, prefs.as_deref(), cx),
             move |window, cx| {
                 page.update(cx, |page, cx| page.find_words(window, cx)).ok();
             },
         );
+        if Space::of(window).narrow() && self.told.prefs.is_some() {
+            let now = self.told.at_once();
+            let one = |(count, words): (i64, SharedString)| {
+                Item::run(words, move |_, cx| acts::set_pref(PARALLEL, count.to_string(), cx)).ticked(count == now)
+            };
+            let all = paces(now).into_iter().map(one).collect();
+            items.insert(0, Item::more("Downloads at once", all).icon("download"));
+        }
         layers::menu("Downloads", items, at, window, cx);
+    }
+
+    pub(super) fn sort_menu(&self, at: At, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.weak_entity();
+        let one = |sort: Sort| {
+            let page = page.clone();
+            Item::run(sort.label(), move |_, cx| {
+                page.update(cx, |page, cx| page.set_sort(sort, cx)).ok();
+            })
+            .ticked(sort == self.sort)
+        };
+        layers::menu("Sort by", Sort::ALL.into_iter().map(one).collect(), at, window, cx);
     }
 
     pub(super) fn picked_rows(&self) -> Vec<Row> {

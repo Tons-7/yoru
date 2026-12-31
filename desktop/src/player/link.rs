@@ -6,7 +6,7 @@ use crate::server::episodes::Audio;
 use crate::server::stream::{Open, Sound, Stream};
 use crate::server::watch::{Media, Opened};
 use crate::server::watching::{Play, Session};
-use crate::server::{Client, Fault, Place, Trouble};
+use crate::server::{Client, Fault, Place, Trouble, owner};
 
 const CAPS: &str = "h264-10,h264-444,hevc,hevc-10,av1,av1-10";
 const BEAT: u64 = 30;
@@ -27,6 +27,7 @@ pub struct Way {
     pub raw: bool,
     pub outside: bool,
     pub asks: bool,
+    pub alone: bool,
     pub arrival: &'static str,
     pub media: Option<Media>,
     pub smaller: Option<Smaller>,
@@ -50,7 +51,8 @@ pub type Started = Result<(Session, Opening), Fail>;
 pub fn signed(place: &Place) -> String {
     let token = place.token.as_ref().map(|token| format!("Authorization: Bearer {token}\r\n"));
     let device = place.device.as_ref().map(|device| format!("Cookie: yoru_device={device}\r\n"));
-    token.into_iter().chain(device).collect()
+    let owner = owner::key_for(&place.base).map(|key| format!("{}: {key}\r\n", owner::HEADER));
+    token.into_iter().chain(device).chain(owner).collect()
 }
 
 fn converted(
@@ -116,7 +118,7 @@ pub fn start(yoru: &Client, way: &Way, gone: &AtomicBool) -> Started {
     if way.outside && session.player != "browser" {
         return Ok((session, Opening::Outside));
     }
-    if way.asks {
+    if way.asks && !way.alone {
         return Ok((session, Opening::Asks));
     }
     if let Some(smaller) = &way.smaller
@@ -140,6 +142,10 @@ pub fn start(yoru: &Client, way: &Way, gone: &AtomicBool) -> Started {
             Ok(opened) if left() => {
                 drop(yoru.close_stream(&opened.id));
                 return Err(Fail::Left);
+            }
+            Ok(opened) if way.asks && !opened.complete => {
+                drop(yoru.close_stream(&opened.id));
+                return Ok((session, Opening::Asks));
             }
             Ok(opened) => return Ok((session, Opening::Original(opened))),
             Err(fault) => {

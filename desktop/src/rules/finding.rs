@@ -50,6 +50,7 @@ pub enum Fit {
     Words,
     Inside,
     Initials,
+    Near,
     Slip,
 }
 
@@ -123,6 +124,9 @@ impl Name {
         }
         if typed.words.len() == 1 && long >= LONG_FOR_INITIALS && self.initials.starts_with(&typed.tight) {
             return Some(Fit::Initials);
+        }
+        if nearly(&typed.tight, &self.tight) && self.tight.chars().count() <= long + 1 {
+            return Some(Fit::Near);
         }
         let slips = |word: &String| begins(word) || self.words.iter().any(|own| nearly(word, own));
         (typed.words.iter().all(slips) || nearly(&typed.tight, &self.tight)).then_some(Fit::Slip)
@@ -199,8 +203,8 @@ impl Finder {
         };
         let mut found: Vec<_> = self.known.iter().enumerate().filter_map(fits).collect();
         found.sort_unstable();
-        let sure = found.first().is_some_and(|((fit, ..), _)| *fit != Fit::Slip);
-        let kept = found.into_iter().filter(|((fit, ..), _)| !sure || *fit != Fit::Slip);
+        let sure = found.first().is_some_and(|((fit, ..), _)| *fit < Fit::Near);
+        let kept = found.into_iter().filter(|((fit, ..), _)| !sure || *fit < Fit::Near);
         kept.take(most).map(|((fit, ..), at)| (at, fit)).collect()
     }
 
@@ -306,6 +310,18 @@ mod tests {
         for typed in ["fraeran", "frxxren", "abc", "frz"] {
             assert!(found(typed).is_empty(), "{typed}: {:?}", found(typed));
         }
+    }
+
+    #[test]
+    fn a_slip_in_a_whole_name_still_means_that_show_first() {
+        let mut shows = shelf();
+        shows.push(show(9, "Attack on Titan Final Season", "Shingeki no Kyojin: The Final", "", ListStatus::Current));
+        let find = |typed: &str| {
+            let found = Finder::of(&shows).find(typed, 3).into_iter();
+            found.map(|(at, _)| shows[at].id).collect::<Vec<_>>()
+        };
+        assert_eq!(find("atack on titan"), [2, 9]);
+        assert_eq!(find("attack on tita"), [9, 2]);
     }
 
     #[test]

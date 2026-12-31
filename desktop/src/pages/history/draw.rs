@@ -25,7 +25,7 @@ use crate::parts::controls::{field, notice, skeleton};
 use crate::parts::empty::{BROKEN, empty};
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
-use crate::parts::{BAR, Space, icon, ring_inside, tip};
+use crate::parts::{BAR, NARROW, Space, icon, ring_inside, tip};
 use crate::rules::schedule::history_row;
 use crate::server::library::Watched;
 use crate::state::places::{Place, Schedule, Watch, When};
@@ -33,6 +33,7 @@ use crate::state::store::Look;
 
 const ASIDE: f32 = 16.;
 const PICTURE: (f32, f32) = (144., 81.);
+const SMALL_PICTURE: (f32, f32) = (112., 63.);
 
 type Seat = Rc<Cell<Bounds<Pixels>>>;
 
@@ -66,14 +67,13 @@ fn asks_menu(entry: &Watched) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mu
 }
 
 impl History {
-    fn head(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let look = look::of(cx);
+    fn head(&self, beside: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let total = self.total();
         let seat: Seat = Rc::default();
         let place = seat.clone();
         let loaded = self.loaded();
         let more = loaded.then(|| {
-            div().relative().flex_none().child(measured(&seat)).child(
+            div().relative().flex_none().mr(u(-12.)).child(measured(&seat)).child(
                 icon_button("page-more", "ellipsis", "History options").opens(false).on_click(move |_, window, cx| {
                     let clear = Item::run("Clear watch history", move |window, cx| ask_to_clear(total, window, cx))
                         .icon("trash")
@@ -88,32 +88,23 @@ impl History {
             .flex_none()
             .flex()
             .items_center()
-            .gap(u(24.))
-            .child(
-                div()
-                    .id("page-title")
-                    .role(Role::Heading)
-                    .aria_level(1)
-                    .aria_label("Library, History")
-                    .flex_none()
-                    .title_words()
-                    .text_color(look.text)
-                    .child("Library"),
-            )
+            .child(views::title("Library, History", window, cx))
             .child(views::switcher(View::History))
+            .children(beside.then(|| self.tools(cx).flex_row_reverse().mr(u(4.))))
             .children(more)
     }
 
-    fn tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn tools(&self, cx: &mut Context<Self>) -> gpui::Div {
         let page = cx.weak_entity();
-        let find = field("find-in-history", &self.query, "Find in your history").search().width(280.).on_clear(
+        let wide = (self.width() - 96.).clamp(200., 280.);
+        let find = field("find-in-history", &self.query, "Find in your history").search().width(wide).on_clear(
             move |window, cx| {
                 page.update(cx, |page, cx| page.clear_words(window, cx)).ok();
             },
         );
         let total = self.total();
         let count = (total > 0 && self.text.is_empty()).then(|| views::note(lay::episodes_of(total), cx).flex_none());
-        div().flex_none().pb(u(8.)).flex().items_center().gap(u(12.)).child(find).children(count)
+        div().flex_none().flex().items_center().gap(u(12.)).child(find).children(count)
     }
 
     fn draw(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -149,6 +140,8 @@ impl History {
     fn show(&self, at: usize, group: &Group, wide: f32, look: &Colours, cx: &mut Context<Self>) -> AnyElement {
         let latest = &group.latest;
         let row = history_row(latest, &views::clock());
+        let slim = wide < NARROW;
+        let size = if slim { SMALL_PICTURE } else { PICTURE };
         let id = latest.anime_id;
         let here = self.by_keys && self.at == Some(Stop::Show(group.key.clone()));
         let (over, key) = (look.hover_row, group.key.clone());
@@ -164,8 +157,8 @@ impl History {
             .tooltip(tip(format!("Play episode {}", latest.episode)))
             .relative()
             .flex_none()
-            .w(u(PICTURE.0))
-            .h(u(PICTURE.1))
+            .w(u(size.0))
+            .h(u(size.1))
             .rounded(u(8.))
             .overflow_hidden()
             .bg(look.control)
@@ -229,7 +222,7 @@ impl History {
                 let ink = if group.done { look.good } else { look.muted };
                 words.child(div().pt(u(2.)).small_words().text_color(ink).truncate().child(group.next.clone()))
             });
-        let play = group.play.clone().map(|(episode, words)| {
+        let play = group.play.clone().filter(|_| !slim).map(|(episode, words)| {
             let name = format!("{words} of {}", latest.title);
             button("play-next", words).icon("play").name(name).on_click(move |_, window, cx| {
                 cx.stop_propagation();
@@ -250,7 +243,7 @@ impl History {
             .pr(u(8.))
             .flex()
             .items_center()
-            .gap(u(16.))
+            .gap(u(if slim { 8. } else { 16. }))
             .map(|line| if group.open { line.rounded_t(u(12.)) } else { line.rounded(u(12.)) })
             .bg(look.float)
             .when(look.outline > 0., |line| line.border_1().border_color(look.line))
@@ -270,13 +263,16 @@ impl History {
             .child(words)
             .children(play)
             .child(more("more".into(), latest))
-            .child(div().flex_none().w(u(28.)).children(sign))
+            .when(!slim || opens, |line| {
+                line.child(div().flex_none().w(u(if slim { 18. } else { 28. })).children(sign))
+            })
             .test_support();
         div().id(("group", at)).w(u(wide)).child(about(thing_of(latest), line)).into_any_element()
     }
 
     fn episode(&self, at: usize, own: &Watched, here: bool, last: bool, look: &Colours) -> AnyElement {
         let wide = self.width();
+        let slim = wide < NARROW;
         let row = history_row(own, &views::clock());
         let over = look.hover_row;
         let watch = Watch::new(own.anime_id, own.episode);
@@ -289,11 +285,11 @@ impl History {
             .aria_label(SharedString::from(row.spoken.clone()))
             .w(u(wide))
             .h(u(lay::EPISODE))
-            .pl(u(24.))
+            .pl(u(if slim { 12. } else { 24. }))
             .pr(u(8.))
             .flex()
             .items_center()
-            .gap(u(16.))
+            .gap(u(if slim { 10. } else { 16. }))
             .border_t_1()
             .border_color(look.line)
             .bg(look.float)
@@ -307,25 +303,26 @@ impl History {
             .child(
                 div()
                     .flex_none()
-                    .w(u(120.))
+                    .w(u(if slim { 86. } else { 120. }))
                     .label_words()
                     .text_color(look.text)
                     .child(format!("Episode {}", own.episode)),
             )
+            .when(!slim, |line| {
+                line.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(u(4.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(look.control)
+                        .child(div().h_full().w(gpui::relative(share)).bg(bar)),
+                )
+            })
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .h(u(4.))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(look.control)
-                    .child(div().h_full().w(gpui::relative(share)).bg(bar)),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(u(150.))
+                    .map(|all| if slim { all.flex_1().min_w_0() } else { all.flex_none().w(u(150.)) })
                     .flex()
                     .items_center()
                     .gap(u(6.))
@@ -437,8 +434,8 @@ impl Render for History {
                     .pr(u(space.class.side()))
                     .flex()
                     .flex_col()
-                    .child(self.head(cx))
-                    .when(something, |all| all.child(self.tools(cx)))
+                    .child(self.head(something && beside, window, cx))
+                    .when(something && !beside, |all| all.child(self.tools(cx).pb(u(8.))))
                     .children(over.map(|time| div().flex_none().pb(u(8.)).child(time)))
                     .children(stale.map(|stale| div().flex_none().pb(u(8.)).child(stale)))
                     .child(

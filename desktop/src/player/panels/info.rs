@@ -74,6 +74,10 @@ fn download(health: &Health, unit: SpeedUnit) -> String {
     format!("{:.0}% on disk · {fast} from {} peer{people}", health.percent, health.peers)
 }
 
+fn converter(health: &Health) -> String {
+    if health.speed > 0. { format!("{:.1}× real time", health.speed) } else { String::new() }
+}
+
 fn subtitles(tracks: &Tracks) -> String {
     match tracks.shown {
         Words::Off if tracks.words.is_empty() => "None".into(),
@@ -112,14 +116,14 @@ fn lines(told: &Told) -> Vec<Fact> {
         0 => String::new(),
         drawn => format!("{} of {}", facts.dropped, drawn + facts.dropped),
     };
-    let shown = facts.shown_fps.map(|fps| format!("{} frames a second on screen", number(fps)));
-    let shown = shown.filter(|_| !facts.smooth.contains("on screen"));
+    let shown = facts.shown_fps.map(|fps| format!("{} new pictures a second, fewer in still scenes", number(fps)));
     let smooth = joined([working(tune.smooth, &facts.smooth), shown.unwrap_or_default()]);
     let screen = if facts.screen > 0. { format!("{:.0} Hz", facts.screen) } else { String::new() };
     let all = [
         ("Method", own(&facts.method, plan.map(method).unwrap_or_default())),
         ("Source", own(&facts.source, height)),
         ("Picture", own(&facts.picture, plan.map(changes).unwrap_or_default())),
+        ("Converter", health.map(converter).unwrap_or_default()),
         ("Decoder", facts.decoder.to_string()),
         ("Buffered", format!("{:.0} s ahead", moment.ahead.max(0.))),
         ("Dropped frames", frames),
@@ -300,5 +304,9 @@ mod tests {
         assert_eq!(changes(&capped), "HDR tone-mapped · capped at 720p, 4.0 Mb/s");
         let health = Health { percent: 41.6, mbps: 8., peers: 1, ..Health::default() };
         assert_eq!(download(&health, SpeedUnit::Bits), "42% on disk · 8.0 Mbps from 1 peer");
+        assert_eq!(
+            (converter(&health).as_str(), converter(&Health { speed: 4.26, ..health }).as_str()),
+            ("", "4.3× real time")
+        );
     }
 }

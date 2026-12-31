@@ -8,7 +8,7 @@ use gpui_kit::TestSupportExt as _;
 use super::super::button::icon_button;
 use super::super::glide::Glide;
 use super::super::motion::Spot;
-use super::super::{TARGET, ring_inside};
+use super::super::{TARGET, on_phone, ring_inside};
 use super::{Did, along, kept};
 use crate::look::{self, Words, u};
 use crate::rules::library::grouped;
@@ -202,7 +202,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for PageTabs<T> {
                     )
                     .test_support(),
             )
-            .when(before || after, |all| {
+            .when((before || after) && !on_phone(), |all| {
                 all.child(arrow("earlier-tabs", "chevron-left", "Earlier tabs", 1., before)).child(arrow(
                     "later-tabs",
                     "chevron-right",

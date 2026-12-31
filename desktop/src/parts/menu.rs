@@ -261,7 +261,7 @@ impl Menu {
                     .child(div().label_words().child(item.words.clone()))
                     .when(!note.is_empty(), |both| both.child(div().tiny_words().text_color(quiet).child(note))),
             )
-            .when(!item.keys.is_empty(), |row| {
+            .when(!item.keys.is_empty() && !super::on_phone(), |row| {
                 row.child(div().flex_none().tiny_words().text_color(quiet).child(item.keys.clone()))
             })
             .when(deeper, |row| row.child(icon("chevron-right").size(u(16.)).text_color(quiet)))

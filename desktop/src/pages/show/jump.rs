@@ -186,7 +186,8 @@ impl Render for Jump {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
         let space = Space::of(window);
-        let head = self.head(space, cx);
+        let head = (!space.narrow()).then(|| self.head(space, cx));
+        let play = space.narrow().then(|| div().flex_none().child(play::small(&self.whole, cx)));
         let stops: Vec<_> = self.stops.iter().map(|stop| self.stop(stop, cx)).collect();
         div()
             .w_full()
@@ -201,7 +202,7 @@ impl Render for Jump {
             .border_b_1()
             .border_color(look.line)
             .child(glow(&look, 1.))
-            .child(head)
+            .children(head)
             .child(
                 div()
                     .relative()
@@ -222,6 +223,7 @@ impl Render for Jump {
                     )
                     .child(self.glide.wheel()),
             )
+            .children(play)
     }
 }
 

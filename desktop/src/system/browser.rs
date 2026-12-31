@@ -38,6 +38,16 @@ impl Browser {
             Self::Edge => &["microsoft-edge", "microsoft-edge-stable"],
         }
     }
+
+    #[cfg(target_os = "android")]
+    fn inside(self) -> &'static [&'static str] {
+        &[]
+    }
+}
+
+#[cfg(target_os = "android")]
+fn homes() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 #[cfg(windows)]

@@ -78,6 +78,8 @@ pub struct Around<'a> {
     pub recent: &'a [String],
     pub cards: Option<&'a [Card]>,
     pub cards_old: bool,
+    pub named: &'a [Card],
+    pub see_all: &'a str,
     pub failed: bool,
     pub saved: Option<&'a [Shelved]>,
     pub saved_failed: bool,
@@ -271,6 +273,16 @@ fn whole_card<'a>(cards: &'a [Card], name: &str) -> Option<&'a Card> {
     })
 }
 
+fn meant_card<'a>(cards: &'a [Card], named: &'a [Card], name: &str) -> Option<&'a Card> {
+    whole_card(cards, name).or_else(|| whole_card(named, name)).or(named.first())
+}
+
+pub fn name_to_ask(typed: &str, cards: &[Card], own: impl Fn(&str) -> bool) -> Option<String> {
+    let (name, _) = Episodes::after_name(typed)?;
+    let known = || whole_card(cards, &name).or_else(|| whole_card(cards, typed)).is_some() || own(&name);
+    (long_enough(&name) && (cards.is_empty() || !known())).then_some(name)
+}
+
 pub fn nothing_typed(ground: &Around, cx: &App) -> Vec<Group> {
     let mut groups = Vec::new();
     if let Some((show, episode, film)) = &ground.next {
@@ -339,8 +351,14 @@ pub fn found(typed: &str, ground: &Around, cx: &App) -> Vec<Group> {
         if let Some(show) = own.first() {
             first = named(&Show::from(show), *episode);
             named_first = !titled;
-        } else if let Some(card) = whole_card(ground.cards.unwrap_or_default(), name) {
-            far = named(&Show::from(card), *episode);
+        } else if let Some(card) = meant_card(ground.cards.unwrap_or_default(), ground.named, name) {
+            let rows = named(&Show::from(card), *episode);
+            let only_by_name = ground.cards.is_some_and(|cards| !cards.is_empty() && std::ptr::eq(cards, ground.named));
+            if only_by_name {
+                first = rows;
+            } else {
+                far = rows;
+            }
         }
         if !titled {
             mine = own;
@@ -354,7 +372,7 @@ pub fn found(typed: &str, ground: &Around, cx: &App) -> Vec<Group> {
         groups.swap(0, 1);
     }
     if more {
-        groups.push(Group::of("", vec![Row::new("all", "search", see_all_words(typed), What::All)]));
+        groups.push(Group::of("", vec![Row::new("all", "search", see_all_words(ground.see_all), What::All)]));
     }
     groups.retain(Group::there);
     groups
@@ -514,6 +532,22 @@ mod tests {
         assert!(named(&show(Some(28), 0), 29).is_empty());
         let film = Show { format: Some("MOVIE".into()), episodes: Some(1), ..show(None, 0) };
         assert!(named(&film, 1).is_empty());
+    }
+
+    #[test]
+    fn a_number_after_an_unknown_show_finds_the_show_by_its_name() {
+        let card = |id, title: &str| Card { id, title: title.into(), ..Card::default() };
+        let named = [card(1, "Bocchi the Rock!"), card(2, "Bocchi")];
+        assert_eq!(meant_card(&[], &named, "bocchi").map(|card| card.id), Some(2));
+        assert_eq!(meant_card(&[], &named, "bocchi the").map(|card| card.id), Some(1));
+        assert_eq!(meant_card(&[card(3, "Bocchi the")], &named, "bocchi the").map(|card| card.id), Some(3));
+        let ask = |typed: &str, cards: &[Card]| name_to_ask(typed, cards, |_| false);
+        assert_eq!(ask("bocchi 4", &[]).as_deref(), Some("bocchi"));
+        assert_eq!(ask("bocchi 4", &[card(4, "Other")]).as_deref(), Some("bocchi"));
+        assert_eq!(ask("bocchi 4", &named), None);
+        assert_eq!(ask("mob psycho 100", &[card(5, "Mob Psycho 100")]), None);
+        assert_eq!(ask("mob psycho", &[]), None);
+        assert_eq!(name_to_ask("bocchi 4", &[card(4, "Other")], |_| true), None);
     }
 
     #[test]

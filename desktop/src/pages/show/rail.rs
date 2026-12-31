@@ -12,7 +12,7 @@ use super::follow::one;
 use crate::look::u;
 use crate::parts::button::icon_button;
 use crate::parts::glide::Glide;
-use crate::parts::{Space, TARGET};
+use crate::parts::{Space, TARGET, on_phone};
 
 pub const GAP: f32 = 16.;
 const AHEAD: usize = 4;
@@ -147,7 +147,7 @@ impl Rail {
                 .on_click(move |_, window, cx| rail.page(ahead, view, window, cx))
         };
         let both = div().flex().flex_none().min_h(u(TARGET));
-        if !before && !after {
+        if on_phone() || !before && !after {
             return both;
         }
         both.mr(u(-12.)).child(arrow("earlier", "chevron-left", "Earlier in this row", before, false)).child(arrow(
@@ -208,6 +208,7 @@ impl Rail {
                     ),
             )
             .child(self.glide.wheel())
+            .child(self.glide.bar(left, side))
             .test_support()
             .into_any_element()
     }

@@ -4,7 +4,9 @@ use gpui_kit::TestSupportExt as _;
 
 use super::grid::pages;
 use super::{Episodes, LONG, NOTE, Place, TOOLS, doing};
+use crate::here;
 use crate::look::{self, Words, u};
+use crate::parts::NARROW;
 use crate::parts::button::{button, icon_button};
 use crate::parts::controls::{field, segments, toggle_pill};
 use crate::parts::layers::{self, At};
@@ -15,18 +17,19 @@ use crate::rules::library::grouped;
 
 pub(super) const ROOMY: f32 = 1200.;
 const ROOM_FOR_MARK: f32 = 900.;
+const TIGHT: f32 = 480.;
 const FEW: usize = 24;
 
 fn filter_name(filter: Filter) -> &'static str {
     match filter {
-        Filter::Downloaded => "On the PC",
+        Filter::Downloaded => here::on_the_pc(),
         other => other.label(),
     }
 }
 
 fn on_the_pc(words: &str) -> String {
     match words.strip_suffix(" downloaded") {
-        Some(count) => format!("{count} on the PC"),
+        Some(count) => format!("{count} on {}", here::the_pc()),
         None => words.to_string(),
     }
 }
@@ -39,6 +42,10 @@ fn measured(place: &Place, child: impl IntoElement) -> gpui::Div {
 }
 
 impl Episodes {
+    fn tight(&self) -> bool {
+        self.grid.width < TIGHT
+    }
+
     fn roomy(&self) -> bool {
         self.grid.width >= ROOMY
     }
@@ -184,6 +191,17 @@ impl Episodes {
     fn more_items(&self, cx: &Context<Self>) -> Vec<Item> {
         let mut items = Vec::new();
         let list = cx.entity().downgrade();
+        if self.tight() && !self.told.ranges.is_empty() {
+            let jump = self.opener("Jump to", &self.more_place, Self::jump_items, true, cx);
+            items.push(Item::run("Jump to", move |window, cx| jump(&gpui::ClickEvent::default(), window, cx)));
+        }
+        if self.tight() && self.told.both {
+            let (list, lean) = (list.clone(), self.told.lean);
+            let turn = move |window: &mut Window, cx: &mut App| {
+                list.update(cx, |list, cx| list.set_no_filler(!lean, window, cx)).ok();
+            };
+            items.push(Item::run("No filler", turn).ticked(lean));
+        }
         if self.told.sortable {
             let (list, newest) = (list.clone(), super::kept::newest(self.show, cx));
             items.push(
@@ -239,10 +257,12 @@ impl Episodes {
 
     fn row_of_tools(&self, stuck: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let roomy = self.roomy();
+        let narrow = self.grid.width < NARROW;
         let told = &self.told;
         let filters = (told.filters.len() > 1).then(|| {
             if !roomy {
-                let words = format!("Show: {}", filter_name(self.filter));
+                let words = filter_name(self.filter);
+                let words = if narrow { words.to_string() } else { format!("Show: {words}") };
                 let open = self.opener("Show", &self.show_place, Self::filter_items, false, cx);
                 let show = button("filters", words).after("chevron-down").opens(false).on_click(open);
                 return measured(&self.show_place, show).into_any_element();
@@ -256,7 +276,8 @@ impl Episodes {
             .into_any_element()
         });
         let list = cx.entity().downgrade();
-        let no_filler = told.both.then(|| {
+        let tight = self.tight();
+        let no_filler = (told.both && !tight).then(|| {
             toggle_pill("no-filler", "No filler", told.lean).on_change(move |on, window, cx| {
                 list.update(cx, |list, cx| list.set_no_filler(on, window, cx)).ok();
             })
@@ -265,18 +286,23 @@ impl Episodes {
             let search = field("find-episode", &self.search, "Search episodes, a number or a range").search();
             div().min_w(u(120.)).map(|all| if roomy { all.w(u(216.)).flex_none() } else { all.flex_1() }).child(search)
         });
-        let jump = (!told.ranges.is_empty()).then(|| {
+        let jump = (!told.ranges.is_empty() && !tight).then(|| {
             let open = self.opener("Jump to", &self.jump_place, Self::jump_items, false, cx);
             measured(&self.jump_place, button("jump-to", "Jump to").after("chevron-down").opens(false).on_click(open))
         });
         let picks = self.picks.on;
         let select = (picks || !told.field.listed.is_empty()).then(|| {
-            button("select", "Select")
-                .name("Select episodes")
+            let select = if narrow {
+                icon_button("select", "square-check", "Select episodes").backed()
+            } else {
+                button("select", "Select").name("Select episodes")
+            };
+            select
                 .off(picks.then(|| SharedString::from("Press Done below to stop selecting")))
                 .on_click(cx.listener(|list, _, window, cx| list.start(None, window, cx)))
         });
-        let more = (told.sortable || told.spoilers.is_some() || told.all.is_some()).then(|| {
+        let moved = tight && (told.both || !told.ranges.is_empty());
+        let more = (told.sortable || told.spoilers.is_some() || told.all.is_some() || moved).then(|| {
             let open = self.opener("Episodes", &self.more_place, Self::more_items, true, cx);
             measured(
                 &self.more_place,

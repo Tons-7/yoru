@@ -114,6 +114,10 @@ pub struct Schedule {
     _watching: Vec<Subscription>,
 }
 
+fn beside_list(space: Space) -> f32 {
+    space.content - LIST_MOST - BESIDE_GAP
+}
+
 fn shape_of(space: Space, coming: bool, weekly: bool) -> Shape {
     match (coming, space.content) {
         (false, _) => Shape::Out,
@@ -281,8 +285,12 @@ impl Schedule {
         let week = self.week();
         let days = week.as_ref().map_or(&[][..], |week| &week.days);
         self.lines = Lines::of(days, &self.open, &self.view.clock);
-        self.columns = Columns::of(days, &self.view.clock);
-        self.shaped = Some((space, shape_of(space, self.coming, self.weekly)));
+        let shape = shape_of(space, self.coming, self.weekly);
+        let wide = if shape == Shape::ListAndWeek { beside_list(space) } else { space.content };
+        let shown = matches!(shape, Shape::Week | Shape::ListAndWeek);
+        let lines = |item: &Aired| if shown { week::title_lines(&item.title, wide, window) } else { 1 };
+        self.columns = Columns::of(days, &self.view.clock, lines);
+        self.shaped = Some((space, shape));
     }
 
     fn set_place(&mut self, place: places::Schedule, window: &mut Window, cx: &mut Context<Self>) {
@@ -874,7 +882,7 @@ impl Schedule {
         let (width, head, body) = match shape {
             Shape::ListAndSide => (coming::ASIDE + 2. * inset, None, coming::your_alerts(&week.days, &self.view, cx)),
             Shape::ListAndWeek => {
-                let width = space.content - LIST_MOST - BESIDE_GAP;
+                let width = beside_list(space);
                 let one = Self::one(window);
                 let from = -f32::from(self.beside.offset().y) / one;
                 let body = self.week_columns(&week.days, width, (from - 200., from + tall + 200.), window, cx);

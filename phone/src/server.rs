@@ -3,12 +3,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, KeyInit, Mac};
-use serde::Deserialize;
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Deserializer};
 use sha2::Sha256;
 
 const PORT: u16 = 4396;
@@ -24,6 +26,7 @@ const START: Duration = Duration::from_secs(45);
 const SCAN: Duration = Duration::from_secs(60);
 const LEAVE: Duration = Duration::from_secs(15);
 const SOON: Duration = Duration::from_millis(150);
+const ON_MOBILE: &str = "downloads.on_mobile_data";
 const PER_PAGE: usize = 200;
 const LARGEST_ANSWER: u64 = 8 << 20;
 const LOG_TAIL: usize = 5;
@@ -78,19 +81,54 @@ struct File {
 
 #[derive(Deserialize)]
 struct Downloads {
+    #[serde(deserialize_with = "or_nothing")]
     items: Vec<Download>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Download {
-    #[serde(default)]
+    title: String,
+    episode: String,
+    #[serde(deserialize_with = "or_nothing")]
+    episodes: Vec<String>,
     paused: bool,
-    #[serde(default)]
     percent: f64,
-    #[serde(default)]
     mbps: f64,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Queue {
+    #[serde(deserialize_with = "or_nothing")]
+    items: Vec<Wish>,
+    paused: bool,
+    mobile: bool,
+    short: Option<IgnoredAny>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Wish {
+    state: String,
+    retry_at: i64,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Prefs {
+    effective: HashMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Doing {
+    Nothing,
+    Waiting,
+    Looking,
+    Moving,
+}
+
+static MOBILE: AtomicBool = AtomicBool::new(false);
 static RUNNING: Mutex<Running> = Mutex::new(Running { home: None, server: None });
 
 impl Home {
@@ -130,6 +168,7 @@ impl Home {
             .env("YORU_NO_WINDOW", "1")
             .env("YORU_ROOT", self.root())
             .env("YORU_OWNER_SECRET", &owner)
+            .env("YORU_MOBILE_DATA", if MOBILE.load(Ordering::Acquire) { "1" } else { "0" })
             .env("LOCALAPPDATA", self.data())
             .env("HOME", &self.files)
             .env("TMPDIR", self.temporary())
@@ -165,8 +204,12 @@ pub fn begin(home: Home) {
     running().home = Some(home);
 }
 
-pub fn ready() -> Result<(), String> {
-    running().ready().map(drop)
+pub fn whereabouts() -> Option<(String, PathBuf)> {
+    running().home.as_ref().map(|home| (home.base(), home.files.clone()))
+}
+
+pub fn ready() -> Result<String, String> {
+    running().ready().map(|door| door.owner)
 }
 
 pub fn stream(path: &str) -> Result<(String, String), String> {
@@ -179,16 +222,79 @@ pub fn stop() {
     running().stop();
 }
 
-pub fn busy() -> bool {
-    let mut running = running();
-    running.server.as_mut().is_some_and(|server| server.answers() && busy_at(&server.door))
+pub fn set_mobile(mobile: bool) {
+    MOBILE.store(mobile, Ordering::Release);
 }
 
-fn busy_at(door: &Door) -> bool {
-    ask("GET", door, "/api/downloads", None)
-        .ok()
-        .and_then(|answer| serde_json::from_slice::<Downloads>(&answer).ok())
-        .is_some_and(|now| now.items.iter().any(|one| !one.paused && one.percent < 100. && one.mbps > 0.))
+pub fn tell_mobile() {
+    let mut running = running();
+    let Some(server) = running.server.as_mut() else { return };
+    if !server.lives() {
+        return;
+    }
+    let mobile = MOBILE.load(Ordering::Acquire);
+    let body = format!("{{\"mobile\":{mobile}}}");
+    match ask("POST", &server.door, "/api/network/mobile", Some(&body)) {
+        Ok(_) => log::info!("mobile data {mobile}"),
+        Err(why) => log::warn!("the server wasn't told about mobile data: {why}"),
+    }
+}
+
+pub fn downloads() -> String {
+    let door = {
+        let mut running = running();
+        running.server.as_mut().filter(|server| proves(&server.door)).map(|server| server.door.clone())
+    };
+    door.map(|door| downloads_at(&door)).unwrap_or_default()
+}
+
+fn downloads_at(door: &Door) -> String {
+    let Some(queue) = read::<Queue>(door, "/api/download/queue") else { return String::new() };
+    let now = read::<Downloads>(door, "/api/downloads").map(|now| now.items).unwrap_or_default();
+    let anywhere = read::<Prefs>(door, "/api/prefs")
+        .is_some_and(|prefs| prefs.effective.get(ON_MOBILE).is_some_and(|value| value != "wait"));
+    let moving: Vec<_> = now.iter().filter(|one| !one.paused && one.percent < 100. && one.mbps > 0.).collect();
+    let percent = moving.iter().map(|one| one.percent).sum::<f64>() / moving.len().max(1) as f64;
+    let doing = match doing(&queue, !moving.is_empty()) {
+        Doing::Nothing => "nothing",
+        Doing::Waiting => "waiting",
+        Doing::Looking => "looking",
+        Doing::Moving => "moving",
+    };
+    format!("{doing}\n{}\n{}\n{}", percent as u8, if anywhere { "anywhere" } else { "" }, words_for(&moving))
+}
+
+fn or_nothing<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(from: D) -> Result<T, D::Error> {
+    Option::deserialize(from).map(Option::unwrap_or_default)
+}
+
+fn read<T: DeserializeOwned>(door: &Door, place: &str) -> Option<T> {
+    ask("GET", door, place, None).ok().and_then(|answer| serde_json::from_slice(&answer).ok())
+}
+
+fn doing(queue: &Queue, moving: bool) -> Doing {
+    let wanted = |wish: &&Wish| matches!(wish.state.as_str(), "pending" | "active");
+    let mut wanted = queue.items.iter().filter(wanted);
+    if moving {
+        Doing::Moving
+    } else if queue.paused || queue.short.is_some() {
+        Doing::Nothing
+    } else if queue.mobile {
+        if wanted.next().is_some() { Doing::Waiting } else { Doing::Nothing }
+    } else if wanted.any(|wish| wish.retry_at == 0) {
+        Doing::Looking
+    } else {
+        Doing::Nothing
+    }
+}
+
+fn words_for(moving: &[&Download]) -> String {
+    match moving {
+        [] => "Looking for episodes".into(),
+        [one] if one.episodes.len() > 1 || one.episode.is_empty() => one.title.replace('\n', " "),
+        [one] => format!("{} · Ep {}", one.title.replace('\n', " "), one.episode),
+        more => format!("{} downloads", more.len()),
+    }
 }
 
 impl Server {
@@ -614,10 +720,37 @@ mod tests {
     }
 
     #[test]
-    fn only_a_download_that_moves_keeps_the_phone_busy() {
-        let busy = |items: &'static str| busy_at(&serve(move |_, _| (200, format!(r#"{{"items":[{items}]}}"#))).0);
-        assert!(busy(r#"{"paused":true,"percent":3,"mbps":2},{"paused":false,"percent":40.5,"mbps":1.5}"#));
-        assert!(!busy(r#"{"paused":false,"percent":40.5},{"paused":false,"percent":100,"mbps":1}"#));
-        assert!(!busy(""));
+    fn the_background_job_hears_what_downloads_do() {
+        let said = |items: &'static str, queue: &'static str, mobile: &'static str| {
+            let (door, _) = serve(move |line, _| {
+                let answer = if line.contains("/api/downloads") {
+                    format!(r#"{{"items":{items}}}"#)
+                } else if line.contains("/api/prefs") {
+                    format!(r#"{{"effective":{{"downloads.on_mobile_data":"{mobile}"}}}}"#)
+                } else {
+                    queue.into()
+                };
+                (200, answer)
+            });
+            downloads_at(&door)
+        };
+        let one = r#"[{"title":"Frieren","episode":"3","episodes":["3"],"percent":40.5,"mbps":1.5},{"paused":true,"mbps":2}]"#;
+        assert_eq!(said(one, r#"{"items":[]}"#, "wait"), "moving\n40\n\nFrieren · Ep 3");
+        let pack = r#"[{"title":"Conan","episode":"3","episodes":["3","4"],"percent":10,"mbps":1}]"#;
+        assert_eq!(said(pack, r#"{"items":null}"#, "allow"), "moving\n10\nanywhere\nConan");
+        let still = r#"[{"title":"Conan","episodes":null,"percent":10},{"percent":100,"mbps":1}]"#;
+        assert_eq!(said(still, r#"{"items":[]}"#, "wait"), "nothing\n0\n\nLooking for episodes");
+        assert_eq!(said("null", r#"{"items":[{"state":"active"}]}"#, "wait"), "looking\n0\n\nLooking for episodes");
+    }
+
+    #[test]
+    fn a_held_queue_waits_only_with_something_in_it() {
+        let wish = |state: &str, retry_at| Wish { state: state.into(), retry_at };
+        let queue = |items, mobile, paused| Queue { items, mobile, paused, short: None };
+        assert_eq!(doing(&queue(vec![wish("pending", 0)], true, false), false), Doing::Waiting);
+        assert_eq!(doing(&queue(vec![wish("failed", 0)], true, false), false), Doing::Nothing);
+        assert_eq!(doing(&queue(vec![wish("pending", 0)], false, true), false), Doing::Nothing);
+        assert_eq!(doing(&queue(vec![wish("pending", 9)], false, false), false), Doing::Nothing);
+        assert_eq!(doing(&queue(vec![wish("pending", 9)], false, true), true), Doing::Moving);
     }
 }

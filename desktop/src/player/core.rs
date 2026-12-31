@@ -19,7 +19,7 @@ use super::panels::desk::QUALITY;
 use super::wires::OWN_FILE;
 use crate::nav;
 use crate::rules::activity::{self, SpeedUnit};
-use crate::rules::options::{self, AwayCard, AwayWords, Sitting, Streaming};
+use crate::rules::options::{self, AwayCard, AwayWords, Net, Sitting, Streaming};
 use crate::rules::skipping::{self, Choice, Skipper};
 use crate::rules::watching::{
     self, Ahead, Around, By, Ended, Habits, Progress, Refused, Sleep, Unattended, has_arrived, loaded_again,
@@ -36,6 +36,7 @@ use crate::state::places::Watch as Place;
 use crate::state::saved::{self, Held};
 use crate::state::store::{Change, Look, Watch, here, make_old, watch};
 use crate::state::undo;
+use crate::system::shell;
 use crate::video::files::Script;
 use crate::video::{
     LastPicture, Own, Screen, Source, Stage, Status, SubtitleLook, Voice, Wanted, Wish, WithDub, preview, sharper,
@@ -654,7 +655,8 @@ impl Core {
     }
 
     fn streaming(&self, cx: &App) -> Streaming {
-        if self.yoru.is_here() {
+        let net = Net { alone: self.yoru.is_here(), away: self.away(cx), mobile: shell::on_mobile() };
+        if net.alone && net.mobile != Some(true) {
             return Streaming::default();
         }
         let device = device::of(cx);
@@ -662,7 +664,7 @@ impl Core {
         let kept: BTreeMap<String, String> = words.into_iter().filter(|(_, word)| !word.is_empty()).collect();
         let facts = options::Facts { device: Some(&kept), ..options::Facts::default() };
         let lowered = self.quality.lowered.filter(|_| !self.quality.keep);
-        options::streaming(&facts, self.away(cx), self.quality.sitting, lowered)
+        options::streaming(&facts, net, self.quality.sitting, lowered)
     }
 
     pub fn asks(&self) -> bool {
@@ -670,13 +672,14 @@ impl Core {
     }
 
     pub fn question(&mut self, cx: &App) -> Option<AwayWords> {
+        let net = Net { alone: self.yoru.is_here(), away: true, mobile: shell::on_mobile() };
         let (card, size, shown) = self.quality.asking.as_mut()?;
         if std::mem::replace(shown, true) {
             return None;
         }
         let page = self.follow.as_ref().and_then(|follow| follow.page.data(cx));
         let minutes = page.and_then(|page| page.facts.minutes).filter(|minutes| *minutes > 0).unwrap_or(USUAL_MINUTES);
-        Some(options::away_words(*card, *size, minutes as f64 * 60., false))
+        Some(options::away_words(*card, net, *size, minutes as f64 * 60.))
     }
 
     pub fn sit(&mut self, sitting: Sitting, cx: &mut Context<Self>) {
@@ -976,6 +979,7 @@ impl Core {
         let way = Way {
             smaller: self.run.asked.clone().map(|step| Smaller { step, voice, track, at }),
             asks: streaming.card.is_some() && !self.run.settled,
+            alone: self.yoru.is_here(),
             show: place.show,
             episode: place.episode,
             release: place.release,

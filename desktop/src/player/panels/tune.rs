@@ -36,6 +36,13 @@ const SMOOTH_ON: [(&str, &str, &str); 3] = [
     ("off", "Off", "Never on this device."),
     ("on", "On", "Always on this device."),
 ];
+const DISPLAY_SETTINGS: Option<&str> = if cfg!(windows) {
+    Some("ms-settings:display-advanced")
+} else if cfg!(target_os = "macos") {
+    Some("x-apple.systempreferences:com.apple.Displays-Settings.extension")
+} else {
+    None
+};
 const RATES: [(&str, &str); 4] = [("auto", "Auto"), ("low", "Lowest"), ("mid", "Middle"), ("high", "Highest")];
 const QUALITIES: [(&str, &str); 5] =
     [("auto", "Auto"), ("original", "Original"), ("1080", "1080p"), ("720", "720p"), ("480", "480p")];
@@ -139,6 +146,14 @@ fn rate_facts(fps: f64, screen: f64) -> Option<String> {
     let screen = (screen > 0.).then(|| format!("Screen {screen:.0} Hz"));
     let parts: Vec<String> = episode.into_iter().chain(screen).collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn held_back(screen: f64, best: f64) -> Option<(String, String)> {
+    let gain = screen > 0. && screen < 118. && best > screen + 5.;
+    gain.then(|| {
+        let label = format!("Your screen is set to {screen:.0} Hz");
+        (label, format!("It can do {best:.0} Hz. Change it in the display settings."))
+    })
 }
 
 impl TunePanel {
@@ -316,6 +331,7 @@ impl TunePanel {
         let desk = self.desk.read(cx);
         let off = desk.cannot.smooth.clone();
         let facts = &desk.facts;
+        let held_back = held_back(facts.screen, facts.best_screen).filter(|_| tune.smooth);
         let differs = desk.own.smooth_differs(&desk.prefs(cx));
         let on = tune.smooth;
         let about: SharedString = match on {
@@ -338,6 +354,13 @@ impl TunePanel {
                     .off(off.map(|_| SharedString::default()))
                     .does(self.turns(Page::Smooth, cx)),
             )
+            .children(held_back.map(|(label, words)| {
+                let line = plain("screen-rate", label, Some("monitor")).under(words);
+                match DISPLAY_SETTINGS {
+                    Some(settings) => line.does(move |_, cx| cx.open_url(settings)),
+                    None => line,
+                }
+            }))
             .when(differs, |all| {
                 all.child(plain("smooth-default", "Save as my default", Some("save")).does(move |_, cx| {
                     let (on, rate, held) = saved.clone();
@@ -592,6 +615,18 @@ mod tests {
         let off = concat!("Off on ", here!());
         assert_eq!((sharper_words("off", "A").as_str(), smooth_words("off")), (off, off));
         assert_eq!((smooth_words("auto"), smooth_words("on")), ("Auto", concat!("Always on ", here!())));
+    }
+
+    #[test]
+    fn a_screen_below_its_best_is_told() {
+        let told = held_back(60., 240.).unwrap();
+        let words = "It can do 240 Hz. Change it in the display settings.";
+        assert_eq!(told, ("Your screen is set to 60 Hz".into(), words.into()));
+        assert!(
+            [(240., 240.), (60., 60.), (60., 0.), (0., 240.), (120., 240.)]
+                .iter()
+                .all(|(a, b)| held_back(*a, *b).is_none())
+        );
     }
 
     #[test]

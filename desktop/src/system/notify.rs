@@ -287,6 +287,10 @@ mod platform;
 #[path = "notify/linux.rs"]
 mod platform;
 
+#[cfg(target_os = "android")]
+#[path = "notify/android.rs"]
+mod platform;
+
 #[cfg(target_os = "linux")]
 pub use platform::errand;
 

@@ -1,6 +1,7 @@
 use gpui::{App, Keystroke};
 
 use super::things::{Download, Episode, In, Loaded, Show, Thing, clock};
+use crate::parts::on_phone;
 use crate::rules::downloads::{Act as Pc, Choice as PcChoice, Growth, Row, episode_rows};
 use crate::rules::episodes::Act as Listed;
 use crate::rules::home::Act as Out;
@@ -207,6 +208,9 @@ pub fn order(thing: &Thing) -> &'static [&'static [Action]] {
 }
 
 pub fn offer(action: Action, thing: &Thing, cx: &App) -> Option<Offer> {
+    if on_phone() && matches!(action, Action::OpenAside | Action::ShowInFolder) {
+        return None;
+    }
     match thing {
         Thing::Show(show) => of_show(action, &show.now(cx), cx),
         Thing::Episode(it) if it.place == In::List => of_listed(action, it, cx),

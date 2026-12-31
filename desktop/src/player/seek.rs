@@ -16,6 +16,7 @@ use crate::parts::button::spinner;
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::ring;
+use crate::parts::touch::{Touch, Toucher};
 use crate::rules::library::clock_time;
 use crate::rules::skipping::{Part, bar_marks, part_at, part_name};
 use crate::server::episodes::Skip;
@@ -43,6 +44,7 @@ pub struct Seek {
     keys: Option<f64>,
     keys_end: Task<()>,
     focus: FocusHandle,
+    toucher: Toucher,
     pub scale: f32,
 }
 
@@ -119,6 +121,7 @@ impl Seek {
             core,
             peeks,
             bar: Rc::default(),
+            toucher: Toucher::default(),
             held: None,
             over: None,
             keys: None,
@@ -412,6 +415,23 @@ impl Render for Seek {
                 ),
             )
             .children(preview)
+            .child(self.toucher.area({
+                let seek = cx.weak_entity();
+                move |touch, window, cx| {
+                    let follow = |seek: &mut Self, cx: &mut Context<Self>| match touch {
+                        Touch::Down(at) => seek.press(at.x, window, cx),
+                        Touch::Move(at) => seek.drag(at.x, cx),
+                        Touch::Up(at) => {
+                            seek.drag(at.x, cx);
+                            seek.let_go(cx);
+                        }
+                        Touch::Lost => {
+                            seek.give_up(cx);
+                        }
+                    };
+                    seek.update(cx, follow).ok();
+                }
+            }))
             .test_support()
     }
 }

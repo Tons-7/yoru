@@ -15,7 +15,7 @@ use crate::nav;
 use crate::pages::downloads::{now_millis, unit};
 use crate::parts::controls::segments;
 use crate::parts::layers::{self, At};
-use crate::parts::{BAR, TARGET, docked, icon, ring_inside};
+use crate::parts::{BAR, TARGET, docked, icon, on_phone, ring_inside};
 use crate::player::panels::keys;
 use crate::rules::activity::{Activity, downloads_line};
 use crate::rules::downloads::{Growth, Sections, episode_rows};
@@ -291,7 +291,9 @@ impl You {
 
     fn order(&self, cx: &App) -> Vec<Vec<What>> {
         let news = news::any(self.update.data(cx).as_deref());
-        rows(docked(), self.fresh(cx), news, self.exits(cx))
+        let mut rows = rows(docked(), self.fresh(cx) || on_phone(), news, self.exits(cx) && !on_phone());
+        rows.retain(|row| !on_phone() || row != &[What::Keys]);
+        rows
     }
 
     fn fresh(&self, cx: &App) -> bool {

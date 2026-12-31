@@ -1547,7 +1547,7 @@ func (p *Playback) Suspend(ctx context.Context, animeID, episode int) {
 			return
 		}
 	}
-	if p.queue.Paused() {
+	if p.queue.Stopped() {
 		p.queue.setAside([]string{hash})
 	} else if global, err := p.store.Prefs(ctx, 0); err == nil && global.Bool("cache.prefetch_full") {
 		p.log.Info("download left running to finish the episode",

@@ -24,7 +24,8 @@ pub fn write_sort(key: &str, back: bool) -> String {
 }
 
 pub fn own_sort(key: &str) -> Option<&'static str> {
-    OWN_SORTS.iter().find(|(own, _)| *own == key).map(|(_, label)| *label)
+    let label = OWN_SORTS.iter().find(|(own, _)| *own == key).map(|(_, label)| *label)?;
+    Some(if key == "pc" { crate::here::on_the_pc() } else { label })
 }
 
 pub fn sort_words(sort: &str) -> String {
@@ -39,15 +40,15 @@ pub fn for_server(shelf: &Shelf) -> Shelf {
         sort: if own_sort(key).is_some() { "title".into() } else { key.into() },
         favourites: shelf.favourites,
         on_disk: shelf.on_disk,
-        year: shelf.year,
-        season: shelf.season.clone(),
-        genre: shelf.genre.clone(),
+        years: shelf.years.clone(),
+        seasons: shelf.seasons.clone(),
+        genres: shelf.genres.clone(),
         ..Shelf::default()
     }
 }
 
 pub fn server_sifts(shelf: &Shelf) -> bool {
-    shelf.on_disk || shelf.year != 0 || !shelf.season.is_empty() || !shelf.genre.is_empty()
+    shelf.on_disk || !shelf.years.is_empty() || !shelf.seasons.is_empty() || !shelf.genres.is_empty()
 }
 
 pub fn needs_extras(shelf: &Shelf) -> bool {
@@ -56,8 +57,8 @@ pub fn needs_extras(shelf: &Shelf) -> bool {
 
 fn fits(show: &Shelved, shelf: &Shelf) -> bool {
     let format = show.format.as_deref().unwrap_or_default();
-    let same_format =
-        shelf.format.is_empty() || format == shelf.format || (shelf.format == "TV" && format == "TV_SHORT");
+    let is = |wanted: &String| wanted == format || (wanted == "TV" && format == "TV_SHORT");
+    let same_format = shelf.formats.is_empty() || shelf.formats.iter().any(is);
     let listed = if shelf.favourites { show.favourite } else { show.status.is_some() };
     listed
         && same_format
@@ -264,9 +265,9 @@ mod tests {
 
     #[test]
     fn what_only_the_server_can_sift_hides_the_others() {
-        let shelf = Shelf { genre: "Drama".into(), ..Shelf::default() };
+        let shelf = Shelf { genres: vec!["Drama".into()], ..Shelf::default() };
         assert_eq!(ids(Some(&[2]), shelf.clone()), [2]);
-        assert_eq!(for_server(&Shelf { status: Some(Current), text: "x".into(), ..shelf.clone() }).genre, "Drama");
+        assert_eq!(for_server(&Shelf { status: Some(Current), text: "x".into(), ..shelf.clone() }).genres, ["Drama"]);
         assert_eq!(for_server(&Shelf { status: Some(Current), ..shelf }).status, None);
     }
 
@@ -275,7 +276,7 @@ mod tests {
         let order: Option<&[i64]> = Some(&[1, 2, 3, 4]);
         let with = |shelf: Shelf| ids(order, shelf);
         assert_eq!(with(Shelf { status: Some(Current), ..Shelf::default() }), [1, 3]);
-        assert_eq!(with(Shelf { format: "TV".into(), ..Shelf::default() }), [1]);
+        assert_eq!(with(Shelf { formats: vec!["OVA".into(), "TV".into()], ..Shelf::default() }), [1]);
         assert_eq!(with(Shelf { airing: true, ..Shelf::default() }), [3]);
         assert_eq!(with(Shelf { favourites: true, ..Shelf::default() }), [2, 4]);
     }

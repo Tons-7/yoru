@@ -52,11 +52,17 @@ func TestSingleFileTorrentLayout(t *testing.T) {
 		t.Fatalf("file on disk: %v", err)
 	}
 
-	if err := f.client.Prewarm(c, added.ID, 0, 64<<10); err != nil {
-		t.Fatalf("prewarm: %v", err)
-	}
-	if err := f.client.PrioritiseAt(c, added.ID, 0, 0.5); err != nil {
-		t.Fatalf("prioritise: %v", err)
+	for _, closed := range []bool{false, true} {
+		f.engine.opts.CloseStreams = closed
+		if err := f.client.Prewarm(c, added.ID, 0, 64<<10); err != nil {
+			t.Fatalf("prewarm, closed streams %v: %v", closed, err)
+		}
+		if err := f.client.PrewarmHead(c, added.ID, 0, 64<<10); err != nil {
+			t.Fatalf("prewarm head, closed streams %v: %v", closed, err)
+		}
+		if err := f.client.PrioritiseAt(c, added.ID, 0, 0.5); err != nil {
+			t.Fatalf("prioritise, closed streams %v: %v", closed, err)
+		}
 	}
 }
 

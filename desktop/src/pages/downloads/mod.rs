@@ -483,6 +483,10 @@ impl Downloads {
         self.space.is_some_and(|(space, _)| space.class == Class::XL)
     }
 
+    fn narrow(&self) -> bool {
+        self.space.is_some_and(|(space, _)| space.narrow())
+    }
+
     fn beside(&self) -> bool {
         self.space.is_some_and(|(space, _)| matches!(space.class, Class::L | Class::XL))
     }

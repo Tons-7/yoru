@@ -14,7 +14,7 @@ use super::keys::Keys;
 use super::lists::{self, Custom, Hidden, Jimaku, ListField};
 use super::preview::Trial;
 use super::sites::Sites;
-use super::{about, act, live};
+use super::{about, act, live, pc};
 use crate::look::{self, Words, u};
 use crate::parts::button::{button, icon_button};
 use crate::parts::card::Tone;
@@ -162,6 +162,7 @@ fn control(entry: &Entry, ground: &Entity<Ground>, off: Option<SharedString>, cx
         "incoming-peers" => return devices::peers(entry, ground, cx),
         "paired-devices" => return Some(devices::sign_out(entry, cx).into_any_element()),
         "update" => return about::update_control(entry, ground, cx),
+        pc::ROW => return Some(pc::control()),
         "setup-guide" => return Some(about::setup_guide()),
         "log" => return Some(about::log_buttons(entry, cx)),
         "converting" => return about::encoder(ground, cx),

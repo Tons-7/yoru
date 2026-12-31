@@ -973,7 +973,7 @@ impl Poster {
                 joined([Some(format_name(card.format.as_deref())), count])
             }
         };
-        let score = known(card.score).map(|score| format!("★ {}", tenths(score as f64 / 10.)));
+        let score = known(card.score).map(|score| tenths(score as f64 / 10.));
         Self { badge, line, score, next, plays: next.is_some() && card.progress > 0 && current }
     }
 }

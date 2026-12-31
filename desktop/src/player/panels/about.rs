@@ -636,7 +636,9 @@ fn full_words(full: &crate::server::downloads::Full, host: bool) -> String {
     let first = match full.free_bytes {
         0 => "Storage is full, so the next episodes aren't loaded ahead.".to_string(),
         free => {
-            let where_to = if host && !full.drive.is_empty() { full.drive.as_str() } else { "The PC" };
+            let named = host && !full.drive.is_empty();
+            let where_to =
+                crate::rules::activity::capital(if named { crate::here::drive(&full.drive) } else { "the PC" });
             format!("{where_to} has only {} free. When that runs out, episodes stop loading.", size(free))
         }
     };

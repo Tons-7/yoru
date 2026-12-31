@@ -341,7 +341,7 @@ mod here {
 #[path = "web/mac.rs"]
 mod here;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod here {
     use std::path::Path;
 

@@ -132,7 +132,7 @@ impl Search {
                 self.then(move |window, cx| add_folders(vec![PathBuf::from(path)], window, cx), window, cx);
             }
             What::All => {
-                let text = self.wanted(cx).unwrap_or_else(|| self.typed(cx));
+                let text = self.words_for_all(&self.wanted(cx).unwrap_or_else(|| self.typed(cx)), cx);
                 let wanted = Wanted { text, ..Wanted::default() };
                 self.open(Place::Browse(Browse { wanted, ..Browse::default() }), how, window, cx);
             }

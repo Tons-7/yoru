@@ -6,6 +6,7 @@ use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::button::button;
 use crate::parts::card::{Tone, cover_card, cover_height, wide_card, wide_height};
+use crate::parts::on_phone;
 use crate::rules::home::{Period, QueueCard, Released, airing_line, continue_line, watched_percent};
 use crate::rules::library::{is_film, play_label};
 use crate::rules::schedule::{self, Clock, ReleaseState, left_of, release_state};
@@ -23,6 +24,7 @@ pub struct Face {
     pub thing: Thing,
     pub title: SharedString,
     pub line: SharedString,
+    pub score: Option<SharedString>,
     pub air: bool,
     pub state: Option<(SharedString, Tone)>,
     pub image: Option<SharedString>,
@@ -58,7 +60,7 @@ impl PartialEq for Face {
         let words =
             |it: &Self| (it.title.clone(), it.line.clone(), it.state.clone(), it.badge.clone(), it.play.clone());
         let art = |it: &Self| (it.image.clone(), it.large.clone(), it.colour.clone());
-        let rest = |it: &Self| (it.air, it.place, it.seen, it.cover, it.rank);
+        let rest = |it: &Self| (it.score.clone(), it.air, it.place, it.seen, it.cover, it.rank);
         same_thing(&self.thing, &other.thing)
             && words(self) == words(other)
             && art(self) == art(other)
@@ -81,7 +83,8 @@ fn state_of(state: Option<ReleaseState>) -> Option<(SharedString, Tone)> {
         schedule::Tone::Ready | schedule::Tone::Next => Tone::Air,
         _ => Tone::Plain,
     };
-    Some((state.text().into(), tone))
+    let words = if on_phone() { state.word.to_string() } else { state.text().to_string() };
+    Some((words.into(), tone))
 }
 
 impl Face {
@@ -90,6 +93,7 @@ impl Face {
             thing,
             title: SharedString::from(title.to_string()),
             line: line.into(),
+            score: None,
             air: false,
             state: None,
             image: None,
@@ -167,7 +171,6 @@ impl Face {
 
     pub fn show(card: &Card, spot: &'static str, suggested: bool, clock: &Clock) -> Self {
         let poster = Poster::of(card, clock);
-        let line = poster.score.as_ref().map_or(poster.line.clone(), |score| format!("{} · {score}", poster.line));
         let show = Show { suggested, ..Show::from(card).spot(spot) };
         Self {
             air: card.status.as_deref() == Some("NOT_YET_RELEASED") && clock.starts(&card.start_date).is_some(),
@@ -177,7 +180,8 @@ impl Face {
             badge: poster.badge.map(|badge| (badge.into(), Tone::Air)),
             play: poster.next.filter(|_| poster.plays).map(|next| (next, format!("Ep {next}").into())),
             cover: true,
-            ..Self::of(show.into(), &card.title, line)
+            score: poster.score.map(Into::into),
+            ..Self::of(show.into(), &card.title, poster.line)
         }
     }
 
@@ -263,6 +267,9 @@ pub fn draw(face: &Face, width: f32, lead: f32, current: bool, cx: &mut App) -> 
     if let Thing::Show(own) = &face.thing {
         let on = own.now(cx).status.is_some();
         card = card.mark(on, move |_, window, cx| actions::run(Action::Status, &listed, window, cx));
+    }
+    if let Some(score) = face.score.clone() {
+        card = card.score(score, false);
     }
     if let Some((words, tone)) = face.badge.clone() {
         card = card.badge(words, tone);
@@ -375,7 +382,8 @@ mod tests {
         let face = |progress, on| Face::show(&card(progress, on), "season", false, &clock());
         assert_eq!(face(3, Current).play, Some((4, "Ep 4".into())));
         assert_eq!(face(0, Planning).play, None);
-        assert!(face(3, Current).line.ends_with("★ 8.4"));
+        assert_eq!(face(3, Current).score.as_deref(), Some("8.4"));
+        assert!(!face(3, Current).line.contains("8.4"));
         assert!(face(3, Current) == face(3, Current) && face(3, Current) != face(4, Current));
     }
 

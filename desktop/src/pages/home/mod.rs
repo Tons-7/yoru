@@ -26,11 +26,11 @@ use super::Page;
 use super::library::views::HEAD;
 use crate::look::{self, Words, u};
 use crate::nav::{self, Spot, Top};
-use crate::parts::button::{Button, button};
+use crate::parts::button::{Button, button, icon_button};
 use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
 use crate::parts::layers;
-use crate::parts::{BAR, Space, below, rail};
+use crate::parts::{BAR, Space, below, on_phone, rail};
 use crate::rules::home::{Layout, Opens, Period, Row};
 use crate::rules::search::Query;
 use crate::state::places::{Browse, Local, Place, Schedule, Settings, Tab, Watch, When};
@@ -413,9 +413,13 @@ impl Home {
     }
 
     fn edit_button(&self, cx: &mut Context<Self>) -> Button {
-        button("edit-home-button", "Edit Home")
-            .icon("sliders-horizontal")
-            .on_click(cx.listener(|home, _, window, cx| home.edit_home(window, cx)))
+        let (sign, name) = ("sliders-horizontal", "Edit Home");
+        let edit = if on_phone() {
+            icon_button("edit-home-button", sign, name).backed()
+        } else {
+            button("edit-home-button", name).icon(sign)
+        };
+        edit.on_click(cx.listener(|home, _, window, cx| home.edit_home(window, cx)))
     }
 
     fn top_line(&self, staged: bool, bare: bool, space: Space, cx: &mut Context<Self>) -> Div {

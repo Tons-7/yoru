@@ -8,7 +8,8 @@ pub use eyes::follow;
 use super::monitor_facts::Monitor;
 
 #[cfg_attr(target_os = "macos", path = "monitor_mac.rs")]
-#[cfg_attr(not(target_os = "macos"), path = "monitor_linux.rs")]
+#[cfg_attr(target_os = "android", path = "monitor_android.rs")]
+#[cfg_attr(not(any(target_os = "macos", target_os = "android")), path = "monitor_linux.rs")]
 mod eyes;
 
 use eyes::Eyes;

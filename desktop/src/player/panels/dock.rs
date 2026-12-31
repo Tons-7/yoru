@@ -38,6 +38,7 @@ pub struct Dock {
     inside: bool,
     must: bool,
     fold: bool,
+    stays: bool,
 }
 
 fn tab_after(tab: Tab, was_inside: bool, inside: bool, wants_chat: bool) -> Tab {
@@ -97,6 +98,7 @@ impl Dock {
             inside: false,
             must: false,
             fold: false,
+            stays: false,
         };
         dock.follow(window, cx);
         dock.look(cx);
@@ -104,7 +106,14 @@ impl Dock {
     }
 
     pub fn open(&self) -> bool {
-        self.open
+        self.open || self.stays
+    }
+
+    pub fn stay(&mut self, stays: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.stays = stays;
+        cx.defer_in(window, |dock, window, cx| dock.follow(window, cx));
+        self.tell(cx);
+        cx.notify();
     }
 
     pub fn focused(&self, window: &Window, cx: &App) -> bool {
@@ -120,11 +129,11 @@ impl Dock {
     }
 
     pub fn chatting(&self) -> bool {
-        self.open && self.tab == Tab::Chat
+        self.open() && self.tab == Tab::Chat
     }
 
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.open {
+        if !self.open() {
             return;
         }
         let playing = self.desk.read(cx).playing.pick();
@@ -263,7 +272,7 @@ impl Dock {
 
     pub fn typing(&self, window: &Window, cx: &App) -> bool {
         let in_field = || window.context_stack().iter().any(|context| context.contains("Input"));
-        self.open && self.focus.contains_focused(window, cx) && in_field()
+        self.open() && self.focus.contains_focused(window, cx) && in_field()
     }
 
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -315,7 +324,9 @@ impl Render for Dock {
         let dock = cx.weak_entity();
         let (tab, lone, this) = (self.shown(cx), self.lone(cx), this_one(self.desk.read(cx).playing.film));
         let named = lone && !self.inside;
-        self.about.update(cx, |about, _| about.name_above(named));
+        self.about.update(cx, |about, _| about.name_above(named || self.stays));
+        let over_tabs = (self.stays && !named)
+            .then(|| self.about.update(cx, |about, cx| about.name_line(&look, cx).into_any_element()));
         let head = if named {
             self.about.update(cx, |about, cx| about.name_line(&look, cx).into_any_element())
         } else {
@@ -346,6 +357,7 @@ impl Render for Dock {
             .size_full()
             .flex()
             .flex_col()
+            .children(over_tabs.map(|name| div().flex_none().px(u(8.)).pt(u(4.)).child(name)))
             .child(
                 div()
                     .flex()
@@ -356,7 +368,9 @@ impl Render for Dock {
                     .border_b_1()
                     .border_color(look.line)
                     .child(div().flex_1().min_w_0().child(head))
-                    .child(icon_button("dock-close", "x", "Close the panel").plain().on_click(close)),
+                    .when(!self.stays, |all| {
+                        all.child(icon_button("dock-close", "x", "Close the panel").plain().on_click(close))
+                    }),
             )
             .child(div().flex_1().min_h_0().child(body))
     }

@@ -23,6 +23,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 
 use crate::actions::clock;
 use crate::frame::{CloseTop, NextStop, PreviousStop};
+use crate::here::the_pc;
 use crate::look::{Class, u};
 use crate::nav::Spot;
 use crate::parts::button::button;
@@ -675,7 +676,7 @@ fn shows_all(word: Option<&String>) -> bool {
 }
 
 fn named_as_shown(note: Note) -> Note {
-    Note { text: note.text.replace("isn't in Downloaded", "isn't on the PC"), ..note }
+    Note { text: note.text.replace("isn't in Downloaded", &format!("isn't on {}", the_pc())), ..note }
 }
 
 fn told(seen: &Seen, picks: &Choosing, shown_here: bool, shown_everywhere: bool) -> Told {
@@ -712,7 +713,7 @@ fn told(seen: &Seen, picks: &Choosing, shown_here: bool, shown_everywhere: bool)
         unsearched: found.unsearched,
         ranges: if found.rows.len() > LONG { found.ranges(LONG) } else { Vec::new() },
         empty: match scene.empty(view, found) {
-            "Nothing downloaded yet." => "Nothing on the PC yet.",
+            "Nothing downloaded yet." if !crate::here::alone() => "Nothing on the PC yet.",
             words => words,
         },
         tile: !listed.stills(),

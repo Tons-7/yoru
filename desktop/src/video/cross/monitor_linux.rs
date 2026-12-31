@@ -23,6 +23,7 @@ struct Lit {
     width: i32,
     height: i32,
     rate: f64,
+    best: f64,
     first: bool,
 }
 
@@ -53,7 +54,12 @@ fn rate(mode: &ModeInfo) -> f64 {
     if dots > 0. { mode.dot_clock as f64 / dots } else { 0. }
 }
 
-fn under(screens: &[Lit], spot: Option<(i32, i32)>) -> Option<f64> {
+fn best_rate(all: &[ModeInfo], offered: &[u32], now: &ModeInfo) -> f64 {
+    let same = |mode: &&ModeInfo| offered.contains(&mode.id) && (mode.width, mode.height) == (now.width, now.height);
+    all.iter().filter(same).map(rate).fold(0., f64::max)
+}
+
+fn under(screens: &[Lit], spot: Option<(i32, i32)>) -> Option<Lit> {
     let holds = |screen: &&Lit| {
         spot.is_some_and(|(x, y)| {
             (screen.left..screen.left + screen.width).contains(&x)
@@ -61,8 +67,7 @@ fn under(screens: &[Lit], spot: Option<(i32, i32)>) -> Option<f64> {
         })
     };
     let fastest = || screens.iter().max_by(|one, other| one.rate.total_cmp(&other.rate));
-    let found = screens.iter().find(holds).or_else(|| screens.iter().find(|screen| screen.first)).or_else(fastest);
-    found.map(|screen| screen.rate)
+    screens.iter().find(holds).or_else(|| screens.iter().find(|screen| screen.first)).or_else(fastest).copied()
 }
 
 impl Xorg {
@@ -85,7 +90,12 @@ impl Xorg {
         let lit = |crtc: &u32| {
             let about = self.line.randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME).ok()?.reply().ok()?;
             let mode = all.modes.iter().find(|mode| mode.id == about.mode)?;
+            let output = about
+                .outputs
+                .first()
+                .and_then(|output| self.line.randr_get_output_info(*output, all.config_timestamp).ok()?.reply().ok());
             Some(Lit {
+                best: output.map_or(0., |output| best_rate(&all.modes, &output.modes, mode)),
                 left: about.x as i32,
                 top: about.y as i32,
                 width: about.width as i32,
@@ -102,7 +112,8 @@ impl Way {
     fn look(&self) -> Option<Monitor> {
         match self {
             Self::Wayland(told) => told.at(*SPOT.lock().unwrap_or_else(PoisonError::into_inner)),
-            Self::Xorg(xorg) => under(&xorg.screens()?, xorg.middle()).map(Monitor::plain),
+            Self::Xorg(xorg) => under(&xorg.screens()?, xorg.middle())
+                .map(|screen| Monitor { best: screen.best, ..Monitor::plain(screen.rate) }),
         }
     }
 }
@@ -139,11 +150,29 @@ mod tests {
     use super::*;
 
     fn lit(left: i32, rate: f64, first: bool) -> Lit {
-        Lit { left, top: 0, width: 1920, height: 1080, rate, first }
+        Lit { left, top: 0, width: 1920, height: 1080, rate, best: 0., first }
+    }
+
+    #[test]
+    fn the_fastest_mode_of_the_same_size_is_the_best() {
+        let mode = |id, width, dot_clock| ModeInfo {
+            id,
+            width,
+            height: 1000,
+            dot_clock,
+            htotal: 1000,
+            vtotal: 1000,
+            ..Default::default()
+        };
+        let all = [mode(1, 2000, 60_000_000), mode(2, 2000, 144_000_000), mode(3, 800, 240_000_000)];
+        let all = [all[0], all[1], all[2], mode(4, 2000, 300_000_000)];
+        assert_eq!(best_rate(&all, &[1, 2, 3], &all[0]), 144.);
+        assert_eq!(best_rate(&all, &[], &all[0]), 0.);
     }
 
     #[test]
     fn the_screen_under_the_window_counts() {
+        let under = |screens: &[Lit], spot| under(screens, spot).map(|screen| screen.rate);
         let two = [lit(0, 60., true), lit(1920, 144., false)];
         assert_eq!(under(&two, Some((2500, 500))), Some(144.));
         assert_eq!(under(&two, Some((100, 500))), Some(60.));

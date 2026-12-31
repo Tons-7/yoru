@@ -102,6 +102,7 @@ shapes! {
         waiting: BTreeMap<String, i64>,
         paused: bool,
         watching: bool,
+        mobile: bool,
         short: Option<Short>,
     }
 

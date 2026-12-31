@@ -27,12 +27,17 @@ pub struct Grow {
     place: Place,
     shown: f32,
     glides: bool,
+    stays: bool,
     face: Face,
     child: AnyElement,
 }
 
 pub fn grow(id: impl Into<ElementId>, place: Place, shown: f32, face: Face, child: impl IntoElement) -> Grow {
-    Grow { id: id.into(), from: None, place, shown, glides: true, face, child: child.into_any_element() }
+    Grow { id: id.into(), from: None, place, shown, glides: true, stays: true, face, child: child.into_any_element() }
+}
+
+pub fn words(shown: f32, stays: bool) -> f32 {
+    if stays { (shown * 2. - 0.6).clamp(0., 1.) } else { shown.clamp(0., 1.) }
 }
 
 impl Grow {
@@ -42,6 +47,10 @@ impl Grow {
 
     pub fn glides(self, glides: bool) -> Self {
         Self { glides, ..self }
+    }
+
+    pub fn stays(self, stays: bool) -> Self {
+        Self { stays, ..self }
     }
 }
 
@@ -153,7 +162,7 @@ impl Element for Grow {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let seen = (self.shown * 3.).clamp(0., 1.);
+        let seen = (self.shown * if self.stays { 3. } else { 1.5 }).clamp(0., 1.);
         let round = Corners::all(self.face.round.min(frame.size.height / 2.));
         let faded = |one: &BoxShadow| BoxShadow { color: one.color.opacity(seen), ..*one };
         let shadow: Vec<_> = self.face.shadow.iter().map(faded).collect();
@@ -183,6 +192,12 @@ mod tests {
         assert_eq!(at(beside(Anchor::BottomLeft, 100., 650.)), point(px(100.), px(350.)));
         assert_eq!(at(beside(Anchor::TopLeft, 950., 600.)), point(px(732.), px(392.)));
         assert_eq!(at(beside(Anchor::TopRight, 100., 50.)), point(px(8.), px(50.)));
+    }
+
+    #[test]
+    fn a_leaving_box_is_never_empty() {
+        assert_eq!((words(0., true), words(1., true)), (0., 1.));
+        assert!([0.1, 0.3, 0.5, 0.9].into_iter().all(|shown| words(shown, false) >= shown));
     }
 
     #[test]

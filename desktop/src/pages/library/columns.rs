@@ -61,7 +61,7 @@ impl Col {
     }
 
     pub fn name(self) -> &'static str {
-        self.about().name
+        if self == Self::Pc { crate::here::on_the_pc() } else { self.about().name }
     }
 
     pub fn sort(self) -> &'static str {

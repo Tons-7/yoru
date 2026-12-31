@@ -232,17 +232,8 @@ pub fn whole_list() -> Shelf {
 }
 
 pub fn filter_count(shelf: &Shelf) -> usize {
-    [
-        !shelf.format.is_empty(),
-        !shelf.season.is_empty(),
-        shelf.year != 0,
-        !shelf.genre.is_empty(),
-        shelf.airing,
-        shelf.on_disk,
-    ]
-    .into_iter()
-    .filter(|on| *on)
-    .count()
+    let picked = shelf.formats.len() + shelf.seasons.len() + shelf.years.len() + shelf.genres.len();
+    picked + usize::from(shelf.airing) + usize::from(shelf.on_disk)
 }
 
 pub fn clear_filters(shelf: &Shelf) -> Shelf {

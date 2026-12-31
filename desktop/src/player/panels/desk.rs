@@ -111,6 +111,7 @@ pub struct Facts {
     pub fps: f64,
     pub shown_fps: Option<f64>,
     pub screen: f64,
+    pub best_screen: f64,
     pub method: SharedString,
     pub source: SharedString,
     pub picture: SharedString,

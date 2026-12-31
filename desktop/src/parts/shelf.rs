@@ -13,7 +13,7 @@ use super::controls::skeleton;
 use super::glide::Glide;
 use super::layers::{self, At};
 use super::menu::Item;
-use super::{Space, icon, ring};
+use super::{Space, icon, on_phone, ring};
 use crate::look::{self, Look, Words, u};
 
 const GAP: f32 = 16.;
@@ -313,14 +313,17 @@ impl Shelf {
             .mr(u(-12.))
             .children(self.extra.as_ref().map(|button| button()))
             .children(more)
-            .child(
-                arrow("earlier", "chevron-left", "Earlier in this row", before)
-                    .on_click(cx.listener(|shelf, _, window, cx| shelf.page(false, window, cx))),
-            )
-            .child(
-                arrow("later", "chevron-right", "Later in this row", after)
-                    .on_click(cx.listener(|shelf, _, window, cx| shelf.page(true, window, cx))),
-            )
+            .when(!on_phone(), |tools| {
+                tools
+                    .child(
+                        arrow("earlier", "chevron-left", "Earlier in this row", before)
+                            .on_click(cx.listener(|shelf, _, window, cx| shelf.page(false, window, cx))),
+                    )
+                    .child(
+                        arrow("later", "chevron-right", "Later in this row", after)
+                            .on_click(cx.listener(|shelf, _, window, cx| shelf.page(true, window, cx))),
+                    )
+            })
     }
 
     fn row(&self, space: Space, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

@@ -8,6 +8,7 @@ mod caption_math;
 mod choose;
 #[cfg_attr(target_os = "macos", path = "cross/clipboard_mac.rs")]
 #[cfg_attr(target_os = "linux", path = "cross/clipboard_linux.rs")]
+#[cfg_attr(target_os = "android", path = "cross/clipboard_android.rs")]
 mod clipboard;
 mod clock;
 #[cfg(test)]
@@ -115,6 +116,7 @@ struct Shared {
     brighter: AtomicBool,
     bright: Mutex<Brightening>,
     hdr: Mutex<Option<Hdr>>,
+    best_rate: AtomicU32,
     fill: AtomicBool,
     soften: AtomicBool,
     moving: AtomicBool,
@@ -320,6 +322,7 @@ fn paint(
         let relit = film.set_screen(gpu, monitor.and_then(|monitor| monitor.bright()));
         let motion = *shared.motion.lock().expect("smooth motion wish");
         let screen = monitor.map_or(0., |monitor| monitor.rate);
+        shared.best_rate.store(monitor.map_or(0, |monitor| monitor.best.round() as u32), Ordering::Relaxed);
         let moving = shared.moving.load(Ordering::Relaxed);
         let landed = std::mem::replace(&mut moved, moving) && !moving;
         let resharpened = landed
@@ -514,6 +517,7 @@ impl Screen {
             brighter: AtomicBool::new(false),
             bright: Mutex::new(Brightening::default()),
             hdr: Mutex::new(None),
+            best_rate: AtomicU32::new(0),
             fill: AtomicBool::new(false),
             soften: AtomicBool::new(false),
             moving: AtomicBool::new(false),
@@ -686,6 +690,10 @@ impl Screen {
 
     pub fn sharper(&self) -> sharper::Status {
         self.shared.sharp.lock().expect("sharper picture").clone()
+    }
+
+    pub fn best_rate(&self) -> f64 {
+        f64::from(self.shared.best_rate.load(Ordering::Relaxed))
     }
 
     pub fn hdr(&self) -> Option<Hdr> {

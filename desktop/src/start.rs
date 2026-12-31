@@ -219,6 +219,14 @@ fn read_place(folder: &Path) -> Placed {
     serde_json::from_slice(&text).unwrap_or_default()
 }
 
+#[cfg(target_os = "android")]
+impl Begun {
+    pub fn at_home() -> Self {
+        let folder = crate::state::folder("");
+        Self { call: Call::Open(None), door: None, server: None, folder, crash: None, links: None }
+    }
+}
+
 impl Begun {
     pub fn desk(&self) -> Desk {
         match &self.folder {
@@ -323,13 +331,7 @@ pub fn follow(begun: Begun, window: &mut Window, cx: &mut App) {
         if let Some(mut states) = states {
             news.push(cx.spawn(async move |_, cx| {
                 while let Some(state) = states.next().await {
-                    cx.update(|cx| {
-                        let here = matches!(state, State::Here { .. });
-                        cx.set_global(Serving(state));
-                        if here {
-                            store::try_again(cx);
-                        }
-                    });
+                    cx.update(|cx| serve(state, cx));
                 }
             }));
         }
@@ -348,6 +350,14 @@ pub fn follow(begun: Begun, window: &mut Window, cx: &mut App) {
 pub struct Serving(State);
 
 impl Global for Serving {}
+
+pub fn serve(state: State, cx: &mut App) {
+    let here = matches!(state, State::Here { .. });
+    cx.set_global(Serving(state));
+    if here {
+        store::try_again(cx);
+    }
+}
 
 fn why_away(state: &State) -> Option<&'static str> {
     Some(match state {
