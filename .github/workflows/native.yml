@@ -43,7 +43,7 @@ jobs:
 
   build:
     needs: draft
-    name: ${{ matrix.name }}
+    name: ${{ matrix.name }}-${{ matrix.work }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     permissions:
@@ -51,6 +51,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        name: [mac-arm64, mac-x86_64, linux-x86_64]
+        work: [test, app]
         include:
           - name: mac-arm64
             runner: macos-latest
@@ -99,14 +101,17 @@ jobs:
           rustup default stable
 
       - uses: actions/setup-go@v7
+        if: matrix.work == 'app'
         with:
           go-version-file: go.mod
 
       - uses: pnpm/action-setup@v6
+        if: matrix.work == 'app'
         with:
           package_json_file: web/package.json
 
       - uses: actions/setup-node@v7
+        if: matrix.work == 'app'
         with:
           node-version: 24
           cache: pnpm
@@ -115,7 +120,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
-          key: ${{ matrix.name }}
+          key: ${{ matrix.name }}-${{ matrix.work }}
+          cache-on-failure: true
 
       - uses: actions/cache@v6
         id: ffmpeg
@@ -141,20 +147,27 @@ jobs:
           bash "$GITHUB_WORKSPACE/desktop/pack/ffmpeg.sh" "ffmpeg-$FFMPEG" "dav1d-$DAV1D" "$YORU_FFMPEG"
 
       - name: Test on Linux
-        if: runner.os == 'Linux'
+        if: matrix.work == 'test' && runner.os == 'Linux'
         working-directory: desktop
         run: xvfb-run -a cargo test --locked --features driver
 
       - name: Test on Mac
-        if: runner.os == 'macOS'
+        if: matrix.work == 'test' && runner.os == 'macOS'
         working-directory: desktop
         run: cargo test --locked --features driver
 
+      - name: Get the libraries
+        if: matrix.work == 'app'
+        working-directory: desktop
+        run: cargo fetch --locked --target ${{ matrix.target }}
+
       - name: Collect licenses
+        if: matrix.work == 'app'
         shell: pwsh
         run: scripts/app-licenses.ps1 -Out "$env:RUNNER_TEMP/THIRD-PARTY-APP.txt" -Target ${{ matrix.target }}
 
       - name: Build and pack
+        if: matrix.work == 'app'
         env:
           PACK: ${{ matrix.pack }}
         run: |
@@ -162,7 +175,7 @@ jobs:
           ls -l "$RUNNER_TEMP/out"
 
       - name: Install and remove on Linux
-        if: runner.os == 'Linux'
+        if: matrix.work == 'app' && runner.os == 'Linux'
         run: |
           tar -xzf "$RUNNER_TEMP/out/yoru-native-linux-x86_64.tar.gz" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/yoru/install.sh"
@@ -170,6 +183,7 @@ jobs:
           "$HOME/.local/share/yoru/uninstall.sh"
 
       - name: Put it on the draft
+        if: matrix.work == 'app'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
