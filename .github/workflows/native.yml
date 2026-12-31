@@ -86,7 +86,12 @@ jobs:
 
       - name: Install Mac tools
         if: runner.os == 'macOS'
-        run: brew install --quiet meson ninja nasm pkgconf
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --quiet meson==1.9.1 ninja==1.13.0
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          command -v pkg-config || brew install --quiet pkgconf
+          [ "$(uname -m)" != x86_64 ] || command -v nasm || brew install --quiet nasm
 
       - name: Install Rust
         run: |
