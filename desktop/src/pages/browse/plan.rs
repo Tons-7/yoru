@@ -1,6 +1,5 @@
 use gpui::SharedString;
 
-use crate::look::Class;
 use crate::parts::Space;
 use crate::parts::card::cover_height;
 
@@ -46,13 +45,7 @@ pub enum Step {
 }
 
 pub fn covers(space: Space, size: &str) -> (usize, f32) {
-    let least = match size {
-        "small" => 128.,
-        "large" => 200.,
-        _ => 152.,
-    };
-    let least = if space.class == Class::XL { least + 24. } else { least };
-    let columns = space.columns(least, ACROSS);
+    let columns = space.covers(size, ACROSS);
     (columns, space.column(columns, ACROSS))
 }
 
@@ -152,6 +145,7 @@ pub fn step(key: &str, page: isize) -> Option<Step> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::look::Class;
 
     fn block(title: &'static str, count: usize) -> Block {
         Block { title: title.into(), count, ..Block::default() }
@@ -167,7 +161,10 @@ mod tests {
         assert_eq!([900., 1360., 2560.].map(|width| columns(width, "medium")), [4, 7, 12]);
         assert_eq!([900., 1360., 2560.].map(|width| columns(width, "small")), [5, 8, 14]);
         assert_eq!([900., 1360., 2560.].map(|width| columns(width, "large")), [3, 5, 9]);
-        assert_eq!(columns(1360., "nonsense"), 7);
+        assert_eq!([columns(1360., ""), columns(1360., "nonsense")], [5, 5]);
+        let phone = |content: f32| covers(Space { class: Class::S, page: content + 32., content, height: 800. }, "").0;
+        assert_eq!([328., 361., 608., 200.].map(phone), [2, 2, 2, 1]);
+        assert_eq!(columns(200., ""), 1);
     }
 
     #[test]

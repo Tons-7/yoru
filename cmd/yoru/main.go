@@ -207,6 +207,10 @@ func leaveTheApp() bool {
 }
 
 func main() {
+	if slices.Contains(os.Args[1:], "--version") {
+		fmt.Println(update.Version)
+		return
+	}
 	if leaveTheApp() {
 		return
 	}

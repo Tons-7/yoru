@@ -137,7 +137,7 @@ pub const OWN: [OwnRow; 8] = [
         id: "own.covers",
         key: own::COVERS,
         kind: Kind::Choice,
-        default: "medium",
+        default: "large",
         choices: &[("small", "Small"), ("medium", "Medium"), ("large", "Large")],
         title: "Cover size",
         about: "",
@@ -257,7 +257,7 @@ pub static GROUPS: [Group; 45] = [
     group(
         Tab::Playback,
         "Casting",
-        "To a Chromecast or Google TV, from the Cast button in the player's bar.",
+        "To a TV at home, from the player's menu.",
         &[it("cast.burn_subtitles")],
     ),
     group(

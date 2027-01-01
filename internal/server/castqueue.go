@@ -59,29 +59,27 @@ func (s *Server) castQueue(ctx context.Context, animeID, episode int, base strin
 		s.log.Warn("cast queue", "anime", animeID, "episode", episode, "err", err)
 		return out
 	}
-	shows := map[int][2]string{}
 	for _, p := range picks {
-		show, known := shows[p.AnimeID]
-		if !known {
-			show = [2]string{s.store.ShownTitle(ctx, p.AnimeID), s.store.BannerOf(ctx, p.AnimeID)}
-			shows[p.AnimeID] = show
-		}
-		held.Source, held.Quality = fmt.Sprintf("%s%s:%s", castEpisodePrefix, sessionID(p.AnimeID, p.Episode), subLang), quality
-		root := base + "/c/" + s.signGrant(held) + "/"
-		item := queuedCast{
-			Key: sessionID(p.AnimeID, p.Episode), URL: root + "playlist.m3u8", Title: show[0],
-			Subtitle: "Episode " + strconv.Itoa(p.Episode), Artwork: show[1], Subtitles: []castTrack{},
-		}
-		if subLang != "" {
-			track := castTrack{Language: subLang, URL: root + "sub-auto.vtt"}
-			if subLang == languageAsSet || subLang == unnamedLanguage {
-				track.Language = ""
-			}
-			item.Subtitles = append(item.Subtitles, track)
-		}
-		out = append(out, item)
+		out = append(out, s.castEpisode(ctx, p.AnimeID, p.Episode, base, held, subLang, quality))
 	}
 	return out
+}
+
+func (s *Server) castEpisode(ctx context.Context, animeID, episode int, base string, held grant, subLang, quality string) queuedCast {
+	held.Source, held.Quality = fmt.Sprintf("%s%s:%s", castEpisodePrefix, sessionID(animeID, episode), subLang), quality
+	root := base + "/c/" + s.signGrant(held) + "/"
+	item := queuedCast{
+		Key: sessionID(animeID, episode), URL: root + "playlist.m3u8", Title: s.store.ShownTitle(ctx, animeID),
+		Subtitle: "Episode " + strconv.Itoa(episode), Artwork: s.store.BannerOf(ctx, animeID), Subtitles: []castTrack{},
+	}
+	if subLang != "" {
+		track := castTrack{Language: subLang, URL: root + "sub-auto.vtt"}
+		if subLang == languageAsSet || subLang == unnamedLanguage {
+			track.Language = ""
+		}
+		item.Subtitles = append(item.Subtitles, track)
+	}
+	return item
 }
 
 func parseCastEpisode(source string) (animeID, episode int, lang string, ok bool) {

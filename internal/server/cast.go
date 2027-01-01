@@ -295,7 +295,14 @@ func (s *Server) castFile(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		body := airplayMaster(session, r.URL.Query().Get("sub"))
+		choice := r.URL.Query().Get("sub")
+		if isQueued && choice == "" {
+			choice = "none"
+			if track, found := s.tvTrack(r.Context(), session, textTracks(session), queued, lang); found && lang != "" && !session.Burned() {
+				choice = strconv.Itoa(track)
+			}
+		}
+		body := airplayMaster(session, choice)
 		if file != "master.m3u8" {
 			track, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(file, "subs-"), ".m3u8"))
 			if err != nil {

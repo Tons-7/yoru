@@ -4,9 +4,9 @@ use gpui_kit::TestSupportExt as _;
 
 use super::Player;
 use super::bits::{control, glass, left_words, shade, volume_icon};
+use super::filled;
 use super::hands::JUMP;
 use super::seek::Seek;
-use super::{Turned, filled};
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::caption::{lights_room, moves_window, window_buttons};
@@ -450,10 +450,9 @@ impl Player {
                 .scale(scale)
                 .on_click(cx.listener(|player, _, window, cx| player.own_window(window, cx)))
         });
-        let (sign, words) = match (filled(window, cx), self.turned) {
-            (false, _) => ("maximize", "Full screen"),
-            (true, Turned::FromWindow) => ("minimize", "Leave full screen"),
-            (true, _) => ("minimize", "Back to the page, the episode goes on in the corner"),
+        let (sign, words) = match filled(window, cx) {
+            false => ("maximize", "Full screen"),
+            true => ("minimize", "Back to the page, the episode goes on in the corner"),
         };
         let full = control("full-screen", sign, words)
             .tip(hint(words, Action::FullScreen))
@@ -629,21 +628,15 @@ impl Player {
                 .icon("info")
                 .keys(keys.hint(Action::Info)),
         );
-        if live && !on_phone() {
+        if live && (!on_phone() || self.cannot_cast(cx).is_some()) {
             items.push(Item::line());
             items.push(
-                act("Cast to a TV", |player, window, cx| player.cast(window, cx))
+                act(super::televisions::NAME, |player, window, cx| player.cast(window, cx))
                     .icon("cast")
-                    .note("Opens in your browser")
                     .off(self.cannot_cast(cx).map(SharedString::from)),
             );
-            #[cfg(target_os = "macos")]
-            items.push(
-                act("AirPlay", |player, window, cx| player.airplay(window, cx))
-                    .icon("tv")
-                    .note("Opens in Safari")
-                    .off(self.cannot_cast(cx).map(SharedString::from)),
-            );
+        }
+        if live && !on_phone() {
             let chosen = core.prefs(cx).map(|prefs| prefs.word("playback.player").to_string()).unwrap_or_default();
             let (words, inside) = outside_words(&chosen);
             items.push(match inside {

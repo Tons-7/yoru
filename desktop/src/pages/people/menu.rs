@@ -59,14 +59,14 @@ fn goes(at: usize) -> Place {
     }
 }
 
-fn rows(docked: bool, fresh: bool, news: bool, exits: bool) -> Vec<Vec<What>> {
+fn rows(docked: bool, settings: bool, news: bool, exits: bool) -> Vec<Vec<What>> {
     let mut rows = vec![vec![What::Account], vec![What::All]];
     rows.extend((0..3).map(|row| vec![What::Status(row * 2), What::Status(row * 2 + 1)]));
     let one = |shown: bool, what: What| shown.then(|| vec![what]);
     rows.extend(one(!docked, What::Downloads));
     rows.extend((0..3).map(|at| vec![What::Goes(at)]));
     rows.push(vec![What::Titles]);
-    rows.extend(one(!docked || fresh, What::Settings));
+    rows.extend(one(!docked || settings, What::Settings));
     rows.push(vec![What::Keys]);
     rows.extend(one(news, What::News));
     rows.extend(one(exits, What::Exit));
@@ -176,7 +176,7 @@ impl Face {
 
     fn fresh(&self, cx: &App) -> bool {
         let (since, prefs, access) = (self.since.data(cx), self.prefs.data(cx), self.access.data(cx));
-        fresh(since.as_deref(), prefs.as_deref(), access.as_deref())
+        on_phone() && fresh(since.as_deref(), prefs.as_deref(), access.as_deref())
     }
 
     pub fn spoken(&self, cx: &App) -> SharedString {
@@ -291,7 +291,7 @@ impl You {
 
     fn order(&self, cx: &App) -> Vec<Vec<What>> {
         let news = news::any(self.update.data(cx).as_deref());
-        let mut rows = rows(docked() || on_phone(), self.fresh(cx) || on_phone(), news, self.exits(cx) && !on_phone());
+        let mut rows = rows(docked() || on_phone(), on_phone(), news, self.exits(cx) && !on_phone());
         rows.retain(|row| !on_phone() || row != &[What::Keys]);
         rows
     }

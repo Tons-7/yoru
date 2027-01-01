@@ -647,7 +647,7 @@ impl Settings {
         match &self.view {
             View::List => "Settings".into(),
             View::Tab(tab) => tab.title().into(),
-            View::Changed => "Changed".into(),
+            View::Changed => "Changed by you".into(),
             View::Found(text) => format!("Settings for “{text}”").into(),
         }
     }

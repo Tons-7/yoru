@@ -28,7 +28,7 @@ words! {
 }
 
 shapes! {
-    Health { ok: bool, settings: i64, anilist: bool, version: String }
+    Health { ok: bool, settings: i64, anilist: bool, version: String, up: Option<f64> }
 
     Component {
         name: String,

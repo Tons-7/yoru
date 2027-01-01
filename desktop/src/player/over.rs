@@ -184,7 +184,7 @@ impl Player {
         button("choose-release", words).on_click(cx.listener(|player, _, window, cx| player.choose_release(window, cx)))
     }
 
-    fn card(&self, id: &'static str, name: SharedString) -> gpui::Stateful<gpui::Div> {
+    pub fn card(&self, id: &'static str, name: SharedString) -> gpui::Stateful<gpui::Div> {
         quiet(id)
             .role(Role::Alert)
             .aria_label(name)
@@ -198,11 +198,12 @@ impl Player {
             .text_color(white())
     }
 
-    pub fn troubled(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn troubled(&self, tall: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let core = self.core.read(cx);
         match core.step().clone() {
             Step::Refused(_) => self.refused(cx),
             Step::Outside(told) => Some(self.outside(told, cx)),
+            Step::Tv(tv) => Some(self.on_tv(&tv, tall, cx)),
             Step::Broken { words, cause } => Some(self.broken(words, cause, cx)),
             _ => None,
         }

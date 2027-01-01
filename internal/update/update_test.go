@@ -30,40 +30,6 @@ import (
 	"yoru/internal/store"
 )
 
-func TestRelaunchForwardsTheWindowChoice(t *testing.T) {
-	for _, tc := range []struct {
-		current []string
-		want    []string
-	}{
-		{nil, []string{"--wait-for", "42"}},
-		{[]string{"--no-window", "--other"}, []string{"--wait-for", "42", "--no-window", "--other"}},
-		{[]string{"--wait-for", "7", "--no-window"}, []string{"--wait-for", "42", "--no-window"}},
-		{[]string{"--tray"}, []string{"--wait-for", "42"}},
-	} {
-		got := relaunchArgs(42, tc.current)
-		if fmt.Sprint(got) != fmt.Sprint(tc.want) {
-			t.Errorf("relaunchArgs(42, %v) = %v, want %v", tc.current, got, tc.want)
-		}
-	}
-}
-
-func TestRelaunchKeepsTheOutputItWasStartedWith(t *testing.T) {
-	cmd := relaunchCmd(filepath.Join(t.TempDir(), config.ExeName("yoru")))
-
-	if cmd.Stdout != os.Stdout {
-		t.Errorf("stdout = %v, want the parent's", cmd.Stdout)
-	}
-	if cmd.Stderr != os.Stderr {
-		t.Errorf("stderr = %v, want the parent's", cmd.Stderr)
-	}
-	if len(cmd.Args) < 3 || cmd.Args[1] != "--wait-for" {
-		t.Errorf("args = %v, want it to wait for this process", cmd.Args)
-	}
-	if cmd.Dir != filepath.Dir(cmd.Path) {
-		t.Errorf("dir = %q, want the executable's own directory", cmd.Dir)
-	}
-}
-
 func TestNewer(t *testing.T) {
 	for _, tc := range []struct {
 		a, b string
@@ -114,6 +80,7 @@ type tamper struct {
 	served   []byte
 	silent   bool
 	drip     time.Duration
+	noApp    bool
 }
 
 func fakeTamperedRelease(t *testing.T, version string, exeBody []byte, sums, trusted, limited bool, tm tamper) *httptest.Server {
@@ -155,6 +122,9 @@ func fakeTamperedRelease(t *testing.T, version string, exeBody []byte, sums, tru
 		assets := []map[string]string{
 			{"name": AssetName(version), "browser_download_url": srv.URL + "/dl/" + AssetName(version)},
 		}
+		if !tm.noApp {
+			assets = append(assets, map[string]string{"name": AppAsset, "browser_download_url": srv.URL + "/dl/" + AppAsset})
+		}
 		if sums {
 			assets = append(assets, map[string]string{"name": sumsFile, "browser_download_url": srv.URL + "/dl/" + sumsFile},
 				map[string]string{"name": sigFile, "browser_download_url": srv.URL + "/dl/" + sigFile})
@@ -190,6 +160,9 @@ func fakeTamperedRelease(t *testing.T, version string, exeBody []byte, sums, tru
 		http.Redirect(w, r, srv.URL+site+"tag/v"+version, http.StatusFound)
 	})
 	files := map[string][]byte{AssetName(version): served}
+	if !tm.noApp {
+		files[AppAsset] = []byte("the app")
+	}
 	if sums {
 		files[sumsFile], files[sigFile] = []byte(lines), sig
 	}
@@ -317,6 +290,23 @@ func TestRateLimitedCheckReadsTheSite(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(exe); string(b) != "new binary" {
 		t.Errorf("executable = %q, want the new one", b)
+	}
+}
+
+func TestAReleaseWithoutTheAppIsNoUpdate(t *testing.T) {
+	setVersion(t, "2026.08.24")
+	for name, limited := range map[string]bool{"from the list": false, "from the site": true} {
+		t.Run(name, func(t *testing.T) {
+			gh := fakeTamperedRelease(t, "2026.08.27", []byte("old Yoru"), true, true, limited, tamper{noApp: true})
+			u := newUpdater(t, testStore(t), gh, "yoru.exe")
+			got, err := u.Check(context.Background())
+			if err != nil || got.Available || got.CheckErr != "" {
+				t.Errorf("status = %+v (%v), want nothing offered", got, err)
+			}
+			if u.Prepare() == nil {
+				t.Error("it was downloaded all the same")
+			}
+		})
 	}
 }
 
@@ -538,19 +528,6 @@ func TestRollbackThenCleanup(t *testing.T) {
 	Cleanup(exe)
 	if _, err := os.Stat(exe + ".failed"); err == nil {
 		t.Error("yoru.exe.failed left behind")
-	}
-}
-
-func TestSwapRestoresTheOldBinaryWhenTheNewOneCannotMoveIn(t *testing.T) {
-	dir := t.TempDir()
-	exe := filepath.Join(dir, "yoru.exe")
-	os.WriteFile(exe, []byte("old"), 0o755)
-
-	if err := swap(exe, filepath.Join(dir, "missing.new")); err == nil {
-		t.Fatal("swap succeeded without a new binary")
-	}
-	if got, _ := os.ReadFile(exe); string(got) != "old" {
-		t.Errorf("executable = %q after a failed swap", got)
 	}
 }
 

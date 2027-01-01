@@ -53,14 +53,14 @@ pub fn progress(step: &Step, status: &Status) -> Progress {
     match step {
         Step::Settings | Step::Finding | Step::Loading => Progress::Unknown,
         Step::Refused(_) | Step::Broken { .. } => Progress::Failed(1.),
-        Step::Outside(_) => Progress::None,
+        Step::Outside(_) | Step::Tv(_) => Progress::None,
         Step::Ready if status.playing => Progress::Going(part),
         Step::Ready => Progress::Paused(part),
     }
 }
 
 fn moves_here(step: &Step) -> bool {
-    !matches!(step, Step::Outside(_))
+    !matches!(step, Step::Outside(_) | Step::Tv(_))
 }
 
 fn keeps_on(plays: bool, ended: bool, goes_on: bool) -> bool {
@@ -126,7 +126,8 @@ impl Media {
         }
         if let Some(awake) = &mut self.awake {
             let goes_on = core.goes_on() && moves_here(core.step()) && !core.asks();
-            told("staying awake", awake.hold(keeps_on(status.playing, status.ended, goes_on)));
+            let plays = status.playing && core.tv().is_none();
+            told("staying awake", awake.hold(keeps_on(plays, status.ended, goes_on)));
         }
     }
 }

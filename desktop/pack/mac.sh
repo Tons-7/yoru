@@ -104,7 +104,9 @@ cat >"$inside/Info.plist" <<PLIST
 	<dict>
 		<key>NSAllowsLocalNetworking</key><true/>
 	</dict>
-	<key>NSLocalNetworkUsageDescription</key><string>Yoru asks your router to open its download port, so more peers can reach it.</string>
+	<key>NSLocalNetworkUsageDescription</key><string>Yoru finds your TV to play on it, and asks your router to open its download port.</string>
+	<key>NSBonjourServices</key>
+	<array><string>_googlecast._tcp</string></array>
 </dict>
 </plist>
 PLIST

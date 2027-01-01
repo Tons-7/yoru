@@ -17,7 +17,7 @@ case "$machine" in
   x86_64) arch=amd64 ;;
   *) echo "Yoru: there is no build for this Mac ($machine)." >&2; exit 1 ;;
 esac
-zip="Yoru-$version-mac-$arch.zip"
+zip="Yoru-native-mac-$arch.zip"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 

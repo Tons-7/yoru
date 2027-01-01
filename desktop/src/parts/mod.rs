@@ -135,6 +135,7 @@ pub fn keep_below(room: f32, cx: &mut App) {
 }
 
 const LOW: f32 = 500.;
+const SMALLEST_COVER: f32 = 120.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Space {
@@ -167,6 +168,17 @@ impl Space {
 
     pub fn columns(self, least: f32, gap: f32) -> usize {
         (((self.content + gap) / (least + gap)).floor() as usize).max(1)
+    }
+
+    pub fn covers(self, size: &str, gap: f32) -> usize {
+        let least = match size {
+            "small" => 128.,
+            "medium" => 152.,
+            _ => 200.,
+        };
+        let least = if self.class == Class::XL { least + 24. } else { least };
+        let fewest = if self.content >= 2. * SMALLEST_COVER + gap { 2 } else { 1 };
+        self.columns(least, gap).max(fewest)
     }
 
     pub fn column(self, count: usize, gap: f32) -> f32 {

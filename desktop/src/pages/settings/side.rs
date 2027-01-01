@@ -95,8 +95,12 @@ impl Side {
         };
         let (ring, over, whole) = (ring_inside(&look), look.hover_row, told.whole);
         let order = told.order();
-        let new = tab == Some(Tab::New);
-        let name = if new { format!("{words}, {}", told.news) } else { words.clone() };
+        let count = match tab {
+            None => Some(told.changed),
+            Some(Tab::New) => Some(told.news),
+            _ => None,
+        };
+        let name = count.map_or_else(|| words.clone(), |count| format!("{words}, {count}"));
         let name = SharedString::from(if dot { format!("{name}, not seen yet") } else { name });
         let ink = if on { look.on_tint } else { look.body };
         div()
@@ -137,10 +141,10 @@ impl Side {
             }))
             .child(icon(tab.map_or("pencil", table::icon)).size(u(20.)).text_color(look.muted))
             .child(div().flex_1().min_w_0().label_words().text_color(ink).child(words))
-            .when(new, |all| {
-                all.child(div().flex_none().small_words().text_color(look.muted).child(told.news.to_string()))
-            })
             .when(dot, |all| all.child(div().flex_none().size(u(8.)).rounded_full().bg(look.accent)))
+            .children(
+                count.map(|count| div().flex_none().small_words().text_color(look.muted).child(count.to_string())),
+            )
             .when(whole, |all| all.child(icon("chevron-right").size(u(18.)).text_color(look.muted)))
             .test_support()
             .into_any_element()
@@ -152,7 +156,7 @@ impl Side {
         let search = field("settings-search", input, HINT).icon("search").clears().on_clear(move |window, cx| {
             page.update(cx, |page, cx| page.clear(window, cx));
         });
-        let changed = self.line(None, format!("Changed · {}", told.changed), false, told, cx);
+        let changed = self.line(None, "Changed by you".into(), false, told, cx);
         let news = (told.news > 0).then(|| {
             let words = Tab::New.title().to_string();
             self.line(Some(Tab::New), words, told.unseen, told, cx)

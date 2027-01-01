@@ -70,6 +70,7 @@ pub mod shows;
 pub mod socket;
 pub mod stream;
 pub mod system;
+pub mod tv;
 pub mod watch;
 pub mod watching;
 

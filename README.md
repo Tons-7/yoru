@@ -139,19 +139,25 @@ curl -fsSL https://github.com/Tons-7/yoru/releases/latest/download/install-mac.s
 ```
 
 It checks the download against the release's checksums and stops a running
-Yoru. ffmpeg comes from Homebrew (`brew install ffmpeg-full`; the plain `ffmpeg`
-there can't draw subtitles into the picture or convert HDR).
+Yoru. It needs macOS 13 or later.
 
-`Yoru-<version>-mac-<arch>.zip` on the release page is the same app without the
-installer. macOS blocks it because it is unsigned, and may call it damaged: move
-`Yoru.app` to Applications, then run
-`xattr -dr com.apple.quarantine /Applications/Yoru.app` once in Terminal.
+`Yoru-native-mac-arm64.zip` (Apple chip) and `Yoru-native-mac-amd64.zip` (Intel)
+on the release page are the same app without the installer. macOS blocks it
+because it is unsigned, and may call it damaged: move `Yoru.app` to Applications,
+then run `xattr -dr com.apple.quarantine /Applications/Yoru.app` once in Terminal.
 
-**Linux**, and the plain Mac program, are on the same page as
-`yoru-<version>-<os>-<arch>.zip`. On Linux the setup guide downloads ffmpeg; on
-a Mac it comes from Homebrew. mpv, the optional desktop player, comes from your
-package manager on both. Yoru finds them on `PATH`. Finding openings by sound
-needs an ffmpeg with chromaprint; Settings → Playback says when yours lacks it.
+**Linux.** `yoru-native-linux-x86_64.tar.gz`, for 64-bit Intel and AMD PCs: unpack
+it and run `install.sh`, which needs no sudo and puts Yoru in your app menu. ARM
+PCs get `yoru-<version>-linux-arm64.zip`, which opens Yoru in your browser.
+
+**Android.** `yoru-phone.apk`, for 64-bit phones and tablets with Android 12 or
+later. Open it on the phone and allow your browser to install apps when asked.
+It pairs with Yoru on your PC by a six-letter code, and works without a PC too.
+
+The setup guide gets ffmpeg, which playing on other devices needs: a download on
+Windows and Linux, Homebrew on a Mac (`brew install ffmpeg-full`). Finding
+openings by sound needs an ffmpeg with chromaprint; Settings → Playback says when
+yours lacks it. mpv and VLC are optional players.
 
 On a Mac or Linux there is no tray icon. Closing Yoru's own window on Linux, or
 quitting it on a Mac, stops Yoru, unless Settings → This computer keeps it
@@ -162,7 +168,8 @@ menu also stops it. If you run Yoru as a systemd service, give the service
 
 **Updates** download by themselves (unless **Update automatically** is off,
 under Settings → About) and **Restart to update** installs them. Only the
-program is replaced; your downloads, settings and history stay. When something
+program is replaced; your downloads, settings and history stay. The version you
+had is removed once the new one runs, and comes back if it doesn't. When something
 goes wrong, Settings → About copies or saves the log to send.
 
 <details>
@@ -434,14 +441,22 @@ running Yoru: each check gets its own instance, data and ports.
 ### Releasing
 
 `./scripts/package.ps1 -Version 2026.08.27 -Publish -NotesFile notes.md`
-(needs `gh auth login` once and the release signing key). It attaches the zips,
-`SHA256SUMS.txt` and its signature, which the updater verifies before touching
-anything. A packaged build checks GitHub releases on launch and every 6 hours.
+(needs `gh auth login` once and the release signing key). It builds the Windows
+app, takes the Mac and Linux apps (from the *Native app* run on GitHub, started
+with the same version) and the phone app (`phone/build.ps1 -Ship`) from
+`dist/native`, and attaches them with `SHA256SUMS.txt` and its signature, which
+the updater verifies before touching anything. A packaged build checks GitHub
+releases on launch and every 6 hours.
+
+Copies from before the native app download `yoru-<version>-update.zip` or
+`yoru-<version>-<os>-<arch>.zip`. These hold `cmd/mover`, which puts the whole
+new package in place. `scripts/movecheck` updates a real older copy this way.
 
 ### Layout
 
 ```
 cmd/yoru          entrypoint and wiring
+cmd/mover         takes copies from before the native app to it
 internal/
   anilist         AniList GraphQL: search, browse, schedule, list sync
   mal             MyAnimeList API v2, OAuth with PKCE

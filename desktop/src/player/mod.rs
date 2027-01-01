@@ -12,6 +12,8 @@ pub mod device;
 pub mod facts;
 pub mod panels;
 
+#[cfg(target_os = "macos")]
+mod airplay;
 mod bars;
 mod bits;
 mod ending;
@@ -28,6 +30,7 @@ pub mod phone;
 mod rate;
 mod seek;
 pub mod small;
+mod televisions;
 pub mod trailer;
 mod when_out;
 mod wires;
@@ -75,20 +78,6 @@ pub struct Closed;
 
 const ALMOST: f32 = 4.;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Turned {
-    #[default]
-    Not,
-    FromWindow,
-    FromBig,
-}
-
-fn turn_full(window: &Window) -> Turned {
-    let from = if window.is_maximized() { Turned::FromBig } else { Turned::FromWindow };
-    crate::turn_full_screen(window);
-    from
-}
-
 fn covers((wide, tall): (f32, f32), (screen_wide, screen_tall): (f32, f32)) -> bool {
     wide >= screen_wide - ALMOST && tall >= screen_tall - ALMOST
 }
@@ -97,6 +86,25 @@ fn filled(window: &Window, cx: &App) -> bool {
     let size = |size: gpui::Size<Pixels>| (f32::from(size.width), f32::from(size.height));
     let screen = window.display(cx).map(|display| size(display.bounds().size));
     window.is_fullscreen() || screen.is_some_and(|screen| covers(size(window.viewport_size()), screen))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Turned {
+    #[default]
+    Not,
+    Asked,
+    Full,
+}
+
+impl Turned {
+    fn now(self, full: bool, covers: bool) -> Self {
+        match self {
+            _ if !covers => Turned::Not,
+            Turned::Full if !full => Turned::Not,
+            Turned::Asked if full => Turned::Full,
+            turned => turned,
+        }
+    }
 }
 
 struct Here(WeakEntity<Player>);
@@ -305,8 +313,11 @@ impl Player {
         })
         .detach();
         let opens_full = !on_phone() && device::of(cx).opens_full() && !window.is_fullscreen();
+        if opens_full {
+            crate::turn_full_screen(window);
+        }
         Self {
-            turned: if opens_full { turn_full(window) } else { Turned::Not },
+            turned: if opens_full { Turned::Asked } else { Turned::Not },
             asked: None,
             core,
             desk,
@@ -457,6 +468,7 @@ impl Player {
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_pointer(window, cx);
         let shape = self.shape(cx);
+        self.turned = self.turned.now(window.is_fullscreen(), shape == Shape::Full);
         let layer = layers::any(window, cx);
         self.core.update(cx, |core, cx| core.tick(layer, shape == Shape::Small, cx));
         self.feed(window, cx);
@@ -469,7 +481,7 @@ impl Player {
         let core = self.core.read(cx);
         self.media.beat(core);
         let (status, moving) = (core.status(), core.goes_on());
-        let troubled = matches!(core.step(), Step::Broken { .. } | Step::Refused(_) | Step::Outside(_));
+        let troubled = core.step().has_card();
         nav::yoru(cx).update(cx, |yoru, _| yoru.desk.goes_on(moving));
         if self.stands && status.playing {
             self.stands = false;
@@ -599,17 +611,17 @@ impl Player {
         }
         let filled = filled(window, cx);
         device::keep_full(!filled, cx);
-        if !filled {
-            self.turned = turn_full(window);
-            self.say("Full screen", cx);
-            return self.wake(cx);
+        if filled {
+            return self.step_out(true, window, cx);
         }
-        if self.turned == Turned::FromWindow {
-            self.end_full_screen(window);
-            self.say("Left full screen", cx);
-            return self.wake(cx);
-        }
-        self.step_out(true, window, cx);
+        self.turn_full(window);
+        self.say("Full screen", cx);
+        self.wake(cx);
+    }
+
+    fn turn_full(&mut self, window: &Window) {
+        crate::turn_full_screen(window);
+        self.turned = Turned::Asked;
     }
 
     fn end_full_screen(&mut self, window: &Window) {
@@ -623,8 +635,9 @@ impl Player {
     }
 
     pub fn fill_again(&mut self, window: &Window, cx: &App) {
+        self.turned = Turned::Not;
         if !on_phone() && device::of(cx).opens_full() && !window.is_fullscreen() {
-            self.turned = turn_full(window);
+            self.turn_full(window);
         }
     }
 
@@ -670,12 +683,7 @@ impl Player {
         if self.core.read(cx).ended() {
             return self.dismiss("key", window, cx);
         }
-        let shrinks = if on_phone() {
-            self.goes_back(window)
-        } else {
-            window.is_fullscreen() && self.turned == Turned::FromWindow
-        };
-        if shrinks {
+        if on_phone() && self.goes_back(window) {
             return self.full_screen(window, cx);
         }
         if self.panels.read(cx).alone() {
@@ -704,7 +712,7 @@ impl Player {
         if let Some(card) = self.ending(room.wide, room.tall, cx) {
             return Some(("end-place", card));
         }
-        if let Some(card) = self.troubled(cx) {
+        if let Some(card) = self.troubled(room.tall, cx) {
             return Some(("trouble-place", card));
         }
         if let Some(steps) = self.starts(cx) {
@@ -965,6 +973,18 @@ mod tests {
     fn a_window_over_the_whole_screen_is_already_full() {
         assert!(covers((1707., 1067.), (1706.7, 1066.7)) && covers((2560., 1438.), (2560., 1440.)));
         assert!(!covers((1707., 1019.), (1706.7, 1066.7)) && !covers((1360., 860.), (1706.7, 1066.7)));
+    }
+
+    #[test]
+    fn a_full_screen_the_player_did_not_make_stays() {
+        assert_eq!(Turned::Not.now(true, true), Turned::Not);
+        assert_eq!(Turned::Asked.now(false, true), Turned::Asked);
+        let full = Turned::Asked.now(true, true);
+        assert_eq!(full, Turned::Full);
+        assert_eq!(full.now(true, true), Turned::Full);
+        assert_eq!(full.now(false, true), Turned::Not);
+        assert_eq!(full.now(true, false), Turned::Not);
+        assert_eq!(Turned::Asked.now(false, false), Turned::Not);
     }
 
     #[test]

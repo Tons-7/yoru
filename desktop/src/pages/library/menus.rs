@@ -28,10 +28,10 @@ impl Library {
             .off(nothing.then(|| SharedString::from("Nothing to select"))),
         );
         if self.grid {
-            let now = if self.size.is_empty() { "medium" } else { self.size.as_str() };
+            let now = if self.size.is_empty() { "large" } else { self.size.as_str() };
             let size = |(value, words): (&'static str, &'static str)| {
                 let page = cx.weak_entity();
-                let kept = if value == "medium" { "" } else { value };
+                let kept = if value == "large" { "" } else { value };
                 Item::run(words, move |_: &mut Window, cx: &mut App| {
                     page.update(cx, |page, cx| page.keep_own(own::COVERS, kept, cx)).ok();
                 })

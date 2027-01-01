@@ -15,10 +15,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,7 +27,7 @@ import (
 
 	"yoru/internal/config"
 	"yoru/internal/fetch"
-	"yoru/internal/proc"
+	"yoru/internal/install"
 	"yoru/internal/store"
 )
 
@@ -40,6 +38,8 @@ const (
 	userAgent = "Yoru"
 	sumsFile  = "SHA256SUMS.txt"
 	sigFile   = sumsFile + ".sig"
+
+	AppAsset = "Yoru-native-mac-arm64.zip"
 )
 
 var signingKeyHex = "22e0c47d84c95b91d24c386c08e994718a23cec6332f187c92bb3ed5ad4c279b"
@@ -268,7 +268,7 @@ func (u *Updater) latest(ctx context.Context) (Release, error) {
 	}
 
 	rel := Release{Version: strings.TrimPrefix(gh.Tag, "v"), Notes: gh.Body}
-	want := AssetName(rel.Version)
+	want, hasApp := AssetName(rel.Version), false
 	for _, a := range gh.Assets {
 		switch a.Name {
 		case want:
@@ -277,7 +277,12 @@ func (u *Updater) latest(ctx context.Context) (Release, error) {
 			rel.Sums = a.URL
 		case sigFile:
 			rel.Sig = a.URL
+		case AppAsset:
+			hasApp = true
 		}
+	}
+	if !hasApp {
+		rel.URL = ""
 	}
 	return rel, nil
 }
@@ -332,24 +337,34 @@ func (u *Updater) latestFromSite(ctx context.Context) (Release, error) {
 	base := u.web + "/" + Repo + "/releases/download/" + tag + "/"
 	rel.Sums, rel.Sig = base+sumsFile, base+sigFile
 
-	asset := base + AssetName(rel.Version)
-	head, err := http.NewRequestWithContext(ctx, http.MethodHead, asset, nil)
-	if err != nil {
-		return Release{}, err
+	for _, name := range []string{AppAsset, AssetName(rel.Version)} {
+		there, err := u.published(ctx, base+name)
+		if err != nil {
+			return Release{}, fmt.Errorf("github: %s: %w", name, err)
+		}
+		if !there {
+			return rel, nil
+		}
 	}
-	head.Header.Set("User-Agent", userAgent)
-	found, err := u.http.Do(head)
-	if err != nil {
-		return Release{}, err
-	}
-	found.Body.Close()
-	switch {
-	case found.StatusCode == http.StatusOK:
-		rel.URL = asset
-	case found.StatusCode != http.StatusNotFound:
-		return Release{}, fmt.Errorf("github: %s: HTTP %d", AssetName(rel.Version), found.StatusCode)
-	}
+	rel.URL = base + AssetName(rel.Version)
 	return rel, nil
+}
+
+func (u *Updater) published(ctx context.Context, asset string) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, asset, nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	res, err := u.http.Do(req)
+	if err != nil {
+		return false, err
+	}
+	res.Body.Close()
+	if res.StatusCode == http.StatusOK || res.StatusCode == http.StatusNotFound {
+		return res.StatusCode == http.StatusOK, nil
+	}
+	return false, fmt.Errorf("HTTP %d", res.StatusCode)
 }
 
 func (u *Updater) knownNotes(latest string) []Notes {
@@ -648,12 +663,7 @@ func (u *Updater) fetchSmall(ctx context.Context, url string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(res.Body, 64<<10))
 }
 
-func AssetName(version string) string {
-	if runtime.GOOS == "windows" {
-		return fmt.Sprintf("%s-%s-update.zip", config.Name, version)
-	}
-	return fmt.Sprintf("%s-%s-%s-%s.zip", config.Name, version, runtime.GOOS, runtime.GOARCH)
-}
+func AssetName(version string) string { return install.PackageName(version) }
 
 func (u *Updater) notify(ctx context.Context, rel Release) {
 	if u.store == nil {
@@ -755,19 +765,8 @@ func inWords(err error) string {
 	return err.Error()
 }
 
-func onePackage(goos, exe string) error {
-	if goos == "windows" || !config.HasDesktop(exe) {
-		return nil
-	}
-	return worded{"Download the new version from Yoru's page and put it in place of this one. Your history and settings stay.",
-		errors.New("the app and the server are one package on " + goos)}
-}
-
 func replaceable(exe string) error {
-	if err := onePackage(runtime.GOOS, exe); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(exe), ".yoru-update-*")
+	f, err := os.CreateTemp(install.Root(exe), ".yoru-update-*")
 	if err != nil {
 		return worded{"Yoru can't change the folder it runs from, so it can't update itself. Download the new version and replace this one by hand.", err}
 	}
@@ -942,16 +941,13 @@ func (u *Updater) install(version string) error {
 	if err := replaceable(u.exe); err != nil {
 		return err
 	}
-	beside, err := unpack(archive, u.exe)
-	if err != nil {
-		return worded{"The update couldn't be unpacked. Check the free disk space, then try again.", fmt.Errorf("unpack: %w", err)}
-	}
-	if len(beside) == 0 && config.HasDesktop(u.exe) {
-		u.log.Warn("this update has no app; the one here stays as it is", "version", version)
-	}
-	if err := swapAll(u.exe, beside); err != nil {
-		os.Remove(u.exe + ".new")
-		dropNew(u.exe, beside)
+	if err := install.Install(archive, u.exe, version); err != nil {
+		if unread, ok := errors.AsType[install.Unpacking](err); ok {
+			return worded{"The update couldn't be unpacked. Check the free disk space, then try again.", fmt.Errorf("unpack: %w", unread)}
+		}
+		if errors.Is(err, install.ErrNoApp) {
+			return worded{"Download the new version from Yoru's page and put it in place of this one. Your history and settings stay.", err}
+		}
 		return worded{"Yoru couldn't replace its own program file. Try again later.", fmt.Errorf("replace executable: %w", err)}
 	}
 	if err := u.launch(u.exe); err != nil {
@@ -964,34 +960,18 @@ func (u *Updater) install(version string) error {
 	return nil
 }
 
-func HasPrevious(exe string) bool {
-	_, err := os.Stat(exe + ".old")
-	return err == nil
-}
+func HasPrevious(exe string) bool { return install.HasPrevious(exe) }
 
-func Rollback(exe string) error {
-	old := exe + ".old"
-	if _, err := os.Stat(old); err != nil {
-		return err
-	}
-	failed := exe + ".failed"
-	os.Remove(failed)
-	if err := proc.Rename(exe, failed); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := proc.Rename(old, exe); err != nil {
-		proc.Rename(failed, exe)
-		return err
-	}
-	os.Remove(startsMark(exe))
-	Settle(exe)
-	return nil
-}
+func Rollback(exe string) error { return install.Rollback(exe) }
 
-func startsMark(exe string) string { return exe + ".starts" }
+func Settle(exe string) error { return install.Settle(exe) }
+
+func Cleanup(exe string) { install.Cleanup(exe) }
+
+func WaitFor(args []string, timeout time.Duration) { install.WaitFor(args, timeout) }
 
 func UnfinishedStarts(exe string) int {
-	raw, err := os.ReadFile(startsMark(exe))
+	raw, err := os.ReadFile(install.StartsMark(exe))
 	if err != nil {
 		return 0
 	}
@@ -1005,26 +985,22 @@ func UnfinishedStarts(exe string) int {
 
 func NoteStarts(exe string, n int) {
 	if n <= 0 {
-		os.Remove(startsMark(exe))
+		os.Remove(install.StartsMark(exe))
 		return
 	}
-	os.WriteFile(startsMark(exe), []byte(Version+" "+strconv.Itoa(n)), 0o644)
+	os.WriteFile(install.StartsMark(exe), []byte(Version+" "+strconv.Itoa(n)), 0o644)
 }
 
-func failedMark(exe string) string { return exe + ".failed-version" }
-
-func RememberFailed(exe string) {
-	os.WriteFile(failedMark(exe), []byte(Version), 0o644)
-}
+func RememberFailed(exe string) { install.RememberFailed(exe, Version) }
 
 func (u *Updater) FailedVersion() string {
-	raw, err := os.ReadFile(failedMark(u.exe))
+	raw, err := os.ReadFile(install.FailedMark(u.exe))
 	if err != nil {
 		return ""
 	}
 	failed := strings.TrimSpace(string(raw))
 	if failed == "" || !Newer(failed, Version) {
-		os.Remove(failedMark(u.exe))
+		os.Remove(install.FailedMark(u.exe))
 		return ""
 	}
 	return failed
@@ -1035,11 +1011,7 @@ func Handover(args []string) bool {
 }
 
 func Relaunch(exe string) error {
-	cmd := exec.Command(exe, carried(os.Args[1:])...)
-	cmd.Dir = filepath.Dir(exe)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	config.Detach(cmd)
-	return cmd.Start()
+	return install.Start(exe, install.Carried(os.Args[1:]))
 }
 
 func (u *Updater) download(ctx context.Context, url, dest string) error {
@@ -1116,76 +1088,10 @@ func verifyArchive(raw, sig []byte, archive string) error {
 	return nil
 }
 
-func swap(exe, fresh string) error {
-	old := exe + ".old"
-	os.Remove(old)
-	if err := proc.Rename(exe, old); err != nil {
-		return err
-	}
-	if err := proc.Rename(fresh, exe); err != nil {
-		proc.Rename(old, exe)
-		return err
-	}
-	return nil
-}
-
-func Cleanup(exe string) {
-	os.Remove(exe + ".old")
-	os.Remove(exe + ".new")
-	os.Remove(exe + ".failed")
-	os.Remove(startsMark(exe))
-	cleanPair(exe)
-}
-
 func RelaunchSelf(exe string) error { return relaunch(exe) }
 
-func relaunch(exe string) error { return relaunchCmd(exe).Start() }
-
-func relaunchCmd(exe string) *exec.Cmd {
-	cmd := exec.Command(exe, relaunchArgs(os.Getpid(), os.Args[1:])...)
-	cmd.Dir = filepath.Dir(exe)
-
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	config.Detach(cmd)
-	return cmd
-}
-
-func relaunchArgs(pid int, current []string) []string {
-	args := slices.DeleteFunc(carried(current), func(a string) bool { return a == "--tray" })
-	return append([]string{"--wait-for", strconv.Itoa(pid)}, args...)
-}
-
-func carried(current []string) []string {
-	var args []string
-	skip := false
-	for _, a := range current {
-		switch {
-		case skip:
-			skip = false
-		case a == "--wait-for":
-			skip = true
-		default:
-			args = append(args, a)
-		}
-	}
-	return args
-}
-
-func WaitFor(args []string, timeout time.Duration) {
-	for i, a := range args {
-		if a != "--wait-for" || i+1 >= len(args) {
-			continue
-		}
-		pid, err := strconv.Atoi(args[i+1])
-		if err != nil || pid <= 0 {
-			return
-		}
-		deadline := time.Now().Add(timeout)
-		for alive(pid) && time.Now().Before(deadline) {
-			time.Sleep(200 * time.Millisecond)
-		}
-		return
-	}
+func relaunch(exe string) error {
+	return install.Start(exe, install.ArgsAfter(os.Getpid(), os.Args[1:]))
 }
 
 func Newer(a, b string) bool {

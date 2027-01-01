@@ -6,7 +6,6 @@ use gpui::{App, Context, SharedString, Window};
 use super::core::{Core, Room, converted};
 use super::{FIRST, LONG_NOTICE, Player};
 use crate::actions::{Choose, Show, choose_release};
-use crate::nav;
 use crate::player::panels::desk::Tune;
 use crate::player::panels::{Cannot, Did, Do, Facts, Moment, Playing, Track, Tracks, Words, room};
 use crate::rules::options::encoder_name;
@@ -17,7 +16,6 @@ use crate::server::stream::{Plan, Stream, Track as Sent};
 use crate::state::places::Watch as Place;
 use crate::state::store::{Change, here};
 use crate::state::undo;
-use crate::system::browser;
 use crate::video::sharper::{self, Level, Mode, Stage as Sharp};
 use crate::video::smooth::{self, Rate, Stage as Motion};
 use crate::video::voice::{Boost, Settings};
@@ -27,9 +25,8 @@ const PICTURES: [&str; 4] = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"
 const NO_LIST: &str = "Only episodes have releases";
 pub const HOST_CHANGES: &str = "The host changes what's playing.";
 const NO_SCREENSHOT: &str = "Couldn't take a screenshot";
-const NO_BROWSER: &str = concat!("Casting needs Chrome or Edge on ", here!(), ". Your phone can cast from Yoru too.");
 const NOT_IN_A_ROOM: &str = "Leave the room to cast";
-const NOT_SAFE: &str = "Needs Yoru's HTTPS address when it runs on another PC";
+const SAVED_HERE: &str = "Plays from this device's own copy";
 const METHOD: &str = "Played as it is, by Yoru's own player";
 const TITLE_MOST: usize = 60;
 pub const OWN_FILE: i32 = 900_000;
@@ -596,49 +593,18 @@ impl Player {
     }
 
     pub fn cannot_cast(&self, cx: &Context<Self>) -> Option<&'static str> {
-        let yoru = here(cx).read(cx).yoru().clone();
-        why_not_cast(self.core.read(cx).room().on, yoru.is_here(), yoru.base())
-    }
-
-    fn cast_address(&mut self, cx: &mut Context<Self>) -> Option<String> {
-        let place = self.core.read(cx).place().map(|place| (place.show, place.episode));
-        let (show, episode) = place.filter(|_| self.cannot_cast(cx).is_none())?;
-        if crate::hidden() {
-            self.say("No casting in a hidden run", cx);
-            return None;
+        let core = self.core.read(cx);
+        match (core.room().on, core.plays_saved()) {
+            (true, _) => Some(NOT_IN_A_ROOM),
+            (_, true) => Some(SAVED_HERE),
+            _ => None,
         }
-        Some(format!("{}/watch/{show}/{episode}", here(cx).read(cx).yoru().base().trim_end_matches('/')))
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn airplay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(address) = self.cast_address(cx) else { return };
-        self.core.update(cx, |core, cx| core.set_playing(false, cx));
-        if let Err(why) = browser::open_in_safari(&address) {
-            eprintln!("airplay: {why}");
-            undo::warn("Couldn't open Safari", None, cx);
-            return;
-        }
-        self.end_full_screen(window);
-        nav::stop(window, cx);
-        undo::say("Opened in Safari. Press AirPlay there to choose the TV.", cx);
     }
 
     pub fn cast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(address) = self.cast_address(cx) else { return };
-        let Some((browser, program)) = browser::that_casts() else {
-            undo::warn(NO_BROWSER, None, cx);
-            return;
-        };
-        self.core.update(cx, |core, cx| core.set_playing(false, cx));
-        if let Err(why) = browser::open(&program, &address) {
-            eprintln!("cast: {why}");
-            undo::warn(format!("Couldn't open {}", browser.name()), None, cx);
-            return;
+        if self.cannot_cast(cx).is_none() && self.core.read(cx).place().is_some() {
+            super::televisions::open(cx.weak_entity(), window, cx);
         }
-        self.end_full_screen(window);
-        nav::stop(window, cx);
-        undo::say(format!("Opened in {}. Press Cast there to choose the TV.", browser.name()), cx);
     }
 
     pub fn can_choose_release(&self, cx: &Context<Self>) -> bool {
@@ -685,25 +651,9 @@ impl Player {
     }
 }
 
-fn why_not_cast(in_a_room: bool, here: bool, base: &str) -> Option<&'static str> {
-    match (in_a_room, here || base.starts_with("https://")) {
-        (true, _) => Some(NOT_IN_A_ROOM),
-        (false, false) => Some(NOT_SAFE),
-        (false, true) => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn casting_needs_a_safe_address_and_no_room() {
-        assert_eq!(why_not_cast(false, true, "http://127.0.0.1:4321"), None);
-        assert_eq!(why_not_cast(false, false, "https://name.duckdns.org"), None);
-        assert_eq!(why_not_cast(false, false, "http://192.168.1.5:4321"), Some(NOT_SAFE));
-        assert_eq!(why_not_cast(true, true, "http://127.0.0.1:4321"), Some(NOT_IN_A_ROOM));
-    }
 
     #[test]
     fn a_converted_file_tells_what_it_was_and_what_is_sent() {

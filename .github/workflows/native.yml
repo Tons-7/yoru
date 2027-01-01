@@ -7,8 +7,14 @@ on:
       - desktop/**
       - cmd/**
       - internal/**
+      - scripts/movecheck/**
+      - scripts/mover/**
       - .github/workflows/native.yml
   workflow_dispatch:
+    inputs:
+      version:
+        description: The version, such as 2027.01.02; today's date when empty
+        required: false
 
 permissions:
   contents: read
@@ -170,9 +176,17 @@ jobs:
         if: matrix.work == 'app'
         env:
           PACK: ${{ matrix.pack }}
+          WANTED: ${{ inputs.version }}
         run: |
-          APP_LICENSES="$RUNNER_TEMP/THIRD-PARTY-APP.txt" bash "desktop/pack/$PACK" "$(date -u +%Y.%m.%d)" "$RUNNER_TEMP/out"
+          version="${WANTED:-$(date -u +%Y.%m.%d)}"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          APP_LICENSES="$RUNNER_TEMP/THIRD-PARTY-APP.txt" bash "desktop/pack/$PACK" "$version" "$RUNNER_TEMP/out"
           ls -l "$RUNNER_TEMP/out"
+
+      - name: Update an older Yoru into it
+        if: matrix.work == 'app'
+        timeout-minutes: 15
+        run: bash desktop/pack/movecheck.sh "$VERSION" "$RUNNER_TEMP/out"
 
       - name: Install and remove on Linux
         if: matrix.work == 'app' && runner.os == 'Linux'

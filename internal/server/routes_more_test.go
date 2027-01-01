@@ -344,7 +344,7 @@ func TestAutoUpdateHoldsBack(t *testing.T) {
 			switch {
 			case strings.HasSuffix(r.URL.Path, "/releases/latest"):
 				var assets []string
-				for _, name := range []string{update.AssetName("2027.1.1"), "SHA256SUMS.txt", "SHA256SUMS.txt.sig"} {
+				for _, name := range []string{update.AssetName("2027.1.1"), update.AppAsset, "SHA256SUMS.txt", "SHA256SUMS.txt.sig"} {
 					assets = append(assets, fmt.Sprintf(`{"name":%q,"browser_download_url":%q}`, name, site.URL+"/dl/"+name))
 				}
 				fmt.Fprintf(w, `{"tag_name":"v2027.1.1","assets":[%s]}`, strings.Join(assets, ","))

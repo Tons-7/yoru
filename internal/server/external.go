@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"mime"
 	"net"
 	"net/http"
@@ -96,6 +98,35 @@ func (s *Server) openGrant(token string, now time.Time) (grant, bool) {
 
 var engineFileRoute = regexp.MustCompile(`^/torrents/(\d+)/stream/(\d+)$`)
 
+var (
+	errDownloadGone  = errors.New("that download is gone")
+	errUnknownSource = errors.New("unrecognised source")
+)
+
+func (s *Server) sourceName(ctx context.Context, source string) (string, error) {
+	if p, ok := s.localSource(ctx, source); ok {
+		return filepath.Base(p), nil
+	}
+	if !s.engineSource(source) || s.engine == nil {
+		return "", errUnknownSource
+	}
+	u, err := url.Parse(source)
+	if err != nil {
+		return "", errUnknownSource
+	}
+	m := engineFileRoute.FindStringSubmatch(u.Path)
+	if m == nil {
+		return "", errUnknownSource
+	}
+	id, _ := strconv.Atoi(m[1])
+	file, _ := strconv.Atoi(m[2])
+	d, err := s.engine.Details(ctx, id)
+	if err != nil || file >= len(d.Files) {
+		return "", errDownloadGone
+	}
+	return path.Base(strings.ReplaceAll(d.Files[file].Name, `\`, "/")), nil
+}
+
 func (s *Server) externalLink(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Source string `json:"source"`
@@ -103,26 +134,13 @@ func (s *Server) externalLink(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	var name string
-	if p, ok := s.localSource(r.Context(), body.Source); ok {
-		name = filepath.Base(p)
-	} else if s.engineSource(body.Source) && s.engine != nil {
-		u, _ := url.Parse(body.Source)
-		m := engineFileRoute.FindStringSubmatch(u.Path)
-		if m == nil {
-			send(w, http.StatusBadRequest, map[string]any{"error": "unrecognised source"})
-			return
-		}
-		id, _ := strconv.Atoi(m[1])
-		file, _ := strconv.Atoi(m[2])
-		d, err := s.engine.Details(r.Context(), id)
-		if err != nil || file >= len(d.Files) {
-			send(w, http.StatusNotFound, map[string]any{"error": "that download is gone"})
-			return
-		}
-		name = path.Base(strings.ReplaceAll(d.Files[file].Name, `\`, "/"))
-	} else {
-		send(w, http.StatusBadRequest, map[string]any{"error": "unrecognised source"})
+	name, err := s.sourceName(r.Context(), body.Source)
+	switch {
+	case errors.Is(err, errDownloadGone):
+		send(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	case err != nil:
+		send(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 

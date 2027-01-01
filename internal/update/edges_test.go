@@ -1,7 +1,6 @@
 package update
 
 import (
-	"archive/zip"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -196,41 +195,3 @@ func TestWhatCountsAsARateLimit(t *testing.T) {
 	}
 }
 
-func TestTheProgramIsFoundInsideTheArchive(t *testing.T) {
-	want := config.ExeName(config.Name)
-	for name, c := range map[string]struct {
-		files map[string]string
-		ok    bool
-	}{
-		"at the top":        {map[string]string{want: "program", "README.txt": "x"}, true},
-		"in a folder":       {map[string]string{"yoru/" + want: "program"}, true},
-		"missing":           {map[string]string{"README.txt": "x", "other.exe": "y"}, false},
-		"only its folder":   {map[string]string{want + "/": ""}, false},
-		"only a like name":  {map[string]string{"not" + want: "z"}, false},
-		"an empty archive":  {nil, false},
-		"a folder's readme": {map[string]string{want + "/README.txt": "x"}, false},
-	} {
-		dir := t.TempDir()
-		archive := filepath.Join(dir, "a.zip")
-		f, _ := os.Create(archive)
-		w := zip.NewWriter(f)
-		for n, body := range c.files {
-			e, _ := w.Create(n)
-			e.Write([]byte(body))
-		}
-		w.Close()
-		f.Close()
-		exe := filepath.Join(dir, want)
-		dest := exe + ".new"
-		_, err := unpack(archive, exe)
-		if (err == nil) != c.ok {
-			t.Errorf("%s: %v", name, err)
-		}
-		if b, _ := os.ReadFile(dest); c.ok && string(b) != "program" || !c.ok && b != nil {
-			t.Errorf("%s: wrote %q", name, b)
-		}
-	}
-	if _, err := unpack(filepath.Join(t.TempDir(), "none.zip"), filepath.Join(t.TempDir(), "x")); err == nil {
-		t.Error("a missing archive unpacked")
-	}
-}

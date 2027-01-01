@@ -535,7 +535,7 @@ impl Browse {
 
     fn view_items(&self, cx: &App) -> Vec<Item> {
         let size = own::get(own::COVERS, cx);
-        let size = COVERS.iter().map(|(value, _)| *value).find(|value| *value == size).unwrap_or("medium");
+        let size = COVERS.iter().map(|(value, _)| *value).find(|value| *value == size).unwrap_or("large");
         let sizes = COVERS.map(|(value, label)| {
             Item::run(label, move |_, cx| keep_own(own::COVERS, value, cx)).ticked(value == size)
         });

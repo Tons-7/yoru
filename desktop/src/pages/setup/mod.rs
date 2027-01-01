@@ -141,7 +141,7 @@ impl Setup {
             cx.observe_in(&restart, window, |page, restart, window, cx| {
                 let now = restart.read(cx).now();
                 let restored = page.restoring && now.is_none();
-                page.restoring = matches!(now, Some((Cause::Restore, _)));
+                page.restoring = now.is_some_and(|now| now.cause == Cause::Restore);
                 if restored && page.told(cx).is_some_and(|told| told.ready && !guide::lost_player(&told)) {
                     nav::open(Place::Home, window, cx);
                 }

@@ -6,10 +6,12 @@ use gpui::{App, Context, Entity, Global, Task};
 use super::store;
 use crate::server::live::Stale;
 
-const FIRST_LOOK: Duration = Duration::from_millis(500);
-const BETWEEN: Duration = Duration::from_secs(1);
+const FIRST_LOOK: Duration = Duration::from_millis(200);
+const BETWEEN: Duration = Duration::from_millis(300);
 const SURELY_BACK: Duration = Duration::from_secs(12);
 const LATE: Duration = Duration::from_secs(90);
+const FULL: Duration = Duration::from_millis(500);
+const YOUNG: f64 = 3.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
@@ -31,11 +33,49 @@ impl Cause {
             (true, _) => ("Yoru hasn't come back", "Exit and start Yoru again. Your data is safe."),
         }
     }
+
+    pub fn steps(self) -> &'static [&'static str] {
+        match self {
+            Self::Update => &["Download", "Install", "Start"],
+            Self::Restore => &["Restore", "Start"],
+            Self::Move => &["Move", "Start"],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    #[default]
+    Works,
+    Starts,
+    Back,
+}
+
+impl Step {
+    pub fn of(self, cause: Cause) -> usize {
+        let first = cause.steps().len() - 2;
+        first + self as usize
+    }
+
+    pub fn share(self, cause: Cause, passed: Duration) -> f32 {
+        let each = 1. / cause.steps().len() as f32;
+        let begun = self.of(cause) as f32 * each;
+        let nears = 1. - (-passed.as_secs_f32() / 2.5).exp();
+        if self == Self::Back { 1. } else { begun + each * 0.9 * nears }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Now {
+    pub cause: Cause,
+    pub late: bool,
+    pub step: Step,
+    pub since: Instant,
 }
 
 #[derive(Default)]
 pub struct Restart {
-    now: Option<(Cause, bool)>,
+    now: Option<Now>,
     look: Option<Task<()>>,
 }
 
@@ -52,8 +92,10 @@ pub fn here(cx: &mut App) -> Entity<Restart> {
     made
 }
 
-fn back(answers: bool, was_gone: bool, waited: Duration) -> bool {
-    answers && (was_gone || waited >= SURELY_BACK)
+fn back(up: Option<Option<f64>>, was_gone: bool, waited: Duration) -> bool {
+    let Some(up) = up else { return false };
+    let new = up.is_some_and(|up| up < waited.as_secs_f64() + YOUNG);
+    new || was_gone || waited >= SURELY_BACK
 }
 
 pub fn begin(cause: Cause, cx: &mut App) {
@@ -61,43 +103,53 @@ pub fn begin(cause: Cause, cx: &mut App) {
 }
 
 impl Restart {
-    pub fn now(&self) -> Option<(Cause, bool)> {
+    pub fn now(&self) -> Option<Now> {
         self.now
     }
 
+    fn goes(&mut self, step: Step, late: bool, cx: &mut Context<Self>) {
+        let Some(now) = &mut self.now else { return };
+        if now.step != step {
+            (now.step, now.since) = (step, Instant::now());
+            cx.notify();
+        }
+        if now.late != late {
+            now.late = late;
+            cx.notify();
+        }
+    }
+
     fn begin(&mut self, cause: Cause, cx: &mut Context<Self>) {
-        self.now = Some((cause, false));
+        let since = Instant::now();
+        self.now = Some(Now { cause, late: false, step: Step::Works, since });
         cx.notify();
         let yoru = store::here(cx).read(cx).yoru().clone();
-        let since = Instant::now();
         self.look = Some(cx.spawn(async move |restart, cx| {
             let mut gone = false;
             cx.background_executor().timer(FIRST_LOOK).await;
             loop {
                 let yoru = yoru.clone();
-                let answers = cx.background_spawn(async move { yoru.access().is_ok() }).await;
+                let up = cx.background_spawn(async move { yoru.health().ok().map(|health| health.up) }).await;
                 let waited = since.elapsed();
-                if back(answers, gone, waited) {
+                if back(up, gone, waited) {
                     break;
                 }
-                gone |= !answers;
-                let late = waited >= LATE;
-                let told = restart.update(cx, |restart, cx| {
-                    if restart.now != Some((cause, late)) {
-                        restart.now = Some((cause, late));
-                        cx.notify();
-                    }
-                });
-                if told.is_err() {
+                gone |= up.is_none();
+                let step = if gone { Step::Starts } else { Step::Works };
+                if restart.update(cx, |restart, cx| restart.goes(step, waited >= LATE, cx)).is_err() {
                     return;
                 }
                 cx.background_executor().timer(BETWEEN).await;
             }
             let _ = restart.update(cx, |restart, cx| {
-                restart.now = None;
-                cx.notify();
+                restart.goes(Step::Back, false, cx);
                 store::try_again(cx);
                 store::make_old(Stale::everything(), cx);
+            });
+            cx.background_executor().timer(FULL).await;
+            let _ = restart.update(cx, |restart, cx| {
+                restart.now = None;
+                cx.notify();
             });
         }));
     }
@@ -110,9 +162,33 @@ mod tests {
     #[test]
     fn it_is_back_only_after_it_was_gone() {
         let soon = Duration::from_secs(1);
-        assert!(!back(true, false, soon));
-        assert!(!back(false, true, soon));
-        assert!(back(true, true, soon));
-        assert!(back(true, false, SURELY_BACK));
+        assert!(!back(Some(None), false, soon));
+        assert!(!back(None, true, soon));
+        assert!(back(Some(None), true, soon));
+        assert!(back(Some(None), false, SURELY_BACK));
+    }
+
+    #[test]
+    fn a_yoru_that_only_just_started_is_the_new_one() {
+        let soon = Duration::from_secs(1);
+        assert!(back(Some(Some(0.3)), false, soon));
+        assert!(!back(Some(Some(900.)), false, soon));
+    }
+
+    #[test]
+    fn the_bar_only_goes_on_and_is_full_when_yoru_is_back() {
+        for cause in [Cause::Update, Cause::Restore, Cause::Move] {
+            let mut last = 0.;
+            for step in [Step::Works, Step::Starts, Step::Back] {
+                for passed in [0, 1, 5, 60] {
+                    let share = step.share(cause, Duration::from_secs(passed));
+                    assert!(share >= last && share <= 1., "{cause:?} {step:?} {passed}: {share}");
+                    last = share;
+                }
+            }
+            assert_eq!(last, 1.);
+            assert_eq!(Step::Back.of(cause), cause.steps().len());
+        }
+        assert!(Step::Works.share(Cause::Update, Duration::ZERO) > 0.3);
     }
 }

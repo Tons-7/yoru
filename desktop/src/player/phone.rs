@@ -125,7 +125,7 @@ impl Player {
 
     pub fn has_card(&self, cx: &Context<Self>) -> bool {
         let core = self.core.read(cx);
-        let troubled = matches!(core.step(), Step::Broken { .. } | Step::Refused(_) | Step::Outside(_));
+        let troubled = core.step().has_card();
         core.ended() || troubled || self.shows_steps(cx)
     }
 
@@ -173,6 +173,10 @@ impl Player {
         let settings = control("player-settings", "sliders-horizontal", "Settings")
             .opens(tune)
             .on_click(cx.listener(|player, _, window, cx| player.toggle(Which::Settings, window, cx)));
+        let cast = (live && self.cannot_cast(cx).is_none()).then(|| {
+            control("cast", "cast", super::televisions::NAME)
+                .on_click(cx.listener(|player, _, window, cx| player.cast(window, cx)))
+        });
         let fit = room.fit();
         let more = div().relative().flex_none().child(measure(&self.more)).child(
             control("more", "ellipsis", "More")
@@ -198,6 +202,7 @@ impl Player {
                     .items_center()
                     .gap(u(4.))
                     .occlude()
+                    .children(cast)
                     .when(barred, |it| it.child(sound).child(settings))
                     .child(more),
             );

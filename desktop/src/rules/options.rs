@@ -2015,8 +2015,8 @@ pub static GROUPS: [Group; 42] = [
     Group::new(
         Tab::Playback,
         "Casting",
-        "To a Chromecast or Google TV, from the Cast button in the player's bar.",
-        "chromecast google tv cast",
+        "To a TV at home, from the player's menu.",
+        "chromecast google tv cast samsung lg sony dlna airplay apple",
         &[switch(
             "cast.burn_subtitles",
             false,

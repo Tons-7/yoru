@@ -32,6 +32,7 @@ import (
 	"yoru/internal/torrent"
 	"yoru/internal/transcode"
 	"yoru/internal/tunnel"
+	"yoru/internal/tv"
 	"yoru/internal/update"
 	"yoru/web"
 )
@@ -146,6 +147,8 @@ type Server struct {
 	tvSeen       map[string]*tvWatch
 	pageReported map[string]time.Time
 	pageOn       map[string]time.Time
+	tvs          tvSet
+	began        time.Time
 
 	tokenMu     sync.RWMutex
 	token       string
@@ -261,7 +264,9 @@ func New(d Deps) *Server {
 		tvSeen:       map[string]*tvWatch{},
 		pageReported: map[string]time.Time{},
 		pageOn:       map[string]time.Time{},
-		jimaku:       jimaku.New(),
+		tvs:          tvSet{find: tv.Find, play: tv.Play, home: tv.Home},
+		began:        time.Now(),
+		jimaku:      jimaku.New(),
 		jimakuFiles:  map[string]jimakuListing{},
 	}
 	s.downloader.WhenArrived(s.watchedArrived)
@@ -352,6 +357,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/stream/external", s.externalLink)
 	mux.HandleFunc("POST /api/stream/{id}/cast", s.castLink)
 	mux.HandleFunc("POST /api/stream/{id}/tv", s.tvWaits)
+	mux.HandleFunc("GET /api/tv", s.listTVs)
+	mux.HandleFunc("GET /api/tv/{tv}", s.tvNow)
+	mux.HandleFunc("POST /api/tv/{tv}/play", s.playOnTV)
+	mux.HandleFunc("POST /api/tv/{tv}/do", s.driveTV)
+	mux.HandleFunc("POST /api/tv/airplay/told", hostOnly(s.tellAirPlay))
 	mux.HandleFunc("GET /c/{grant}/{file}", s.castFile)
 	mux.HandleFunc("OPTIONS /c/{grant}/{file}", s.castFile)
 	mux.HandleFunc("GET /x/{grant}/{name}", s.externalStream)
@@ -586,6 +596,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		"settings": count,
 		"anilist":  s.anilist.Authenticated(),
 		"version":  update.Version,
+		"up":       time.Since(s.began).Seconds(),
 	})
 }
 

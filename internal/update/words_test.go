@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"yoru/internal/config"
+	"yoru/internal/install"
 	"yoru/internal/store"
 )
 
@@ -81,7 +82,7 @@ func TestANewerReleaseClearsTheFailedOne(t *testing.T) {
 	setVersion(t, "2026.08.24")
 	st := testStore(t)
 	exe := filepath.Join(t.TempDir(), "yoru.exe")
-	if err := os.WriteFile(failedMark(exe), []byte("2026.08.27"), 0o644); err != nil {
+	if err := os.WriteFile(install.FailedMark(exe),[]byte("2026.08.27"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	u := newUpdater(t, st, fakeGitHub(t, "2026.08.27", []byte("new"), true), exe)

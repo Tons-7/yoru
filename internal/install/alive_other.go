@@ -1,6 +1,6 @@
 //go:build !windows
 
-package update
+package install
 
 import (
 	"bytes"

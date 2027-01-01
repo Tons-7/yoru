@@ -1,4 +1,4 @@
-package update
+package install
 
 import (
 	"archive/zip"
@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"yoru/internal/config"
@@ -30,10 +31,31 @@ func pairPath(exe string) string { return exe + ".pair" }
 
 func stampOf(path string) string {
 	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+	switch {
+	case err != nil:
 		return ""
+	case !info.IsDir():
+		return fmt.Sprintf("%d %d", info.Size(), info.ModTime().UnixNano())
+	case ownFolder(path):
+		return fmt.Sprintf("folder %d", info.ModTime().UnixNano())
 	}
-	return fmt.Sprintf("%d %d", info.Size(), info.ModTime().UnixNano())
+	return ""
+}
+
+func ownFolder(path string) bool {
+	name := filepath.Base(path)
+	for _, end := range []string{".old", ".new", ".failed"} {
+		name = strings.TrimSuffix(name, end)
+	}
+	return System == "linux" && slices.Contains(folderParts, name)
+}
+
+func clear(path string) {
+	if ownFolder(path) {
+		os.RemoveAll(path)
+		return
+	}
+	os.Remove(path)
 }
 
 func readPair(exe string) (pairMark, bool) {
@@ -71,6 +93,9 @@ func writePair(exe string, mark pairMark) error {
 func belongs(name string) bool {
 	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, `/\:`) {
 		return false
+	}
+	if System == "linux" {
+		return slices.Contains(folderParts, name) || slices.Contains(fileParts, name)
 	}
 	return name == config.ExeName(config.DesktopName) || strings.EqualFold(filepath.Ext(name), ".dll")
 }
@@ -131,7 +156,7 @@ func unpack(archive, exe string) ([]string, error) {
 
 func dropNew(exe string, names []string) {
 	for _, name := range names {
-		os.Remove(filepath.Join(filepath.Dir(exe), name+".new"))
+		clear(filepath.Join(filepath.Dir(exe), name+".new"))
 	}
 }
 
@@ -141,7 +166,11 @@ func writeOut(f *zip.File, dest string) error {
 		return err
 	}
 	defer src.Close()
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	return writeFile(src, dest, 0o755)
+}
+
+func writeFile(src io.Reader, dest string, mode os.FileMode) error {
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
@@ -184,11 +213,24 @@ func moveIn(file string, had bool) error {
 	return proc.Rename(file+".new", file)
 }
 
+func swap(file, fresh string) error {
+	old := file + ".old"
+	clear(old)
+	if err := proc.Rename(file, old); err != nil {
+		return err
+	}
+	if err := proc.Rename(fresh, file); err != nil {
+		proc.Rename(old, file)
+		return err
+	}
+	return nil
+}
+
 func restorePair(exe string, mark pairMark) error {
 	var errs []error
 	for _, f := range mark.Files {
 		file := filepath.Join(filepath.Dir(exe), f.Name)
-		os.Remove(file + ".new")
+		clear(file + ".new")
 		if err := restoreFile(file, f); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", f.Name, err))
 		}
@@ -206,7 +248,7 @@ func restoreFile(file string, f pairFile) error {
 	}
 	failed := file + ".failed"
 	if now != "" {
-		os.Remove(failed)
+		clear(failed)
 		if err := proc.Rename(file, failed); err != nil {
 			return err
 		}
@@ -217,7 +259,7 @@ func restoreFile(file string, f pairFile) error {
 			return err
 		}
 	}
-	os.Remove(failed)
+	clear(failed)
 	return nil
 }
 
@@ -243,7 +285,7 @@ func cleanPair(exe string) {
 		mark.Files[i].New = ""
 		for _, end := range []string{".old", ".new", ".failed"} {
 			file := filepath.Join(filepath.Dir(exe), f.Name) + end
-			os.Remove(file)
+			clear(file)
 			left = left || stampOf(file) != ""
 		}
 	}

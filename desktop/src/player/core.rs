@@ -1,5 +1,6 @@
 pub mod converted;
 mod held;
+mod onto;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{AnyWindowHandle, App, Bounds, Context, EventEmitter, Global, Pixels, SharedString, Task, Window};
 
 use self::converted::{Line, SERVED};
+use self::onto::Onto;
 use super::device;
 use super::errands::{Errands, away};
 use super::facts::{self, Facts, Told};
@@ -29,6 +31,7 @@ use crate::server::live::{Stale, Topic};
 use crate::server::relay;
 use crate::server::settings::Prefs;
 use crate::server::stream::{Health, Loaded, Stream};
+use crate::server::tv::{self, Tv};
 use crate::server::watch::{Arrived, Media, Opened};
 use crate::server::watching::{LookedAgain, Outside, Session, Stage as Finding};
 use crate::server::{Client, Fault, Reply, Trouble};
@@ -84,8 +87,15 @@ pub enum Step {
     Loading,
     Ready,
     Outside(Outside),
+    Tv(Box<Tv>),
     Refused(Box<Fault>),
     Broken { words: SharedString, cause: SharedString },
+}
+
+impl Step {
+    pub fn has_card(&self) -> bool {
+        matches!(self, Self::Broken { .. } | Self::Refused(_) | Self::Outside(_) | Self::Tv(_))
+    }
 }
 
 pub enum Said {
@@ -218,6 +228,8 @@ pub struct Core {
     before: Status,
     from: Option<Source>,
     follow: Option<Follow>,
+    onto: Option<Onto>,
+    turns: Option<Option<Onto>>,
     seen: Option<Told>,
     facts: Arc<Facts>,
     errands: Errands,
@@ -373,7 +385,11 @@ impl Core {
             async {}
         })
         .detach();
-        cx.on_release(|core, cx| core.leave(cx)).detach();
+        cx.on_release(|core, cx| {
+            core.leaves_tv(cx);
+            core.leave(cx);
+        })
+        .detach();
         let (volume, muted, speed) = device::sound(cx);
         let mut core = Self {
             what: what.clone(),
@@ -384,6 +400,8 @@ impl Core {
             before: Status::default(),
             from: None,
             follow: None,
+            onto: None,
+            turns: None,
             seen: None,
             facts: Arc::new(Facts::default()),
             errands: Errands::new(yoru.clone()),
@@ -427,7 +445,9 @@ impl Core {
         }
         self.what = what.clone();
         let audio = self.run.audio.filter(|_| self.room.on);
+        self.lets_go_of_tv();
         self.run = Run::new(self.place(), clock());
+        self.joins_tv(cx);
         (self.run.wants_play, self.run.audio) = (carried, audio);
         self.status = Status::default();
         let (word, sitting) = (std::mem::take(&mut self.quality.word), self.quality.sitting);
@@ -476,6 +496,9 @@ impl Core {
 
     fn live_place(&self) -> Option<f64> {
         let status = self.status();
+        if let Some(tv) = self.tv() {
+            return (tv.phase != tv::Phase::Ended && status.seconds > 0.).then_some(status.seconds);
+        }
         let ended = status.ended || self.run.ended.is_some();
         live_place(self.run.settled, self.run.from.unwrap_or(self.run.start_at), status.seconds, ended)
     }
@@ -1069,6 +1092,9 @@ impl Core {
         if asks && held.is_none() {
             return;
         }
+        if !alone && self.goes_to_tv(&place) {
+            return self.put_on_tv(&place, cx);
+        }
         let habits = Habits::read(&prefs);
         let sleep = cx.default_global::<Evening>();
         let waits = sleep.sleep.holds_start(self.run.wants_play, &sleep.alone);
@@ -1250,6 +1276,9 @@ impl Core {
     }
 
     pub fn status(&self) -> Status {
+        if let Some(status) = self.tv_status() {
+            return status;
+        }
         self.screen.as_ref().map(|(screen, _)| screen.status()).unwrap_or_default()
     }
 
@@ -1319,6 +1348,9 @@ impl Core {
     }
 
     pub fn volume(&self) -> (f32, bool) {
+        if let Some(volume) = self.tv_volume() {
+            return (volume, volume <= 0.);
+        }
         (self.volume, self.muted)
     }
 
@@ -1462,6 +1494,9 @@ impl Core {
     }
 
     pub fn plays(&self) -> bool {
+        if let Some(tv) = self.tv() {
+            return tv.phase.lives() && tv.phase != tv::Phase::Paused;
+        }
         if self.screen.is_some() && !self.switching() { self.status().playing } else { self.run.wants_play }
     }
 
@@ -1965,6 +2000,9 @@ impl Core {
     }
 
     fn look_again(&mut self, place: &Place, cx: &mut Context<Self>) {
+        if self.tv().is_some() {
+            return self.look_at_tv(cx);
+        }
         let (show, episode, audio) = (place.show, place.episode, self.run.audio);
         if matches!(self.run.step, Step::Outside(_)) {
             let then = move |core: &mut Self, told: Result<Outside, Fault>, cx: &mut Context<Self>| {
@@ -2004,6 +2042,9 @@ impl Core {
             cx.default_global::<Evening>().sleep.woken();
             self.run.slept = false;
         }
+        if self.drives_tv(if playing { tv::Do::Play } else { tv::Do::Pause }, cx) {
+            return;
+        }
         if playing && self.run.ended.is_some() {
             self.run.ended = None;
             self.run.dismissed = false;
@@ -2024,6 +2065,9 @@ impl Core {
     pub fn seek(&mut self, to: f64, cx: &mut Context<Self>) {
         let length = self.seen().length;
         let to = if length > 0. { to.clamp(0., length) } else { to.max(0.) };
+        if self.drives_tv(tv::Do::Seek(to), cx) {
+            return;
+        }
         let was_over = self.run.ended.is_some();
         if was_over && facts::stays_over(to, length) {
             return;
@@ -2056,6 +2100,10 @@ impl Core {
     }
 
     pub fn set_volume(&mut self, volume: f32, muted: bool, cx: &mut Context<Self>) {
+        let on_tv = if muted { 0. } else { f64::from(volume).clamp(0., 1.) };
+        if self.drives_tv(tv::Do::Volume(on_tv), cx) {
+            return;
+        }
         self.volume = if volume.is_finite() { volume.clamp(0., 1.) } else { 1. };
         self.muted = muted;
         let loud = loudness(self.volume, muted);
@@ -2294,6 +2342,9 @@ impl Core {
         let last = self.rest(place.as_ref());
         self.leave(cx);
         (self.last, self.before) = (last, before);
+        if let Some(onto) = self.turns.take() {
+            self.onto = onto;
+        }
         if let Some(place) = place.clone() {
             nav::yoru(cx).update(cx, |yoru, cx| {
                 yoru.desk.play_next(place);

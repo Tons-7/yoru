@@ -5,7 +5,8 @@ param(
     [switch]$Publish,
     [string]$Notes,
     [string]$NotesFile,
-    [string]$SigningKey
+    [string]$SigningKey,
+    [string]$Native
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,7 +17,7 @@ if ($Version -notmatch '^\d{4}\.\d{2}\.\d{2}(\.\d+)?$') { throw "version $Versio
 if ($Publish) {
     $latest = (gh release view --repo Tons-7/yoru --json tagName -q .tagName) -replace '^v', ''
     if ($latest -and [version]$Version -le [version]$latest) { throw "version $Version is not newer than the latest release $latest" }
-    if (git -C $root status --porcelain -- cmd internal web desktop scripts go.mod go.sum LICENSE.md) { throw 'there are uncommitted changes; commit and push them before publishing' }
+    if (git -C $root status --porcelain -- cmd internal web desktop phone scripts go.mod go.sum LICENSE.md) { throw 'there are uncommitted changes; commit and push them before publishing' }
     git -C $root fetch --quiet origin main
     if ($LASTEXITCODE -ne 0) { throw 'git fetch origin main failed' }
     $commit = git -C $root rev-parse HEAD
@@ -29,7 +30,16 @@ if (-not $SigningKey) {
 }
 if (-not (Test-Path $SigningKey)) { throw "release key not found at $SigningKey; every installed copy refuses an unsigned release" }
 
-$platforms = @('darwin/arm64', 'darwin/amd64', 'linux/amd64', 'linux/arm64')
+$natives = [ordered]@{
+    'darwin/arm64' = 'Yoru-native-mac-arm64.zip'
+    'darwin/amd64' = 'Yoru-native-mac-amd64.zip'
+    'linux/amd64'  = 'yoru-native-linux-x86_64.tar.gz'
+}
+$phoneApp = 'yoru-phone.apk'
+if (-not $Native) { $Native = Join-Path $root 'dist\native' }
+foreach ($name in @($natives.Values) + $phoneApp) {
+    if (-not (Test-Path (Join-Path $Native $name))) { throw "$name is not in $Native; the Mac and Linux apps come from the Native app run on GitHub, the phone app from phone/build.ps1 -Ship" }
+}
 
 function Write-Step($message) { Write-Host "==> $message" -ForegroundColor Cyan }
 function Write-Note($message) { Write-Host "    $message" -ForegroundColor DarkGray }
@@ -88,32 +98,21 @@ Connecting AniList is one step, in the setup guide or Settings -> Accounts.
 $unixReadme = @"
 Yoru $Version
 
-On a Mac the easier way is one line in Terminal, which installs Yoru.app and
-opens it (no security prompts, no chmod):
-    curl -fsSL https://github.com/Tons-7/yoru/releases/latest/download/install-mac.sh | sh
-Yoru.app keeps its files in ~/Library/Application Support/Yoru. Moving from
-this zip: copy config.toml, and cache/ for the episodes, from this folder there.
-
-Otherwise extract this zip to a folder of its own and run yoru from there:
+This is Yoru for Linux on ARM. Extract this zip to a folder of its own and run
+yoru from there:
     ./yoru
 
 Yoru opens in its own window when Chrome, Edge, Brave or Chromium is installed,
-otherwise in your default browser. Closing its own window on Linux, or quitting it
-on a Mac, stops Yoru, unless Settings -> This computer keeps it running; closing a
-browser tab doesn't. To get back to it, run yoru again or go to
-http://localhost:4321. Exit Yoru in the profile menu also stops it.
+otherwise in your default browser. Closing its own window stops Yoru, unless
+Settings -> This computer keeps it running; closing a browser tab doesn't. To get
+back to it, run yoru again or go to http://localhost:4321. Exit Yoru in the
+profile menu also stops it.
 
 To remove Yoru, turn off starting at sign-in in Settings, choose Exit Yoru, then
 delete this folder and ~/.yoru.
 
-ffmpeg: on Linux Yoru offers to download it on first run. On macOS install it
-first with Homebrew: brew install ffmpeg-full (the plain ffmpeg there can't draw
-subtitles into the picture or convert HDR). An ffmpeg already on PATH is used as
-is. mpv, for playing outside the browser, comes from your package manager too.
-
-macOS blocks programs from unidentified developers. Run this once in the folder:
-    xattr -d com.apple.quarantine yoru
-or allow Yoru under System Settings -> Privacy & Security after the first try.
+Yoru offers to download ffmpeg on first run. An ffmpeg already on PATH is used as
+is. mpv, for playing outside the browser, comes from your package manager.
 
 Yoru ships with no torrent sites. Add yours on the setup screen, or later
 under Settings -> Downloads -> Release sites.
@@ -157,35 +156,49 @@ try {
     $fullZip = Join-Path $OutDir "yoru-$Version.zip"
     New-Zip $fullZip @{ 'yoru.exe' = $exe; 'yoru-desktop.exe' = $desktop; 'README.txt' = $readmeFile; 'LICENSE.md' = $license; 'THIRD-PARTY.txt' = $thirdParty; 'THIRD-PARTY-APP.txt' = $appLicenses }
 
-    Write-Step 'update'
+    $tools = Join-Path $staging 'tools'
+    New-Item -ItemType Directory -Force -Path $tools | Out-Null
+    foreach ($tool in 'unixzip', 'mover') {
+        go -C $root build -o (Join-Path $tools "$tool.exe") "./scripts/$tool"
+        if ($LASTEXITCODE -ne 0) { throw "building $tool failed" }
+    }
+
+    function New-Mover($package, $target, $zip) {
+        & (Join-Path $tools 'mover.exe') -root $root -package $package -version $Version -target $target -out $zip
+        if ($LASTEXITCODE -ne 0) { throw "the update for $target failed" }
+        Write-Note ("{0} ({1:N1} MB)" -f (Split-Path $zip -Leaf), ((Get-Item $zip).Length / 1MB))
+    }
+
+    Write-Step 'the update for older copies'
     $updateZip = Join-Path $OutDir "yoru-$Version-update.zip"
-    New-Zip $updateZip @{ 'yoru.exe' = $exe; 'yoru-desktop.exe' = $desktop }
-
-    $unixzip = Join-Path $staging 'unixzip.exe'
-    go -C $root build -o $unixzip ./scripts/unixzip
-    if ($LASTEXITCODE -ne 0) { throw 'building unixzip failed' }
-
+    New-Mover $fullZip 'windows/amd64' $updateZip
     $platformZips = @()
     $appZips = @()
-    foreach ($platform in $platforms) {
-        $goos, $goarch = $platform -split '/'
-        Write-Step "$goos/$goarch"
-        $bin = Join-Path $staging "yoru-$goos-$goarch"
-        & (Join-Path $PSScriptRoot 'build.ps1') -SkipWeb -Target $platform -Version $Version -Out $bin
-        if ($LASTEXITCODE -ne 0) { throw "build for $platform failed" }
-        $zip = Join-Path $OutDir "yoru-$Version-$goos-$goarch.zip"
-        & $unixzip -out $zip -exec yoru "yoru=$bin" "README.txt=$unixReadmeFile" "LICENSE.md=$license" "THIRD-PARTY.txt=$thirdParty"
-        if ($LASTEXITCODE -ne 0) { throw "zip for $platform failed" }
-        Write-Note ("{0} ({1:N1} MB)" -f (Split-Path $zip -Leaf), ((Get-Item $zip).Length / 1MB))
+    foreach ($platform in $natives.Keys) {
+        $package = Join-Path $OutDir $natives[$platform]
+        $from = Join-Path $Native $natives[$platform]
+        if ((Resolve-Path $from).Path -ne $package) { Copy-Item $from $package -Force }
+        $appZips += $package
+        $zip = Join-Path $OutDir "yoru-$Version-$($platform -replace '/', '-').zip"
+        New-Mover $package $platform $zip
         $platformZips += $zip
-        if ($goos -eq 'darwin') {
-            $appZip = Join-Path $OutDir "Yoru-$Version-mac-$goarch.zip"
-            & $unixzip -app -out $appZip -icon (Join-Path $root 'web\public\icon-512.png') "yoru=$bin" "LICENSE.md=$license" "THIRD-PARTY.txt=$thirdParty"
-            if ($LASTEXITCODE -ne 0) { throw "app zip for $platform failed" }
-            Write-Note ("{0} ({1:N1} MB)" -f (Split-Path $appZip -Leaf), ((Get-Item $appZip).Length / 1MB))
-            $appZips += $appZip
-        }
     }
+
+    Write-Step 'linux/arm64'
+    $bin = Join-Path $staging 'yoru-linux-arm64'
+    & (Join-Path $PSScriptRoot 'build.ps1') -SkipWeb -Target 'linux/arm64' -Version $Version -Out $bin
+    if ($LASTEXITCODE -ne 0) { throw 'build for linux/arm64 failed' }
+    $zip = Join-Path $OutDir "yoru-$Version-linux-arm64.zip"
+    & (Join-Path $tools 'unixzip.exe') -out $zip -exec yoru "yoru=$bin" "README.txt=$unixReadmeFile" "LICENSE.md=$license" "THIRD-PARTY.txt=$thirdParty"
+    if ($LASTEXITCODE -ne 0) { throw 'zip for linux/arm64 failed' }
+    Write-Note ("{0} ({1:N1} MB)" -f (Split-Path $zip -Leaf), ((Get-Item $zip).Length / 1MB))
+    $platformZips += $zip
+
+    Write-Step 'phone'
+    $phone = Join-Path $OutDir $phoneApp
+    $from = Join-Path $Native $phoneApp
+    if ((Resolve-Path $from).Path -ne $phone) { Copy-Item $from $phone -Force }
+    Write-Note ("{0} ({1:N1} MB)" -f $phoneApp, ((Get-Item $phone).Length / 1MB))
 
     Write-Step 'mac install script'
     $installer = Join-Path $OutDir 'install-mac.sh'
@@ -195,7 +208,7 @@ try {
 
     Write-Step 'checksums'
     $sums = Join-Path $OutDir 'SHA256SUMS.txt'
-    $lines = foreach ($zip in @($fullZip, $updateZip) + $platformZips + $appZips + @($installer)) {
+    $lines = foreach ($zip in @($fullZip, $updateZip) + $platformZips + $appZips + @($installer, $phone)) {
         "{0}  {1}" -f (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower(), (Split-Path $zip -Leaf)
     }
     [IO.File]::WriteAllText($sums, ($lines -join "`n") + "`n")
@@ -214,10 +227,8 @@ try {
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Write-Host ''
-$allowed = @('yoru.exe', 'yoru-desktop.exe', 'yoru', 'README.txt', 'LICENSE.md', 'THIRD-PARTY.txt', 'THIRD-PARTY-APP.txt', 'Yoru.app/Contents/Resources/THIRD-PARTY.txt',
-    'Yoru.app/Contents/MacOS/yoru', 'Yoru.app/Contents/Info.plist', 'Yoru.app/Contents/Resources/yoru.icns',
-    'Yoru.app/Contents/Resources/LICENSE.md')
-foreach ($zip in @($fullZip, $updateZip) + $platformZips + $appZips) {
+$allowed = @('yoru.exe', 'yoru-desktop.exe', 'yoru', 'README.txt', 'LICENSE.md', 'THIRD-PARTY.txt', 'THIRD-PARTY-APP.txt')
+foreach ($zip in @($fullZip, $updateZip) + $platformZips) {
     Write-Host "  $(Split-Path $zip -Leaf)" -ForegroundColor Green
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
@@ -237,7 +248,7 @@ if ($Publish) {
     Write-Step "publish v$Version"
     if (-not $Notes) { $Notes = "Yoru $Version" }
     $notesArgs = if ($NotesFile) { @('--notes-file', (Resolve-Path $NotesFile).Path) } else { @('--notes', $Notes) }
-    gh release create "v$Version" $fullZip $updateZip @platformZips @appZips $installer $sums $sig `
+    gh release create "v$Version" $fullZip $updateZip @platformZips @appZips $phone $installer $sums $sig `
         --repo Tons-7/yoru --target $commit --title "Yoru $Version" @notesArgs
     if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
     Write-Host "published https://github.com/Tons-7/yoru/releases/tag/v$Version" -ForegroundColor Green

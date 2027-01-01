@@ -11,7 +11,7 @@ use gpui_kit::component::scroll::Scrollbar;
 use super::sift::{self, Line};
 use super::table::HEADER;
 use super::views::{self, HEAD, View};
-use super::{ACROSS, DIM, HEADING, Library, RIM, least_cover, line};
+use super::{ACROSS, DIM, HEADING, Library, RIM, line};
 use crate::actions::{self, Thing};
 use crate::frame::CloseTop;
 use crate::look::{self, u};
@@ -160,7 +160,7 @@ impl Library {
         }
         let waiting = skeleton("loading");
         let waiting = if self.grid {
-            let lanes = space.columns(least_cover(&self.size, space.class), ACROSS);
+            let lanes = space.covers(&self.size, ACROSS);
             waiting.covers(space.column(lanes, ACROSS), lanes * 4)
         } else {
             waiting.rows(56., (32., 48.), 20)

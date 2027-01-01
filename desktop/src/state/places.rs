@@ -555,7 +555,7 @@ impl Tab {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::New => "New since your update",
+            Self::New => "New settings",
             Self::Language => "Audio and subtitles",
             Self::Sound => "Sound and picture",
             Self::Quality => "Quality and releases",

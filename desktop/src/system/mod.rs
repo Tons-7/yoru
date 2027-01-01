@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 
 pub mod afloat;
-pub mod browser;
+#[cfg(target_os = "macos")]
+pub mod airplay;
 #[cfg(target_os = "linux")]
 mod bus;
 pub mod identity;

@@ -31,7 +31,6 @@ use self::views::View;
 use super::Page;
 use super::settings::own;
 use crate::actions::{Picked, Show};
-use crate::look::Class;
 use crate::nav::{self, Spot};
 use crate::parts::card::{cover_height, season_height};
 use crate::parts::glide::Glide;
@@ -160,15 +159,6 @@ pub struct Library {
     _doubt: Task<()>,
     _tick: Task<()>,
     _heard: [Subscription; 2],
-}
-
-fn least_cover(size: &str, class: Class) -> f32 {
-    let least = match size {
-        "small" => 128.,
-        "large" => 200.,
-        _ => 152.,
-    };
-    if class == Class::XL { least + 24. } else { least }
 }
 
 impl Library {
@@ -560,7 +550,7 @@ impl Library {
     fn lay_out(&mut self, space: Space, unit: f32) {
         let rows = self.rows();
         if self.grid {
-            self.lanes = space.columns(least_cover(&self.size, space.class), ACROSS);
+            self.lanes = space.covers(&self.size, ACROSS);
             self.wide = space.column(self.lanes, ACROSS);
         }
         let folds = self.sectioned().then_some(&self.folds);

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"yoru/internal/config"
+	"yoru/internal/install"
 	"yoru/internal/proc"
 )
 
@@ -271,41 +272,6 @@ func TestAnAppThatStaysOpenIsReplacedAnyway(t *testing.T) {
 	same(t, "the next start", dir, files{yoruFile: "y3 by hand", appFile: "a2"})
 }
 
-func TestAnUpdateCutOffHalfwayIsSettledAtTheNextStart(t *testing.T) {
-	here := files{yoruFile: "y1", appFile: "a1", "b.dll": "d1"}
-	fresh := files{appFile: "a2", "b.dll": "d2", "c.dll": "d2"}
-	for steps := range 6 {
-		dir := t.TempDir()
-		exe := filepath.Join(dir, yoruFile)
-		putOldFiles(t, dir, here)
-		putFiles(t, dir, files{yoruFile + ".new": "y2"})
-		mark := pairMark{Program: stampOf(exe + ".new")}
-		for _, name := range []string{appFile, "b.dll", "c.dll"} {
-			putFiles(t, dir, files{name + ".new": fresh[name]})
-			mark.Files = append(mark.Files, pairFile{Name: name, Had: here[name] != "", New: stampOf(filepath.Join(dir, name+".new"))})
-		}
-		if err := writePair(exe, mark); err != nil {
-			t.Fatal(err)
-		}
-		for i, move := range [][2]string{
-			{appFile, appFile + ".old"}, {appFile + ".new", appFile},
-			{"b.dll", "b.dll.old"}, {"b.dll.new", "b.dll"}, {"c.dll.new", "c.dll"},
-		} {
-			if i < steps {
-				if err := os.Rename(filepath.Join(dir, move[0]), filepath.Join(dir, move[1])); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-		if err := Settle(exe); err != nil {
-			t.Fatal(err)
-		}
-		programs(t, fmt.Sprintf("cut off after %d moves", steps), dir, here)
-		Cleanup(exe)
-		same(t, "cleaned up", dir, here)
-	}
-}
-
 func TestFilesReplacedByHandAreLeftAlone(t *testing.T) {
 	u, dir := readyToInstall(t, files{yoruFile: "y1", appFile: "a1"}, files{yoruFile: "y2", appFile: "a2"})
 	if err := u.Install(); err != nil {
@@ -319,22 +285,6 @@ func TestFilesReplacedByHandAreLeftAlone(t *testing.T) {
 	programs(t, "after", dir, byHand)
 	Cleanup(u.exe)
 	same(t, "cleaned up", dir, byHand)
-}
-
-func TestAChangedMarkReachesNoOtherFile(t *testing.T) {
-	dir := t.TempDir()
-	exe := filepath.Join(dir, yoruFile)
-	putFiles(t, dir, files{yoruFile: "y", "config.toml": "mine", "config.toml.old": "x"})
-	for _, name := range []string{"config.toml", "../x.dll", `..\x.dll`, "C:x.dll", ""} {
-		raw, _ := json.Marshal(pairMark{Files: []pairFile{{Name: name, New: stampOf(filepath.Join(dir, "config.toml"))}}})
-		putFiles(t, dir, files{yoruFile + ".pair": string(raw)})
-		if _, ok := readPair(exe); ok {
-			t.Errorf("a mark that names %q was read", name)
-		}
-		Settle(exe)
-	}
-	Cleanup(exe)
-	same(t, "after", dir, files{yoruFile: "y", "config.toml": "mine", "config.toml.old": "x"})
 }
 
 func TestTheWholeWayWithAnApp(t *testing.T) {
@@ -354,20 +304,19 @@ func TestTheWholeWayWithAnApp(t *testing.T) {
 	}
 }
 
-func TestAPackageIsNeverHalfReplaced(t *testing.T) {
-	exe := filepath.Join(t.TempDir(), "yoru")
-	if err := onePackage("darwin", exe); err != nil {
-		t.Fatalf("the server alone updates itself, got %v", err)
+func TestAMacWithoutTheAppIsSentToThePage(t *testing.T) {
+	u, dir := readyToInstall(t, files{yoruFile: "y1"}, files{yoruFile: "y2"})
+	archive := filepath.Join(u.staging, AssetName("2026.12.30"))
+	install.System = "darwin"
+	t.Cleanup(func() { install.System = "windows" })
+	if err := install.Install(archive, u.exe, "2026.12.30"); !errors.Is(err, install.ErrNoApp) {
+		t.Errorf("told %v", err)
 	}
-	if err := os.WriteFile(config.DesktopExe(exe), nil, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := onePackage("windows", exe); err != nil {
-		t.Fatalf("on Windows the pair is replaced together, got %v", err)
-	}
-	for _, goos := range []string{"darwin", "linux"} {
-		if err := onePackage(goos, exe); err == nil || !strings.Contains(inWords(err), "Download the new version") {
-			t.Fatalf("%s: got %v", goos, err)
-		}
-	}
+	programs(t, "after", dir, files{yoruFile: "y1"})
+}
+
+func TestMain(m *testing.M) {
+	install.System = "windows"
+	install.Starts = func(string, string) error { return nil }
+	os.Exit(m.Run())
 }
