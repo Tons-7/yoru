@@ -91,6 +91,9 @@ impl Schedule {
         let count = days.len();
         let space = Space::of(window);
         let (slim, narrow) = (space.content < SLIM, space.narrow());
+        if self.strip_shown.replace(Some(shown)) != Some(shown) {
+            self.strip_scroll.scroll_to_item(shown);
+        }
         let detail = |day: &Day, whole: String| match (slim, day.missing) {
             (true, false) => day_eps(day),
             (true, true) => day_date(&day.date),
@@ -166,7 +169,13 @@ impl Schedule {
             .w_full()
             .flex()
             .gap(u(8.))
-            .when(narrow, |strip| strip.overflow_x_scroll().restrict_scroll_to_axis())
+            .when(narrow, |strip| {
+                strip
+                    .pr(u(space.class.side()))
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.strip_scroll)
+            })
             .children(tabs)
             .into_any_element()
     }
@@ -289,7 +298,9 @@ impl Schedule {
                 words.push(div().flex_none().text_color(look.muted).child("·").into_any_element());
             }
             let part = div().text_color(ink(part.tone, &look)).child(SharedString::from(part.text.clone()));
-            words.push(part.flex_none().into_any_element());
+            let last = at + 1 == facts.parts.len();
+            let part = if last { part.min_w_0().truncate() } else { part.flex_none() };
+            words.push(part.into_any_element());
         }
         let cover = picture(shared(item.thumb.as_ref()).or_else(|| shared(item.cover.as_ref())))
             .colour(shared(item.colour.as_ref()))

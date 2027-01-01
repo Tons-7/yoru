@@ -27,6 +27,7 @@ use crate::state::fetching::{AccessNow, MyProfile, SetupNow, ShowCard};
 use crate::state::places::Watch as Place;
 use crate::state::store::{self, Change, Watch, watch};
 use crate::state::undo;
+use crate::system::shell;
 
 const WIDTH: f32 = 480.;
 const TUNNEL: &str = "cloudflared";
@@ -363,7 +364,7 @@ impl Starter {
     }
 
     fn done(&self, opened: &Opened, look: &Look, cx: &mut Context<Self>) -> Div {
-        let link = opened.link.clone();
+        let (link, shared) = (opened.link.clone(), opened.link.clone());
         let copy_it = cx.listener(move |view, _: &gpui::ClickEvent, _, cx| {
             copy(link.clone(), cx);
             view.say_copied(cx);
@@ -393,6 +394,13 @@ impl Starter {
                             .icon(if self.copied { "check" } else { "copy" })
                             .on_click(copy_it),
                     )
+                    .when(shell::get().is_some(), |foot| {
+                        foot.child(
+                            button("room-share", "Share link")
+                                .icon("share-2")
+                                .on_click(move |_, _, _| shell::share(&shared, "Watch together")),
+                        )
+                    })
                     .child(
                         button("room-done", "Done")
                             .main()

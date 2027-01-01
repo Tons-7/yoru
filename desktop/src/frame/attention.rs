@@ -10,11 +10,13 @@ use super::chips::{Tone, chip};
 use crate::actions::clock;
 use crate::look::{self, Class, Words, u};
 use crate::nav;
-use crate::parts::button::button;
+use crate::pages::settings::pc as connect;
+use crate::parts::button::{Button, button};
 use crate::parts::layers::{self, At, Question};
 use crate::parts::{Space, icon};
 use crate::rules::downloads::Sections;
 use crate::rules::{options, storage};
+use crate::server::Trouble;
 use crate::server::devices::{Device, DeviceStatus, Devices};
 use crate::server::downloads::{Cache, Queue};
 use crate::server::live::Reach;
@@ -23,14 +25,15 @@ use crate::server::system::{Update, UpdateStage};
 use crate::start;
 use crate::state::fetching::{AccountList, DeviceList, DownloadsNow, DriveSpace, UpdateNow};
 use crate::state::places::{Downloads, Place, Settings, Tab};
-use crate::state::saved;
 use crate::state::store::{self, Change, Watch, watch};
+use crate::state::{pc, saved};
 
 const FAR: &str = "Can't reach the Yoru PC.";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Need {
     NotConnected(String),
+    SignedOut,
     Device(Device),
     Restart(String),
     UpdateFailed(String),
@@ -56,6 +59,7 @@ fn without_catalogue((cause, since): (&str, i64)) -> Need {
 #[derive(Default)]
 struct Known<'a> {
     reach: Option<&'a Reach>,
+    on_a_pc: bool,
     why: Option<&'static str>,
     devices: Option<&'a Devices>,
     update: Option<&'a Update>,
@@ -68,6 +72,9 @@ struct Known<'a> {
 impl Known<'_> {
     fn needs(&self) -> Vec<Need> {
         match self.reach {
+            Some(Reach::Shut(fault)) if self.on_a_pc && fault.trouble == Trouble::NotPaired => {
+                return vec![Need::SignedOut];
+            }
             Some(Reach::Shut(fault)) => return vec![Need::NotConnected(fault.words.clone())],
             Some(Reach::Away) => {
                 let why = self.why.unwrap_or(concat!("Yoru isn't answering on ", here!(), "."));
@@ -129,6 +136,7 @@ impl Need {
     fn short(&self) -> String {
         match self {
             Self::NotConnected(_) => "Not connected".into(),
+            Self::SignedOut => options::SIGNED_OUT.0.into(),
             Self::Device(_) => "Device waiting".into(),
             Self::Restart(_) => "Restart to update".into(),
             Self::UpdateFailed(_) => "Update failed".into(),
@@ -145,6 +153,7 @@ impl Need {
     fn long(&self) -> String {
         match self {
             Self::NotConnected(why) | Self::Space(why) => why.clone(),
+            Self::SignedOut => options::SIGNED_OUT.1.into(),
             Self::Device(device) if device.addr.is_empty() => {
                 format!("{}, through a proxy", device.name)
             }
@@ -165,7 +174,7 @@ impl Need {
     fn sign(&self) -> &'static str {
         match self {
             Self::NotConnected(_) => "cloud-off",
-            Self::Device(_) => "smartphone",
+            Self::Device(_) | Self::SignedOut => "smartphone",
             Self::Restart(_) => "rotate-cw",
             Self::UpdateFailed(_) => "triangle-alert",
             Self::Update(_) | Self::Loading(_) => "arrow-down-to-line",
@@ -178,7 +187,7 @@ impl Need {
 
     fn tone(&self) -> Tone {
         match self {
-            Self::NotConnected(_) => Tone::Bad,
+            Self::NotConnected(_) | Self::SignedOut => Tone::Bad,
             Self::Restart(_) => Tone::Good,
             Self::Device(_) | Self::Update(_) | Self::Loading(_) => Tone::Accent,
             _ => Tone::Wait,
@@ -346,6 +355,7 @@ impl Attention {
         let store = store::here(cx).read(cx);
         Known {
             reach: Some(store.reach()),
+            on_a_pc: pc::now().is_some(),
             why: start::why_not_connected(cx).or((!store.yoru().is_here()).then_some(FAR)),
             devices: devices.as_deref(),
             update: update.as_deref(),
@@ -397,7 +407,7 @@ impl Focusable for Needs {
     }
 }
 
-fn answers(need: &Need, at: usize, from: &Entity<Attention>, cx: &App) -> Vec<crate::parts::button::Button> {
+fn answers(need: &Need, at: usize, from: &Entity<Attention>, cx: &App) -> Vec<Button> {
     let one = |words: &'static str| button(("need", at), words);
     let again = || {
         let (known, from) = (from.read(cx), from.clone());
@@ -405,19 +415,28 @@ fn answers(need: &Need, at: usize, from: &Entity<Attention>, cx: &App) -> Vec<cr
             .busy(known.asking)
             .on_click(move |_, _, cx| from.update(cx, |attention, cx| attention.recheck(true, cx)))
     };
+    let saved = || {
+        let some = saved::own(cx).is_some_and(|saved| saved.read(cx).count() > 0);
+        some.then(|| {
+            button(("saved", at), "Saved episodes").on_click(|_, window, cx| {
+                go(Place::Downloads(Downloads { this_device: true, free_up: false }), window, cx);
+            })
+        })
+    };
     match need {
         Need::NotConnected(_) => {
             let again = one("Try again").on_click(|_, _, cx| {
                 start::start_server(cx);
                 store::try_again(cx);
             });
-            let some = saved::own(cx).is_some_and(|saved| saved.read(cx).count() > 0);
-            let list = some.then(|| {
-                button(("saved", at), "Saved episodes").main().on_click(|_, window, cx| {
-                    go(Place::Downloads(Downloads { this_device: true, free_up: false }), window, cx);
-                })
+            std::iter::once(again).chain(saved().map(Button::main)).collect()
+        }
+        Need::SignedOut => {
+            let pair = one("Pair again").main().on_click(|_, window, cx| {
+                layers::close_all(window, cx);
+                connect::open(window, cx);
             });
-            std::iter::once(again).chain(list).collect()
+            saved().into_iter().chain([pair]).collect()
         }
         Need::Device(device) => {
             let (yes, no) = (device.id.clone(), device.id.clone());
@@ -485,6 +504,7 @@ impl Render for Needs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::Fault;
     use crate::server::downloads::{Queued, Short};
     use crate::server::system::Latest;
 
@@ -520,6 +540,17 @@ mod tests {
         assert!(matches!(known.needs()[..], [Need::NotConnected(_)]));
         let known = Known { reach: Some(&Reach::Away), why: Some("Yoru is starting."), ..Known::default() };
         assert_eq!(known.needs()[0].long(), "Yoru is starting.");
+    }
+
+    #[test]
+    fn a_signed_out_phone_is_not_just_out_of_reach() {
+        let needs = |status, body: &str, on_a_pc| {
+            let reach = Reach::Shut(Fault::answered(status, body.as_bytes()));
+            Known { reach: Some(&reach), on_a_pc, ..Known::default() }.needs()
+        };
+        assert_eq!(needs(401, "{}", true), [Need::SignedOut]);
+        assert!(matches!(needs(401, "{}", false)[..], [Need::NotConnected(_)]));
+        assert!(matches!(needs(403, r#"{"approval":"pending"}"#, true)[..], [Need::NotConnected(_)]));
     }
 
     #[test]

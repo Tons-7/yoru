@@ -60,6 +60,7 @@ use crate::parts::button::button;
 use crate::parts::controls::skeleton;
 use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
+use crate::parts::settle::slot;
 use crate::parts::{BAR, Space, below, rail, typing};
 use crate::server::fault::Trouble;
 use crate::state::places::Place;
@@ -535,10 +536,9 @@ impl Render for Show {
         self.sight.update(cx, |sight, cx| sight.lay(parts.clone(), room.after, cx));
         let stuck = self.seen.stuck && ready;
         let said = ready && self.note.read(cx).says(cx).is_some();
+        let between = u(space.class.between_blocks());
+        let note = ready.then(|| slot("note", said.then(|| div().pb(between).child(self.note.clone()))));
         let mut blocks: Vec<AnyElement> = Vec::new();
-        if said {
-            blocks.push(self.note.clone().into_any_element());
-        }
         if self.whole.read(cx).is_slow(cx) {
             let words = "Still loading. The catalogue is slow to answer.";
             let line = div().id("slow").role(gpui::Role::Status).aria_label(words);
@@ -554,10 +554,8 @@ impl Render for Show {
             div()
                 .pt(u(AFTER_TOP))
                 .pb(u(END + below(cx)))
-                .flex()
-                .flex_col()
-                .gap(u(space.class.between_blocks()))
-                .children(blocks),
+                .children(note)
+                .child(div().flex().flex_col().gap(between).children(blocks)),
         );
         let page = look::of(cx).page;
         whole

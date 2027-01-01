@@ -1,13 +1,10 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use futures::channel::oneshot;
 use gpui::{Context, SharedString, Task, Window};
 
-use super::feed::searching;
 use super::{Browse, recent};
 use crate::nav;
-use crate::rules::search::{Link, PER_PAGE, Query, Surprise, link_in, surprise, surprise_from};
-use crate::server::{Client, Fault, Reply, Trouble};
+use crate::rules::search::{Link, link_in};
+use crate::server::{Reply, Trouble};
 use crate::state::links::from_mal;
 use crate::state::places::{Place, Watch};
 use crate::state::store;
@@ -45,63 +42,9 @@ fn aside<T: Send + 'static>(work: impl FnOnce() -> Reply<T> + Send + 'static) ->
     told
 }
 
-fn chance() -> f64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let mixed = (since.as_nanos() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (mixed ^ (mixed >> 32)) as u32 as f64 / f64::from(u32::MAX)
-}
-
-fn lucky(yoru: &Client, query: &Query, pick: Surprise, loaded: Option<i64>, chance: f64) -> Reply<Option<i64>> {
-    match pick {
-        Surprise::Show(id) => Ok(Some(id)),
-        Surprise::LoadFirst => {
-            let found = yoru.browse(&query.for_grid(), 1, PER_PAGE)?;
-            Ok(surprise_from(&found.items, chance))
-        }
-        Surprise::Ask { genres, format, year } => match yoru.random(&genres, &format, year) {
-            Err(Fault { trouble: Trouble::Missing, .. }) if loaded.is_some() => Ok(loaded),
-            told => told.map(|page| Some(page.id)),
-        },
-    }
-}
-
 impl Browse {
     pub(super) fn surprise(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.luck.busy().is_some() {
-            return;
-        }
-        let query = self.query.clone();
-        let loaded = if searching(&query) { Vec::new() } else { self.feed.read(cx).loaded(cx) };
-        let chance = chance();
-        let pick = surprise(&query, &loaded, chance);
-        if let Surprise::Show(id) = pick {
-            self.luck = Going::Idle;
-            nav::open(Place::Show(id), window, cx);
-            return cx.notify();
-        }
-        let known = surprise_from(&loaded, chance);
-        let yoru = store::here(cx).read(cx).yoru().clone();
-        let told = aside(move || lucky(&yoru, &query, pick, known, chance));
-        let task = cx.spawn_in(window, async move |page, cx| {
-            let answer = told.await;
-            let done = move |page: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                page.luck = match answer {
-                    Ok(Ok(Some(id))) => {
-                        if page.is_here(window, cx) {
-                            nav::open(Place::Show(id), window, cx);
-                        }
-                        Going::Idle
-                    }
-                    Ok(Ok(None)) => Going::Failed("Nothing matches these filters".into()),
-                    Ok(Err(fault)) => Going::Failed(fault.words.into()),
-                    Err(_) => Going::Failed("Something went wrong. Try again.".into()),
-                };
-                cx.notify();
-            };
-            page.update_in(cx, done).ok();
-        });
-        self.luck = Going::Busy("Picking…".into(), task);
-        cx.notify();
+        super::deck::open(&self.query, window, cx);
     }
 
     pub(super) fn follow(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -185,15 +128,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chance_stays_between_none_and_all() {
-        assert!((0..200).all(|_| (0. ..=1.).contains(&chance())));
-    }
-
-    #[test]
     fn waiting_and_failing_have_their_words() {
-        let busy = Going::Busy("Picking…".into(), Task::ready(()));
+        let busy = Going::Busy("Opening…".into(), Task::ready(()));
         assert_eq!(Going::Idle.busy(), None);
-        assert_eq!(busy.busy().map(|it| it.to_string()), Some("Picking…".into()));
+        assert_eq!(busy.busy().map(|it| it.to_string()), Some("Opening…".into()));
         assert_eq!(Going::Failed("No".into()).failed().map(|it| it.to_string()), Some("No".into()));
     }
 }

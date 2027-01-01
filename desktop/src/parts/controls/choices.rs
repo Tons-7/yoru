@@ -511,13 +511,15 @@ impl Render for Choices {
         let list_height = (self.lines.len() as f32 * height).min(self.tallest);
         let tall = self.lines.len() as f32 * height > self.tallest;
         let title = self.told.title.clone();
-        let clear = (self.told.clears && !self.inside && !self.told.picked.is_empty()).then(|| {
-            button("clear-all", format!("Clear {}", title.to_lowercase())).plain().on_click(cx.listener(
-                |choices, _, window, cx| {
+        let none = self.told.picked.is_empty();
+        let clear = (self.told.clears && !self.inside && (self.told.many || !none)).then(|| {
+            button("clear-all", format!("Clear {}", title.to_lowercase()))
+                .plain()
+                .off(none.then(|| SharedString::from("Nothing picked")))
+                .on_click(cx.listener(|choices, _, window, cx| {
                     let close = !choices.told.many;
                     choices.pick(Vec::new(), close, window, cx);
-                },
-            ))
+                }))
         });
         let said = self.said(cx);
         let list = said.is_none().then(|| {

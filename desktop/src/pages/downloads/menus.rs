@@ -26,7 +26,7 @@ pub fn network(window: &mut Window, cx: &mut App) {
 pub fn copy(sections: &Sections, queue: &Queue, prefs: Option<&Prefs>, cx: &mut App) {
     let words = report(sections, unit(prefs), all_stopped(queue), clock());
     cx.write_to_clipboard(ClipboardItem::new_string(words));
-    undo::say("Copied the details", cx);
+    undo::copied("Copied the details", cx);
 }
 
 pub fn paces(now: i64) -> Vec<(i64, SharedString)> {

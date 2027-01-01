@@ -4,13 +4,15 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, MouseButton, Pixels, Role, SharedString, Window, canvas, div, px,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, MouseButton, Pixels, Role, SharedString, Window, canvas, div,
+    px,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::v_virtual_list;
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::scroll::Scrollbar;
 
+use super::assign::Assign;
 use super::keys::{ask_to_forget, open_folders, plays, scan};
 use super::list::{
     Line, ROW, State, Under, episode_words, forget_words, heading, kind_of, picked_words, quality, under_name,
@@ -27,6 +29,7 @@ use crate::parts::empty::{BROKEN, empty};
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::rows::episode::tick_box;
+use crate::parts::settle::{arrives, slot};
 use crate::parts::{BAR, NARROW, Space, icon, ring_inside, tip, toast};
 use crate::rules::activity::size;
 use crate::rules::storage::{file_row, no_files_words};
@@ -36,6 +39,7 @@ use crate::state::store::Look;
 
 const ASIDE: f32 = 16.;
 const GAP: f32 = 16.;
+const RISES: f32 = 12.;
 const HEADER: f32 = 36.;
 const SHOW: f32 = 340.;
 const SIZE: f32 = 76.;
@@ -203,12 +207,38 @@ impl LocalFiles {
         )
     }
 
+    fn free_under(&self, at: usize) -> Option<f32> {
+        let far = |at: usize| self.roll.lines.get(at).map(|line| self.moves.at(&self.key_of(line)).0);
+        let more = far(at + 1)? - far(at)?;
+        let (opens, closes) = (more < 0. && self.roll.tall(at) > ROW, more > 0. && self.left_at(at).is_some());
+        (opens || closes).then(|| (self.roll.tall(at) + more).max(ROW) - 4.)
+    }
+
+    fn left_at(&self, at: usize) -> Option<&Entity<Assign>> {
+        let Some(Line::File(file)) = self.roll.lines.get(at) else { return None };
+        let id = self.files.get(*file)?.id;
+        self.left.as_ref().filter(|left| left.file == id).map(|left| &left.view)
+    }
+
     fn draw(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let look = look::of(cx).clone();
+        if !self.moves.running() {
+            self.left = None;
+        }
+        let keys: Vec<String> = range
+            .clone()
+            .map(|at| self.roll.lines.get(at).map_or_else(String::new, |line| self.key_of(line)))
+            .collect();
         range
             .map(|at| match self.roll.lines.get(at) {
                 Some(Line::File(file)) => match self.files.get(*file) {
-                    Some(file) => self.row(file, &look, cx),
+                    Some(file) => {
+                        let row = self.row(file, &look, cx);
+                        match self.free_under(at) {
+                            Some(free) => div().w_full().h(u(free)).overflow_hidden().child(row).into_any_element(),
+                            None => row,
+                        }
+                    }
                     None => div().into_any_element(),
                 },
                 Some(Line::More) => {
@@ -216,6 +246,8 @@ impl LocalFiles {
                 }
                 Some(Line::End) | None => div().into_any_element(),
             })
+            .zip(keys)
+            .map(|(row, key)| self.moves.put(&key, row))
             .collect()
     }
 
@@ -285,6 +317,7 @@ impl LocalFiles {
         let (apart, all) = (self.shows_apart(), self.all_apart());
         let state = State::of(file);
         let open = self.open_for(id).cloned();
+        let left = self.left.as_ref().filter(|left| left.file == id).map(|left| left.view.clone());
         let here = self.by_keys && self.at == Some(id);
         let name = SharedString::from(told.name.clone());
         let local = self.folders.data(cx);
@@ -386,7 +419,7 @@ impl LocalFiles {
             .bg(if picked == Some(true) { look.tint } else { look.float })
             .when(look.outline > 0., |all| all.border_1().border_color(look.line))
             .child(row)
-            .children(open.map(|open| div().border_t_1().border_color(look.line).child(open)))
+            .children(open.or(left).map(|open| div().border_t_1().border_color(look.line).child(open)))
             .into_any_element()
     }
 
@@ -419,7 +452,9 @@ impl LocalFiles {
             let seen = self.pages.first().map(|page| page.look(cx));
             let away = self.failed || matches!(seen, Some(Look::Away));
             if !away && !matches!(seen, Some(Look::Failed(_))) {
-                return div().pt(u(12.)).child(skeleton("loading").rows(56., (0., 0.), 10)).into_any_element();
+                let above = if self.shows_apart() { HEADER } else { 0. };
+                let rows = skeleton("loading").rows(ROW, (0., 0.), 10);
+                return div().pt(u(above)).child(rows).into_any_element();
             }
             let line = if away { "Yoru isn't answering." } else { "Something went wrong while loading." };
             return empty(BROKEN, "Couldn't load your files")
@@ -450,14 +485,17 @@ impl LocalFiles {
             .into_any_element()
     }
 
-    fn bar(&self, space: Space, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.picked.on {
-            return None;
+    fn bar(&mut self, space: Space, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let on = self.picked.on;
+        let part = arrives("picking", on, window, cx);
+        if on {
+            self.bar = Some((self.picked.keys.len(), self.picked.hidden(&self.ids())));
+        } else if part == 0. {
+            self.bar = None;
         }
+        let (count, hidden) = self.bar?;
         toast::raise(PICKING + 8., cx);
         let look = look::of(cx).clone();
-        let count = self.picked.keys.len();
-        let hidden = self.picked.hidden(&self.ids());
         let words = SharedString::from(picked_words(count, hidden));
         let none = (count == 0).then(|| SharedString::from("Select something first"));
         let line = || div().flex_none().w(px(1.)).h(u(28.)).mx(u(6.)).bg(look.line);
@@ -517,11 +555,13 @@ impl LocalFiles {
             .absolute()
             .left(u(space.left()))
             .right(u(space.class.side()))
-            .bottom(u(20.))
+            .bottom(u(20. - RISES * (1. - part)))
+            .opacity(part)
             .flex()
             .justify_center()
             .text_color(look.text)
-            .child(bar);
+            .child(bar)
+            .when(!on, |all| all.child(div().absolute().inset_0().occlude()));
         Some(made.into_any_element())
     }
 }
@@ -530,6 +570,9 @@ impl Render for LocalFiles {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.settle(window, cx);
         self.tell_scroll(cx);
+        if self.moves.running() {
+            window.request_animation_frame();
+        }
         views::land(&self.focus, window, cx);
         self.by_keys = self.focus.is_focused(window) && window.last_input_was_keyboard();
         if self.at.is_none() && self.by_keys {
@@ -546,6 +589,8 @@ impl Render for LocalFiles {
             notice("not-refreshed", Tone::Wait, words)
                 .button(button("refresh", "Try again").on_click(cx.listener(|page, _, _, cx| page.try_again(cx))))
         });
+        let first = self.pages.first().map(|page| page.look(cx));
+        let waits = !self.failed && !matches!(first, Some(Look::Away | Look::Failed(_)));
         let spoken = if self.scanning { "Scanning your folders" } else { "" };
         let body = self.body(cx);
         div()
@@ -565,12 +610,12 @@ impl Render for LocalFiles {
                     .flex()
                     .flex_col()
                     .child(self.head(window, cx))
-                    .when(self.loaded(), |all| all.child(self.tools(cx)))
-                    .children(stale.map(|stale| div().flex_none().pb(u(8.)).child(stale)))
+                    .when(self.loaded() || waits, |all| all.child(self.tools(cx)))
+                    .child(div().flex_none().child(slot("stale", stale.map(|stale| div().pb(u(8.)).child(stale)))))
                     .children(self.header(cx))
                     .child(div().flex_1().min_h_0().mr(u(-ASIDE)).child(body)),
             )
-            .children(self.bar(space, cx))
+            .children(self.bar(space, window, cx))
             .child(LiveRegion::new("local-spoken", spoken))
     }
 }

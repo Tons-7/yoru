@@ -117,21 +117,24 @@ fn lines(told: &Told) -> Vec<Fact> {
         drawn => format!("{} of {}", facts.dropped, drawn + facts.dropped),
     };
     let shown = facts.shown_fps.map(|fps| format!("{} new pictures a second, fewer in still scenes", number(fps)));
-    let smooth = joined([working(tune.smooth, &facts.smooth), shown.unwrap_or_default()]);
+    let smooth = joined([working(tune.smooths(), &facts.smooth), shown.unwrap_or_default()]);
     let screen = if facts.screen > 0. { format!("{:.0} Hz", facts.screen) } else { String::new() };
     let all = [
         ("Method", own(&facts.method, plan.map(method).unwrap_or_default())),
+        ("Encoder", facts.encoder.to_string()),
         ("Source", own(&facts.source, height)),
+        ("Sent", facts.sent.to_string()),
         ("Picture", own(&facts.picture, plan.map(changes).unwrap_or_default())),
         ("Converter", health.map(converter).unwrap_or_default()),
         ("Decoder", facts.decoder.to_string()),
         ("Buffered", format!("{:.0} s ahead", moment.ahead.max(0.))),
         ("Dropped frames", frames),
+        ("Network", facts.network.map(|mbps| format!("{} arriving now", speed(mbps, *unit))).unwrap_or_default()),
         ("Download", health.map(|health| download(health, *unit)).unwrap_or_default()),
         ("Frame rate", if facts.fps > 0. { format!("{} fps", number(facts.fps)) } else { String::new() }),
         ("Screen", screen),
         ("HDR", facts.hdr.to_string()),
-        ("Anime4K", working(tune.sharper, &facts.sharper)),
+        ("Anime4K", working(tune.sharpens(), &facts.sharper)),
         ("Smooth motion", smooth),
         ("Picture and sound", facts.lag.map(|lag| format!("{lag:+.0} ms apart")).unwrap_or_default()),
         ("Subtitles", subtitles(tracks)),
@@ -292,6 +295,59 @@ mod tests {
                 ("Subtitles", "None".into())
             ]
         );
+    }
+
+    #[test]
+    fn what_this_device_always_does_is_told_as_on() {
+        let facts = Facts { smooth: "On · 120 fps".into(), sharper: "On · full".into(), ..Facts::default() };
+        let always = Tune { smooth_here: "on".into(), sharper_here: "full".into(), ..Tune::default() };
+        let never = Tune {
+            smooth: true,
+            sharper: true,
+            smooth_here: "off".into(),
+            sharper_here: "off".into(),
+            ..Tune::default()
+        };
+        let told = |tune: &Tune| {
+            let told = Told {
+                facts: &facts,
+                moment: &Moment::default(),
+                tracks: &Tracks::default(),
+                tune,
+                health: None,
+                unit: SpeedUnit::default(),
+            };
+            let wanted = ["Anime4K", "Smooth motion"];
+            lines(&told)
+                .into_iter()
+                .filter(|(name, _)| wanted.contains(name))
+                .map(|(_, words)| words)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(told(&always), ["On · full", "On · 120 fps"]);
+        assert_eq!(told(&never), ["Off", "Off"]);
+    }
+
+    #[test]
+    fn a_converted_video_says_who_makes_it_and_what_arrives() {
+        let facts = Facts {
+            encoder: "NVIDIA (h264_nvenc)".into(),
+            sent: "H.264 · AAC stereo".into(),
+            network: Some(12.),
+            ..Facts::default()
+        };
+        let told = lines(&Told {
+            facts: &facts,
+            moment: &Moment::default(),
+            tracks: &Tracks::default(),
+            tune: &Tune::default(),
+            health: None,
+            unit: SpeedUnit::Bits,
+        });
+        let words = |name: &str| told.iter().find(|(known, _)| *known == name).map(|(_, words)| words.as_str());
+        assert_eq!(words("Encoder"), Some("NVIDIA (h264_nvenc)"));
+        assert_eq!(words("Sent"), Some("H.264 · AAC stereo"));
+        assert_eq!(words("Network"), Some("12.0 Mbps arriving now"));
     }
 
     #[test]

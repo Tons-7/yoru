@@ -31,14 +31,14 @@ pub use self::{
     notice::{Notice, notice},
     pill::{Pill, TogglePill, pill, toggle_pill},
     row::{SettingGroup, SettingRow, setting_group, setting_row},
-    segments::{Segments, segments},
+    segments::{FLOATS, Segments, segments},
     select::{Select, select},
     skeleton::{Skeleton, skeleton},
     slider::{Slider, slider},
     stars::{Stars, stars},
     stepper::{Stepper, stepper},
     switch::{Switch, switch, track},
-    tabs::{PageTabs, page_tabs},
+    tabs::{PageTabs, faded_ends, page_tabs},
 };
 
 type Did<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;

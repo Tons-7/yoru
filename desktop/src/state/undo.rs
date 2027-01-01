@@ -60,6 +60,12 @@ pub fn say(words: impl Into<SharedString>, cx: &mut App) -> u64 {
     add(words.into(), false, None, String::new(), Then::Nothing, cx)
 }
 
+pub fn copied(words: &'static str, cx: &mut App) {
+    if !crate::system::tells_of_copies() {
+        say(words, cx);
+    }
+}
+
 pub fn warn(words: impl Into<SharedString>, again: Option<Act>, cx: &mut App) -> u64 {
     let button = again.is_some().then_some(TRY_AGAIN);
     add(words.into(), true, button, String::new(), again.map_or(Then::Nothing, Then::Press), cx)
@@ -75,7 +81,17 @@ pub fn suggest(
     act: impl FnOnce(&mut App) + 'static,
     cx: &mut App,
 ) -> u64 {
-    add(words.into(), false, Some(button), String::new(), Then::Press(Box::new(act)), cx)
+    suggest_for("", words, button, act, cx)
+}
+
+pub fn suggest_for(
+    key: &str,
+    words: impl Into<SharedString>,
+    button: &'static str,
+    act: impl FnOnce(&mut App) + 'static,
+    cx: &mut App,
+) -> u64 {
+    add(words.into(), false, Some(button), key.to_string(), Then::Press(Box::new(act)), cx)
 }
 
 pub fn later<T: Send + 'static>(change: Change<T>, words: impl Into<SharedString>, key: &str, cx: &mut App) -> u64 {

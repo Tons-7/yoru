@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{Context, FocusHandle, KeyDownEvent, Role, SharedString, Window, div, relative};
+use gpui::{App, Context, FocusHandle, KeyDownEvent, Role, SharedString, Window, div, relative};
 use gpui_kit::TestSupportExt as _;
 
 use super::lay::episodes_of;
@@ -42,6 +42,11 @@ impl Time {
 
     pub fn again(&self, cx: &mut Context<Self>) {
         self.told.again(cx);
+    }
+
+    pub fn there(&self, cx: &App) -> bool {
+        let seen = self.told.look(cx);
+        matches!(seen, Look::Failed(_)) || seen.data().is_some_and(|told| told.total_seconds > 0.)
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {

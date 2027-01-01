@@ -79,6 +79,7 @@ public final class Main extends Activity {
     private static final Handler ON_UI = new Handler(Looper.getMainLooper());
     private static final AtomicBoolean ASKED = new AtomicBoolean();
     private static boolean begun;
+    private static String trouble = "";
     private static Context app;
     private static Main here;
     private static Listening listening;
@@ -102,7 +103,7 @@ public final class Main extends Activity {
     private static int shapeHeight;
     private boolean playing;
 
-    static native void begin(Context app, String filesDir, String nativeDir, String fontsDir, String timeZone);
+    static native String begin(Context app, String filesDir, String nativeDir, String fontsDir, String timeZone);
 
     static native void surface(int layer, Surface surface, int width, int height, float density);
 
@@ -388,6 +389,19 @@ public final class Main extends Activity {
         });
     }
 
+    static void handOver(boolean plays, String link, String title) {
+        ON_UI.post(() -> {
+            Intent given = plays
+                    ? new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(link), "video/*").putExtra("title", title)
+                    : new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, link);
+            try {
+                app.startActivity(Intent.createChooser(given, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (ActivityNotFoundException err) {
+                Toast.makeText(app, "No app here can take this.", Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
     static void leave() {
         ON_UI.post(() -> {
             if (here != null) {
@@ -488,9 +502,14 @@ public final class Main extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        prepare(this);
+        if (!isReady()) {
+            Trouble.open(this, trouble);
+            finish();
+            return;
+        }
         here = this;
         turned = new Turned(this);
-        prepare(this);
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
         Window window = getWindow();
@@ -545,16 +564,33 @@ public final class Main extends Activity {
         begun = true;
         app = from.getApplicationContext();
         listening = new Listening(app);
-        System.loadLibrary("yoruphone");
+        try {
+            System.loadLibrary("yoruphone");
+        } catch (UnsatisfiedLinkError err) {
+            Log.e(TAG, "library", err);
+            trouble = "A part of Yoru can't be loaded: " + err.getMessage();
+            return;
+        }
         File fonts = new File(app.getFilesDir(), "fonts");
         try {
             Fonts.copy(app, fonts);
         } catch (IOException err) {
             Log.e(TAG, "fonts", err);
         }
-        begin(app, app.getFilesDir().getPath(), app.getApplicationInfo().nativeLibraryDir, fonts.getPath(),
+        trouble = begin(app, app.getFilesDir().getPath(), app.getApplicationInfo().nativeLibraryDir, fonts.getPath(),
                 TimeZone.getDefault().getID());
-        followNetwork();
+        if (isReady()) {
+            followNetwork();
+        }
+    }
+
+    static void trouble(String words) {
+        if (here == null || Looper.myLooper() != Looper.getMainLooper() || !isReady()) {
+            return;
+        }
+        trouble = words;
+        Trouble.open(here, words);
+        here.finish();
     }
 
     private static void followNetwork() {
@@ -770,7 +806,7 @@ public final class Main extends Activity {
     }
 
     static boolean isReady() {
-        return begun;
+        return begun && trouble.isEmpty();
     }
 
     static void rest(Context from) {
@@ -787,6 +823,14 @@ public final class Main extends Activity {
             }
         });
         return allowed;
+    }
+
+    static boolean alertsBlocked() {
+        return Alerts.blocked(app);
+    }
+
+    static void alertSettings() {
+        ON_UI.post(() -> Alerts.settings(app));
     }
 
     static void alert(String tag, String title, String body, String link, String picture) {
@@ -879,6 +923,7 @@ public final class Main extends Activity {
     @Override
     public void onRequestPermissionsResult(int request, String[] names, int[] answers) {
         super.onRequestPermissionsResult(request, names, answers);
+        Alerts.answered(this, names, answers);
         if (request == NEAR_REQUEST) {
             nearAnswered();
         }
@@ -905,6 +950,10 @@ public final class Main extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (turned == null) {
+            super.onDestroy();
+            return;
+        }
         if (picker != null) {
             picker.dismiss();
         }

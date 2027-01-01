@@ -60,6 +60,7 @@ pub mod library;
 pub mod live;
 pub mod owner;
 pub mod people;
+pub mod relay;
 pub mod room_board;
 pub mod room_feed;
 pub mod rooms;
@@ -76,7 +77,7 @@ pub mod watching;
 pub(crate) mod tests;
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -85,7 +86,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use ureq::http::{HeaderMap, Method, Request, Response};
+use ureq::http::{HeaderMap, Method, Request, Response, StatusCode};
 
 pub use fault::{Fault, Trouble};
 
@@ -96,6 +97,7 @@ const LARGEST_ANSWER: u64 = 64 << 20;
 const USUAL_WAIT: Duration = Duration::from_secs(60);
 const WORTH_ANOTHER_TRY: Duration = Duration::from_secs(5);
 const CONNECT_WAIT: Duration = Duration::from_secs(8);
+const FOLLOWS: u32 = 5;
 const AGAIN_AFTER: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1200)];
 
 #[derive(Clone, Debug, Default)]
@@ -170,10 +172,12 @@ impl<T> Answer<T> {
 pub struct Raw {
     pub kind: String,
     pub bytes: Vec<u8>,
+    pub whole: bool,
 }
 
 enum Load<'a> {
     Nothing,
+    Rest(u64),
     Json(Value),
     Bytes(&'a str, &'a [u8]),
     File(&'a str, File),
@@ -299,6 +303,8 @@ fn system_name() -> &'static str {
         concat!("Yoru/", env!("YORU_APP_VERSION"), " (Windows)")
     } else if cfg!(target_os = "macos") {
         concat!("Yoru/", env!("YORU_APP_VERSION"), " (Mac OS X)")
+    } else if cfg!(target_os = "android") {
+        concat!("Yoru/", env!("YORU_APP_VERSION"), " (Android)")
     } else {
         concat!("Yoru/", env!("YORU_APP_VERSION"), " (Linux)")
     }
@@ -306,8 +312,9 @@ fn system_name() -> &'static str {
 
 pub(crate) fn settings_for(base: &str) -> ureq::config::Config {
     let proxy = if at_home(base) { None } else { ureq::Proxy::try_from_env() };
-    let packing = if this_computer(base) { "identity" } else { "gzip" };
+    let (packing, follows) = if this_computer(base) { ("identity", 0) } else { ("gzip", FOLLOWS) };
     ureq::Agent::config_builder()
+        .max_redirects(follows)
         .timeout_connect(Some(CONNECT_WAIT))
         .http_status_as_error(false)
         .user_agent(system_name())
@@ -449,6 +456,10 @@ impl Client {
         let request = self.request(method, path);
         match load {
             Load::Nothing => self.run(request.body(())),
+            Load::Rest(from) => {
+                let request = request.header("Accept-Encoding", "identity");
+                self.run(request.header("Range", format!("bytes={from}-")).body(()))
+            }
             Load::Json(body) => {
                 self.run(request.header("Content-Type", "application/json").body(body.to_string().into_bytes()))
             }
@@ -491,11 +502,18 @@ impl Client {
         let answer = self.send(Method::GET, path, Load::Nothing)?;
         let (parts, body) = answer.into_parts();
         let kind = parts.headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let half = parts.headers.get("x-yoru-complete").is_some_and(|told| told.as_bytes() == b"false");
         let bytes = whole(body)?;
         if !parts.status.is_success() {
             return Err(Fault::answered(parts.status.as_u16(), &bytes));
         }
-        Ok(Raw { kind, bytes })
+        Ok(Raw { kind, bytes, whole: !half })
+    }
+
+    pub(crate) fn fetch(&self, path: &str, range: Option<&str>) -> Reply<Response<ureq::Body>> {
+        let request = self.request(Method::GET, path).header("Accept-Encoding", "identity");
+        let request = range.into_iter().fold(request, |request, range| request.header("Range", range));
+        self.run(request.body(()))
     }
 
     pub fn text(&self, path: &str) -> Reply<String> {
@@ -509,24 +527,71 @@ impl Client {
             return Err(Fault::answered(parts.status.as_u16(), &whole(body)?));
         }
         let part = to.with_added_extension("part");
-        let wrote = pour(&mut body.into_reader(), &part, &mut arrived);
-        let kept =
-            wrote.and_then(|bytes| std::fs::rename(&part, to).map(|()| bytes).map_err(|err| Fault::own_file(&err)));
+        let wrote = pour(&mut body.into_reader(), &part, 0, &mut arrived);
+        let kept = wrote.and_then(|bytes| renamed(&part, to, bytes));
         if kept.is_err() {
             let _ = std::fs::remove_file(&part);
         }
         kept
     }
+
+    pub fn save_on(&self, path: &str, part: &Path, to: &Path, mut arrived: impl FnMut(u64) -> bool) -> Reply<u64> {
+        let had = std::fs::metadata(part).map_or(0, |file| file.len());
+        let yoru = self.patient();
+        let mut answer = yoru.send(Method::GET, path, if had > 0 { Load::Rest(had) } else { Load::Nothing })?;
+        if had > 0 && answer.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            if ranged(answer.headers()).1 == Some(had) {
+                return renamed(part, to, had);
+            }
+            answer = yoru.send(Method::GET, path, Load::Nothing)?;
+        }
+        let (parts, body) = answer.into_parts();
+        if !parts.status.is_success() {
+            return Err(Fault::answered(parts.status.as_u16(), &whole(body)?));
+        }
+        let from = if parts.status == StatusCode::PARTIAL_CONTENT { had } else { 0 };
+        if from > 0 && ranged(&parts.headers).0 != Some(from) {
+            let _ = std::fs::remove_file(part);
+            return Err(Fault::cut("the rest of the file began somewhere else"));
+        }
+        if !arrived(from) {
+            return Err(Fault::stopped());
+        }
+        let wrote = pour(&mut body.into_reader(), part, from, &mut arrived);
+        let kept = wrote.and_then(|bytes| renamed(part, to, bytes));
+        if kept.as_ref().is_err_and(|fault| fault.trouble == Trouble::OwnFile) {
+            let _ = std::fs::remove_file(part);
+        }
+        kept
+    }
+}
+
+fn renamed(part: &Path, to: &Path, bytes: u64) -> Reply<u64> {
+    std::fs::rename(part, to).map(|()| bytes).map_err(|err| Fault::own_file(&err))
+}
+
+fn ranged(headers: &HeaderMap) -> (Option<u64>, Option<u64>) {
+    let told = headers.get("content-range").and_then(|told| told.to_str().ok());
+    let Some((range, whole)) = told.and_then(|told| told.strip_prefix("bytes ")?.split_once('/')) else {
+        return (None, None);
+    };
+    (range.split_once('-').and_then(|(from, _)| from.parse().ok()), whole.parse().ok())
 }
 
 fn whole(mut body: ureq::Body) -> Reply<Vec<u8>> {
     body.with_config().limit(LARGEST_ANSWER).read_to_vec().map_err(|err| Fault::cut(&err.to_string()))
 }
 
-fn pour(from: &mut impl Read, part: &Path, arrived: &mut impl FnMut(u64) -> bool) -> Reply<u64> {
-    let mut file = File::create(part).map_err(|err| Fault::own_file(&err))?;
+fn opened_at(part: &Path, begin: u64) -> std::io::Result<File> {
+    let mut file = File::options().write(true).create(true).truncate(begin == 0).open(part)?;
+    file.seek(SeekFrom::Start(begin))?;
+    Ok(file)
+}
+
+fn pour(from: &mut impl Read, part: &Path, begin: u64, arrived: &mut impl FnMut(u64) -> bool) -> Reply<u64> {
+    let mut file = opened_at(part, begin).map_err(|err| Fault::own_file(&err))?;
     let mut piece = vec![0; 256 << 10];
-    let mut bytes = 0;
+    let mut bytes = begin;
     loop {
         let got = from.read(&mut piece).map_err(|err| Fault::cut(&err.to_string()))?;
         if got == 0 {

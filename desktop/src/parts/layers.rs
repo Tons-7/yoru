@@ -38,6 +38,7 @@ enum Kind {
     Sheet,
     Dialog(f32),
     Top(f32),
+    Stage,
 }
 
 struct Layer {
@@ -144,6 +145,16 @@ pub fn dialog<V: Render + gpui::Focusable>(
 ) -> u64 {
     let focus = view.focus_handle(cx);
     show(Kind::Dialog(width), title.into(), view.into(), focus, window, cx)
+}
+
+pub fn stage<V: Render + gpui::Focusable>(
+    title: impl Into<SharedString>,
+    view: Entity<V>,
+    window: &mut Window,
+    cx: &mut App,
+) -> u64 {
+    let focus = view.focus_handle(cx);
+    show(Kind::Stage, title.into(), view.into(), focus, window, cx)
 }
 
 pub fn top<V: Render + gpui::Focusable>(
@@ -476,6 +487,14 @@ impl Layers {
                 .children(shield())
                 .into_any_element()
             }
+            Kind::Stage => body
+                .role(Role::Dialog)
+                .absolute()
+                .inset_0()
+                .opacity(shown.clamp(0., 1.))
+                .child(layer.view.clone())
+                .children(shield())
+                .into_any_element(),
             Kind::Dialog(width) => {
                 let body = body
                     .role(Role::Dialog)
@@ -504,7 +523,8 @@ impl Layers {
             }
         };
         let dims = !quick || from_below || matches!(layer.kind, Kind::Top(_));
-        let under = if !dims { under } else { under.bg(gpui::black().opacity(0.5 * shown.clamp(0., 1.))) };
+        let dim = if layer.kind == Kind::Stage { 0.8 } else { 0.5 };
+        let under = if !dims { under } else { under.bg(gpui::black().opacity(dim * shown.clamp(0., 1.))) };
         let whole = div().absolute().inset_0().child(under).child(layer_in);
         if top {
             div().absolute().inset_0().child(whole.focus_trap(("trap", id as usize), &layer.focus)).into_any_element()

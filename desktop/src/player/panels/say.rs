@@ -6,6 +6,19 @@ use super::compose::{Composer, Told};
 use crate::look::{self, u};
 use crate::parts::button::icon_button;
 
+const WIDEST: f32 = 820.;
+const AROUND: f32 = 32.;
+const INSIDE: f32 = 74.;
+
+fn say_room(window: f32, dock: f32) -> f32 {
+    let room = if window >= super::BESIDE_FROM { window - dock } else { window };
+    (room - AROUND).min(WIDEST) - INSIDE
+}
+
+fn wide_say(window: &Window) -> f32 {
+    say_room(super::window_width(window), super::dock_width(window))
+}
+
 pub struct Finished;
 
 pub struct Say {
@@ -18,7 +31,7 @@ impl EventEmitter<Finished> for Say {}
 impl Say {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let before = window.focused(cx);
-        let composer = cx.new(|cx| Composer::new("Say something…", window, cx));
+        let composer = cx.new(|cx| Composer::new("Say something…", window, cx).in_a_row(wide_say));
         cx.subscribe(&composer, |_, _, told: &Told, cx| {
             if !matches!(told, Told::Reacted { more: true }) {
                 cx.emit(Finished);
@@ -51,7 +64,7 @@ impl Render for Say {
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .w_full()
-            .max_w(u(736.))
+            .max_w(u(WIDEST))
             .p(u(12.))
             .flex()
             .items_end()
@@ -64,8 +77,25 @@ impl Render for Say {
             .text_color(look.text)
             .child(div().flex_1().min_w_0().child(self.composer.clone()))
             .child(
-                icon_button("say-close", "x", "Close").plain().on_click(cx.listener(|_, _, _, cx| cx.emit(Finished))),
+                icon_button("say-close", "x", "Close")
+                    .tip("Close (Esc)")
+                    .plain()
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Finished))),
             )
             .test_support()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::panels::faces::{TRAY, across, tray_across};
+
+    #[test]
+    fn the_box_keeps_eight_reactions_in_one_row_beside_the_panel() {
+        assert_eq!(say_room(1707., 400.), WIDEST - INSIDE);
+        assert!(say_room(1100., 400.) >= TRAY);
+        assert_eq!((across(say_room(1100., 400.), 12), across(say_room(1707., 400.), 12)), (12, 12));
+        assert_eq!(tray_across(say_room(400., 400.)), 4);
     }
 }

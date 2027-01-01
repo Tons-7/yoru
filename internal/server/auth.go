@@ -83,11 +83,9 @@ const (
 func (s *Server) connectFailed(w http.ResponseWriter, r *http.Request, provider, why string) {
 	s.log.Warn("sign-in failed", "provider", provider, "why", why)
 	back := "/settings?tab=Accounts"
-	from, _ := s.store.Setting(r.Context(), "auth.back")
-	s.store.SetSetting(r.Context(), "auth.back", "")
-	switch from {
+	switch s.takeBack(r.Context()) {
 	case "app":
-		http.Redirect(w, r, "/signed-in/"+provider+"?why="+why, http.StatusFound)
+		http.Redirect(w, r, s.backToApp(provider, why), http.StatusFound)
 		return
 	case "setup":
 		back = "/setup?step=account"
@@ -103,12 +101,19 @@ func (s *Server) rememberBack(r *http.Request) {
 	s.store.SetSetting(r.Context(), "auth.back", back)
 }
 
-func (s *Server) afterConnect(ctx context.Context, provider string) string {
+func (s *Server) takeBack(ctx context.Context) string {
 	back, _ := s.store.Setting(ctx, "auth.back")
 	s.store.SetSetting(ctx, "auth.back", "")
-	switch back {
+	if s.owner.Needed() {
+		return "app"
+	}
+	return back
+}
+
+func (s *Server) afterConnect(ctx context.Context, provider string) string {
+	switch s.takeBack(ctx) {
 	case "app":
-		return "/signed-in/" + provider
+		return s.backToApp(provider, "")
 	case "setup":
 		return "/setup?step=account"
 	}

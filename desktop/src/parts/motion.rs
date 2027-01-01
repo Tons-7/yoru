@@ -11,7 +11,7 @@ const PIXEL: f32 = 0.2;
 
 const GLIDE: Spring = Spring::new(Duration::from_millis(260)).with_epsilon(PIXEL);
 const OPEN: Spring = Spring::new(Duration::from_millis(280)).with_damping(0.82);
-const CLOSE: Spring = Spring::new(Duration::from_millis(200));
+const CLOSES: Duration = Duration::from_millis(200);
 
 fn settling(time: Duration) -> Transition {
     Transition::new(time).ease(|part| 1. - (1. - part).powi(3))
@@ -26,6 +26,10 @@ pub fn part_of(id: &ElementId, name: &'static str) -> ElementId {
 }
 
 pub fn grown(id: impl Into<ElementId>, here: bool, window: &mut Window, cx: &mut App) -> f32 {
+    grown_for(id, here, CLOSES, window, cx)
+}
+
+pub fn grown_for(id: impl Into<ElementId>, here: bool, closes: Duration, window: &mut Window, cx: &mut App) -> f32 {
     let id = id.into();
     let born = window.use_keyed_state(part_of(&id, "born"), cx, |_, _| false);
     if !*born.read(cx) {
@@ -35,8 +39,13 @@ pub fn grown(id: impl Into<ElementId>, here: bool, window: &mut Window, cx: &mut
             return spring(id, 0_f32, OPEN, window, cx);
         }
     }
-    let (to, how) = if here { (1_f32, OPEN) } else { (0., CLOSE) };
+    let (to, how) = if here { (1_f32, OPEN) } else { (0., Spring::new(closes)) };
     spring(id, to, how, window, cx)
+}
+
+pub fn slid(id: impl Into<ElementId>, here: bool, time: Duration, window: &mut Window, cx: &mut App) -> f32 {
+    let part = spring(id.into(), if here { 1_f32 } else { 0. }, Spring::new(time), window, cx);
+    part.clamp(0., 1.)
 }
 
 fn glided(id: &ElementId, to: Bounds<Pixels>, window: &mut Window, cx: &mut App) -> Bounds<Pixels> {

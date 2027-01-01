@@ -26,11 +26,12 @@ use crate::parts::card::Tone;
 use crate::parts::controls::{setting_group, setting_row, skeleton};
 use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
-use crate::parts::settle::settle;
+use crate::parts::settle::{Beneath as _, Settle, settle, slot, under};
 use crate::parts::{BAR, Space, below, motion};
 use crate::rules::options::{Kind, newer};
+use crate::server::live::Reach;
 use crate::state::places::{self, Place, Tab};
-use crate::state::store::Look;
+use crate::state::store::{self, Look};
 use crate::state::tabs::Scroll;
 
 const CHANGED: &str = "changed";
@@ -459,7 +460,7 @@ impl Settings {
                 let new = from.as_ref().is_some_and(|from| newer(entry.since, from)) && self.unseen(cx);
                 let row = draw::row(entry, &self.ground, piece, How { back, new }, cx);
                 let row = if here { row.this_pc(false) } else { row };
-                if self.marked.as_deref() == Some(entry.id) { row.below(self.mark(cx)) } else { row }
+                if self.marked.as_deref() == Some(entry.id) { row.beneath(self.mark(cx)) } else { row }
             })
             .collect();
         let key = SharedString::from(format!("group-{}", part.group.rows.first().map_or("", |row| row.id)));
@@ -547,7 +548,7 @@ impl Settings {
                         .on_click(seen),
                 ),
             )
-            .children(own::fault(SEEN, cx).map(|why| told("seen-failed", Tone::Bad, why, cx)))
+            .beneath(under("answer", 8., own::fault(SEEN, cx).map(|why| told("seen-failed", Tone::Bad, why, cx))))
             .into_any_element()
     }
 
@@ -586,10 +587,17 @@ impl Settings {
         if std::mem::replace(&mut self.lost, lost) && !lost {
             cx.defer(own::reached);
         }
-        let away = gone(cx).filter(|_| self.view != View::List);
-        let mut made: Vec<_> = away.map(|_| told("away", Tone::Wait, AWAY, cx)).into_iter().collect();
-        made.extend(self.shown(window, cx));
-        made
+        self.shown(window, cx)
+    }
+
+    fn away(&self, cx: &App) -> Settle {
+        let here = self.ground.read(cx).prefs.look(cx).data().is_some();
+        let away = self.lost && self.view != View::List && here;
+        let words = match store::here(cx).read(cx).reach() {
+            Reach::Shut(fault) => fault.words.clone(),
+            _ => AWAY.into(),
+        };
+        slot("away-slot", away.then(|| div().pb(u(APART)).child(told("away", Tone::Wait, words, cx))))
     }
 
     fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -784,7 +792,8 @@ impl Render for Settings {
                     .clears()
                     .on_clear(move |window, cx| page.update(cx, |page, cx| page.clear(window, cx)))
             });
-            stack().gap(u(APART)).children(field).children(body)
+            let field = field.map(|field| div().pb(u(APART)).child(field));
+            stack().gap(u(0.)).children(field).child(self.away(cx)).child(stack().gap(u(APART)).children(body))
         };
         let from = if beside { left + list + gap } else { left };
         let column = div()

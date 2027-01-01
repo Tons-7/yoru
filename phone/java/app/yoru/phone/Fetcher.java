@@ -44,6 +44,9 @@ public final class Fetcher extends JobService {
         Log.i(Main.TAG, "download job started");
         setNotification(job, NOTE, Downloads.started(this), JOB_END_NOTIFICATION_POLICY_REMOVE);
         Main.prepare(this);
+        if (!Main.isReady()) {
+            return false;
+        }
         running = new Run(job);
         return true;
     }

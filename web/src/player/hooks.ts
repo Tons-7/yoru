@@ -192,8 +192,15 @@ export function useHlsSource(
       })
 
       let buffered = false
-      instance.on(HlsCtor.Events.FRAG_BUFFERED, () => {
+      instance.on(HlsCtor.Events.FRAG_BUFFERED, (_event, { frag }) => {
         buffered = true
+        if (frag.sn === 'initSegment') return
+        const held = video.buffered
+        for (let i = 0; i < held.length; i++) {
+          if (held.start(i) > frag.end || held.end(i) < frag.end + 1) continue
+          instance.trigger(HlsCtor.Events.BUFFER_FLUSHING, { startOffset: frag.end, endOffset: Infinity, type: null })
+          break
+        }
       })
       instance.on(HlsCtor.Events.BUFFER_EOS, () => {
         streamEnded.current = true

@@ -12,11 +12,12 @@ use crate::crash::{self, Crash};
 use crate::nav;
 use crate::pages::settings::own;
 use crate::state::fetching::PrefsOf;
+use crate::state::pc;
 use crate::state::store::{self, Watch, watch};
 use crate::state::tabs::{self, Desk, Keep};
 use crate::system::server::{Home, Server, State, Why};
 use crate::system::single::{self, Door, Entry};
-use crate::system::{News, identity};
+use crate::system::{News, identity, shell};
 
 const DONE: i32 = 0;
 const NOT_OPEN: i32 = 3;
@@ -377,10 +378,24 @@ pub fn why_not_connected(cx: &App) -> Option<&'static str> {
     cx.try_global::<Serving>().and_then(|serving| why_away(&serving.0))
 }
 
-pub fn start_server(cx: &App) {
+pub fn start_server(cx: &mut App) {
     let held = cx.try_global::<Held>();
     if let Some(server) = held.and_then(|held| held.0.read(cx).server.as_ref()) {
-        server.start();
+        return server.start();
+    }
+    serve_on_phone(cx);
+}
+
+fn serve_on_phone(cx: &mut App) {
+    if let Some(shell) = shell::get().filter(|_| pc::now().is_none()) {
+        serve(State::Starting, cx);
+        (shell.serve)();
+    }
+}
+
+pub fn wake_phone(cx: &mut App) {
+    if cx.try_global::<Serving>().is_some_and(|serving| matches!(serving.0, State::Missing(_))) {
+        serve_on_phone(cx);
     }
 }
 

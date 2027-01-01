@@ -3,9 +3,9 @@ import { customPalette, parseHex } from './colour'
 import { usePrefs } from './queries'
 
 export const THEMES = [
+  { id: 'moon', name: 'Moon', accent: '#2c6fdc' },
   { id: 'blurple', name: 'Blurple', accent: '#5865f2' },
   { id: 'violet', name: 'Violet', accent: '#6a55f5' },
-  { id: 'moon', name: 'Moon', accent: '#2c6fdc' },
   { id: 'sakura', name: 'Sakura', accent: '#d13a72' },
   { id: 'tide', name: 'Tide', accent: '#0d7c83' },
   { id: 'mono', name: 'Black and white', accent: '#ffffff' },
@@ -15,7 +15,7 @@ export type Theme = (typeof THEMES)[number]['id'] | 'custom'
 const KEY = 'yoru.theme'
 const STYLE = 'yoru-custom-theme'
 
-export const asTheme = (v: unknown): Theme => (v === 'custom' ? 'custom' : (THEMES.find((t) => t.id === v)?.id ?? 'blurple'))
+export const asTheme = (v: unknown): Theme => (v === 'custom' ? 'custom' : (THEMES.find((t) => t.id === v)?.id ?? 'moon'))
 
 function paintCustom(accent: string | null) {
   let el = document.getElementById(STYLE)
@@ -37,7 +37,7 @@ function paint(theme: Theme, black: boolean, accent: string | null) {
   const root = document.documentElement
   const custom = theme === 'custom' && accent ? accent : null
   paintCustom(custom)
-  root.dataset.theme = theme === 'custom' && !custom ? 'blurple' : theme
+  root.dataset.theme = theme === 'custom' && !custom ? 'moon' : theme
   root.toggleAttribute('data-black', black)
   const style = getComputedStyle(root)
   const page = style.getPropertyValue('--color-base-950').trim()
@@ -54,7 +54,7 @@ export function restoreTheme() {
     const kept = JSON.parse(localStorage.getItem(KEY) ?? '{}') as { theme?: unknown; black?: unknown; accent?: unknown }
     paint(asTheme(kept.theme), kept.black === true, typeof kept.accent === 'string' ? parseHex(kept.accent) : null)
   } catch {
-    paint('blurple', false, null)
+    paint('moon', false, null)
   }
 }
 

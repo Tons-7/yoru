@@ -2,6 +2,9 @@ param(
     [ValidateSet('arm64', 'x86_64')]
     [string[]]$For = @('arm64'),
     [switch]$Film,
+    [switch]$Ship,
+    [ValidatePattern('^\d{4}\.\d{1,2}\.\d{1,2}(\.\d)?$')]
+    [string]$Version = '2026.1.1',
     [string]$Ffmpeg = (Join-Path $PSScriptRoot 'target/ffmpeg'),
     [switch]$KeepServer,
     [string]$Sdk = 'D:/android-sdk',
@@ -13,12 +16,16 @@ $ErrorActionPreference = 'Stop'
 $phone = $PSScriptRoot
 $yoru = Split-Path $phone -Parent
 $target = Join-Path $phone 'target'
-$stage = Join-Path $target 'apk'
+$stage = Join-Path $target "apk-$($For -join '-')"
 $tools = Join-Path $Sdk 'build-tools/37.0.0'
 $android = Join-Path $Sdk 'platforms/android-37.2/android.jar'
 $llvm = "$Ndk/toolchains/llvm/prebuilt/windows-x86_64" -replace '\\', '/'
 $readelf = Join-Path $llvm 'bin/llvm-readelf.exe'
-$key = Join-Path $target 'debug.keystore'
+$key = if ($Ship) { $env:YORU_ANDROID_KEY } else { Join-Path $target 'debug.keystore' }
+if ($Ship -and -not ($key -and (Test-Path $key) -and $env:YORU_ANDROID_KEY_PASS)) {
+    throw 'A release needs YORU_ANDROID_KEY (the key file) and YORU_ANDROID_KEY_PASS.'
+}
+if ($Ship -and $Film) { throw 'The film test app is never a release.' }
 $apk = Join-Path $target ($(if ($For -contains 'arm64') { 'yoru-phone.apk' } else { 'yoru-emulator.apk' }))
 $processors = @{
     arm64  = @{ Go = 'arm64'; Rust = 'aarch64-linux-android'; Folder = 'arm64-v8a' }
@@ -56,7 +63,9 @@ function Build-Server([string]$Name) {
         $before[$setting] = [Environment]::GetEnvironmentVariable($setting)
         [Environment]::SetEnvironmentVariable($setting, $wanted[$setting])
     }
-    $arguments = @('build', '-trimpath', '-ldflags', '-s -w', '-o', $server)
+    $ldflags = '-s -w'
+    if ($Ship) { $ldflags += " -X yoru/internal/update.Version=$Version" }
+    $arguments = @('build', '-trimpath', '-ldflags', $ldflags, '-o', $server)
     if ($Name -eq 'x86_64') {
         $added = @{ Replace = @{ (Join-Path $yoru 'cmd/yoru/emulator_calls.go') = (Join-Path $phone 'emulator/calls.go') } }
         $overlay = Join-Path $target 'server/overlay.json'
@@ -78,10 +87,13 @@ function Build-Library([string]$Name) {
     $folder = Get-Ffmpeg $Name
     if (-not (Test-Path (Join-Path $folder 'lib'))) { throw "FFmpeg for $Name is missing. Make it with ffmpeg.sh." }
     if ($Film) { $arguments += '--no-default-features', '--features', 'film' }
+    $named = $env:YORU_APP_VERSION
     $env:YORU_FFMPEG = $folder
+    if ($Ship) { $env:YORU_APP_VERSION = $Version }
     Push-Location $phone
     try { Invoke-Tool 'cargo' $arguments } finally {
         $env:YORU_FFMPEG = $before
+        $env:YORU_APP_VERSION = $named
         Pop-Location
     }
 }
@@ -118,8 +130,13 @@ function Build-Resources {
     $aapt = Join-Path $tools 'aapt2.exe'
     $resources = Join-Path $stage 'resources.zip'
     Invoke-Tool $aapt @('compile', '--dir', (Join-Path $phone 'res'), '-o', $resources)
-    Invoke-Tool $aapt @('link', '-I', $android, '--manifest', (Join-Path $phone 'AndroidManifest.xml'),
-        '--java', (New-Folder (Join-Path $stage 'java')), '-o', (Join-Path $stage 'loose.apk'), $resources)
+    $year, $month, $day, $again = $Version.Split('.') | ForEach-Object { [int]$_ }
+    $code = (($year * 100 + $month) * 100 + $day) * 10 + [int]$again
+    $link = @('link', '-I', $android, '--manifest', (Join-Path $phone 'AndroidManifest.xml'),
+        '--version-name', $Version, '--version-code', $code,
+        '--java', (New-Folder (Join-Path $stage 'java')), '-o', (Join-Path $stage 'loose.apk'))
+    if (-not $Ship) { $link += '--debug-mode' }
+    Invoke-Tool $aapt ($link + $resources)
 }
 
 function Build-Classes {
@@ -144,14 +161,15 @@ function Build-Package {
 
     $loose = Join-Path $stage 'loose.apk'
     $aligned = Join-Path $stage 'aligned.apk'
-    Invoke-Tool 'jar' @('--update', '--file', $loose, '--no-manifest', '--no-compress', '-C', $pack, '.')
+    Invoke-Tool 'jar' @('--update', '--file', $loose, '--no-manifest', '-C', $pack, '.')
     Invoke-Tool (Join-Path $tools 'zipalign.exe') @('-P', '16', '-f', '4', $loose, $aligned)
 
-    if (-not (Test-Path $key)) {
+    if (-not $Ship -and -not (Test-Path $key)) {
         Invoke-Tool 'keytool' @('-genkeypair', '-keystore', $key, '-storepass', 'yoru-debug', '-alias', 'yoru',
             '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000', '-dname', 'CN=Yoru debug')
     }
-    Invoke-Tool (Join-Path $tools 'apksigner.bat') @('sign', '--ks', $key, '--ks-pass', 'pass:yoru-debug',
+    $pass = if ($Ship) { 'env:YORU_ANDROID_KEY_PASS' } else { 'pass:yoru-debug' }
+    Invoke-Tool (Join-Path $tools 'apksigner.bat') @('sign', '--ks', $key, '--ks-pass', $pass,
         '--v4-signing-enabled', 'false', '--out', $apk, $aligned)
 }
 

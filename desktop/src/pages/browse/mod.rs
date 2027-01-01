@@ -1,3 +1,4 @@
+mod deck;
 mod faces;
 mod feed;
 mod going;
@@ -36,6 +37,7 @@ use crate::parts::controls::{notice, skeleton};
 use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
 use crate::parts::layers;
+use crate::parts::settle::{settle, slot};
 use crate::parts::shelf::heading;
 use crate::parts::{BAR, Space, below, on_phone};
 use crate::rules::search::{Filter, PAGE_WAIT, Query, link_in, searches};
@@ -80,7 +82,6 @@ pub struct Browse {
     closing: Task<()>,
     link: Going,
     linked: String,
-    luck: Going,
     plan: Plan,
     shaped: Option<(Space, String)>,
     laid: Rc<Cell<Laid>>,
@@ -197,7 +198,6 @@ impl Browse {
             closing: Task::ready(()),
             link: Going::Idle,
             linked: String::new(),
-            luck: Going::Idle,
             plan: Plan::default(),
             shaped: None,
             laid: Rc::default(),
@@ -827,9 +827,8 @@ impl Render for Browse {
             .pr(u(space.class.side()))
             .flex()
             .flex_col()
-            .gap(u(8.))
             .child(top_line)
-            .children(troubles);
+            .child(slot("troubles", (!troubles.is_empty()).then(|| div().pt(u(8.)).children(troubles))));
         let body = div()
             .tab_group()
             .tab_index(2)
@@ -841,7 +840,13 @@ impl Render for Browse {
             .flex()
             .flex_col()
             .children(count.map(|count| div().pb(u(8.)).child(count)))
-            .when(!notes.is_empty(), |body| body.child(div().pb(u(16.)).flex().flex_col().gap(u(8.)).children(notes)))
+            .child(
+                settle("notes", notes.len() as u64, {
+                    let some = !notes.is_empty();
+                    div().when(some, |all| all.pb(u(16.)).flex().flex_col().gap(u(8.)).children(notes))
+                })
+                .by_itself(),
+            )
             .child(div().relative().w_full().child(self.measure(|laid, top, _| laid.grid_top = top, page)))
             .when(!view.faces.is_empty(), |body| body.child(self.grid(drawn, space, window, cx)))
             .children(self.tail(window, cx));

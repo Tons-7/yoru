@@ -111,6 +111,9 @@ impl Dock {
 
     pub fn stay(&mut self, stays: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.stays = stays;
+        if let Some((_, list)) = &self.list {
+            list.update(cx, |list, _| list.on_page = stays);
+        }
         cx.defer_in(window, |dock, window, cx| dock.follow(window, cx));
         self.tell(cx);
         cx.notify();
@@ -148,8 +151,9 @@ impl Dock {
         }
         let show = playing.anime_id;
         let list = cx.new(|cx| Episodes::beside(show, playing.episode, window, cx));
-        let desk = self.desk.clone();
+        let (desk, stays) = (self.desk.clone(), self.stays);
         list.update(cx, |list, _| {
+            list.on_page = stays;
             list.on_play(move |episode, _, cx| {
                 let pick = Pick { anime_id: show, episode };
                 desk.update(cx, |desk, cx| {
@@ -213,7 +217,15 @@ impl Dock {
     }
 
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.turn(!self.open, window, cx);
+        if !self.open && self.tab == Tab::Chat {
+            self.tab = Tab::Episodes;
+        }
+        if self.open && self.tab == Tab::Chat {
+            self.tab = Tab::Episodes;
+            self.follow(window, cx);
+        } else {
+            self.turn(!self.open, window, cx);
+        }
         kept::keep_dock(self.open, cx);
         if self.open {
             self.go_in(window, cx);
@@ -245,9 +257,11 @@ impl Dock {
         let hide = self.chatting();
         kept::keep(CHAT, if hide { "false" } else { "true" }, cx);
         if hide {
-            self.tab = Tab::Episodes;
-            let stays = kept::dock_open(cx);
-            self.turn(stays, window, cx);
+            let stays = kept::dock_open(cx) || self.stays;
+            if stays {
+                self.tab = Tab::Episodes;
+            }
+            self.turn(kept::dock_open(cx), window, cx);
         } else {
             self.tab = Tab::Chat;
             self.turn(true, window, cx);

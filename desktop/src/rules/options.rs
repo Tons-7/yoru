@@ -155,6 +155,10 @@ impl Facts<'_> {
         self.update.is_some_and(|update| update.fixed)
     }
 
+    fn updated_by_hand(&self) -> bool {
+        self.update.is_some_and(|update| update.fixed && !matches!(update.current.as_str(), "" | "dev"))
+    }
+
     fn told_ago(&self, at: i64) -> String {
         self.ago.map(|ago| ago(at)).unwrap_or_default()
     }
@@ -972,7 +976,7 @@ fn voice_hint(facts: &Facts) -> String {
     let usual = Keymap::default();
     let keys = facts.keys.unwrap_or(&usual);
     let hint = "Lifts dialogue over music and effects.";
-    if keys.key(Action::Voice).is_empty() {
+    if cfg!(target_os = "android") || keys.key(Action::Voice).is_empty() {
         return hint.into();
     }
     format!("{hint} Press {} in the player.", keys.hint(Action::Voice))
@@ -1499,6 +1503,9 @@ pub fn update_percent(update: &Update) -> Option<i64> {
 
 fn update_line(facts: &Facts) -> String {
     let Some(update) = facts.update else { return String::new() };
+    if facts.updated_by_hand() {
+        return format!("Yoru {}", update.current);
+    }
     let version = if update.staged.is_empty() { newest(update) } else { &update.staged };
     match update.stage {
         UpdateStage::Downloading => match update_percent(update) {
@@ -1521,6 +1528,9 @@ fn update_line(facts: &Facts) -> String {
 
 fn update_hint(facts: &Facts) -> String {
     let Some(update) = facts.update else { return String::new() };
+    if facts.updated_by_hand() {
+        return "To update, install a newer Yoru over this one.".into();
+    }
     let mut parts = Vec::new();
     if update.available && !update.check_error.is_empty() {
         parts.push(format!("Could not check again: {}.", update.check_error));
@@ -1586,6 +1596,9 @@ fn update_auto_hint(facts: &Facts) -> String {
 }
 
 fn update_auto_open(facts: &Facts) -> Open {
+    if facts.updated_by_hand() {
+        return Open::No("It can't update itself.");
+    }
     if facts.built_from_source() { Open::Off("Built from source.") } else { off_elsewhere(facts) }
 }
 
@@ -2112,7 +2125,7 @@ pub static GROUPS: [Group; 42] = [
             )
             .kept(Kept::Server("display.theme"))
             .buttons(&["Change", "Done"])
-            .default("blurple")
+            .default("moon")
             .live(|_| Theme::ALL.map(|theme| pick(theme.id(), theme.name())).to_vec())
             .read(|f| Theme::of(f.word("display.theme")).id().into())
             .since("2026.12.02"),
@@ -3284,7 +3297,10 @@ pub static GROUPS: [Group; 42] = [
                 .buttons(&["Check now", "Download", "Try again", "Restart to update"])
                 .titled(update_line)
                 .told(update_hint)
-                .open(|f| if f.built_from_source() { Open::No("Built from source.") } else { Open::Yes }),
+                .open(|f| {
+                    let no = f.built_from_source() && !f.updated_by_hand();
+                    if no { Open::No("Built from source.") } else { Open::Yes }
+                }),
             switch(
                 "update.auto",
                 true,
@@ -3313,7 +3329,7 @@ pub static GROUPS: [Group; 42] = [
     })
     .told(|f| {
         let released = "Updates replace only the app. Downloads, settings and history stay.";
-        text(f.built_from_source(), "Development build: updates aren't checked.", released)
+        text(f.built_from_source() && !f.updated_by_hand(), "Development build: updates aren't checked.", released)
     })
     .open(|f| once_known(f.update)),
     Group::new(
@@ -3982,8 +3998,35 @@ pub fn streaming(facts: &Facts, net: Net, sitting: Option<Sitting>, lowered: Opt
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Crossed {
+    Nothing,
+    Back,
+    Stops,
+    Goes { smaller: bool },
+}
+
+pub fn crossed(now: &Streaming, net: Net, stopped: bool, told: bool) -> Crossed {
+    match now.card {
+        None if stopped || told => Crossed::Back,
+        Some(AwayCard::WifiOnly) if !stopped => Crossed::Stops,
+        Some(AwayCard::Ask) if !told => {
+            Crossed::Goes { smaller: !net.alone && now.step.as_deref() != Some(DATA_SAVER) }
+        }
+        _ => Crossed::Nothing,
+    }
+}
+
+pub fn kept_answer(sitting: Sitting) -> &'static str {
+    match sitting {
+        Sitting::Full => "full",
+        Sitting::Saver => "saver",
+    }
+}
+
 pub struct AwayWords {
     pub title: &'static str,
+    pub remembers: bool,
     pub text: String,
     pub buttons: Vec<(&'static str, Option<Sitting>)>,
 }
@@ -4013,7 +4056,7 @@ pub fn away_words(card: AwayCard, net: Net, original: f64, seconds: f64) -> Away
         buttons.insert(usize::from(card == AwayCard::Ask), (small, Some(Sitting::Saver)));
     }
     buttons.push((cancel, None));
-    AwayWords { title, text, buttons }
+    AwayWords { title, remembers: card == AwayCard::Ask, text, buttons }
 }
 
 pub fn restart_lines(fresh: Option<&Update>) -> Vec<String> {
@@ -4035,11 +4078,8 @@ pub fn restarting_words(seconds: u64) -> (&'static str, &'static str) {
 
 pub const PAGE_PROBLEM: (&str, &str) = ("This page hit a problem", "Reloading usually fixes it.");
 pub const NOT_FOUND: (&str, &str) = ("That page does not exist.", "The link may be old, or the show was removed.");
-pub const PAIR_AGAIN: (&str, &str) = (
-    "This device needs pairing again",
-    "The link it was using was signed out. Press Reload for a code, then type it on the computer running Yoru, in \
-     Settings › Devices, under Pair a device.",
-);
+pub const SIGNED_OUT: (&str, &str) = ("Signed out", "The PC signed this device out. Pair it again to carry on.");
+pub const SIGNED_OUT_PAGE: &str = "The PC signed this device out. Tap the red phone at the top to pair it again.";
 
 pub fn unreachable_words(online: bool) -> &'static str {
     if online {
@@ -4322,6 +4362,28 @@ mod tests {
         assert!(said.text.starts_with("The file is about") && !said.text.contains("saver"), "{}", said.text);
         let away = away_words(AwayCard::Ask, Net { away: true, ..Net::default() }, 1.5e9, 1440.);
         assert_eq!((away.title, away.buttons.len()), ("You're away from home", 3));
+        let wifi = away_words(AwayCard::WifiOnly, net(Some(true)), 1.5e9, 1440.);
+        assert!(said.remembers && !wifi.remembers);
+        let kept = [Sitting::Full, Sitting::Saver].map(kept_answer);
+        assert_eq!(kept, ["full", "saver"]);
+        assert_eq!(mobile_choices(false).iter().filter(|choice| kept.contains(&choice.value.as_str())).count(), 2);
+    }
+
+    #[test]
+    fn leaving_the_wifi_in_the_middle_follows_the_setting() {
+        let net = Net { alone: false, away: true, mobile: Some(true) };
+        let on = |card, step: Option<&str>| Streaming { step: step.map(String::from), card };
+        let wifi = on(Some(AwayCard::WifiOnly), None);
+        assert_eq!(crossed(&wifi, net, false, false), Crossed::Stops);
+        assert_eq!(crossed(&wifi, net, true, false), Crossed::Nothing);
+        let ask = on(Some(AwayCard::Ask), None);
+        assert_eq!(crossed(&ask, net, false, false), Crossed::Goes { smaller: true });
+        assert_eq!(crossed(&ask, Net { alone: true, ..net }, false, false), Crossed::Goes { smaller: false });
+        let small = on(Some(AwayCard::Ask), Some("480"));
+        assert_eq!(crossed(&small, net, false, false), Crossed::Goes { smaller: false });
+        assert_eq!(crossed(&ask, net, false, true), Crossed::Nothing);
+        assert_eq!(crossed(&on(None, None), net, true, false), Crossed::Back);
+        assert_eq!(crossed(&on(None, Some("480")), net, false, false), Crossed::Nothing);
     }
 
     #[test]

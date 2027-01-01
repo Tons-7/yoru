@@ -9,16 +9,17 @@ use crate::actions::{Choose, Show, choose_release};
 use crate::nav;
 use crate::player::panels::desk::Tune;
 use crate::player::panels::{Cannot, Did, Do, Facts, Moment, Playing, Track, Tracks, Words, room};
+use crate::rules::options::encoder_name;
 use crate::rules::watching::By;
 use crate::server::Client;
 use crate::server::episodes::Audio;
-use crate::server::stream::Stream;
+use crate::server::stream::{Plan, Stream, Track as Sent};
 use crate::state::places::Watch as Place;
 use crate::state::store::{Change, here};
 use crate::state::undo;
 use crate::system::browser;
 use crate::video::sharper::{self, Level, Mode, Stage as Sharp};
-use crate::video::smooth::{self, Here, Rate, Stage as Motion};
+use crate::video::smooth::{self, Rate, Stage as Motion};
 use crate::video::voice::{Boost, Settings};
 use crate::video::{AnyTrack, Brightening, Own, Softening, Stage, Status, files, titles_name};
 
@@ -114,13 +115,8 @@ fn sound(tune: &Tune) -> Settings {
 }
 
 fn motion(tune: &Tune, screen: f64) -> smooth::Wish {
-    let here = match tune.smooth_here.as_str() {
-        "off" => Here::Off,
-        "on" => Here::On,
-        _ => Here::Auto,
-    };
-    let (on, rate) = (here.runs(tune.smooth), rate_of(&tune.rate));
-    smooth::Wish { on, rate, held: tune.held, screen, ..smooth::Wish::default() }
+    let rate = rate_of(&tune.rate);
+    smooth::Wish { on: tune.smooths(), rate, held: tune.held, screen, ..smooth::Wish::default() }
 }
 
 fn sharpened(tune: &Tune) -> sharper::Wish {
@@ -138,8 +134,7 @@ fn sharpened(tune: &Tune) -> sharper::Wish {
         "full" => Some(Level::Full),
         _ => None,
     };
-    let on = tune.sharper_here != "off" && (level.is_some() || tune.sharper);
-    sharper::Wish { on, mode, level }
+    sharper::Wish { on: tune.sharpens(), mode, level }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -247,6 +242,7 @@ fn tracks(status: &Status, chosen: Audio, shown: Option<i32>, made: Option<&Stre
         words: made.map_or_else(|| some_of(status, "Subtitles"), converted::words),
         shown: words_of(shown),
         unshown: made.map(converted::unshown).unwrap_or_default(),
+        ..Tracks::default()
     }
 }
 
@@ -269,6 +265,62 @@ fn source_words(status: &Status) -> String {
     words.join(" · ")
 }
 
+fn told_words(words: impl IntoIterator<Item = String>) -> String {
+    words.into_iter().filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+fn heard_in(made: &Stream) -> Option<&Sent> {
+    made.audio.get(usize::try_from(made.audio_track).ok()?)
+}
+
+fn made_from(made: &Stream) -> Option<String> {
+    let video = made.video.as_ref()?;
+    let when = |on: bool, words: String| if on { words } else { String::new() };
+    let range = match video.transfer.as_str() {
+        _ if video.dv_profile > 0 => format!("Dolby Vision {}", video.dv_profile),
+        "smpte2084" => "HDR10".into(),
+        "arib-std-b67" => "HLG".into(),
+        _ => String::new(),
+    };
+    let woven = matches!(video.field_order.as_str(), "tt" | "bb" | "tb" | "bt");
+    let sound = heard_in(made);
+    Some(told_words([
+        codec_name(&video.codec),
+        video.profile.clone(),
+        when(video.width > 0 && video.height > 0, format!("{}×{}", video.width, video.height)),
+        when(video.bit_depth > 0, format!("{}-bit", video.bit_depth)),
+        range,
+        when(woven, "interlaced".into()),
+        sound.map(|track| codec_name(&track.codec)).unwrap_or_default(),
+        sound.filter(|track| track.channels > 0).map(|track| format!("{} ch", track.channels)).unwrap_or_default(),
+    ]))
+}
+
+fn encoder_words(plan: &Plan) -> String {
+    let codec = &plan.video_codec;
+    if plan.video_copy || codec.is_empty() { String::new() } else { format!("{} ({codec})", encoder_name(codec)) }
+}
+
+fn sent_words(made: &Stream) -> String {
+    let plan = &made.plan;
+    let picture = match plan.video_codec.split_once('_') {
+        _ if plan.video_copy => made.video.as_ref().map(|track| codec_name(&track.codec)).unwrap_or_default(),
+        Some((codec @ ("hevc" | "av1"), _)) => codec_name(codec),
+        _ => codec_name("h264"),
+    };
+    let layout = match plan.channels {
+        0 => String::new(),
+        2 => "stereo".into(),
+        channels => format!("{channels} ch"),
+    };
+    let codec = if plan.audio_codec.is_empty() { "aac" } else { &plan.audio_codec };
+    let sound = match plan.audio_copy {
+        true => heard_in(made).map(|track| codec_name(&track.codec)).unwrap_or_default(),
+        false => format!("{} {layout}", codec_name(codec)).trim().to_string(),
+    };
+    told_words([picture, sound])
+}
+
 fn facts(core: &Core, status: &Status, wish: smooth::Wish, mode: &str) -> Facts {
     let picture = status.tracks.iter().find(|track| track.size.1 > 0);
     let fps = picture.map_or(0., |track| track.rate);
@@ -277,14 +329,23 @@ fn facts(core: &Core, status: &Status, wish: smooth::Wish, mode: &str) -> Facts 
     let known = fps > 0. && wish.screen > 0.;
     let rates = if known { smooth::choices(wish.screen, fps) } else { Vec::new() };
     let word = |rate: Rate| RATES.into_iter().find(|(_, known)| *known == rate).map_or("auto", |(word, _)| word);
+    let made = core.made().filter(|_| !core.plays_saved());
+    let method = match (made, core.saved_quality()) {
+        (Some(made), _) => converted::method(&made.plan, core.asked()),
+        (None, Some(step)) => saved_copy(step),
+        (None, None) => METHOD.into(),
+    };
     Facts {
         height: picture.map_or(0, |track| i64::from(track.size.1)),
         fps,
         shown_fps: (motion.shown > 0).then_some(f64::from(motion.shown)),
         screen: wish.screen,
         best_screen: core.screen().map_or(0., |screen| screen.best_rate()),
-        method: core.made().map_or_else(|| METHOD.into(), |made| converted::method(&made.plan, core.asked()).into()),
-        source: source_words(status).into(),
+        method: method.into(),
+        source: made.and_then(made_from).unwrap_or_else(|| source_words(status)).into(),
+        encoder: made.map(|made| encoder_words(&made.plan)).unwrap_or_default().into(),
+        sent: made.map(sent_words).unwrap_or_default().into(),
+        network: core.network(status.length),
         picture: core.screen().map(|screen| softened_words(&screen.softening())).unwrap_or_default(),
         hdr: core
             .screen()
@@ -302,6 +363,10 @@ fn facts(core: &Core, status: &Status, wish: smooth::Wish, mode: &str) -> Facts 
     }
 }
 
+pub fn saved_copy(step: &str) -> String {
+    format!("Saved copy, {step}p")
+}
+
 fn playing(core: &Core, away: bool) -> Playing {
     let facts = core.facts();
     let Some(place) = core.place() else {
@@ -314,9 +379,12 @@ fn playing(core: &Core, away: bool) -> Playing {
         title: facts.title.clone(),
         stream: core.opened().map(|opened| opened.id.clone()).unwrap_or_default(),
         local: session.source == "local",
+        saved: core.plays_saved(),
+        step: core.saved_quality().unwrap_or_default().into(),
         source: session.stream_url,
         hash: session.info_hash,
         release: session.title.into(),
+        picked: place.release.clone(),
         size: session.size,
         away,
         first_or_last: facts.first_or_last,
@@ -367,7 +435,10 @@ impl Player {
         if moment.length <= 0. {
             moment.position = core.starts_at();
         }
-        let tracks = tracks(&status, core.chosen_audio(cx), core.titles(), core.made());
+        let tracks = Tracks {
+            one_voice: core.saved_quality().is_some(),
+            ..tracks(&status, core.chosen_audio(cx), core.titles(), core.made())
+        };
         let facts = facts(core, &status, wish, &tune.mode);
         let keeping = core.screen().map(|screen| {
             let sharper = screen.sharper();
@@ -484,6 +555,7 @@ impl Player {
                     self.toggle_dock(window, cx);
                 }
             }
+            Do::Reopen => self.core.update(cx, |core, cx| core.open_here_again(cx)),
             Do::Outside => self.open_outside(cx),
             Do::ToShow => self.to_show(window, cx),
             Do::Say(words) => self.say_for(words.clone(), super::LONG_NOTICE, cx),
@@ -528,13 +600,32 @@ impl Player {
         why_not_cast(self.core.read(cx).room().on, yoru.is_here(), yoru.base())
     }
 
-    pub fn cast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn cast_address(&mut self, cx: &mut Context<Self>) -> Option<String> {
         let place = self.core.read(cx).place().map(|place| (place.show, place.episode));
-        let Some((show, episode)) = place.filter(|_| self.cannot_cast(cx).is_none()) else { return };
+        let (show, episode) = place.filter(|_| self.cannot_cast(cx).is_none())?;
         if crate::hidden() {
-            return self.say("No casting in a hidden run", cx);
+            self.say("No casting in a hidden run", cx);
+            return None;
         }
-        let address = format!("{}/watch/{show}/{episode}", here(cx).read(cx).yoru().base().trim_end_matches('/'));
+        Some(format!("{}/watch/{show}/{episode}", here(cx).read(cx).yoru().base().trim_end_matches('/')))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn airplay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(address) = self.cast_address(cx) else { return };
+        self.core.update(cx, |core, cx| core.set_playing(false, cx));
+        if let Err(why) = browser::open_in_safari(&address) {
+            eprintln!("airplay: {why}");
+            undo::warn("Couldn't open Safari", None, cx);
+            return;
+        }
+        self.end_full_screen(window);
+        nav::stop(window, cx);
+        undo::say("Opened in Safari. Press AirPlay there to choose the TV.", cx);
+    }
+
+    pub fn cast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(address) = self.cast_address(cx) else { return };
         let Some((browser, program)) = browser::that_casts() else {
             undo::warn(NO_BROWSER, None, cx);
             return;
@@ -612,6 +703,31 @@ mod tests {
         assert_eq!(why_not_cast(false, false, "https://name.duckdns.org"), None);
         assert_eq!(why_not_cast(false, false, "http://192.168.1.5:4321"), Some(NOT_SAFE));
         assert_eq!(why_not_cast(true, true, "http://127.0.0.1:4321"), Some(NOT_IN_A_ROOM));
+    }
+
+    #[test]
+    fn a_converted_file_tells_what_it_was_and_what_is_sent() {
+        let video = Sent {
+            codec: "hevc".into(),
+            profile: "Main 10".into(),
+            width: 1920,
+            height: 1080,
+            bit_depth: 10,
+            transfer: "smpte2084".into(),
+            field_order: "tt".into(),
+            ..Sent::default()
+        };
+        let sound = Sent { codec: "flac".into(), channels: 6, ..Sent::default() };
+        let plan = Plan { video_codec: "h264_nvenc".into(), audio_codec: "aac".into(), channels: 2, ..Plan::default() };
+        let made = Stream { video: Some(video), audio: vec![sound], plan, ..Stream::default() };
+        let source = "HEVC · Main 10 · 1920×1080 · 10-bit · HDR10 · interlaced · FLAC · 6 ch";
+        assert_eq!(made_from(&made).as_deref(), Some(source));
+        assert_eq!(encoder_words(&made.plan), "NVIDIA (h264_nvenc)");
+        assert_eq!(sent_words(&made), "H.264 · AAC stereo");
+        let copied = Plan { video_copy: true, audio_copy: true, ..Plan::default() };
+        assert_eq!(encoder_words(&copied), "");
+        assert_eq!(sent_words(&Stream { plan: copied, ..made }), "HEVC · FLAC");
+        assert_eq!(made_from(&Stream::default()), None);
     }
 
     #[test]

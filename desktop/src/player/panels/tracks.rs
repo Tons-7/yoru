@@ -26,6 +26,7 @@ use crate::state::undo;
 use crate::video::SubtitleLook;
 
 const NO_DUB: &str = "There is no English dub of this episode.";
+const ONE_VOICE: &str = "This saved copy has no English dub. A smaller copy keeps one voice.";
 const NOT_OPEN: &str = "The episode's tracks show here once it opens.";
 const NO_WORDS: &str = "This release has no subtitle tracks.";
 const PICTURES: &str = "Picture subtitles keep the look they were made with.";
@@ -234,7 +235,7 @@ impl TracksPanel {
             .child(japanese)
             .child(dub)
             .child(either)
-            .when(tracks.no_dub, |all| all.child(bad(NO_DUB, look)))
+            .when(tracks.no_dub, |all| all.child(bad(if tracks.one_voice { ONE_VOICE } else { NO_DUB }, look)))
             .when(!rows.is_empty(), |all| {
                 all.child(line(look)).child(heading("Its tracks", EPISODE, look)).children(rows)
             })
@@ -415,23 +416,10 @@ impl TracksPanel {
             )
             .when(!pictures, |all| {
                 let options = [("false", "Low"), ("true", "Raised")];
-                all.child(
-                    div()
-                        .pt(u(8.))
-                        .px(u(12.))
-                        .flex()
-                        .items_center()
-                        .gap(u(12.))
-                        .child(div().flex_1().min_w_0().small_words().text_color(look.muted).child("Position"))
-                        .child(
-                            div().flex_none().w(u(200.)).child(
-                                segments("place", "Position", options, tune.raised.to_string(), move |value, _, cx| {
-                                    place.update(cx, |desk, cx| desk.save("subtitle.raise", value, cx));
-                                })
-                                .bare(),
-                            ),
-                        ),
-                )
+                let choose = segments("place", "Position", options, tune.raised.to_string(), move |value, _, cx| {
+                    place.update(cx, |desk, cx| desk.save("subtitle.raise", value, cx));
+                });
+                all.child(beside("Position", "", choose.bare(), look))
             })
             .child(self.delay(look, cx))
     }
@@ -457,36 +445,55 @@ impl TracksPanel {
             })
         });
         let kept_words = if kept.is_some_and(|kept| kept != 0.) && !differs { SHOW } else { EPISODE };
-        div()
-            .child(heading("Delay", kept_words, look))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(8.))
-                    .px(u(12.))
-                    .child(icon_button("earlier", "minus", "Subtitles earlier").on_click(step(-DELAY_STEP)))
-                    .child(
-                        div()
-                            .id("delay")
-                            .role(Role::Status)
-                            .aria_label(format!("Subtitle delay {}", delay_words(delay)))
-                            .w(u(72.))
-                            .text_center()
-                            .strong_words()
-                            .text_color(look.text)
-                            .child(delay_words(delay))
-                            .test_support(),
-                    )
-                    .child(icon_button("later", "plus", "Subtitles later").on_click(step(DELAY_STEP)))
-                    .when(delay != 0., |row| {
-                        row.child(button("no-delay", "Reset").plain().on_click(move |_, _, cx| {
-                            reset.update(cx, |desk, cx| desk.set_delay(0., cx));
-                        }))
-                    }),
-            )
-            .children(keep)
+        let told = div()
+            .id("delay")
+            .role(Role::Status)
+            .aria_label(format!("Subtitle delay {}", delay_words(delay)))
+            .flex_1()
+            .min_w_0()
+            .text_center()
+            .whitespace_nowrap()
+            .label_words()
+            .text_color(look.control_text)
+            .child(delay_words(delay))
+            .test_support();
+        let steps = div()
+            .flex()
+            .items_center()
+            .p(u(2.))
+            .rounded(u(10.))
+            .bg(look.card)
+            .border_1()
+            .border_color(look.line)
+            .child(icon_button("earlier", "minus", "Subtitles earlier").plain().on_click(step(-DELAY_STEP)))
+            .child(told)
+            .child(icon_button("later", "plus", "Subtitles later").plain().on_click(step(DELAY_STEP)));
+        let undo = (delay != 0.).then(|| {
+            div().flex().justify_end().px(u(12.)).pt(u(4.)).child(button("no-delay", "Reset delay").plain().on_click(
+                move |_, _, cx| {
+                    reset.update(cx, |desk, cx| desk.set_delay(0., cx));
+                },
+            ))
+        });
+        div().pb(u(8.)).child(beside("Delay", kept_words, steps, look)).children(undo).children(keep)
     }
+}
+
+fn beside(label: &'static str, reach: &'static str, control: impl IntoElement, look: &Look) -> Div {
+    div()
+        .pt(u(12.))
+        .px(u(12.))
+        .flex()
+        .items_center()
+        .gap(u(12.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(div().small_words().text_color(look.muted).child(label))
+                .when(!reach.is_empty(), |all| all.child(div().tiny_words().text_color(look.quiet).child(reach))),
+        )
+        .child(div().flex_none().w(u(200.)).child(control))
 }
 
 fn sounds_rows(desk: &Entity<Desk>, sounds: &[Track], chosen: Option<i32>) -> Vec<AnyElement> {

@@ -11,17 +11,35 @@ struct yp_feed {
     double last;
 };
 
+static const enum AVCodecID NEWER[] = {
+    [YP_H264] = AV_CODEC_ID_H264,
+    [YP_HEVC] = AV_CODEC_ID_HEVC,
+    [YP_AV1] = AV_CODEC_ID_AV1,
+    [YP_VP9] = AV_CODEC_ID_VP9,
+};
+
+static const enum AVCodecID OLDER[] = {
+    AV_CODEC_ID_MPEG4, AV_CODEC_ID_MSMPEG4V1, AV_CODEC_ID_MSMPEG4V2, AV_CODEC_ID_MSMPEG4V3, AV_CODEC_ID_H263,
+    AV_CODEC_ID_FLV1, AV_CODEC_ID_WMV1, AV_CODEC_ID_WMV2, AV_CODEC_ID_WMV3, AV_CODEC_ID_VC1,
+    AV_CODEC_ID_MPEG1VIDEO, AV_CODEC_ID_MPEG2VIDEO, AV_CODEC_ID_THEORA, AV_CODEC_ID_VP8,
+};
+
 static int32_t kind_of(enum AVCodecID id) {
-    switch (id) {
-    case AV_CODEC_ID_H264: return YP_H264;
-    case AV_CODEC_ID_HEVC: return YP_HEVC;
-    case AV_CODEC_ID_AV1: return YP_AV1;
-    case AV_CODEC_ID_VP9: return YP_VP9;
-    default: return YP_OTHER;
-    }
+    for (int at = YP_H264; at <= YP_VP9; at++)
+        if (NEWER[at] == id) return at;
+    for (int at = 0; at < (int)FF_ARRAY_ELEMS(OLDER); at++)
+        if (OLDER[at] == id) return YP_OLDER + at;
+    return YP_OTHER;
+}
+
+int yp_codec_of(int32_t kind) {
+    if (kind >= YP_H264 && kind <= YP_VP9) return NEWER[kind];
+    int32_t at = kind - YP_OLDER;
+    return at >= 0 && at < (int32_t)FF_ARRAY_ELEMS(OLDER) ? OLDER[at] : AV_CODEC_ID_NONE;
 }
 
 static const char *filter_for(enum AVCodecID id) {
+    if (id == AV_CODEC_ID_MPEG4) return "mpeg4_unpack_bframes";
     if (id == AV_CODEC_ID_H264) return "h264_mp4toannexb";
     if (id == AV_CODEC_ID_HEVC) return "hevc_mp4toannexb";
     return NULL;
@@ -57,6 +75,7 @@ int yp_shape_of(yv_media *media, int index, yp_shape *out) {
     out->bt2020 = has->color_primaries == AVCOL_PRI_BT2020 || has->color_space == AVCOL_SPC_BT2020_NCL;
     out->transfer = has->color_trc == AVCOL_TRC_SMPTE2084 ? 1 : has->color_trc == AVCOL_TRC_ARIB_STD_B67 ? 2 : 0;
     out->full_range = has->color_range == AVCOL_RANGE_JPEG;
+    out->tag = has->codec_tag;
     out->rate = rate.num && rate.den ? av_q2d(rate) : 0;
     shown_size(has, av_guess_sample_aspect_ratio(media->format, stream, NULL), out);
     return YV_OK;
@@ -132,6 +151,7 @@ int yp_feed_next(yp_feed *feed, yp_piece *out) {
     out->at = feed->last;
     out->bytes = feed->held->data;
     out->size = feed->held->size;
+    out->stamped = feed->held->pts != AV_NOPTS_VALUE;
     out->key = !!(feed->held->flags & AV_PKT_FLAG_KEY);
     return YV_OK;
 }

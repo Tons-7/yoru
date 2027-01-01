@@ -1,8 +1,10 @@
 use super::{own, pc};
+use crate::parts::on_phone;
 use crate::rules::options::Kind;
 use crate::state::places::Tab;
 
 pub const NEXT: &str = "2026.12.30";
+const HOW_PHONES_PLAY: &str = if cfg!(target_os = "android") { "How this phone plays" } else { "How phones play" };
 
 pub struct Group {
     pub tab: Tab,
@@ -70,6 +72,10 @@ pub const LEFT_LIST: [(&str, &[Tab]); 3] = [
     (here!(This), &[Tab::Downloads, Tab::Storage, Tab::Devices, Tab::Computer, Tab::About]),
 ];
 
+pub fn listed(tabs: &'static [Tab]) -> impl Iterator<Item = Tab> {
+    tabs.iter().copied().filter(|tab| !on_phone() || *tab != Tab::Computer)
+}
+
 pub fn icon(tab: Tab) -> &'static str {
     match tab {
         Tab::New => "sparkles",
@@ -124,7 +130,7 @@ pub const OWN: [OwnRow; 8] = [
         default: "1",
         choices: &[("0.8", "80%"), ("0.9", "90%"), ("1", "100%"), ("1.1", "110%"), ("1.25", "125%"), ("1.5", "150%")],
         title: "Size of everything",
-        about: "Also with Ctrl and plus, minus or 0.",
+        about: if cfg!(target_os = "android") { "" } else { "Also with Ctrl and plus, minus or 0." },
         words: "zoom scale text bigger smaller font large",
     },
     OwnRow {
@@ -161,12 +167,16 @@ pub const SAID: [(&str, &str); 23] = [
     ("Needs Auto next episode.", "Needs Play next by itself."),
     (
         "mpv and VLC play on this computer only; phones and TVs use the browser.",
-        concat!("mpv and VLC play on ", here!(), " only. Phones and TVs play in the browser."),
+        concat!("mpv and VLC play on ", here!(), " only. Other devices use Yoru's own player."),
     ),
     ("Change the player's keys on this device.", "Change the player's keys."),
     (
         "Sharpens the picture. Needs mpv or a browser with WebGPU; phones keep it off unless turned on there.",
-        "Sharpens the picture with Anime4K, in Yoru and mpv. Phones keep it off unless turned on there.",
+        if cfg!(target_os = "android") {
+            "Sharpens the picture with Anime4K. Uses more battery."
+        } else {
+            "Sharpens the picture with Anime4K, in Yoru and mpv. Phones keep it off unless turned on there."
+        },
     ),
     (
         "Dims sudden bright flashes, on every device, and in mpv from the next episode. Not in VLC, and not in \
@@ -178,7 +188,11 @@ pub const SAID: [(&str, &str); 23] = [
     ("Nothing alerts you until New episode alerts is on.", "Needs New episode alerts."),
     (
         "A new episode shows on this device, even with Yoru closed.",
-        "Also with the window closed, while Yoru keeps running.",
+        if cfg!(target_os = "android") {
+            "Also with Yoru closed."
+        } else {
+            "Also with the window closed, while Yoru keeps running."
+        },
     ),
     (
         "Your profile shows the show, episode and time left. Needs the Discord desktop app here; adult titles and \
@@ -409,7 +423,7 @@ pub static GROUPS: [Group; 45] = [
     ),
     Group {
         tab: Tab::Devices,
-        title: "How phones play",
+        title: HOW_PHONES_PLAY,
         about: "",
         words: "on mobile data streaming quality cellular wifi saver",
         folds: false,
@@ -448,7 +462,33 @@ pub static GROUPS: [Group; 45] = [
     folded(Tab::About, "Background jobs", "Syncing, release checks and data mirrors.", &[it("jobs")]),
 ];
 
-pub const NOT_ON_A_PHONE: [&str; 15] = [
+pub const NEVER_ON_A_PHONE: [&str; 16] = [
+    "keyboard-shortcuts",
+    "own.letters",
+    "own.menu",
+    "own.player_left",
+    "own.info_card",
+    "playback.player",
+    "playback.gpu_upscale",
+    "playback.gpu_hdr",
+    "playback.mpv_hwdec",
+    "playback.mpv_deband",
+    "window.mode",
+    "window.on_close",
+    "start-at-sign-in",
+    "start-menu",
+    "power.awake_watching",
+    "power.awake_downloading",
+];
+
+pub const NOT_ON_A_PHONE: [&str; 16] = [
+    "playback.anime4k_size",
+    "skip-finder",
+    "discord.enabled",
+    "discord.everywhere",
+    "folders",
+    "programs",
+    "converting",
     "allow-devices",
     "pairing-link",
     "pair-device",
@@ -458,12 +498,6 @@ pub const NOT_ON_A_PHONE: [&str; 15] = [
     "approval",
     "known-devices",
     "paired-devices",
-    "window.mode",
-    "window.on_close",
-    "start-at-sign-in",
-    "start-menu",
-    "power.awake_watching",
-    "power.awake_downloading",
 ];
 
 pub const PHONES_PLAY: &str = "On mobile data and Streaming quality are set on each phone, in its own Yoru.";
@@ -550,6 +584,13 @@ mod tests {
             assert_eq!(listed.iter().filter(|one| **one == tab).count(), 1, "{tab:?}");
             assert!(GROUPS.iter().any(|group| group.tab == tab), "{tab:?}");
             assert!(crate::assets::has_icon(icon(tab)), "{tab:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_phone_leaves_out_is_a_real_row() {
+        for id in NEVER_ON_A_PHONE.iter().chain(&NOT_ON_A_PHONE) {
+            assert!(ids().contains(id), "{id}");
         }
     }
 

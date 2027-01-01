@@ -1,21 +1,79 @@
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, GlobalElementId, InspectorElementId,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Div, Element, ElementId, GlobalElementId, InspectorElementId,
     LayoutId, Pixels, Style, Window, div, relative, size,
 };
 
+use super::motion;
+use crate::look::u;
+
 const TIME: Duration = Duration::from_millis(260);
+const CLOSES: Duration = Duration::from_millis(190);
 
 pub struct Settle {
     id: ElementId,
     key: u64,
+    by_itself: bool,
+    across: bool,
     child: AnyElement,
 }
 
+impl Settle {
+    pub fn by_itself(mut self) -> Self {
+        self.by_itself = true;
+        self
+    }
+}
+
 pub fn settle(id: impl Into<ElementId>, key: impl Into<u64>, child: impl IntoElement) -> Settle {
-    Settle { id: id.into(), key: key.into(), child: div().child(child).into_any_element() }
+    let child = div().child(child).into_any_element();
+    Settle { id: id.into(), key: key.into(), by_itself: false, across: false, child }
+}
+
+pub fn widens(id: impl Into<ElementId>, words: &str, child: impl IntoElement) -> Settle {
+    let mut key = DefaultHasher::new();
+    words.hash(&mut key);
+    let child = div().flex().child(child);
+    Settle { across: true, ..settle(id, key.finish(), child) }
+}
+
+pub fn slot(id: impl Into<ElementId>, child: Option<impl IntoElement>) -> Settle {
+    settle(id, child.is_some(), div().children(child)).by_itself()
+}
+
+pub fn folds(id: impl Into<ElementId>, gap: f32, child: Option<impl IntoElement>) -> Div {
+    let there = child.is_some();
+    let child = child.map(|child| div().pt(u(gap)).child(child));
+    div().w_full().child(settle(id, there, div().children(child)))
+}
+
+pub fn under(id: impl Into<ElementId>, gap: f32, child: Option<impl IntoElement>) -> Div {
+    div().w_full().child(slot(id, child.map(|child| div().pt(u(gap)).child(child))))
+}
+
+pub trait Beneath: IntoElement + Sized {
+    fn beneath(self, part: impl IntoElement) -> Div {
+        div().w_full().min_w_0().child(self).child(part)
+    }
+}
+
+impl<E: IntoElement> Beneath for E {}
+
+pub fn arrives(id: impl Into<ElementId>, here: bool, window: &mut Window, cx: &mut App) -> f32 {
+    let part = motion::here(id, here, motion::QUICK, window, cx);
+    match (window.last_input_was_keyboard(), here) {
+        (true, true) => 1.,
+        (true, false) => 0.,
+        _ => part,
+    }
+}
+
+pub fn takes_over(id: impl Into<ElementId>, here: bool, window: &mut Window, cx: &mut App) -> f32 {
+    let part = arrives(id, here, window, cx);
+    if here { 0.5 + 0.5 * part } else { 1. }
 }
 
 #[derive(Clone, Copy)]
@@ -54,27 +112,36 @@ impl Element for Settle {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, bool) {
-        let key = self.key;
-        let still = cx.reduce_motion();
+        let (key, across) = (self.key, self.across);
+        let still = cx.reduce_motion() || (!self.by_itself && window.last_input_was_keyboard());
         let own = id.expect("a settling part has an id");
         let seen = window.with_element_state(own, |seen: Option<Seen>, _| {
             let mut seen = seen.unwrap_or(Seen { key, ..Seen::default() });
             if std::mem::replace(&mut seen.key, key) != key {
-                seen.glide = seen.size.filter(|_| !still).map(|(_, from)| Glide { from, since: Instant::now() });
+                let from = seen.size.filter(|_| !still).map(|(wide, tall)| if across { wide } else { tall });
+                seen.glide = from.map(|from| Glide { from, since: Instant::now() });
             }
             seen.glide.take_if(|glide| glide.since.elapsed() >= TIME);
             (seen, seen)
         });
         let mut style = Style::default();
-        style.size.width = relative(1.).into();
+        if !self.across {
+            style.size.width = relative(1.).into();
+        }
         let (Some(glide), Some((wide, _))) = (seen.glide, seen.size) else {
             let child = self.child.request_layout(window, cx);
             return (window.request_layout(style, [child], cx), false);
         };
-        let room = size(AvailableSpace::Definite(wide), AvailableSpace::MinContent);
-        let goal = self.child.layout_as_root(room, window, cx).height;
-        let done = glide.since.elapsed().as_secs_f32() / TIME.as_secs_f32();
-        style.size.height = between(glide.from, goal, done).into();
+        let wide = if self.across { AvailableSpace::MaxContent } else { AvailableSpace::Definite(wide) };
+        let whole = self.child.layout_as_root(size(wide, AvailableSpace::MinContent), window, cx);
+        let goal = if self.across { whole.width } else { whole.height };
+        let time = if goal < glide.from { CLOSES } else { TIME };
+        let now = between(glide.from, goal, glide.since.elapsed().as_secs_f32() / time.as_secs_f32());
+        if self.across {
+            style.size = size(now.into(), whole.height.into());
+        } else {
+            style.size.height = now.into();
+        }
         style.flex_shrink = 0.;
         window.request_animation_frame();
         (window.request_layout(style, None, cx), true)

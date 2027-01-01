@@ -59,6 +59,10 @@ impl<L> Roll<L> {
             self.sizes = Rc::new(sizes);
         }
         (self.lines, self.tops, self.unit) = (lines, tops(heights), unit);
+        let (room, last) = (self.room(), (self.end() - self.room()).max(0.));
+        if room > 0. && !self.lines.is_empty() && self.scrolled() > last {
+            self.see(last);
+        }
     }
 
     pub fn scrolled(&self) -> f32 {

@@ -6,7 +6,8 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
 
 use super::super::button::icon_button;
-use super::super::{TARGET, icon};
+use super::super::settle::under;
+use super::super::{TARGET, icon, on_phone};
 use crate::look::{self, Words, u};
 
 type Cleared = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -102,7 +103,10 @@ impl RenderOnce for Field {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let look = look::of(cx).clone();
         let off = self.off.is_some();
-        self.state.update(cx, |state, _| state.set_clean_on_escape(self.clears && !off));
+        self.state.update(cx, |state, _| {
+            state.set_clean_on_escape(self.clears && !off);
+            state.set_context_menu_enabled(!on_phone());
+        });
         let state = self.state.read(cx);
         let filled = !state.value().is_empty();
         let focused = !off && state.presentation().focus_handle().is_focused(window);
@@ -136,15 +140,25 @@ impl RenderOnce for Field {
             .text_color(look.text)
             .when(self.centred, |input| input.text_center());
         let words = self.off.filter(|why| !why.is_empty()).unwrap_or(self.help);
-        div()
-            .id(self.id)
+        let error = self.error.map(|error| {
+            div()
+                .id("error")
+                .role(Role::Alert)
+                .aria_label(error.clone())
+                .flex()
+                .items_start()
+                .gap(u(6.))
+                .small_words()
+                .text_color(look.bad)
+                .child(icon("circle-alert").size(u(16.)).mt(u(1.)).text_color(look.bad))
+                .child(div().flex_1().min_w_0().child(error))
+                .test_support()
+        });
+        let body = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(u(4.))
-            .map(|all| match self.width {
-                Some(width) => all.w(u(width)).max_w_full().flex_none(),
-                None => all.w_full(),
-            })
             .when(self.label, |all| all.child(div().label_words().text_color(look.text).child(self.name.clone())))
             .child(
                 div().min_h(u(TARGET)).w_full().flex().items_center().child(
@@ -193,21 +207,15 @@ impl RenderOnce for Field {
                         .test_support(),
                 ),
             )
-            .when(!words.is_empty(), |all| all.child(div().small_words().text_color(look.muted).child(words)))
-            .children(self.error.map(|error| {
-                div()
-                    .id("error")
-                    .role(Role::Alert)
-                    .aria_label(error.clone())
-                    .flex()
-                    .items_start()
-                    .gap(u(6.))
-                    .small_words()
-                    .text_color(look.bad)
-                    .child(icon("circle-alert").size(u(16.)).mt(u(1.)).text_color(look.bad))
-                    .child(div().flex_1().min_w_0().child(error))
-                    .test_support()
-            }))
+            .when(!words.is_empty(), |all| all.child(div().small_words().text_color(look.muted).child(words)));
+        div()
+            .id(self.id)
+            .map(|all| match self.width {
+                Some(width) => all.w(u(width)).max_w_full().flex_none(),
+                None => all.w_full(),
+            })
+            .child(body)
+            .child(under("error-slot", 4., error))
     }
 }
 

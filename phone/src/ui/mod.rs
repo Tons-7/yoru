@@ -11,11 +11,11 @@ mod rules;
 #[cfg(not(feature = "app"))]
 #[path = "trial.rs"]
 mod shown;
-mod under;
-mod window;
 #[cfg(feature = "app")]
 #[path = "yoru.rs"]
 mod shown;
+mod under;
+mod window;
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{
-    App, Application, ApplicationHandle, ForegroundExecutor, Instant, Keystroke, Modifiers, PlatformTextSystem,
-    TouchEvent, TouchId, TouchPhase, point, px,
+    App, Application, ApplicationHandle, ForegroundExecutor, Instant, Keystroke, Modifiers, PinchEvent,
+    PlatformTextSystem, TouchEvent, TouchId, TouchPhase, point, px,
 };
 use ndk::native_window::NativeWindow;
 
@@ -35,7 +35,7 @@ use dispatcher::Dispatcher;
 use gpu::Glass;
 use letters::Letters;
 use platform::Phone;
-use rules::{Fingers, Step};
+use rules::{Fingers, Pinch, Pinched, Step};
 use shown::Inside;
 use window::Pane;
 
@@ -48,8 +48,10 @@ struct Ui {
     app: ApplicationHandle,
     pane: Rc<Pane>,
     fingers: RefCell<Fingers>,
+    pinch: RefCell<Pinch>,
     inside: Rc<Inside>,
     open: Rc<Cell<bool>>,
+    stands: Rc<Cell<bool>>,
 }
 
 thread_local! {
@@ -72,21 +74,25 @@ impl Ui {
             let inside = inside.clone();
             move |cx| inside.begin(cx)
         });
-        Ok(Self { app, pane, fingers: RefCell::default(), inside, open: Rc::default() })
+        let (open, stands) = (Rc::default(), Rc::default());
+        Ok(Self { app, pane, fingers: RefCell::default(), pinch: RefCell::default(), inside, open, stands })
     }
 
     fn open(&self) {
         if self.open.replace(true) {
             return;
         }
-        let (open, pane) = (self.open.clone(), self.pane.clone());
+        let (open, stands, pane) = (self.open.clone(), self.stands.clone(), self.pane.clone());
         self.with(|inside, cx| {
             let opened = inside.open(pane.clone(), cx);
             cx.spawn(async move |_| {
-                if let Err(error) = opened.await {
-                    open.set(false);
-                    log::error!("the window did not open: {error:#}");
-                    crate::say("Yoru can't be shown on this phone.");
+                match opened.await {
+                    Ok(_) => stands.set(true),
+                    Err(error) => {
+                        open.set(false);
+                        log::error!("the window did not open: {error:#}");
+                        crate::trouble(&format!("The window did not open: {error:#}"));
+                    }
                 }
                 pane.ask();
             })
@@ -108,14 +114,11 @@ fn sampled(time_ms: i64) -> Option<Instant> {
     Instant::now().checked_sub(Duration::from_millis(age.clamp(0, 1000) as u64))
 }
 
-pub fn begin(fonts: PathBuf) {
-    if ui().is_some() {
-        return;
+pub fn begin(fonts: PathBuf) -> Result<()> {
+    if ui().is_none() {
+        UI.set(Some(Rc::new(Ui::new(&fonts)?)));
     }
-    match Ui::new(&fonts) {
-        Ok(made) => UI.set(Some(Rc::new(made))),
-        Err(error) => log::error!("the app did not start: {error:#}"),
-    }
+    Ok(())
 }
 
 pub fn attach(window: NativeWindow, width: u32, height: u32, density: f32) {
@@ -138,6 +141,7 @@ pub fn touch(action: i32, pointer: i32, x: f32, y: f32, time_ms: i64) {
     let (position, timestamp) = (point(px(x / scale), px(y / scale)), sampled(time_ms));
     let steps = ui.fingers.borrow_mut().turn(action, pointer);
     for (id, step) in steps {
+        let pinched = ui.pinch.borrow_mut().turn(id, step, (x / scale, y / scale));
         let phase = match step {
             Step::Down => TouchPhase::Started,
             Step::Move => TouchPhase::Moved,
@@ -152,7 +156,21 @@ pub fn touch(action: i32, pointer: i32, x: f32, y: f32, time_ms: i64) {
             force: None,
             timestamp,
         });
-        if matches!(step, Step::Down) {
+        if let Some(Pinched { stage, by, at }) = pinched {
+            let phase = match stage {
+                Step::Down => TouchPhase::Started,
+                Step::Move => TouchPhase::Moved,
+                Step::Up => TouchPhase::Ended,
+                Step::Lost => TouchPhase::Cancelled,
+            };
+            ui.pane.pinch(PinchEvent {
+                position: point(px(at.0), px(at.1)),
+                delta: by,
+                modifiers: Modifiers::default(),
+                phase,
+            });
+        }
+        if matches!(step, Step::Down) && !ui.pinch.borrow().on() {
             let (pane, press) = (ui.pane.clone(), ui.pane.press_number());
             ui.with(|_, cx| {
                 cx.spawn(async move |cx| {
@@ -208,6 +226,12 @@ pub fn left() {
     }
 }
 
+pub fn returned() {
+    if let Some(ui) = ui() {
+        ui.with(Inside::returned);
+    }
+}
+
 pub fn run(on: bool) {
     if let Some(ui) = ui() {
         ui.inside.run(on);
@@ -248,8 +272,25 @@ pub fn elsewhere() -> bool {
     ui().is_some_and(|ui| ui.with(Inside::elsewhere))
 }
 
-pub fn served(started: Result<String, String>) {
+pub fn served(started: Result<(), String>) {
     if let Some(ui) = ui() {
         ui.with(|inside, cx| inside.served(started, cx));
     }
+}
+
+pub fn stopped() {
+    if let Some(ui) = ui() {
+        ui.with(Inside::stopped);
+    }
+}
+
+#[cfg(feature = "app")]
+pub fn network_changed() {
+    if let Some(ui) = ui() {
+        ui.with(Inside::network_changed);
+    }
+}
+
+pub fn stands() -> bool {
+    ui().is_some_and(|ui| ui.stands.get())
 }

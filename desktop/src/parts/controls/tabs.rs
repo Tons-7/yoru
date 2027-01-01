@@ -2,7 +2,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, Axis, Context, ElementId, KeyDownEvent, Role, ScrollHandle, SharedString, Window, canvas, div};
+use gpui::{
+    App, Axis, Bounds, Context, ElementId, Hsla, KeyDownEvent, Role, ScrollHandle, SharedString, Size, Window, canvas,
+    div, fill, linear_color_stop as stop, linear_gradient, point,
+};
 use gpui_kit::TestSupportExt as _;
 
 use super::super::button::icon_button;
@@ -12,6 +15,8 @@ use super::super::{TARGET, on_phone, ring_inside};
 use super::{Did, along, kept};
 use crate::look::{self, Words, u};
 use crate::rules::library::grouped;
+
+const FADE: f32 = 36.;
 
 struct Tab<T> {
     value: T,
@@ -68,6 +73,28 @@ impl Strip {
 fn ends(scroll: &ScrollHandle) -> (bool, bool) {
     let (offset, most) = (f32::from(scroll.offset().x), f32::from(scroll.max_offset().x));
     (offset < -1., -offset < most - 1.)
+}
+
+pub fn faded_ends(scroll: &ScrollHandle, page: Hsla) -> impl IntoElement + use<> {
+    let scroll = scroll.clone();
+    canvas(
+        |_, _, _| {},
+        move |at, _, window, _| {
+            let (before, after) = ends(&scroll);
+            let wide = gpui::px(FADE).min(at.size.width);
+            let high = Size { width: wide, height: at.size.height };
+            let ground = |way| linear_gradient(way, stop(page, 0.), stop(page.opacity(0.), 1.));
+            if before {
+                window.paint_quad(fill(Bounds::new(at.origin, high), ground(90.)));
+            }
+            if after {
+                let from = point(at.right() - wide, at.origin.y);
+                window.paint_quad(fill(Bounds::new(from, high), ground(270.)));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 impl<T: Clone + PartialEq + 'static> RenderOnce for PageTabs<T> {
@@ -186,6 +213,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for PageTabs<T> {
                             .children(tabs),
                     )
                     .child(spot.mark(look.accent, 1.))
+                    .child(faded_ends(&scroll, look.page))
                     .child(glide.wheel())
                     .child(
                         canvas(

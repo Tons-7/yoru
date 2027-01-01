@@ -8,21 +8,50 @@ use gpui::{App, Context, Entity, Global, SharedString, Task, Window};
 use crate::images;
 use crate::pages;
 use crate::pages::settings::own;
+use crate::parts;
 use crate::server::live::Stale;
 use crate::server::schedule::{Note, Which};
+use crate::server::settings::{Account, Tracker};
 use crate::server::shows::ListStatus;
 use crate::server::{Client, Place, Reply};
 use crate::state::{store, undo};
 use crate::system::link::Link;
 use crate::system::notify::{Alert, Button, Click, Notice, Notices, fresh, keep_picture};
-use crate::system::{News, post};
+use crate::system::{News, post, shell};
 
 const NEWEST: i64 = 100;
 const TEST: &str = "yoru-test";
 const NOTE: &str = "note=";
+#[cfg(target_os = "android")]
 const SEEN: &str = "alerts-seen";
+#[cfg(target_os = "android")]
 const LOOKS: usize = 24;
+#[cfg(target_os = "android")]
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
+const ASKS: usize = 30;
+const ASK_AGAIN: Duration = Duration::from_secs(1);
+const LOOKS_BACK: usize = 150;
+const LOOK_BACK: Duration = Duration::from_secs(2);
+const ROW: &str = "alerts-here";
+const ALLOW_FIRST: &str = "Allow notifications, then send the test again";
+
+pub const BLOCKED: &str = if cfg!(windows) {
+    "Blocked in Windows settings"
+} else if cfg!(target_os = "macos") {
+    "Blocked in Mac settings"
+} else if cfg!(target_os = "android") {
+    "Blocked in Android settings"
+} else {
+    "This computer can't show notifications right now"
+};
+
+const OPEN_SETTINGS: &str = if cfg!(windows) {
+    "Open Windows settings"
+} else if cfg!(target_os = "macos") {
+    "Open Mac settings"
+} else {
+    "Open Android settings"
+};
 
 struct Ready {
     notice: Notice,
@@ -131,13 +160,15 @@ pub fn show_without_window(place: &Place, ids: &[i64]) -> bool {
             .all(|ready| notices.show(&ready.notice).inspect_err(|error| eprintln!("alert: {error}")).is_ok())
 }
 
+#[cfg(any(target_os = "android", test))]
 fn since(notes: &[Note], seen: Option<i64>) -> (Vec<i64>, i64) {
     let newest = notes.iter().map(|note| note.id).max().or(seen).unwrap_or_default();
     let after = seen.unwrap_or(i64::MAX);
     (notes.iter().filter(|note| note.id > after && !note.read).map(|note| note.id).collect(), newest)
 }
 
-fn newest(yoru: &Client, wait: bool) -> Reply<Vec<Note>> {
+#[cfg(target_os = "android")]
+fn newest(yoru: &Client, wait: bool) -> crate::server::Reply<Vec<Note>> {
     for _ in 0..if wait { LOOKS } else { 0 } {
         std::thread::sleep(LOOK_AGAIN);
         let notes = yoru.notes(NEWEST, false)?;
@@ -148,6 +179,7 @@ fn newest(yoru: &Client, wait: bool) -> Reply<Vec<Note>> {
     yoru.notes(NEWEST, false).map(|notes| notes.items.to_vec())
 }
 
+#[cfg(target_os = "android")]
 pub fn check(place: &Place, show: bool) -> bool {
     let Some(file) = crate::state::folder(SEEN) else { return false };
     let notes = match newest(&Client::new(place.clone()), show) {
@@ -175,26 +207,57 @@ fn unmarked(link: &str) -> (&str, Option<i64>) {
     split.map_or((link, None), |(link, id)| (link, id.parse().ok()))
 }
 
-fn signed_in(link: &str) -> Option<(&'static str, &str)> {
+fn signed_in(link: &str) -> Option<(Tracker, &str)> {
     let (head, rest) = link.trim().split_once("://")?;
     let place = rest.strip_prefix("signed-in/").filter(|_| head.eq_ignore_ascii_case("yoru"))?;
     let (tracker, why) = place.split_once("?why=").unwrap_or((place, ""));
-    let name = match tracker.trim_end_matches('/') {
-        "anilist" => "AniList",
-        "mal" => "MyAnimeList",
+    let tracker = match tracker.trim_end_matches('/') {
+        "anilist" => Tracker::AniList,
+        "mal" => Tracker::MyAnimeList,
         _ => return None,
     };
-    Some((name, why))
+    Some((tracker, why))
+}
+
+fn sign_in_words(account: &Account, why: &str) -> Option<Result<String, String>> {
+    let stands = account.connected && !account.reconnect;
+    match why {
+        "" if stands => Some(Ok(format!("Signed in to {}", account.name))),
+        "declined" | "expired" | "refused" if !stands => {
+            Some(Err(pages::settings::sign_in_trouble(why, &account.name)))
+        }
+        _ => None,
+    }
+}
+
+fn tell_sign_in(tracker: Tracker, why: String, cx: &mut App) {
+    let yoru = store::here(cx).read(cx).yoru().clone();
+    let timer = cx.background_executor().clone();
+    let asked = cx.background_spawn(async move {
+        for _ in 0..ASKS {
+            match yoru.accounts() {
+                Err(fault) if fault.away() => timer.timer(ASK_AGAIN).await,
+                accounts => return accounts.ok(),
+            }
+        }
+        None
+    });
+    cx.spawn(async move |cx| {
+        let Some(accounts) = asked.await else { return };
+        let account = accounts.iter().find(|account| account.provider == tracker);
+        let Some(words) = account.and_then(|account| sign_in_words(account, &why)) else { return };
+        cx.update(|cx| match words {
+            Ok(words) => undo::say(words, cx),
+            Err(words) => undo::warn(words, None, cx),
+        });
+    })
+    .detach();
 }
 
 pub fn open(link: &str, window: &mut Window, cx: &mut App) {
-    if let Some((name, why)) = signed_in(link) {
-        if why.is_empty() {
-            undo::say(format!("Signed in to {name}"), cx);
-        } else {
-            undo::warn(pages::settings::sign_in_trouble(why, name), None, cx);
-        }
-        return store::make_old(Stale::everything(), cx);
+    if let Some((tracker, why)) = signed_in(link) {
+        store::make_old(Stale::everything(), cx);
+        return tell_sign_in(tracker, why.into(), cx);
     }
     let (link, id) = unmarked(link);
     if let Some(id) = id {
@@ -218,16 +281,116 @@ struct Held(Entity<Alerts>);
 
 impl Global for Held {}
 
+pub struct Blocked(bool);
+
+impl Global for Blocked {}
+
+struct Looking {
+    _task: Task<()>,
+}
+
+impl Global for Looking {}
+
+#[cfg(windows)]
+fn is_blocked() -> bool {
+    use crate::system::identity;
+    use windows::UI::Notifications::{NotificationSetting, ToastNotificationManager};
+    ToastNotificationManager::CreateToastNotifierWithId(&identity::APP.into())
+        .and_then(|notifier| notifier.Setting())
+        .is_ok_and(|setting| setting != NotificationSetting::Enabled)
+}
+
+#[cfg(target_os = "android")]
+fn is_blocked() -> bool {
+    shell::get().is_some_and(|shell| (shell.alerts_blocked)())
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn is_blocked() -> bool {
+    !allowed()
+}
+
+pub fn blocked(cx: &App) -> bool {
+    cx.try_global::<Blocked>().is_some_and(|blocked| blocked.0)
+}
+
+pub fn look_again(cx: &mut App) {
+    if !cx.has_global::<Held>() {
+        return;
+    }
+    let looked = cx.background_spawn(async { is_blocked() });
+    cx.spawn(async move |cx| {
+        let now = looked.await;
+        cx.update(|cx| {
+            if blocked(cx) == now {
+                return;
+            }
+            cx.set_global(Blocked(now));
+            if !now {
+                own::tell(ROW, "Alerts can show again", cx);
+            } else if cfg!(target_os = "macos") {
+                keep_looking(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn keep_looking(cx: &mut App) {
+    let looking = cx.spawn(async move |cx| {
+        let mut was = false;
+        for _ in 0..LOOKS_BACK {
+            cx.background_executor().timer(LOOK_BACK).await;
+            let now = cx.update(|cx| {
+                look_again(cx);
+                blocked(cx)
+            });
+            if was && !now {
+                break;
+            }
+            was = now;
+        }
+    });
+    cx.set_global(Looking { _task: looking });
+}
+
+fn open_settings(cx: &mut App) {
+    if cfg!(target_os = "android") {
+        if let Some(shell) = shell::get() {
+            (shell.alert_settings)();
+        }
+        keep_looking(cx);
+    } else if cfg!(target_os = "macos") {
+        cx.open_url("x-apple.systempreferences:com.apple.Notifications-Settings.extension");
+    } else {
+        cx.open_url("ms-settings:notifications");
+    }
+}
+
+pub fn settings_button() -> Option<parts::button::Button> {
+    let button = parts::button::button("alert-settings", OPEN_SETTINGS).after("external-link");
+    (!cfg!(target_os = "linux")).then(|| button.on_click(|_, _, cx| open_settings(cx)))
+}
+
 pub fn start(window: &mut Window, cx: &mut App) {
     let (post, clicks) = post();
     let notices = match Notices::new(post, false) {
         Ok(notices) => notices,
         Err(error) => return eprintln!("alerts can't show: {error}"),
     };
-    let alerts = cx.new(|cx| Alerts { notices, shown: Vec::new(), _clicks: listen(clicks, window, cx) });
+    let alerts = cx.new(|cx| {
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                look_again(cx);
+            }
+        })
+        .detach();
+        Alerts { notices, shown: Vec::new(), _clicks: listen(clicks, window, cx) }
+    });
     cx.set_global(Held(alerts));
     pages::notices::test_with(test, cx);
     pages::settings::test_alert_with(test, cx);
+    look_again(cx);
 }
 
 fn listen(mut clicks: News<Click>, window: &mut Window, cx: &mut Context<Alerts>) -> Task<()> {
@@ -271,21 +434,29 @@ pub fn show(ids: Vec<i64>, cx: &mut App) {
 
 fn test(cx: &mut App) -> Result<(), SharedString> {
     let alerts = cx.try_global::<Held>().map(|held| held.0.clone());
-    let alerts = alerts.ok_or("Alerts can't show on this computer")?;
-    alerts.update(cx, |alerts, _| {
-        if !alerts.notices.allowed() {
-            return Err("Notifications for Yoru are off in this computer's settings".into());
+    let alerts = alerts.ok_or(concat!("Alerts can't show on ", here!()))?;
+    if !alerts.read(cx).notices.allowed() {
+        look_again(cx);
+        if is_blocked() {
+            return Err(BLOCKED.into());
         }
+        if cfg!(target_os = "android") {
+            keep_looking(cx);
+            return Err(ALLOW_FIRST.into());
+        }
+        return Err(concat!("Alerts can't show on ", here!(), " right now").into());
+    }
+    alerts.update(cx, |alerts, _| {
         let notice = Notice {
             tag: TEST.into(),
             title: "Yoru".into(),
-            body: "Alerts work on this computer.".into(),
+            body: concat!("Alerts work on ", here!(), ".").into(),
             link: Link::Page { name: "notifications", query: String::new() },
             buttons: Vec::new(),
             picture: None,
             quiet: false,
         };
-        alerts.notices.show(&notice).map_err(|_| SharedString::from("This computer didn't show the alert"))
+        alerts.notices.show(&notice).map_err(|_| SharedString::from(concat!(here!(This), " didn't show the alert")))
     })
 }
 
@@ -361,11 +532,31 @@ mod tests {
 
     #[test]
     fn the_browser_tells_how_a_sign_in_went() {
-        assert_eq!(signed_in("yoru://signed-in/anilist"), Some(("AniList", "")));
-        assert_eq!(signed_in("YORU://signed-in/mal/?why=declined"), Some(("MyAnimeList", "declined")));
+        assert_eq!(signed_in("yoru://signed-in/anilist"), Some((Tracker::AniList, "")));
+        assert_eq!(signed_in("YORU://signed-in/mal/?why=declined"), Some((Tracker::MyAnimeList, "declined")));
         for other in ["yoru://signed-in/other", "yoru://anime/21", "https://signed-in/anilist", ""] {
             assert_eq!(signed_in(other), None);
         }
+    }
+
+    #[test]
+    fn a_link_alone_signs_nobody_in() {
+        let account = |connected, reconnect| Account {
+            provider: Tracker::AniList,
+            name: "AniList".into(),
+            connected,
+            reconnect,
+            ..Account::default()
+        };
+        assert_eq!(sign_in_words(&account(false, false), ""), None);
+        assert_eq!(sign_in_words(&account(true, true), ""), None);
+        assert_eq!(sign_in_words(&account(true, false), ""), Some(Ok("Signed in to AniList".into())));
+        assert_eq!(sign_in_words(&account(true, false), "declined"), None);
+        for why in ["declined", "expired", "refused"] {
+            assert!(matches!(sign_in_words(&account(false, false), why), Some(Err(_))));
+            assert!(matches!(sign_in_words(&account(true, true), why), Some(Err(_))));
+        }
+        assert_eq!(sign_in_words(&account(false, false), "Your account is locked. Call us."), None);
     }
 
     #[test]

@@ -77,6 +77,12 @@ pub fn that_casts() -> Option<(Browser, PathBuf)> {
     find(&homes(), Path::is_file)
 }
 
+#[cfg(target_os = "macos")]
+pub fn open_in_safari(address: &str) -> std::io::Result<()> {
+    let done = Command::new("/usr/bin/open").args(["-a", "Safari", address]).status()?;
+    if done.success() { Ok(()) } else { Err(std::io::Error::other(format!("open ended with {done}"))) }
+}
+
 #[cfg(windows)]
 pub fn open(program: &Path, address: &str) -> std::io::Result<()> {
     Command::new(program).arg(address).spawn().map(|_| ())

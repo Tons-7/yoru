@@ -10,6 +10,7 @@ use crate::look::{self, Class, Words, u};
 use crate::parts::Space;
 use crate::parts::button::button;
 use crate::parts::controls::skeleton;
+use crate::parts::settle::settle;
 use crate::rules::library::person_name;
 use crate::rules::show::{ROLES_SHOWN, THEMES_SHOWN, credits_title, staff, theme_episodes, themes};
 use crate::server::shows::{Extra, Theme};
@@ -17,6 +18,7 @@ use crate::state::store::Look;
 
 const FAILED: &str = "Couldn't load the music and staff.";
 const LABEL: f32 = 128.;
+const STAFF_BESIDE: f32 = 680.;
 
 #[derive(Default)]
 struct Open {
@@ -67,6 +69,10 @@ fn words(theme: &Theme, cx: &App) -> StyledText {
 
 fn roles_shown(wide: bool) -> usize {
     if wide { ROLES_SHOWN.next_multiple_of(2) } else { ROLES_SHOWN }
+}
+
+fn staff_room(content: f32, halved: bool) -> f32 {
+    if halved { (content - BETWEEN) / 2. } else { content }
 }
 
 fn label(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -127,7 +133,10 @@ impl Credits {
             let words = if open { "Show fewer".into() } else { format!("Show all {}", all.len()) };
             self.more(id, words, open, pick, cx)
         });
-        (!all.is_empty()).then(|| div().flex().flex_col().gap(u(12.)).children(rows).children(more))
+        (!all.is_empty()).then(|| {
+            let rows = div().flex().flex_col().gap(u(12.)).children(rows);
+            div().flex().flex_col().gap(u(12.)).child(settle((id, 0_usize), open, rows)).children(more)
+        })
     }
 
     fn people(&self, extra: &Extra, wide: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
@@ -154,7 +163,8 @@ impl Credits {
             true => all.grid().grid_cols(2).gap_x(u(BETWEEN)),
             false => all.flex().flex_col(),
         });
-        (!roles.is_empty()).then(|| div().flex().flex_col().gap(u(4.)).child(rows).children(more))
+        (!roles.is_empty())
+            .then(|| div().flex().flex_col().gap(u(4.)).child(settle("staff-fold", open, rows)).children(more))
     }
 }
 
@@ -187,12 +197,13 @@ impl Render for Credits {
         let openings = self.list("Opening", &extra.openings, self.open.openings, |open| &mut open.openings, cx);
         let endings = self.list("Ending", &extra.endings, self.open.endings, |open| &mut open.endings, cx);
         let music = (openings.is_some() || endings.is_some())
-            .then(|| div().flex().flex_col().gap(u(20.)).pt(u(8.)).children(openings).children(endings));
+            .then(|| div().flex().flex_col().gap(u(20.)).pt(u(12.)).children(openings).children(endings));
         let music = music.map(|music| self.follow.hold("music", music, window, cx));
         let third = third(space);
-        let people = self.people(&extra, third.is_some(), window, cx);
-        let beside = third.filter(|_| people.is_some());
         let two = space.class >= Class::L;
+        let wide = third.is_some() || staff_room(space.content, two && music.is_some()) >= STAFF_BESIDE;
+        let people = self.people(&extra, wide, window, cx);
+        let beside = third.filter(|_| people.is_some());
         let column = |it: Div| div().map(|side| if two { side.flex_1().min_w_0() } else { side.w_full() }).child(it);
         let first = |it: Div| match beside {
             Some(wide) => div().flex_none().w(u(wide)).child(it),
@@ -224,6 +235,14 @@ mod tests {
     fn two_columns_of_staff_end_level() {
         assert_eq!(roles_shown(false), ROLES_SHOWN);
         assert!(roles_shown(true).is_multiple_of(2) && roles_shown(true) >= ROLES_SHOWN);
+    }
+
+    #[test]
+    fn staff_goes_into_two_columns_only_where_they_fit() {
+        assert!(staff_room(1627., true) >= STAFF_BESIDE);
+        assert!(staff_room(1280., true) < STAFF_BESIDE);
+        assert!(staff_room(1280., false) >= STAFF_BESIDE);
+        assert!(staff_room(360., false) < STAFF_BESIDE);
     }
 
     #[test]

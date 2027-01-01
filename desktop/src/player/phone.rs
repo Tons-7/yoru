@@ -9,8 +9,8 @@ use super::core::Step;
 use super::small::{End, viewport};
 use crate::look::{self, Words, u};
 use crate::parts::button::{button, icon_button, spinner};
-use crate::parts::{DOCK_ROOM, toast};
-use crate::player::panels::Which;
+use crate::parts::{DOCK_ROOM, docked, rail, toast};
+use crate::player::panels::{Did, Which};
 use crate::rules::watching::By;
 use crate::state::tabs::Shape;
 use crate::system::shell::{self, Scene, Turn};
@@ -73,11 +73,29 @@ pub fn small(small: bool, window: &mut Window, cx: &mut App) {
 
 pub fn left(cx: &mut App) {
     if let Some(player) = super::here(cx) {
-        player.update(cx, |player, cx| player.press_play(false, cx));
+        player.update(cx, |player, cx| player.app_hides(cx));
     }
 }
 
+pub fn returned(cx: &mut App) {
+    let Some(player) = super::here(cx) else { return };
+    player.update(cx, |player, cx| {
+        if !player.core.read(cx).waits_for_wifi() {
+            player.did(Did::SteppedIn, cx);
+        }
+    });
+}
+
 impl Player {
+    pub fn app_hides(&mut self, cx: &mut Context<Self>) {
+        if self.core.read(cx).room().on {
+            self.set_playing(false, cx);
+            self.did(Did::SteppedOut, cx);
+        } else {
+            self.press_play(false, cx);
+        }
+    }
+
     pub fn tell_scene(&self, window: &Window, cx: &App) {
         shell::scene(match self.shape(cx) {
             Shape::Full if self.fills(window) => Scene::Sideways,
@@ -171,10 +189,18 @@ impl Player {
             .flex()
             .items_center()
             .gap(u(4.))
-            .child(back)
+            .child(div().flex_none().occlude().child(back))
             .child(div().flex_1().min_w_0().children(title))
-            .when(barred, |it| it.child(sound).child(settings))
-            .child(more);
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(4.))
+                    .occlude()
+                    .when(barred, |it| it.child(sound).child(settings))
+                    .child(more),
+            );
 
         let (sign, name) = match (over, playing) {
             (true, false) => ("rotate-ccw", "Play again"),
@@ -200,7 +226,9 @@ impl Player {
         });
         let centre = (clear && barred).then(|| {
             let row = div().flex().items_center().gap(u(if wide { 44. } else { 28. }));
-            let row = row.occlude().children(previous).child(play).children(next);
+            let row = if self.jumping { row.invisible() } else { row.occlude() };
+            let row = row.on_scroll(cx.listener(|player, event, window, cx| player.slid(event, window, cx)));
+            let row = row.children(previous).child(play).children(next);
             div().absolute().inset_0().flex().items_center().justify_center().child(row)
         });
 
@@ -274,10 +302,11 @@ impl Player {
         let end = self.end_words(cx);
         let asks = end.as_ref().map(|end| end.kind).filter(|kind| *kind != End::Over);
         let under = if asks.is_some() { ANSWERS } else { 0. };
-        let top = whole_tall - DOCK_ROOM.max(toast::raised(cx)) - SMALL - under;
+        let room = if docked() { DOCK_ROOM } else { SIDE };
+        let top = whole_tall - room.max(toast::raised(cx)) - SMALL - under;
         let (tall, wide) = (SMALL - 2. * INSET, ((SMALL - 2. * INSET) * 16. / 9.).round());
-        let bar = (whole_wide - 2. * SIDE).min(WIDEST);
-        let left = ((whole_wide - bar) / 2.).round();
+        let bar = (whole_wide - rail() - 2. * SIDE).min(WIDEST);
+        let left = ((whole_wide + rail() - bar) / 2.).round();
         let to = [left + INSET, top + INSET, wide, tall];
         let (spot, landed) = self.fly(Shape::Small, to, window, cx);
         let moving = landed < 1.;
@@ -288,6 +317,11 @@ impl Player {
         let part = if status.length > 0. { (status.seconds / status.length).clamp(0., 1.) as f32 } else { 0. };
         let (title, line, wrong) = self.small_lines(end.as_ref(), cx);
         let player = cx.entity();
+        let opens = div()
+            .id("small-picture")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|player, _, window, cx| player.enlarge(window, cx)));
         let picture = div()
             .absolute()
             .left(u(spot[0]))
@@ -295,6 +329,7 @@ impl Player {
             .w(u(spot[2]))
             .h(u(spot[3]))
             .bg(black())
+            .child(deferred(opens).with_priority(LAYER))
             .child(
                 canvas(
                     move |bounds, window, cx| {

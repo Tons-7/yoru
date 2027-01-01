@@ -274,7 +274,7 @@ fn start(id: i64, episode: i64, action: Action, window: &mut Window, cx: &mut Ap
 
 fn copy(place: &Place, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(place.link()));
-    undo::say("Link copied", cx);
+    undo::copied("Link copied", cx);
 }
 
 fn run_show(action: Action, show: &Show, window: &mut Window, cx: &mut App) {

@@ -1,6 +1,6 @@
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Font, FontWeight, MouseButton, Role, SharedString, TextRun, Window, div, font, px,
+    AnyElement, App, Context, Div, Font, FontWeight, MouseButton, Role, SharedString, TextRun, Window, div, font, px,
 };
 use gpui_kit::TestSupportExt as _;
 
@@ -9,6 +9,7 @@ use super::{Schedule, coming};
 use crate::actions::{self, Action, Episode, Show, Thing};
 use crate::images::picture;
 use crate::look::{self, Words, u};
+use crate::parts::controls::skeleton;
 use crate::parts::layers::{self, At};
 use crate::parts::{TARGET, icon, ring, ring_inside, tip};
 use crate::rules::schedule::{Clock, Control, control, day_date, day_name, release_state, same, week_day, week_of};
@@ -140,6 +141,16 @@ fn now_line(top: f32, clock: &Clock, look: &look::Look) -> impl IntoElement + us
 }
 
 impl Schedule {
+    pub(super) fn week_waiting(width: f32) -> Div {
+        let days = (0..7_usize).map(|at| {
+            let head = skeleton(("grey-head", at)).block(None, HEAD - 8.);
+            let cards = skeleton(("grey-cards", at)).rows(card_tall(2) + GAP, (ART, ART * 1.4), 8 - at % 3);
+            let column = div().w(u(column_width(width))).flex_none().overflow_hidden().child(head);
+            column.child(div().pt(u(8. + super::UNDER + GAP)).px(u(GAP)).child(cards))
+        });
+        div().w(u(width)).flex().items_start().gap(u(BETWEEN)).children(days)
+    }
+
     pub(super) fn week_heads(&self, days: &[Day], width: f32, cx: &App) -> impl IntoElement + use<> {
         let look = look::of(cx);
         let view = self.view.clone();

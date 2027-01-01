@@ -9,13 +9,17 @@ use serde::{Deserialize, Serialize};
 use crate::rules::storage::tidies_away;
 use crate::rules::watching::{Kept, SavedCopy};
 use crate::server::episodes::Skip;
-use crate::server::watching::{At, Offline};
+use crate::server::watching::{At, Offline, SavedPlace};
 
 const LIST: &str = "list.json";
 const FRESH: &str = "list.new";
 const VIDEO: &str = ".video";
 const PART: &str = ".part";
 const WATCHED_AT: &str = "sync.progress_at";
+
+pub const FONTS: i64 = 1;
+pub const OWN: i64 = 2;
+pub const FIRST_TITLE: i64 = 3;
 
 pub type Key = (i64, i64);
 
@@ -25,6 +29,26 @@ pub struct Span {
     pub kind: String,
     pub start: f64,
     pub end: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Title {
+    pub index: i64,
+    pub language: String,
+    pub title: String,
+    pub codec: String,
+    pub default: bool,
+    pub forced: bool,
+    pub file: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Heard {
+    pub index: i64,
+    pub language: String,
+    pub title: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -44,6 +68,13 @@ pub struct Stored {
     pub info_hash: String,
     pub file_index: i64,
     pub skips: Vec<Span>,
+    pub quality: String,
+    pub for_subtitles: bool,
+    pub for_size: bool,
+    pub heard: Heard,
+    pub titles: Vec<Title>,
+    pub fonts: bool,
+    pub own: String,
 }
 
 impl Stored {
@@ -53,6 +84,21 @@ impl Stored {
 
     pub fn file(&self) -> String {
         file_name(self.key(), self.made)
+    }
+
+    pub fn smaller(&self) -> bool {
+        !self.quality.is_empty()
+    }
+
+    pub fn side(&self, number: i64) -> String {
+        side_name(self.key(), self.made, number)
+    }
+
+    pub fn files(&self) -> Vec<String> {
+        let fonts = self.fonts.then_some(FONTS);
+        let own = (!self.own.is_empty()).then_some(OWN);
+        let sides = fonts.into_iter().chain(own).chain(self.titles.iter().map(|title| title.file));
+        std::iter::once(self.file()).chain(sides.map(|number| self.side(number))).collect()
     }
 
     pub fn skips(&self) -> Vec<Skip> {
@@ -79,7 +125,9 @@ pub struct Wish {
     pub episode: i64,
     pub title: String,
     pub asked: bool,
+    pub paused: bool,
     pub failed: String,
+    pub quality: String,
 }
 
 impl Wish {
@@ -150,8 +198,12 @@ impl List {
     }
 
     pub fn resume(&self, one: &Stored) -> f64 {
+        self.resume_after(one, None, 0)
+    }
+
+    pub fn resume_after(&self, one: &Stored, there: Option<&SavedPlace>, answered: i64) -> f64 {
         let kept = self.spot(one.key()).map(|spot| &spot.place);
-        self.with_copy(one, |copy| copy.resume(kept, None, 0))
+        self.with_copy(one, |copy| copy.resume(kept, there, answered))
     }
 
     pub fn seen(&self, one: &Stored) -> (bool, f64) {
@@ -241,13 +293,14 @@ impl List {
         self.places.retain(|spot| spot.unsent || episodes.iter().any(|one| one.key() == spot.key()));
     }
 
-    pub fn wish(&mut self, key: Key, title: &str) -> bool {
+    pub fn wish(&mut self, key: Key, title: &str, quality: &str) -> bool {
         if self.find(key).is_some() {
             return false;
         }
-        let fresh = Wish { show: key.0, episode: key.1, title: title.into(), ..Wish::default() };
+        let (title, quality) = (title.into(), quality.into());
+        let fresh = Wish { show: key.0, episode: key.1, title, quality, ..Wish::default() };
         match self.line.iter_mut().find(|wish| wish.key() == key) {
-            Some(wish) if wish.failed.is_empty() => return false,
+            Some(wish) if wish.failed.is_empty() => return std::mem::take(&mut wish.paused),
             Some(wish) => *wish = fresh,
             None => self.line.push(fresh),
         }
@@ -256,7 +309,7 @@ impl List {
 
     pub fn join(&mut self, begun: Self) {
         for wish in begun.line {
-            self.wish(wish.key(), &wish.title);
+            self.wish(wish.key(), &wish.title, &wish.quality);
         }
         for spot in begun.places {
             self.set_spot(spot);
@@ -291,14 +344,46 @@ pub fn file_name(key: Key, made: i64) -> String {
     format!("{}-{}-{made}{VIDEO}", key.0, key.1)
 }
 
+pub fn side_name(key: Key, made: i64, number: i64) -> String {
+    format!("{}.{number}", file_name(key, made))
+}
+
+pub fn steps_name(part: &str) -> String {
+    format!("{}.0{PART}", part.strip_suffix(PART).unwrap_or(part))
+}
+
+pub fn part_name(key: Key, release: &[&str]) -> String {
+    let bytes = release.iter().flat_map(|word| word.bytes().chain([0]));
+    let tag = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |tag, byte| (tag ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
+    format!("{}-{}-{tag}{VIDEO}{PART}", key.0, key.1)
+}
+
+fn part_of(name: &str, key: Key) -> bool {
+    ours(name) && name.ends_with(PART) && name.starts_with(&format!("{}-{}-", key.0, key.1))
+}
+
+pub fn drop_parts(folder: &Path, key: Key, but: &[&str]) {
+    let Ok(inside) = fs::read_dir(folder) else { return };
+    for file in inside.flatten() {
+        if file.file_name().to_str().is_some_and(|name| !but.contains(&name) && part_of(name, key))
+            && let Err(error) = fs::remove_file(file.path())
+        {
+            eprintln!("removing half of a saved episode: {error}");
+        }
+    }
+}
+
 fn ours(name: &str) -> bool {
-    let stem = name.strip_suffix(PART).unwrap_or(name).strip_suffix(VIDEO);
-    stem.is_some_and(|stem| !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit() || c == '-'))
+    let Some((stem, side)) = name.strip_suffix(PART).unwrap_or(name).split_once(VIDEO) else { return false };
+    let number = |side: &str| !side.is_empty() && side.chars().all(|c| c.is_ascii_digit());
+    let known = side.is_empty() || side.strip_prefix('.').is_some_and(number);
+    known && !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit() || c == '-')
 }
 
 fn left_over<'a>(names: &'a [String], list: &List) -> Vec<&'a String> {
-    let known: Vec<String> = list.episodes.iter().map(Stored::file).collect();
-    names.iter().filter(|name| ours(name) && !known.contains(name)).collect()
+    let known: Vec<String> = list.episodes.iter().flat_map(Stored::files).collect();
+    let goes_on = |name: &str| list.line.iter().any(|wish| part_of(name, wish.key()));
+    names.iter().filter(|name| ours(name) && !known.contains(name) && !goes_on(name)).collect()
 }
 
 fn read_list(folder: &Path) -> io::Result<List> {
@@ -349,6 +434,15 @@ impl Shelf {
         let there = |one: &Stored| names.contains(&one.file());
         let mut list = list;
         list.episodes.retain(there);
+        for one in &mut list.episodes {
+            let (key, made) = (one.key(), one.made);
+            let side = |number: i64| names.contains(&side_name(key, made, number));
+            one.titles.retain(|title| side(title.file));
+            one.fonts &= side(FONTS);
+            if !side(OWN) {
+                one.own.clear();
+            }
+        }
         list.tidy();
         list
     }
@@ -367,7 +461,13 @@ impl Shelf {
         self.folder.join(name)
     }
 
-    pub fn remove(&self, name: &str) {
+    pub fn forget(&self, one: &Stored) {
+        for name in one.files() {
+            self.remove(&name);
+        }
+    }
+
+    fn remove(&self, name: &str) {
         if let Err(error) = fs::remove_file(self.path(name))
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -419,7 +519,7 @@ mod tests {
         assert_eq!(shelf.open(), List::default());
         let mut list = holding(&[1, 2]);
         list.shows.get_mut(&7).unwrap().prefs.insert(WATCHED_AT.into(), "0.9".into());
-        list.wish((-4, 3), "Waiting");
+        list.wish((-4, 3), "Waiting", "720");
         list.watched(&at(2, 400., 20.), 200);
         for one in &list.episodes {
             fs::write(shelf.path(&one.file()), b"video").unwrap();
@@ -445,6 +545,79 @@ mod tests {
         let read = shelf.open();
         assert_eq!(read.episodes.iter().map(Stored::key).collect::<Vec<_>>(), [(7, 1)]);
         assert_eq!(names.map(|name| shelf.path(name).exists()), [true, false, false, true, true]);
+    }
+
+    #[test]
+    fn half_a_file_stays_while_its_episode_is_in_line() {
+        let folder = Folder::new("half");
+        let shelf = Shelf::new(folder.0.clone());
+        let (own, other) = (part_name((7, 1), &["nyaa", "a"]), part_name((7, 1), &["nyaa", "b"]));
+        let far = part_name((7, 11), &["nyaa", "a"]);
+        assert_eq!(own, part_name((7, 1), &["nyaa", "a"]));
+        assert_ne!(part_name((7, 1), &["a", "b"]), part_name((7, 1), &["ab", ""]));
+        for name in [&own, &other, &far] {
+            fs::write(shelf.path(name), b"x").unwrap();
+        }
+        let mut list = List::default();
+        list.wish((7, 1), "Show", "");
+        shelf.keep(list);
+        shelf.write().unwrap();
+        shelf.open();
+        assert_eq!([&own, &other, &far].map(|name| shelf.path(name).exists()), [true, true, false]);
+        fs::write(shelf.path(&steps_name(&own)), b"1\n").unwrap();
+        drop_parts(&folder.0, (7, 1), &[&own, &steps_name(&own)]);
+        let there = [&own, &steps_name(&own), &other].map(|name| shelf.path(name).exists());
+        assert_eq!(there, [true, true, false]);
+        drop_parts(&folder.0, (7, 1), &[]);
+        assert!(!shelf.path(&own).exists() && !shelf.path(&steps_name(&own)).exists());
+    }
+
+    #[test]
+    fn subtitles_beside_the_video_stay_and_go_with_their_episode() {
+        let folder = Folder::new("sides");
+        let shelf = Shelf::new(folder.0.clone());
+        let title = |file| Title { index: file, file, ..Title::default() };
+        let sided = Stored {
+            quality: "720".into(),
+            titles: vec![title(3), title(4)],
+            fonts: true,
+            own: "mine.ass".into(),
+            ..stored(7, 1)
+        };
+        let mut list = List::default();
+        list.put(sided.clone(), About::default());
+        let names = sided.files();
+        assert_eq!(names, ["7-1-5.video", "7-1-5.video.1", "7-1-5.video.2", "7-1-5.video.3", "7-1-5.video.4"]);
+        for name in names.iter().map(String::as_str).chain(["7-1-4.video.3", "7-1-5.video.9", "7-1-5.video.x"]) {
+            fs::write(shelf.path(name), b"x").unwrap();
+        }
+        fs::remove_file(shelf.path("7-1-5.video.4")).unwrap();
+        shelf.keep(list);
+        shelf.write().unwrap();
+        let read = shelf.open();
+        assert_eq!(read.episodes[0], Stored { titles: vec![title(3)], ..sided });
+        let there = ["7-1-4.video.3", "7-1-5.video.9", "7-1-5.video.x"].map(|name| shelf.path(name).exists());
+        assert_eq!(there, [false, false, true]);
+        shelf.forget(&read.episodes[0]);
+        assert!(names.iter().all(|name| !shelf.path(name).exists()));
+    }
+
+    #[test]
+    fn a_waiting_episode_keeps_the_quality_it_was_asked_in() {
+        let mut list = List::default();
+        list.wish((7, 1), "Show", "720");
+        list.line[0].paused = true;
+        assert!(list.wish((7, 1), "Show", "") && list.line[0].quality == "720");
+        list.line[0].failed = "No".into();
+        assert!(list.wish((7, 1), "Show", "") && list.line[0].quality.is_empty());
+    }
+
+    #[test]
+    fn saving_a_paused_episode_again_carries_on() {
+        let mut list = List::default();
+        list.wish((7, 2), "Show", "");
+        list.line[0].paused = true;
+        assert!(list.wish((7, 2), "Show", "") && !list.line[0].paused && !list.wish((7, 2), "Show", ""));
     }
 
     #[test]
@@ -500,6 +673,17 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_place_on_the_pc_wins() {
+        let mut list = holding(&[1]);
+        list.watched(&at(1, 300., 20.), 2000);
+        let there = SavedPlace { position: Some(700.), ago: 500 };
+        let from = |list: &List, answered| list.resume_after(&list.episodes[0], Some(&there), answered);
+        assert_eq!((from(&list, 2400), from(&list, 2600)), (300., 700.));
+        assert_eq!(list.resume_after(&list.episodes[0], Some(&SavedPlace::default()), 9000), 300.);
+        assert_eq!(list.resume(&list.episodes[0]), 300.);
+    }
+
+    #[test]
     fn an_unsent_place_outlives_its_episode() {
         let mut list = holding(&[1]);
         list.watched(&at(1, 300., 20.), 200);
@@ -513,9 +697,9 @@ mod tests {
     #[test]
     fn an_episode_waits_in_line_once() {
         let mut list = holding(&[1]);
-        assert!(!list.wish((7, 1), "Show") && list.wish((7, 2), "Show") && !list.wish((7, 2), "Show"));
+        assert!(!list.wish((7, 1), "Show", "") && list.wish((7, 2), "Show", "") && !list.wish((7, 2), "Show", ""));
         list.line[0].failed = "No room".into();
-        assert!(list.wish((7, 2), "Show") && list.line[0].failed.is_empty());
+        assert!(list.wish((7, 2), "Show", "") && list.line[0].failed.is_empty());
         list.put(stored(7, 2), About::default());
         assert!(list.line.is_empty());
     }
@@ -536,6 +720,8 @@ mod tests {
     fn file_names_are_made_from_numbers() {
         assert_eq!(file_name((-12, 3), 9), "-12-3-9.video");
         assert!(ours("-12-3-9.video") && ours("12-3-9.video.part"));
+        assert!(ours("12-3-9.video.14") && ours("12-3-9.video.0.part"));
+        assert!(!ours("12-3-9.video.") && !ours("12-3-9.video.ass") && !ours("12-3-9.video14"));
         assert!(!ours("../3.video") && !ours(".video") && !ours("list.json"));
     }
 }

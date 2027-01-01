@@ -19,7 +19,7 @@ const LONG_NOTES: usize = 140;
 const READY_SHOWS: usize = 5;
 const UNREAD: &str = ": not readable; its files were left as they were";
 const TOO_LARGE: &str = "larger than the automatic size limit";
-const WAITS_FOR_WIFI: &str = "Waits for Wi-Fi";
+pub const WAITS_FOR_WIFI: &str = "Waits for Wi-Fi";
 pub const OUT_OF_REACH: &str = "Can't reach Yoru";
 
 pub const LOOK_AGAIN_AFTER_CLEANING: i64 = 12_000;
@@ -688,10 +688,6 @@ pub fn watched_to_end(position: f64, duration: f64, rule: &str, endings: &[f64])
     position >= if known { ending } else { duration * 0.9 }
 }
 
-pub fn place_there_is_newer(asked_at: i64, ago: Option<i64>, watched_here_at: i64) -> bool {
-    ago.is_some_and(|ago| asked_at.saturating_sub(ago) > watched_here_at)
-}
-
 pub fn tidies_away(watched: bool, watched_at: i64, now: i64) -> bool {
     watched && now.saturating_sub(watched_at) >= DAY
 }
@@ -781,6 +777,21 @@ mod tests {
         assert!(!watched_to_end(1200., 1440., "ed", &[600.]));
         assert!(watched_to_end(720., 1440., "0.5", &[]));
         assert!(!watched_to_end(10., 0., "0.5", &[]));
+    }
+
+    #[test]
+    fn what_to_save_next_is_out_and_not_here_yet() {
+        let show = |id, progress| Shelved { id, progress, episodes: Some(12), ..Shelved::default() };
+        let shows = [
+            show(1, 3),
+            show(2, 4),
+            show(3, 12),
+            Shelved { next_episode: Some(7), ..show(4, 6) },
+            Shelved { next_episode: Some(7), ..show(5, 5) },
+        ];
+        let ready = ready_to_save(&shows, &BTreeSet::from([(2, 5)]));
+        assert_eq!(ready.iter().map(|(show, episode)| (show.id, *episode)).collect::<Vec<_>>(), [(1, 4), (5, 6)]);
+        assert_eq!((usual_size(&[]), usual_size(&[9, 1, 5])), (None, Some(5)));
     }
 
     #[test]

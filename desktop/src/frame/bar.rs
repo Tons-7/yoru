@@ -242,7 +242,7 @@ impl Frame {
                 )
             })
             .map(|bar| {
-                if room.narrow() {
+                if room.narrow() || small && count <= 1 {
                     bar.child(space().flex_1()).child(div().relative().child(search))
                 } else if count > 1 {
                     bar.child(div().relative().flex_none().occlude().child(search))

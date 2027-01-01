@@ -13,10 +13,12 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.Settings;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -24,6 +26,7 @@ final class Alerts {
     private static final String CHANNEL = "alerts";
     private static final String KEPT = "alerts";
     private static final String WANTED = "wanted";
+    private static final String ANSWERED = "answered";
     private static final String SETTINGS = "yoru-desktop/this-pc.json";
     private static final String SETTING = "yoru.notify.desktop";
     private static final int NOTE = 4;
@@ -42,6 +45,28 @@ final class Alerts {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
                 || app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                         == PackageManager.PERMISSION_GRANTED;
+    }
+
+    static boolean blocked(Context app) {
+        if (!permitted(app)) {
+            return kept(app).getBoolean(ANSWERED, false);
+        }
+        NotificationManager notes = app.getSystemService(NotificationManager.class);
+        NotificationChannel channel = notes.getNotificationChannel(CHANNEL);
+        return !notes.areNotificationsEnabled()
+                || (channel != null && channel.getImportance() == NotificationManager.IMPORTANCE_NONE);
+    }
+
+    static void answered(Context app, String[] names, int[] answers) {
+        if (answers.length > 0 && Arrays.asList(names).contains(Manifest.permission.POST_NOTIFICATIONS)) {
+            kept(app).edit().putBoolean(ANSWERED, true).apply();
+        }
+    }
+
+    static void settings(Context app) {
+        app.startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, app.getPackageName())
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 
     static boolean takeWanted(Context app) {

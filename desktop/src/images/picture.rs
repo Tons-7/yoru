@@ -24,6 +24,7 @@ pub struct Picture {
     fit: Fit,
     soft: bool,
     grey: bool,
+    turned: f32,
     size: Option<Size<Pixels>>,
     missing: Option<Missing>,
 }
@@ -38,6 +39,7 @@ pub fn picture(url: impl Into<Option<SharedString>>) -> Picture {
         fit: Fit::Fill,
         soft: false,
         grey: false,
+        turned: 1.,
         size: None,
         missing: None,
     }
@@ -91,6 +93,11 @@ impl Picture {
         self
     }
 
+    pub fn turned(mut self, part: f32) -> Self {
+        self.turned = part.clamp(0.01, 1.);
+        self
+    }
+
     pub fn made_for(mut self, width: Pixels, height: Pixels) -> Self {
         self.size = Some(size(width, height));
         self
@@ -130,9 +137,20 @@ struct Look {
     place: (f32, f32),
     fit: Fit,
     grey: bool,
+    turned: f32,
 }
 
 fn placed(bounds: Bounds<Pixels>, image: Size<f32>, look: Look) -> Bounds<Pixels> {
+    if look.turned < 1. {
+        let wide = bounds.size.width / look.turned;
+        let whole = Bounds { origin: bounds.origin, size: size(wide, bounds.size.height) };
+        let flat = placed(whole, image, Look { turned: 1., ..look });
+        let left = bounds.origin.x + (flat.origin.x - bounds.origin.x) * look.turned;
+        return Bounds {
+            origin: point(left, flat.origin.y),
+            size: size(flat.size.width * look.turned, flat.size.height),
+        };
+    }
     let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let (across, down) = (width / image.width.max(1.), height / image.height.max(1.));
     let scale = if look.fit == Fit::Fill { across.max(down) } else { across.min(down) };
@@ -220,7 +238,7 @@ impl RenderOnce for Picture {
             bottom_right: corner(round.bottom_right),
             bottom_left: corner(round.bottom_left),
         };
-        let look = Look { corners, place: self.place, fit: self.fit, grey: self.grey };
+        let look = Look { corners, place: self.place, fit: self.fit, grey: self.grey, turned: self.turned };
         let (fixed, fit, soft) = (self.size, self.fit, self.soft);
         base.child(
             canvas(

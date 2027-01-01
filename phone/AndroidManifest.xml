@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="app.yoru.phone"
-    android:versionCode="1"
-    android:versionName="0.1">
+    package="app.yoru.phone">
 
     <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="37" />
 
@@ -22,7 +20,6 @@
 
     <application
         android:allowBackup="false"
-        android:debuggable="true"
         android:enableOnBackInvokedCallback="true"
         android:extractNativeLibs="true"
         android:icon="@mipmap/icon"
@@ -49,6 +46,10 @@
                 <data android:scheme="yoru" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".Trouble"
+            android:exported="false" />
 
         <service
             android:name=".Keeper"

@@ -9,11 +9,13 @@ use super::doing::{self, Done, Failed};
 use crate::here::the_pc;
 use crate::look::{self, Words, u};
 use crate::parts::button::{Button, button, icon_button};
+use crate::parts::settle::arrives;
 use crate::parts::toast;
 use crate::rules::choosing::{Bar, PICK_FIRST};
 use crate::rules::episodes::Mark;
 
 const EDGE: f32 = 16.;
+const RISES: f32 = 12.;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BarAsk {
@@ -367,12 +369,33 @@ impl Episodes {
             .child(button("bar-yes", yes).main().on_click(cx.listener(|list, _, window, cx| list.bar_yes(window, cx))))
     }
 
-    pub(super) fn bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn floating_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let on = self.picks.on;
+        let part = arrives("picking", on, window, cx);
+        if if on { part < 1. } else { part > 0. } {
+            let list = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                list.update(cx, |list, cx| list.redraw(cx)).ok();
+            });
+        }
+        if on {
+            self.left = Some(self.picks.clone());
+            return Some(self.bar(part, false, window, cx));
+        }
+        let left = self.left.take().filter(|_| part > 0.)?;
+        let now = std::mem::replace(&mut self.picks, left);
+        let bar = self.bar(part, true, window, cx);
+        self.left = Some(std::mem::replace(&mut self.picks, now));
+        Some(bar)
+    }
+
+    fn bar(&self, part: f32, leaves: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         toast::raise(super::BAR_ROOM - 12., cx);
         let look = look::of(cx).clone();
         let scale = self.scale(window);
         let bar = self.told.bar.clone().unwrap_or_else(|| self.picks.bar(&self.told.field));
-        let place = point(self.here.left(), self.sight(window).1 - px(EDGE * scale));
+        let under = EDGE - RISES * (1. - part);
+        let place = point(self.here.left(), self.sight(window).1 - px(under * scale));
         let words = SharedString::from("Selected episodes");
         let mut rows: Vec<AnyElement> = Vec::new();
         rows.extend(self.problem.as_ref().map(|problem| self.trouble(problem, cx).into_any_element()));
@@ -402,7 +425,14 @@ impl Episodes {
             .shadow(look.lifted())
             .children(rows)
             .test_support();
-        let whole = div().w(self.here.size.width).flex().justify_center().child(body);
+        let whole = div()
+            .relative()
+            .w(self.here.size.width)
+            .flex()
+            .justify_center()
+            .opacity(part)
+            .child(body)
+            .when(leaves, |all| all.child(div().absolute().inset_0().occlude()));
         let float = anchored().anchor(Anchor::BottomLeft).position(place).child(whole);
         deferred(float).with_priority(40).into_any_element()
     }

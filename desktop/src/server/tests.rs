@@ -53,13 +53,13 @@ pub fn unread(answer: &Value, read: &Value, at: &str, left: &mut BTreeSet<String
     }
 }
 
-struct Fake {
-    base: String,
+pub(crate) struct Fake {
+    pub(crate) base: String,
     asked: Arc<Mutex<Vec<String>>>,
 }
 
 impl Fake {
-    fn start(answer: impl Fn(usize, &str, &mut TcpStream) + Send + Sync + 'static) -> Self {
+    pub(crate) fn start(answer: impl Fn(usize, &str, &mut TcpStream) + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -86,7 +86,7 @@ impl Fake {
         Client::new(Place::at(&self.base))
     }
 
-    fn asked(&self) -> Vec<String> {
+    pub(crate) fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
     }
 }
@@ -116,7 +116,7 @@ fn request(line: &mut TcpStream) -> String {
     }
 }
 
-fn reply(line: &mut TcpStream, status: u16, headers: &str, body: &str) {
+pub(crate) fn reply(line: &mut TcpStream, status: u16, headers: &str, body: &str) {
     let size = body.len();
     let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {size}\r\nConnection: close\r\n{headers}\r\n{body}");
     if line.write_all(head.as_bytes()).is_ok() {
@@ -306,6 +306,15 @@ fn keys_go_only_to_the_own_server() {
 }
 
 #[test]
+fn the_server_on_this_computer_sends_nobody_elsewhere() {
+    let other = Fake::start(|_, _, line| reply(line, 200, "", "{}"));
+    let away = format!("Location: {}/x\r\n", other.base);
+    let fake = Fake::start(move |_, _, line| reply(line, 307, &away, ""));
+    let _ = fake.client().once().get::<serde_json::Value>("/x");
+    assert_eq!((fake.asked().len(), other.asked().len()), (1, 0));
+}
+
+#[test]
 fn a_silent_server_is_given_up_on() {
     let fake = Fake::start(|_, _, _| std::thread::sleep(Duration::from_secs(5)));
     let begun = Instant::now();
@@ -354,6 +363,46 @@ fn stopping_a_saved_file_leaves_nothing() {
     assert_eq!(fake.client().save("/x", &to, |_| true).unwrap(), 600_000);
     assert_eq!(std::fs::read(&other).unwrap(), b"mine");
     let _ = (std::fs::remove_file(&to), std::fs::remove_file(&other));
+}
+
+#[test]
+fn a_half_saved_file_goes_on_where_it_stopped() {
+    let whole: String = (0..600_000).map(|at| char::from(b'a' + (at / 1000 % 26) as u8)).collect();
+    let text = whole.clone();
+    let fake = Fake::start(move |_, asked, line| {
+        let from =
+            asked.to_lowercase().split("range: bytes=").nth(1).and_then(|rest| rest.split('-').next()?.parse().ok());
+        match from {
+            Some(from) if from >= text.len() => {
+                reply(line, 416, &format!("Content-Range: bytes */{}\r\n", text.len()), "");
+            }
+            Some(from) => {
+                let range = format!("Content-Range: bytes {from}-{}/{}\r\n", text.len() - 1, text.len());
+                reply(line, 206, &range, &text[from..]);
+            }
+            None => reply(line, 200, "", &text),
+        }
+    });
+    let to = std::env::temp_dir().join(format!("yoru-half-{}.bin", new_device()));
+    let part = to.with_added_extension("part");
+    let save = |arrived: &mut dyn FnMut(u64) -> bool| fake.client().save_on("/x", &part, &to, arrived);
+    let fault = save(&mut |bytes| bytes == 0).unwrap_err();
+    assert_eq!(fault.trouble, Trouble::Stopped);
+    let had = std::fs::metadata(&part).unwrap().len();
+    assert!(had > 0 && had < 600_000 && !to.exists());
+    let mut first = None;
+    let saved = save(&mut |bytes| {
+        first.get_or_insert(bytes);
+        true
+    });
+    assert_eq!((saved.unwrap(), first), (600_000, Some(had)));
+    assert!(std::fs::read(&to).unwrap() == whole.as_bytes() && !part.exists());
+    for text in [whole.clone(), "y".repeat(600_001)] {
+        std::fs::write(&part, text).unwrap();
+        assert_eq!(save(&mut |_| true).unwrap(), 600_000);
+        assert!(std::fs::read(&to).unwrap() == whole.as_bytes());
+    }
+    let _ = std::fs::remove_file(&to);
 }
 
 #[test]

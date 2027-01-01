@@ -25,6 +25,7 @@ use crate::parts::controls::{field, notice, skeleton};
 use crate::parts::empty::{BROKEN, empty};
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
+use crate::parts::settle::{settle, slot};
 use crate::parts::{BAR, NARROW, Space, icon, ring_inside, tip};
 use crate::rules::schedule::history_row;
 use crate::server::library::Watched;
@@ -110,6 +111,7 @@ impl History {
     fn draw(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let look = look::of(cx).clone();
         let wide = self.width();
+        let keys = range.clone().map(|at| self.roll.lines.get(at).map(Line::key).unwrap_or_default());
         range
             .map(|at| match self.roll.lines.get(at) {
                 Some(Line::Day(words)) => div()
@@ -134,6 +136,8 @@ impl History {
                 }
                 Some(Line::End) | None => div().into_any_element(),
             })
+            .zip(keys)
+            .map(|(row, key)| self.moves.put(&key, row))
             .collect()
     }
 
@@ -342,8 +346,8 @@ impl History {
         if !self.loaded() {
             let away = matches!(seen, Some(Look::Away));
             if !self.failed && !away && !matches!(seen, Some(Look::Failed(_))) {
-                let rows = skeleton("loading").rows(96., PICTURE, 6);
-                return div().pt(u(12.)).w(u(self.width())).child(rows).into_any_element();
+                let rows = skeleton("loading").rows(lay::SHOW - 8., PICTURE, 6).cards(0.);
+                return div().pt(u(lay::HEAD)).w(u(self.width())).child(rows).into_any_element();
             }
             let gone = away || self.failed;
             let line = if gone { "Yoru isn't answering." } else { "Something went wrong while loading." };
@@ -396,6 +400,9 @@ impl Render for History {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.settle(window, cx);
         self.tell_scroll(cx);
+        if self.moves.running() {
+            window.request_animation_frame();
+        }
         views::land(&self.focus, window, cx);
         self.by_keys = self.focus.is_focused(window) && window.last_input_was_keyboard();
         if self.at.is_none() && self.by_keys {
@@ -414,9 +421,13 @@ impl Render for History {
             notice("not-refreshed", Tone::Wait, words)
                 .button(button("refresh", "Try again").on_click(cx.listener(|page, _, _, cx| page.try_again(cx))))
         });
+        let first = self.pages.first().map(|page| page.look(cx));
+        let waits = !self.loaded() && !self.failed && !matches!(first, Some(Look::Away | Look::Failed(_)));
         let something = !self.all.is_empty();
         let time = self.time.clone();
         let (over, aside) = if beside { (None, Some(time)) } else { (Some(time), None) };
+        let aside = aside.filter(|_| something || waits);
+        let across = if aside.is_some() { self.width() } else { space.content };
         let body = self.body(cx);
         div()
             .id("history-page")
@@ -435,16 +446,19 @@ impl Render for History {
                     .flex()
                     .flex_col()
                     .child(self.head(something && beside, window, cx))
-                    .when(something && !beside, |all| all.child(self.tools(cx).pb(u(8.))))
-                    .children(over.map(|time| div().flex_none().pb(u(8.)).child(time)))
-                    .children(stale.map(|stale| div().flex_none().pb(u(8.)).child(stale)))
+                    .when((something || waits) && !beside, |all| all.child(self.tools(cx).pb(u(8.))))
+                    .children(over.map(|time| {
+                        let there = time.read(cx).there(cx);
+                        div().flex_none().child(settle("time-slot", there, div().pb(u(8.)).child(time)).by_itself())
+                    }))
+                    .child(div().flex_none().child(slot("stale", stale.map(|stale| div().pb(u(8.)).child(stale)))))
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .flex()
                             .gap(u(BETWEEN - ASIDE))
-                            .child(div().flex_none().h_full().w(u(self.width() + ASIDE)).child(body))
+                            .child(div().flex_none().h_full().w(u(across + ASIDE)).child(body))
                             .children(aside.map(|time| {
                                 div()
                                     .id("time-column")

@@ -11,6 +11,7 @@ use crate::nav;
 use crate::parts::button::{Button, button};
 use crate::parts::controls::{Choice, field, select};
 use crate::parts::icon;
+use crate::parts::settle::{Beneath as _, folds};
 use crate::rules::downloads::{Growth, Sections, episode_rows};
 use crate::rules::storage::{CustomBudget, Space, Storage, TIDY_CHOICES, budget_choices, budget_in_use};
 use crate::server::downloads::Remove;
@@ -188,8 +189,7 @@ impl Room {
                 .gap(u(8.))
                 .child(title("Budget", &look))
                 .child(about("For episodes you didn't keep.", look.muted))
-                .child(pick)
-                .children(custom)
+                .child(pick.beneath(folds("custom-slot", 8., custom)))
                 .when(now > 0 && !away, |all| all.child(bar((percent, 0.), over, cx)))
                 .when(!away, |all| all.child(about(whole(&words), if over { look.wait } else { look.muted }))),
         )

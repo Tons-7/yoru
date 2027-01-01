@@ -59,7 +59,7 @@ impl Told {
 
     fn order(&self) -> Vec<Option<Tab>> {
         let new = (self.news > 0).then_some(Some(Tab::New));
-        let listed = LEFT_LIST.iter().flat_map(|(_, tabs)| tabs.iter().copied().map(Some));
+        let listed = LEFT_LIST.iter().flat_map(|(_, tabs)| table::listed(tabs).map(Some));
         std::iter::once(None).chain(new).chain(listed).collect()
     }
 
@@ -160,7 +160,7 @@ impl Side {
         let mut groups = Vec::new();
         for (title, tabs) in LEFT_LIST {
             let made: Vec<_> =
-                tabs.iter().map(|tab| self.line(Some(*tab), tab.title().to_string(), false, told, cx)).collect();
+                table::listed(tabs).map(|tab| self.line(Some(tab), tab.title().to_string(), false, told, cx)).collect();
             groups.push(
                 div()
                     .id(SharedString::from(title))

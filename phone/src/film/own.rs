@@ -27,11 +27,22 @@ struct RawPaper {
     height: i32,
 }
 
+#[repr(C)]
+struct RawSight {
+    kind: i32,
+    tag: u32,
+    width: i32,
+    height: i32,
+    setup: *const u8,
+    size: i32,
+    threads: i32,
+}
+
 unsafe extern "C" {
-    fn yp_eyes_new(kind: i32, setup: *const u8, size: i32, threads: i32) -> *mut c_void;
+    fn yp_eyes_new(sight: *const RawSight) -> *mut c_void;
     fn yp_eyes_free(eyes: *mut c_void);
     fn yp_eyes_flush(eyes: *mut c_void);
-    fn yp_eyes_send(eyes: *mut c_void, bytes: *const u8, size: i32, at_us: i64) -> c_int;
+    fn yp_eyes_send(eyes: *mut c_void, bytes: *const u8, size: i32, at_us: i64, stamped: i32) -> c_int;
     fn yp_eyes_take(eyes: *mut c_void, out: *mut *mut c_void, at_us: *mut i64) -> c_int;
     fn yp_draw(frame: *const c_void, paper: *const RawPaper) -> c_int;
     fn yv_frame_free(frame: *mut c_void);
@@ -92,6 +103,7 @@ fn number(kind: Kind) -> i32 {
         Kind::Hevc => 2,
         Kind::Av1 => 3,
         Kind::Vp9 => 4,
+        Kind::Older(number) => number,
     }
 }
 
@@ -106,8 +118,16 @@ impl Own {
         let missing = || format!("Yoru has no decoder for {} video.", film.name());
         let threads = available_parallelism().map_or(FEWEST_THREADS, |all| all.get());
         let threads = threads.clamp(FEWEST_THREADS, MOST_THREADS) as i32;
-        let setup = if film.setup.is_empty() { null() } else { film.setup.as_ptr() };
-        let raw = unsafe { yp_eyes_new(number(film.kind), setup, film.setup.len() as i32, threads) };
+        let sight = RawSight {
+            kind: number(film.kind),
+            tag: film.tag,
+            width: film.size.0 as i32,
+            height: film.size.1 as i32,
+            setup: if film.setup.is_empty() { null() } else { film.setup.as_ptr() },
+            size: film.setup.len() as i32,
+            threads,
+        };
+        let raw = unsafe { yp_eyes_new(&sight) };
         let eyes = Eyes(NonNull::new(raw).ok_or_else(missing)?);
         let (sender, shots) = channel();
         let hands = Builder::new().name("film-hands".into()).spawn(move || hang_all(wall, shots));
@@ -141,7 +161,8 @@ impl Own {
             return Ok(false);
         }
         let at = (fed.at * 1e6).round() as i64;
-        let sent = unsafe { yp_eyes_send(self.eyes.0.as_ptr(), fed.bytes.as_ptr(), fed.bytes.len() as i32, at) };
+        let (bytes, size, stamped) = (fed.bytes.as_ptr(), fed.bytes.len() as i32, i32::from(fed.stamped));
+        let sent = unsafe { yp_eyes_send(self.eyes.0.as_ptr(), bytes, size, at, stamped) };
         self.collect();
         match sent {
             OK => Ok(true),
@@ -152,7 +173,7 @@ impl Own {
 
     pub fn finish(&mut self) -> Result<bool, String> {
         self.collect();
-        Ok(unsafe { yp_eyes_send(self.eyes.0.as_ptr(), null(), 0, 0) } != WAIT)
+        Ok(unsafe { yp_eyes_send(self.eyes.0.as_ptr(), null(), 0, 0, 1) } != WAIT)
     }
 
     pub fn take(&mut self) -> Result<Taken, String> {

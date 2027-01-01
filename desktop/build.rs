@@ -427,12 +427,15 @@ fn shaders(made: &Path) {
         println!("cargo:rerun-if-changed={file}");
         std::fs::read_to_string(&file).unwrap_or_else(|why| panic!("{file}: {why}"))
     };
-    let [film, light, brighter, caption, soften, sharp] =
-        ["film", "light", "brighter", "caption", "soften", "sharp"].map(read);
+    let [film, light, brighter, caption, soften, letters, sharp] =
+        ["film", "light", "brighter", "caption", "soften", "letters", "sharp"].map(read);
     let light = film.clone() + &light;
     let brighter = light.clone() + &brighter;
     let (corner, color, sum) = ("vs_5_0", "ps_5_0", "cs_5_0");
-    let groups: [(&str, &str, &[(&str, &str)]); 5] = [
+    let steps = ["shrink", "blank", "copy", "look", "count", "keep", "spread", "cut", "halve", "heal", "lift", "put"];
+    let steps: Vec<_> = [("cover", corner)].into_iter().chain(steps.map(|step| (step, color))).collect();
+    let groups: [(&str, &str, &[(&str, &str)]); 6] = [
+        ("letters", &letters, &steps),
         ("film", &film, &[("cover", corner), ("color", color), ("fit", color)]),
         ("light", &light, &[("glow", color), ("wide", color), ("finish", color), ("count", sum), ("judge", sum)]),
         ("brighter", &brighter, &[("plain", color), ("compare", color), ("lift", color)]),

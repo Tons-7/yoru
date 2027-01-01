@@ -6,6 +6,7 @@ use crate::here::on_the_pc;
 use crate::look::u;
 use crate::parts::button::button;
 use crate::parts::controls::{Choice, Pill, chip, field, filters, page_tabs, pill, segments, select};
+use crate::parts::settle::{Beneath as _, settle};
 use crate::parts::{Space, TARGET};
 use crate::rules::library::{
     FORMATS, SEASONS, clear_filters, filter_count, matches_line, sorts_with, tabs, year_choices,
@@ -20,7 +21,7 @@ const ON_PC: &str = "on-pc";
 const FAVOURITES: &str = "favourites";
 
 pub(super) fn roomy(space: Space) -> bool {
-    space.content >= 1100.
+    space.content >= 1040.
 }
 
 fn label(all: &[(&str, &'static str)], value: &str) -> String {
@@ -216,7 +217,7 @@ impl Library {
         let row = || div().w_full().flex().flex_wrap().items_center().gap(u(8.));
         let tabs = div().flex_1().min_w_0().child(self.statuses(cx));
         let ends = self.sort_and_layout(space.narrow(), cx);
-        let all = div().w_full().flex().flex_col().gap(u(8.)).pb(u(8.));
+        let all = div().w_full().flex().flex_col().gap(u(8.));
         let all = if roomy(space) {
             all.child(div().w_full().flex().items_center().gap(u(16.)).child(tabs).child(ends))
         } else {
@@ -224,7 +225,9 @@ impl Library {
         };
         let under = self.set_pills(cx);
         let clear = self.any_set().then(|| self.clear_all(cx));
-        all.when(!under.is_empty(), |all| all.child(row().children(under).children(clear)))
+        let count = under.len() as u64;
+        let under = (count > 0).then(|| row().pt(u(8.)).children(under).children(clear));
+        all.beneath(settle("set", count, div().children(under))).pb(u(8.))
     }
 
     pub(super) fn finds(&self, space: Space, cx: &mut Context<Self>) -> [AnyElement; 2] {
@@ -234,7 +237,7 @@ impl Library {
             .width(match space.narrow() {
                 true => space.content - TARGET - 8.,
                 false if space.content < 700. => 180.,
-                false if roomy(space) => 280.,
+                false if space.content >= 1100. => 280.,
                 false => 240.,
             })
             .on_clear(move |window, cx| {

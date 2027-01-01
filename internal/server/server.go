@@ -385,8 +385,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/auth/login", hostOnly(s.authLogin))
 	mux.HandleFunc("POST /api/auth/logout", hostOnly(s.authLogout))
 	mux.HandleFunc("POST /api/auth/token", hostOnly(s.authToken))
-	mux.HandleFunc("GET /callback", hostOnly(s.authCallback))
-	mux.HandleFunc("GET /signed-in/{provider}", hostOnly(s.signedIn))
+	mux.HandleFunc("GET /callback", s.signInOnly(s.authCallback))
+	mux.HandleFunc("GET /signed-in/{provider}", s.signInOnly(s.signedIn))
 	mux.HandleFunc("POST /api/sync", s.sync)
 	mux.HandleFunc("POST /api/play", s.play)
 	mux.HandleFunc("POST /api/play/automatic", s.playAutomatic)
@@ -519,7 +519,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/mal/auth/login", hostOnly(s.malLogin))
 	mux.HandleFunc("POST /api/mal/auth/logout", hostOnly(s.malLogout))
-	mux.HandleFunc("GET /mal/callback", hostOnly(s.malCallback))
+	mux.HandleFunc("GET /mal/callback", s.signInOnly(s.malCallback))
 	mux.HandleFunc("POST /api/mal/favourites/import", s.malFavouritesImport)
 
 	mux.HandleFunc("GET /api/access", s.access)

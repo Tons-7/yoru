@@ -6,6 +6,7 @@ use gpui::{
 use gpui_kit::TestSupportExt as _;
 
 use super::Player;
+use super::bars::Room;
 use super::bits::{glass, quiet};
 use super::core::Step;
 use super::wires::HOST_CHANGES;
@@ -13,7 +14,7 @@ use crate::images::picture;
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::button::{button, spinner};
-use crate::parts::icon;
+use crate::parts::{icon, motion, on_phone};
 use crate::rules::library::clock_time;
 use crate::rules::skipping::{button_words, can_be_wrong, skipped_words, time_left};
 use crate::rules::watching::{Button, Starting};
@@ -26,9 +27,21 @@ use crate::video::NO_PLAYER;
 const STEPS_AFTER: i64 = 1000;
 const CLOCK_AFTER: i64 = 10;
 const CREEP: std::time::Duration = std::time::Duration::from_millis(1600);
+const JUMP_FADE: std::time::Duration = std::time::Duration::from_millis(140);
+const JUMP_EDGE: f32 = 48.;
+const SHOOT: std::time::Duration = std::time::Duration::from_millis(450);
+const SHOOTS: f32 = 22.;
+const SIGN: f32 = 28.;
 
 fn column() -> gpui::Div {
     div().flex().flex_col().items_center()
+}
+
+fn lined(scale: f32, draw: impl Fn(gpui::Hsla) -> AnyElement) -> gpui::Div {
+    let edge = [(-1., 0.), (1., 0.), (0., -1.), (0., 1.5)].map(|(along, down)| {
+        div().absolute().left(u(along * scale)).top(u(down * scale)).child(draw(black().opacity(0.45)))
+    });
+    div().relative().flex_none().children(edge).child(draw(white()))
 }
 
 pub fn failed_details(words: &str, cause: &str, release: &str) -> String {
@@ -86,9 +99,9 @@ impl Player {
             let (done, on) = (at < starting.step, at == starting.step);
             let ink = if on || done { white() } else { glass(0.6) };
             div()
-                .flex_1()
+                .w(u(140.))
                 .min_w_0()
-                .max_w(u(140.))
+                .flex_shrink(1.)
                 .flex()
                 .flex_col()
                 .gap(u(8.))
@@ -128,7 +141,7 @@ impl Player {
                 .aria_label("Starting the episode")
                 .gap(u(20.))
                 .max_w(u(560.))
-                .px(u(24.))
+                .px(u(12.))
                 .child(div().w_full().flex().justify_center().gap(u(12.)).children(steps))
                 .child(
                     column()
@@ -304,7 +317,7 @@ impl Player {
                     })
                     .child(button("copy-details", "Copy details").plain().icon("copy").on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                        crate::state::undo::say("Copied", cx);
+                        crate::state::undo::copied("Copied", cx);
                     })),
             )
             .into_any_element()
@@ -314,15 +327,19 @@ impl Player {
         let core = self.core.read(cx);
         let player = core.session().map(|session| session.player.clone()).unwrap_or_default();
         let name = if player == "vlc" { "VLC" } else { "mpv" };
+        let open = told.running || told.next;
         let words: SharedString = match (&told.failed, told.running) {
             (failed, _) if !failed.is_empty() => failed.clone().into(),
             (_, true) => format!("Playing in {name}").into(),
+            _ if told.next => "Opening the next episode".into(),
             _ => format!("{name} was closed").into(),
         };
-        let line = if told.running { "Your place is saved while it plays." } else { "Your place is saved." };
+        let episode = super::facts::outside_line(&told, core.facts());
+        let line = if open { "Your place is saved while it plays." } else { "Your place is saved." };
         self.card("outside", words.clone())
             .child(icon("monitor").size(u(40.)).text_color(white()))
             .child(div().section_words().child(words))
+            .child(div().strong_words().child(episode))
             .child(div().body_words().text_color(glass(0.75)).child(line))
             .child(
                 div()
@@ -334,12 +351,12 @@ impl Player {
                     .child(button("play-here", "Play here instead").main().tall().focus(&self.keep).on_click(
                         cx.listener(|player, _, _, cx| player.core.update(cx, |core, cx| core.play_here(cx))),
                     ))
-                    .when(told.running, |it| {
+                    .when(open, |it| {
                         it.child(button("stop-outside", format!("Stop {name}")).tall().on_click(
                             cx.listener(|player, _, _, cx| player.core.update(cx, |core, cx| core.stop_outside(cx))),
                         ))
                     })
-                    .when(!told.running, |it| {
+                    .when(!open, |it| {
                         it.child(button("open-again", format!("Open in {name} again")).tall().on_click(
                             cx.listener(|player, _, _, cx| player.core.update(cx, |core, cx| core.try_again(cx))),
                         ))
@@ -472,7 +489,7 @@ impl Player {
                 .float("skip-box", cx)
                 .child(
                     self.float_button("skip", button_words(&skip), cx)
-                        .child(div().small_words().text_color(look.muted).child(key))
+                        .when(!on_phone(), |it| it.child(div().small_words().text_color(look.muted).child(key)))
                         .on_click(cx.listener(|player, _, _, cx| {
                             player.skip(cx);
                         }))
@@ -544,8 +561,69 @@ impl Player {
         )
     }
 
+    pub fn jumped_line(&self, room: Room, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let shown = motion::here("jumped", self.jumping && self.hands.aside, JUMP_FADE, window, cx);
+        if shown <= 0. {
+            return None;
+        }
+        let steps = self.hands.steps;
+        let (back, count) = (steps.back(), SharedString::from(steps.count()));
+        let scale = room.scale().max(1.);
+        let since = self.hands.stepped.map_or(SHOOT, |at| at.elapsed());
+        let part = if cx.reduce_motion() { 1. } else { (since.as_secs_f32() / SHOOT.as_secs_f32()).min(1.) };
+        if part < 1. {
+            window.request_animation_frame();
+        }
+        let gone = 1. - (1. - part).powi(3);
+        let arrow = SIGN * scale;
+        let way = if back { "chevron-left" } else { "chevron-right" };
+        let sign = move |along: f32, seen: f32| {
+            lined(scale, move |colour| icon(way).size(u(arrow)).text_color(colour.opacity(seen)).into_any_element())
+                .absolute()
+                .top_0()
+                .map(|it| if back { it.right(u(along)) } else { it.left(u(along)) })
+        };
+        let signs = div()
+            .relative()
+            .flex_none()
+            .w(u(arrow + SHOOTS * scale))
+            .h(u(arrow))
+            .child(sign(0., 1.))
+            .when(part < 1., |it| it.child(sign(SHOOTS * scale * gone, 1. - part)));
+        let number = lined(scale, move |colour| div().text_color(colour).child(count.clone()).into_any_element());
+        let told = div()
+            .id("jumped")
+            .role(Role::Status)
+            .aria_label(steps.words())
+            .flex()
+            .map(|it| if back { it.flex_row_reverse() } else { it })
+            .items_center()
+            .gap(u(6. * scale))
+            .title_words()
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_size(u(26. * scale))
+            .line_height(u(32. * scale))
+            .whitespace_nowrap()
+            .child(number)
+            .child(signs)
+            .test_support();
+        let aside = u(JUMP_EDGE * scale);
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .map(|it| if back { it.left(aside) } else { it.right(aside) })
+                .flex()
+                .items_center()
+                .opacity(shown)
+                .child(told)
+                .into_any_element(),
+        )
+    }
+
     pub fn notice_line(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let words = self.told_words(cx)?;
+        let words = self.said_words(cx)?;
         let look = look::of(cx);
         Some(
             div()
@@ -564,6 +642,11 @@ impl Player {
     }
 
     pub fn told_words(&self, cx: &App) -> Option<SharedString> {
+        let jumped = self.jumping.then(|| self.hands.steps.words().into());
+        jumped.or_else(|| self.said_words(cx))
+    }
+
+    fn said_words(&self, cx: &App) -> Option<SharedString> {
         self.notice.clone().or_else(|| self.core.read(cx).slept().then(|| SLEPT.into()))
     }
 

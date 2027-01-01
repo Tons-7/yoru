@@ -7,7 +7,7 @@ use crate::server::episodes::{Episode, Skip};
 use crate::server::library::{After, Next, Pick};
 use crate::server::settings::Prefs;
 use crate::server::shows::{ListStatus, Season};
-use crate::server::stream::{Health, Loaded, Sheet};
+use crate::server::stream::{Health, Loaded};
 use crate::server::watching::{At, LookedAgain, Offline, SavedPlace, Stage, Step};
 use crate::server::{Fault, Trouble};
 
@@ -33,26 +33,17 @@ const REOPENS_APART: i64 = 60_000;
 
 const WATCHED_SHARE: f64 = 0.9;
 const ENDING_FLOOR: f64 = 0.7;
-const LONGEST_NAME: usize = 150;
 
 pub const SETTINGS_AGAIN: Duration = Duration::from_secs(5);
-pub const STAGE_EVERY: Duration = Duration::from_secs(1);
 pub const HEALTH_EVERY: Duration = Duration::from_secs(5);
-pub const UP_NEXT_EVERY: Duration = Duration::from_secs(2 * 60);
 pub const LOOK_AGAIN_EVERY: Duration = Duration::from_secs(5 * 60);
-pub const SUBTITLES_WAIT: Duration = Duration::from_secs(5);
-pub const SAVED_PLACE_WAIT: Duration = Duration::from_millis(1500);
 const OPEN_AGAIN: Duration = Duration::from_secs(1);
 const READ_AGAIN: Duration = Duration::from_secs(5);
 
-pub const LOADING_SUBTITLES: &str = "Loading subtitles…";
 pub const STOPPED: &str = "Playback stopped unexpectedly.";
-pub const STOPPED_SHORT: &str = "Playback stopped";
 pub const SAME_RELEASE: &str = "Nothing better found, so this release stays.";
 pub const UNREADABLE: &str =
     "Yoru can't read this part of the file. The drive may be away, or the file isn't complete.";
-pub const SAVED_UNREADABLE: &str = "This saved episode couldn't be read.";
-pub const SAVED_MISSING: &str = "This episode isn't saved on this device";
 pub const LOOKS_AGAIN: &str = "Yoru looks again every few minutes while this page is open.";
 pub const RAW_NOTE: &str = "A raw broadcast is seeding now. It has no subtitles.";
 pub const RAW_ANYWAY: &str = "Watch the raw anyway";
@@ -610,9 +601,11 @@ pub struct Card<'a> {
     pub then: Option<String>,
     pub notes: Vec<&'static str>,
     pub picture: Option<Picture<'a>>,
-    pub play: bool,
+    pub play: Option<&'static str>,
 }
 
+const PLAY_NOW: &str = "Play now";
+pub const LOOK_AGAIN: &str = "Look again";
 const NO_RELEASE: &str = "No release found yet.";
 const SLEEP_STOPPED: &str = "The sleep timer stopped auto next.";
 const HOST_PICKS: &str = "The host picks what plays next.";
@@ -687,7 +680,7 @@ impl<'a> Ahead<'a> {
         let stopped = around.sleep.fired() && around.auto_next;
         let notes = [(self.missing, NO_RELEASE), (stopped, SLEEP_STOPPED), (host_picks, HOST_PICKS)];
         card.notes = notes.into_iter().filter(|(on, _)| *on).map(|(_, words)| words).collect();
-        card.play = !host_picks;
+        card.play = (!host_picks).then_some(if self.missing { LOOK_AGAIN } else { PLAY_NOW });
         Some(card)
     }
 
@@ -867,7 +860,7 @@ impl Starting {
     }
 }
 
-pub fn wants_health(seconds: i64) -> bool {
+fn wants_health(seconds: i64) -> bool {
     seconds > STALLED
 }
 
@@ -1027,29 +1020,6 @@ pub fn loaded_again(loaded: Option<&Loaded>, paused: bool) -> Option<Duration> {
         Some(loaded) if loaded.complete => None,
         Some(_) => Some(Duration::from_secs(if paused { 12 } else { 4 })),
     }
-}
-
-pub fn previews_again(sheet: &Sheet, since_open: Duration) -> Option<Duration> {
-    let new = !sheet.ready && since_open < Duration::from_secs(20);
-    match sheet {
-        _ if sheet.interval == 0. || sheet.ready && !sheet.partial => None,
-        _ if sheet.working || new => Some(Duration::from_millis(1500)),
-        _ => Some(Duration::from_secs(15)),
-    }
-}
-
-pub fn screenshot_name(show: &str, episode: &str, seconds: f64) -> String {
-    let all = seconds.max(0.) as i64;
-    let at = format!("{}m{:02}s", all / 60, all % 60);
-    let whole = [show, episode, &at].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" - ");
-    let bad = |c: char| c.is_control() || c.is_whitespace() || c == '\u{feff}' || r#"\/:*?"<>|"#.contains(c);
-    let clean = whole.split(bad).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
-    let mut length = 0;
-    let fits = |c: &char| {
-        length += c.len_utf16();
-        length <= LONGEST_NAME
-    };
-    format!("{}.png", clean.chars().take_while(fits).collect::<String>())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1350,13 +1320,6 @@ mod tests {
         let loaded = Loaded { complete: false, ranges: vec![(10., 20.)] };
         assert!(has_arrived(&loaded, 9.5) && !has_arrived(&loaded, 15.1) && !has_arrived(&loaded, 9.4));
         assert_eq!(loaded_again(Some(&loaded), true), Some(Duration::from_secs(12)));
-        let sheet = |ready, partial, working| Sheet { interval: 10., ready, partial, working, ..Sheet::default() };
-        let (new, old) = (Duration::from_secs(19), Duration::from_secs(20));
-        assert_eq!(previews_again(&sheet(true, false, true), new), None);
-        assert_eq!(previews_again(&sheet(false, false, false), new), Some(Duration::from_millis(1500)));
-        assert_eq!(previews_again(&sheet(false, false, false), old), Some(Duration::from_secs(15)));
-        assert_eq!(previews_again(&sheet(true, true, true), old), Some(Duration::from_millis(1500)));
-        assert_eq!(previews_again(&Sheet::default(), new), None);
     }
 
     #[test]
@@ -1373,13 +1336,6 @@ mod tests {
         assert_eq!(saved_gap(3, 6).as_deref(), Some("Episode 4 isn't saved here."));
         assert_eq!((resume_from(9., Some(0.), false), resume_from(9., Some(5.), true)), (9., 9.));
         assert_eq!(resume_from(9., Some(5.), false), 5.);
-    }
-
-    #[test]
-    fn pictures_get_a_safe_name() {
-        let name = screenshot_name("Re:Zero  <2>", "Episode 1 · What?\n", 725.9);
-        assert_eq!(name, "Re Zero 2 - Episode 1 · What - 12m05s.png");
-        assert_eq!(screenshot_name(&"é".repeat(200), "", 0.), format!("{}.png", "é".repeat(150)));
     }
 
     #[test]

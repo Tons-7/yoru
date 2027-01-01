@@ -11,6 +11,7 @@ pub mod grow;
 pub mod layers;
 pub mod menu;
 pub mod motion;
+pub mod moves;
 pub mod rows;
 pub mod settle;
 pub mod shelf;
@@ -57,6 +58,14 @@ pub fn dock(at_the_bottom: bool) {
 
 pub fn rail() -> f32 {
     if docked() { 0. } else { RAIL }
+}
+
+pub fn turn_phone(window: &Window) {
+    if on_phone() && !keyboard_open() {
+        let size = window.viewport_size();
+        let tall = f32::from(size.height) * 16. / f32::from(window.rem_size());
+        dock(tall >= LOW || size.width <= size.height);
+    }
 }
 
 pub fn on_phone() -> bool {

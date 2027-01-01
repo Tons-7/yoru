@@ -17,6 +17,7 @@ use super::facts::Ground;
 use crate::look::{self, Class, Taste, Words, u};
 use crate::parts::button::button;
 use crate::parts::controls::field;
+use crate::parts::settle::arrives;
 use crate::parts::{Space, TARGET, icon, layers, ring, tip};
 use crate::rules::theme::{Colour, Hsv, Palette, SWATCHES, Theme};
 use crate::skin;
@@ -86,18 +87,28 @@ impl Render for Themes {
                             }
                         })
                     })
-                    .child(match unset {
-                        true => sample_box().child(rainbow()),
-                        false => sample(&Palette::of(theme, accent, taste.pure_black, taste.strong)),
-                    })
+                    .child(
+                        match unset {
+                            true => sample_box().child(rainbow()),
+                            false => sample(&Palette::of(theme, accent, taste.pure_black, taste.strong)),
+                        }
+                        .when(on && across == 2, |all| {
+                            let sign = icon("check").size(u(20.)).text_color(gpui::white());
+                            let shade = div().absolute().inset_0().bg(gpui::black().opacity(0.45));
+                            all.child(shade.flex().items_center().justify_center().child(sign))
+                        }),
+                    )
                     .child(div().flex_1().min_w_0().label_words().text_color(look.text).child(theme.name()))
-                    .when(on, |all| all.child(icon("check").size(u(16.)).flex_none().text_color(look.accent_text)))
+                    .when(on && across != 2, |all| {
+                        all.child(icon("check").size(u(16.)).flex_none().text_color(look.accent_text))
+                    })
                     .test_support()
             })
             .collect();
-        let change = (now == Theme::Custom).then(|| {
+        let shown = arrives("change-here", now == Theme::Custom, window, cx);
+        let change = (shown > 0. || now == Theme::Custom).then(|| {
             let change = button("theme-change", "Change colour").plain().icon("pencil").off(off);
-            div().flex().items_center().child(change.on_click(|_, window, cx| Picker::open(window, cx)))
+            div().flex().items_center().opacity(shown).child(change.on_click(|_, window, cx| Picker::open(window, cx)))
         });
         div()
             .id("themes")
@@ -189,9 +200,9 @@ fn shaded(hsv: Hsv, across: f64, up: f64) -> Hsv {
 
 impl Picker {
     pub fn open(window: &mut Window, cx: &mut App) {
-        let accent = saved_accent(cx).unwrap_or_else(|| Theme::Blurple.accent());
+        let accent = saved_accent(cx).unwrap_or_else(|| Theme::default().accent());
         let view = cx.new(|cx| {
-            let hex = input("#5865F2", accent.hex().to_uppercase(), window, cx);
+            let hex = input("#2C6FDC", accent.hex().to_uppercase(), window, cx);
             let typing = cx.subscribe_in(&hex, window, |picker: &mut Self, _, event, window, cx| match event {
                 InputEvent::Change => picker.typed(false, window, cx),
                 InputEvent::Blur | InputEvent::PressEnter { .. } => picker.typed(true, window, cx),

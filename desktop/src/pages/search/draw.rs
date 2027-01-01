@@ -12,7 +12,7 @@ use crate::nav;
 use crate::parts::button::{button, icon_button, spinner};
 use crate::parts::controls::field;
 use crate::parts::layers::At;
-use crate::parts::{Space, TARGET, icon};
+use crate::parts::{Space, TARGET, icon, on_phone};
 use crate::rules::keys::as_written_here;
 
 const SHOW_ROW: f32 = 76.;
@@ -115,7 +115,7 @@ impl Search {
                 ));
                 Some(play.into_any_element())
             }
-            _ if !row.keys.is_empty() => {
+            _ if !row.keys.is_empty() && !on_phone() => {
                 Some(div().flex_none().tiny_words().text_color(ink.quiet).child(row.keys.clone()).into_any_element())
             }
             _ => None,
@@ -410,6 +410,6 @@ impl Render for Search {
                         .children(lines),
                 )
             })
-            .when(Space::of(window).class != Class::S, |all| all.child(self.hints(&look)))
+            .when(Space::of(window).class != Class::S && !on_phone(), |all| all.child(self.hints(&look)))
     }
 }

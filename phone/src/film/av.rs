@@ -88,6 +88,7 @@ struct RawShape {
     bt2020: i32,
     transfer: i32,
     full_range: i32,
+    tag: u32,
     rate: f64,
 }
 
@@ -95,7 +96,8 @@ struct RawShape {
 struct RawPiece {
     bytes: *const u8,
     size: i32,
-    key: i32,
+    key: i16,
+    stamped: i16,
     at: f64,
 }
 
@@ -150,12 +152,14 @@ const _: () = {
     assert!(offset_of!(RawShape, bt2020) == 32);
     assert!(offset_of!(RawShape, transfer) == 36);
     assert!(offset_of!(RawShape, full_range) == 40);
+    assert!(offset_of!(RawShape, tag) == 44);
     assert!(offset_of!(RawShape, rate) == 48);
 
     assert!(size_of::<RawPiece>() == 24);
     assert!(offset_of!(RawPiece, bytes) == 0);
     assert!(offset_of!(RawPiece, size) == 8);
     assert!(offset_of!(RawPiece, key) == 12);
+    assert!(offset_of!(RawPiece, stamped) == 14);
     assert!(offset_of!(RawPiece, at) == 16);
 };
 
@@ -355,8 +359,10 @@ impl Media {
                 2 => Format::Hevc,
                 3 => Format::Av1,
                 4 => Format::Vp9,
+                older @ 16.. => Format::Older(older),
                 _ => Format::Other,
             },
+            tag: raw.tag,
             size: (side(raw.width), side(raw.height)),
             shown: (side(raw.shown_width), side(raw.shown_height)),
             depth: raw.depth,
@@ -470,6 +476,7 @@ impl Drop for Packet {
 pub struct Fed {
     pub at: f64,
     pub key: bool,
+    pub stamped: bool,
     pub bytes: Vec<u8>,
 }
 
@@ -500,7 +507,7 @@ impl Feed {
             }
             if !raw.bytes.is_null() && raw.size > 0 {
                 let bytes = unsafe { std::slice::from_raw_parts(raw.bytes, raw.size as usize) }.to_vec();
-                return Some(Fed { at: raw.at, key: raw.key != 0, bytes });
+                return Some(Fed { at: raw.at, key: raw.key != 0, stamped: raw.stamped != 0, bytes });
             }
         }
     }

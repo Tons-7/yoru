@@ -218,7 +218,7 @@ impl Shortcuts {
             .pl(u(8.))
             .border_b_1()
             .border_color(look.line)
-            .child(div().flex_1().min_w_0().body_words().text_color(look.body).child(does.to_string()))
+            .child(div().flex_1().min_w_0().py(u(8.)).body_words().text_color(look.body).child(does.to_string()))
             .child(div().flex().flex_none().items_center().gap(u(4.)).child(keys))
     }
 

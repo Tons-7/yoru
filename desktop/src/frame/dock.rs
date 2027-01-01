@@ -6,6 +6,7 @@ use super::Frame;
 use super::rail::{lit, round};
 use crate::look::{self, u};
 use crate::parts::motion::Spot;
+use crate::parts::touch::Stopper;
 use crate::parts::{DOCK, DOCK_ROOM, DOCK_UNDER, Space, keyboard_open, on_phone, toast};
 use crate::state::places::Section;
 
@@ -15,11 +16,12 @@ const PHONE_WIDE: f32 = 480.;
 
 pub struct Dock {
     frame: gpui::WeakEntity<Frame>,
+    stopper: Stopper,
 }
 
 impl Dock {
     pub fn new(frame: gpui::WeakEntity<Frame>) -> Self {
-        Self { frame }
+        Self { frame, stopper: Stopper::default() }
     }
 }
 
@@ -29,12 +31,12 @@ impl Render for Dock {
             return div();
         }
         let page = Space::of(window).page;
-        self.frame.update(cx, |frame, cx| frame.dock(page, cx)).unwrap_or_else(|_| div())
+        self.frame.update(cx, |frame, cx| frame.dock(page, &self.stopper, cx)).unwrap_or_else(|_| div())
     }
 }
 
 impl Frame {
-    fn dock(&self, wide: f32, cx: &mut Context<Self>) -> Div {
+    fn dock(&self, wide: f32, stopper: &Stopper, cx: &mut Context<Self>) -> Div {
         let phone = on_phone();
         let spot = Spot::default();
         let look = look::of(cx).clone();
@@ -50,6 +52,7 @@ impl Frame {
             .track_focus(&self.rail_focus)
             .on_any_mouse_down(|_, window, _| window.prevent_default())
             .block_mouse_except_scroll()
+            .map(|bar| stopper.taps_count(bar))
             .h(u(DOCK))
             .px(u(6.))
             .flex()

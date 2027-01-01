@@ -8,7 +8,7 @@ use crate::server::schedule::{Aired, Day};
 const SLIPS: Duration = Duration::from_millis(260);
 
 pub const ROW: f32 = 72.;
-const HEAD: f32 = 44.;
+pub const HEAD: f32 = 44.;
 const NOW: f32 = 28.;
 const SAID: f32 = 60.;
 const BETWEEN: f32 = 20.;

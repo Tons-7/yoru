@@ -173,6 +173,7 @@ pub struct Downloads {
     follow: bool,
     seek: bool,
     picked: Picked<String>,
+    bar: Option<(Vec<Row>, usize)>,
     over: Option<String>,
     places: Places,
     spoken: SharedString,
@@ -271,6 +272,7 @@ impl Downloads {
             follow: false,
             seek: false,
             picked: Picked::default(),
+            bar: None,
             over: None,
             places: Places::default(),
             spoken: SharedString::default(),
@@ -351,7 +353,7 @@ impl Downloads {
         self.space = Some(space);
         self.stale = false;
         self.sort_out(cx);
-        self.lay_out(still, window, cx);
+        self.lay_out(still, !same_space, window, cx);
         if still {
             self.look_again(window, cx);
         }
@@ -409,7 +411,8 @@ impl Downloads {
         }
     }
 
-    fn lay_out(&mut self, still: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn lay_out(&mut self, still: bool, resized: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let instant = resized || cx.reduce_motion() || window.last_input_was_keyboard();
         let done = if self.words.trim().is_empty() { log::log(cx).read(cx).list().to_vec() } else { Vec::new() };
         let why = board::why_waiting(&self.sections, self.told.at_once() as usize, self.notice().is_some());
         let plan = Plan { blocks: &self.blocks, folds: &self.folds, open: &self.open, done: &done, why: &why };
@@ -439,8 +442,16 @@ impl Downloads {
                 heights.push(line.height(tall, self.picked.on) + more);
             }
             let unit = f32::from(window.rem_size()) / 16.;
-            self.columns[at].fill(lines, &heights, unit, pressed.as_deref(), self.under.as_deref());
-            self.columns[at].faces = faces;
+            let column = &mut self.columns[at];
+            let (old, seen) = (column.places(), column.scrolled());
+            column.fill(lines, &heights, unit, pressed.as_deref(), self.under.as_deref());
+            if instant {
+                column.moves.stop();
+            } else {
+                let new = column.places();
+                column.moves.start(&old, &new, (column.scrolled() - seen) / unit);
+            }
+            column.faces = faces;
         }
         self.keep_current(window, cx);
     }

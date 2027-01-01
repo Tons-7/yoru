@@ -12,7 +12,8 @@ use super::pairs::{self, Size};
 use super::sharp::{Level, Mode, Sharp};
 use super::snapshot::{self, Titles};
 use super::soften::Softener;
-use board::{carded, input, read};
+use board::carded;
+pub use board::{input, read};
 
 const MODES: [Mode; 6] = [Mode::A, Mode::B, Mode::C, Mode::AA, Mode::BB, Mode::CA];
 const LEVELS: [Level; 3] = [Level::Light, Level::Balanced, Level::Full];

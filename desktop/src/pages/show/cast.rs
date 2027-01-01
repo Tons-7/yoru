@@ -14,6 +14,7 @@ use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::button::button;
 use crate::parts::card::{CORNER, Tone, badge};
+use crate::parts::settle::settle;
 use crate::parts::{Space, TARGET, ring, ring_inside, tip};
 use crate::rules::library::person_name;
 use crate::rules::show::{CAST_MOST, CAST_SHOWN, cast_button, voice_of, voice_words};
@@ -255,6 +256,7 @@ impl Render for Cast {
         });
         if self.open {
             let grid = self.grid(&all, space, window, cx);
+            let grid = settle("cast-fold", true, grid);
             return whole.child(head("Cast", "", div().children(more), space, cx)).child(grid);
         }
         self.rail.fill(all.len().min(CAST_SHOWN));
@@ -269,7 +271,7 @@ impl Render for Cast {
             window,
             cx,
         );
-        whole.child(head("Cast", "", tools, space, cx)).child(row)
+        whole.child(head("Cast", "", tools, space, cx)).child(settle("cast-fold", false, row))
     }
 }
 

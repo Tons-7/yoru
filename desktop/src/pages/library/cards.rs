@@ -57,7 +57,11 @@ impl Library {
                     Some(Line::Row(at)) => self.row(at, &clock, cx).unwrap_or_else(|| div().into_any_element()),
                     Some(Line::End) | None => div().into_any_element(),
                 };
-                div().pl(u(RIM)).pt(u(self.lead(at))).child(made).into_any_element()
+                let whole = div().pl(u(RIM)).pt(u(self.lead(at))).child(made).into_any_element();
+                match self.roll.lines.get(at) {
+                    Some(line) if self.moves.running() => self.moves.put(&self.key_of(line), whole),
+                    _ => whole,
+                }
             })
             .collect()
     }

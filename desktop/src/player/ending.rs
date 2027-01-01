@@ -19,7 +19,7 @@ use crate::rules::alerts::why_no_alerts;
 use crate::rules::keys::Action;
 use crate::rules::schedule::Clock;
 use crate::rules::show::new_to_you;
-use crate::rules::watching::{Ahead, Follows, Over, STILL_WATCHING, Spoilers, close_words};
+use crate::rules::watching::{Ahead, Follows, LOOK_AGAIN, Over, STILL_WATCHING, Spoilers, close_words};
 use crate::server::live::{Stale, Topic};
 use crate::server::shows::ListStatus;
 use crate::state::fetching::{LikeThis, PrefsOf};
@@ -57,7 +57,7 @@ struct Shown {
     then: Option<SharedString>,
     notes: Vec<&'static str>,
     picture: Option<(SharedString, bool)>,
-    play: bool,
+    play: Option<&'static str>,
 }
 
 pub fn arc(share: f32, middle: (f32, f32), radius: f32) -> Vec<(f32, f32)> {
@@ -261,10 +261,10 @@ impl Player {
             .children(card.notes.into_iter().map(|note| div().small_words().text_color(look.wait).child(note)));
         let next_key: SharedString = keymap(cx).hint(Action::Next).into();
         let next_key = Some(next_key).filter(|key| roomy && !key.is_empty());
-        let play = card.play.then(|| {
-            button("play-now", "Play now")
+        let play = card.play.map(|words| {
+            button("play-now", words)
                 .main()
-                .icon("play")
+                .icon(if words == LOOK_AGAIN { "refresh-cw" } else { "play" })
                 .key(next_key)
                 .tall()
                 .wide()
@@ -276,7 +276,7 @@ impl Player {
             .tall()
             .wide()
             .on_click(cx.listener(|player, _, window, cx| player.dismiss("button", window, cx)));
-        let close = if card.play { close } else { close.focus(&self.keep) };
+        let close = if card.play.is_some() { close } else { close.focus(&self.keep) };
         let buttons = div()
             .flex()
             .gap(u(8.))

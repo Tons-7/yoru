@@ -24,6 +24,7 @@ const MOST_STRETCH: f32 = 1.25;
 const FILL: f32 = 0.22;
 const DIM: f32 = 0.55;
 const BELOW: f32 = 0.45;
+const BELOW_SMALL: f32 = 0.8;
 const BEFORE_TEXT_END: f32 = 0.12;
 const AFTER_TEXT_END: f32 = 0.38;
 const BAR_SHADE: f32 = 112.;
@@ -186,8 +187,8 @@ fn across(from: Hsla, at: f32, to: Hsla, until: f32) -> Background {
     linear_gradient(90., linear_color_stop(from, at), linear_color_stop(to, until))
 }
 
-fn upward(colour: Hsla) -> Background {
-    linear_gradient(0., linear_color_stop(colour, 0.), linear_color_stop(colour.opacity(0.), BELOW))
+fn upward(colour: Hsla, until: f32) -> Background {
+    linear_gradient(0., linear_color_stop(colour, 0.), linear_color_stop(colour.opacity(0.), until))
 }
 
 fn at(place: Place) -> Div {
@@ -219,7 +220,8 @@ fn layer(arts: &[(&Art, f32)], room: Room, cx: &App) -> Option<Div> {
         Some(over().bg(across(colour.opacity(0.), start, colour.opacity(strength), 1.)))
     });
     let tall = if upright { room.height } else { place.tall };
-    let behind = div().absolute().left_0().top_0().w_full().h(u(tall)).children(fills).child(over().bg(upward(page)));
+    let behind =
+        div().absolute().left_0().top_0().w_full().h(u(tall)).children(fills).child(over().bg(upward(page, BELOW)));
     let whole = over().child(behind);
     if upright {
         let cards = arts.iter().map(|(art, shown)| {
@@ -237,7 +239,8 @@ fn layer(arts: &[(&Art, f32)], room: Room, cx: &App) -> Option<Div> {
         let (full, gone) = stops(place, room.text_right);
         over().bg(across(page, full, clear, gone))
     };
-    Some(whole.child(at(place).overflow_hidden().children(images).child(shade).child(over().bg(upward(page)))))
+    let below = upward(page, if room.class == Class::S { BELOW_SMALL } else { BELOW });
+    Some(whole.child(at(place).overflow_hidden().children(images).child(shade).child(over().bg(below))))
 }
 
 fn above(room: Room) -> Option<Div> {

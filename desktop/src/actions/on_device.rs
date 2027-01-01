@@ -13,7 +13,8 @@ pub fn open_list(window: &mut Window, cx: &mut App) {
 
 pub fn items(thing: &Thing, cx: &App) -> Vec<Item> {
     let Thing::Episode(it) = thing else { return Vec::new() };
-    if saved::own(cx).is_none() {
+    let is_saved = || matches!(saved::state((it.show.id, it.number), cx), Some(State::Saved));
+    if !saved::takes_more(cx) && !is_saved() {
         return Vec::new();
     }
     vec![item(it, cx)]

@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, AnyWindowHandle, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, KeyBinding,
-    MouseButton, NavigationDirection, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Subscription, Task,
-    WeakEntity, Window, actions, black, canvas, deferred, div, point, white,
+    MouseButton, NavigationDirection, Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString,
+    Subscription, Task, WeakEntity, Window, actions, black, canvas, deferred, div, point, white,
 };
 
 pub mod core;
@@ -18,7 +18,7 @@ mod ending;
 mod errands;
 mod float;
 mod hands;
-mod link;
+pub(crate) mod link;
 pub mod media;
 mod over;
 mod own;
@@ -119,6 +119,8 @@ pub struct Player {
     show_length: bool,
     notice: Option<SharedString>,
     noticing: Task<()>,
+    jumping: bool,
+    jumped: Task<()>,
     answers: Answers,
     pictured: Option<(i64, i64)>,
     alike: Option<store::Watch<LikeThis>>,
@@ -267,8 +269,14 @@ impl Player {
                 Said::Opened => player.at_home(Self::has_opened, cx),
                 Said::Ended => player.at_home(Self::has_ended, cx),
                 Said::Notice(words) => player.say_for(words.clone(), LONG_NOTICE, cx),
-                Said::Sought(to) => player.did(Did::Sought(*to), cx),
+                Said::Sought(to) => {
+                    player.hands.steps.forget();
+                    player.jumping = false;
+                    player.did(Did::Sought(*to), cx);
+                }
                 Said::Paused => player.did(Did::Paused, cx),
+                Said::SteppedOut => player.did(Did::SteppedOut, cx),
+                Said::SteppedIn => player.did(Did::SteppedIn, cx),
             }),
             cx.subscribe(&desk, |player, _, order: &Do, cx| {
                 let order = order.clone();
@@ -313,6 +321,8 @@ impl Player {
             show_length: false,
             notice: None,
             noticing: Task::ready(()),
+            jumping: false,
+            jumped: Task::ready(()),
             answers: Answers::default(),
             pictured: None,
             alike: None,
@@ -735,7 +745,10 @@ impl Player {
                     player.panels.update(cx, |panels, cx| panels.picture_menu(at, window, cx));
                 }),
             )
-            .on_scroll(cx.listener(|player, event: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(|player, event: &ScrollEvent, window, cx| {
+                if event.source == ScrollSource::Touch {
+                    return player.slid(event, window, cx);
+                }
                 let up = match event.delta {
                     ScrollDelta::Pixels(by) => f32::from(by.y),
                     ScrollDelta::Lines(by) | ScrollDelta::Pages(by) => by.y,
@@ -744,6 +757,7 @@ impl Player {
                     player.wheel(up > 0., cx);
                 }
             }))
+            .on_pinch(cx.listener(|player, event, _, cx| player.pinch(event, cx)))
             .on_click(cx.listener(|player, event, window, cx| player.glass_click(event, window, cx)))
             .child(self.hands.toucher.area({
                 let player = cx.weak_entity();
@@ -768,9 +782,10 @@ impl Player {
         let risen = if ended { risen } else { 1. };
         let ring = if (ready || last) && middle.is_none() { self.waiting(cx) } else { None };
         let corner = if ended || !ready { None } else { self.corner(cx) };
-        let resumed = if ready { self.resumed_line(cx) } else { None };
-        let notice = self.notice_line(cx);
         let upright = on_phone() && !self.fills(window);
+        let resumed = if ready && !(upright && shown) { self.resumed_line(cx) } else { None };
+        let notice = self.notice_line(cx);
+        let jumped = self.jumped_line(room, window, cx);
         let (aside, above) = match (shown && barred, upright) {
             (true, true) => (phone::BESIDE_FULL, phone::OVER_SEEK),
             (false, true) => (phone::CLOSE, phone::CLOSE),
@@ -806,6 +821,7 @@ impl Player {
                 centre().p(u(padded)).child(place.child(card))
             }))
             .children(corner.map(|box_| div().absolute().right(u(aside)).bottom(u(above)).child(box_)))
+            .children(jumped)
             .child(
                 div()
                     .absolute()
@@ -828,7 +844,7 @@ impl Player {
 
     fn full(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let one = f32::from(window.rem_size()) / 16.;
-        let beside = self.panels.read(cx).beside(window, cx);
+        let (beside, slides) = self.panels.update(cx, |panels, cx| panels.slide(window, cx));
         let size = window.viewport_size();
         let whole = Room { wide: f32::from(size.width) / one - beside, tall: f32::from(size.height) / one };
         let small = on_phone() && shell::is_small();
@@ -845,11 +861,22 @@ impl Player {
             panels.set_under(upright.then_some(room.tall), window, cx);
             panels.set_below(if upright { 0. } else { covered }, cx);
         });
-        self.seek.update(cx, |seek, _| seek.scale = room.scale());
+        let steps = self.hands.steps;
+        let jump = seek::Jump {
+            on: self.jumping && !self.hands.aside,
+            back: steps.back(),
+            count: steps.count().into(),
+            since: self.hands.stepped,
+        };
+        self.seek.update(cx, |seek, _| {
+            seek.scale = room.scale();
+            seek.jump = jump;
+        });
         let core = self.core.clone();
         let over = self.over_picture(room, window, cx);
         let ([left, top, wide, tall], landed) = self.fly(Shape::Full, [0., 0., room.wide, room.tall], window, cx);
         let moving = landed < 1.;
+        let resizing = moving || slides;
         div()
             .key_context("Player")
             .track_focus(&self.focus)
@@ -882,7 +909,7 @@ impl Player {
                             move |bounds, window, cx| {
                                 core.update(cx, |core, cx| {
                                     if core.attached(window) {
-                                        core.lay(bounds, covered * one, moving, window, cx);
+                                        core.lay(bounds, covered * one, resizing, window, cx);
                                     }
                                 });
                             },

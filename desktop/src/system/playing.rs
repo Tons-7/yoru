@@ -91,7 +91,7 @@ impl Progress {
 #[cfg(windows)]
 mod platform {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use windows::Foundation::{TimeSpan, TypedEventHandler};
     use windows::Media::{
@@ -103,8 +103,8 @@ mod platform {
     use windows::Win32::Foundation::{HANDLE, HWND};
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::System::Power::{
-        POWER_REQUEST_TYPE, PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired,
-        PowerRequestSystemRequired, PowerSetRequest,
+        ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, POWER_REQUEST_TYPE, PowerClearRequest, PowerCreateRequest,
+        PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest, SetThreadExecutionState,
     };
     use windows::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
     use windows::Win32::System::Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
@@ -122,6 +122,7 @@ mod platform {
 
     const TICKS: f64 = 1e7;
     const KEEPS_ON: [POWER_REQUEST_TYPE; 2] = [PowerRequestDisplayRequired, PowerRequestSystemRequired];
+    const NUDGE: Duration = Duration::from_secs(20);
 
     pub struct Controls {
         controls: SystemMediaTransportControls,
@@ -315,6 +316,11 @@ mod platform {
         request: OwnedHandle,
         _reason: Vec<u16>,
         held: bool,
+        nudged: Option<Instant>,
+    }
+
+    fn start_the_countdown_again() -> bool {
+        unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) }.0 != 0
     }
 
     impl Awake {
@@ -326,10 +332,14 @@ mod platform {
                 Reason: REASON_CONTEXT_0 { SimpleReasonString: PWSTR(reason.as_mut_ptr()) },
             };
             let request = unsafe { OwnedHandle::from_raw_handle(PowerCreateRequest(&context)?.0) };
-            Ok(Self { request, _reason: reason, held: false })
+            Ok(Self { request, _reason: reason, held: false, nudged: None })
         }
 
         pub fn hold(&mut self, on: bool) -> Result<()> {
+            let due = on && self.nudged.is_none_or(|last| last.elapsed() >= NUDGE);
+            if due || on != self.held {
+                self.nudged = start_the_countdown_again().then(Instant::now);
+            }
             if on == self.held {
                 return Ok(());
             }
@@ -395,6 +405,15 @@ mod tests {
         assert_eq!(now.lines(), ("Frieren", ""));
         now.cover = Some(vec![0; LARGEST_COVER + 1].into());
         assert!(now.picture().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_takes_the_wish_to_stay_on() {
+        let mut awake = Awake::new("A test").unwrap();
+        for on in [true, true, false, true, false] {
+            awake.hold(on).unwrap();
+        }
     }
 
     #[test]

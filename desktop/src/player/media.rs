@@ -7,6 +7,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use super::Player;
 use super::core::{Core, Step};
 use super::errands::away;
+use super::hands::JUMP;
 use super::own::shape_of;
 use crate::images::fetch_once;
 use crate::rules::watching::By;
@@ -56,6 +57,14 @@ pub fn progress(step: &Step, status: &Status) -> Progress {
         Step::Ready if status.playing => Progress::Going(part),
         Step::Ready => Progress::Paused(part),
     }
+}
+
+fn moves_here(step: &Step) -> bool {
+    !matches!(step, Step::Outside(_))
+}
+
+fn keeps_on(plays: bool, ended: bool, goes_on: bool) -> bool {
+    plays || goes_on && !ended
 }
 
 impl Media {
@@ -116,7 +125,8 @@ impl Media {
             told("taskbar", taskbar.show(progress(core.step(), &status)));
         }
         if let Some(awake) = &mut self.awake {
-            told("staying awake", awake.hold(status.playing));
+            let goes_on = core.goes_on() && moves_here(core.step()) && !core.asks();
+            told("staying awake", awake.hold(keeps_on(status.playing, status.ended, goes_on)));
         }
     }
 }
@@ -129,8 +139,8 @@ impl Player {
             Press::Pause | Press::Stop => self.press_play(false, cx),
             Press::Next => self.next(By::Media, cx),
             Press::Previous => self.previous(cx),
-            Press::Forward => self.step(10., cx),
-            Press::Back => self.step(-10., cx),
+            Press::Forward => self.step(JUMP, cx),
+            Press::Back => self.step(-JUMP, cx),
             Press::Seek(to) => self.seek_to(to, cx),
         }
     }
@@ -139,6 +149,18 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_screen_stays_on_while_the_next_episode_loads() {
+        assert!(keeps_on(true, false, true) && keeps_on(false, false, true));
+        assert!(!keeps_on(false, true, true) && !keeps_on(false, false, false));
+    }
+
+    #[test]
+    fn the_screen_may_go_off_while_another_player_has_the_episode() {
+        assert!(moves_here(&Step::Loading) && moves_here(&Step::Ready));
+        assert!(!moves_here(&Step::Outside(crate::server::watching::Outside::default())));
+    }
 
     #[test]
     fn the_taskbar_shows_what_the_player_does() {

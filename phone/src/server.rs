@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,8 @@ const START: Duration = Duration::from_secs(45);
 const SCAN: Duration = Duration::from_secs(60);
 const LEAVE: Duration = Duration::from_secs(15);
 const SOON: Duration = Duration::from_millis(150);
+const LOSSES: usize = 3;
+const LOSSES_WITHIN: Duration = Duration::from_secs(60);
 const ON_MOBILE: &str = "downloads.on_mobile_data";
 const PER_PAGE: usize = 200;
 const LARGEST_ANSWER: u64 = 8 << 20;
@@ -49,9 +51,13 @@ struct Server {
     door: Door,
 }
 
+pub type Hold = fn(base: &str, key: &str);
+
 struct Running {
     home: Option<Home>,
     server: Option<Server>,
+    lost: Vec<Instant>,
+    hold: Option<Hold>,
 }
 
 #[derive(Deserialize)]
@@ -129,7 +135,9 @@ enum Doing {
 }
 
 static MOBILE: AtomicBool = AtomicBool::new(false);
-static RUNNING: Mutex<Running> = Mutex::new(Running { home: None, server: None });
+static RUNNING: Mutex<Running> = Mutex::new(Running { home: None, server: None, lost: Vec::new(), hold: None });
+static ON_LOSS: OnceLock<fn(again: bool)> = OnceLock::new();
+static BASE: OnceLock<String> = OnceLock::new();
 
 impl Home {
     pub fn inside(native: &Path, files: &Path, zone: String) -> Self {
@@ -200,16 +208,69 @@ fn running() -> MutexGuard<'static, Running> {
     RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub fn begin(home: Home) {
-    running().home = Some(home);
+pub fn begin(home: Home, on_loss: fn(again: bool), hold: Hold) {
+    let _ = (ON_LOSS.set(on_loss), BASE.set(home.base()));
+    let mut running = running();
+    (running.home, running.hold) = (Some(home), Some(hold));
 }
+
+#[cfg(target_os = "android")]
+fn watch(pid: u32) {
+    let waits = move || {
+        loop {
+            let mut told = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let how = libc::WEXITED | libc::WNOWAIT;
+            let ended = unsafe { libc::waitid(libc::P_PID, pid, told.as_mut_ptr(), how) } == 0;
+            if ended || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        let again = running().lose(pid, Instant::now());
+        if let (Some(again), Some(on_loss)) = (again, ON_LOSS.get()) {
+            on_loss(again);
+        }
+    };
+    if let Err(err) = std::thread::Builder::new().name("server-watch".into()).spawn(waits) {
+        log::warn!("nobody watches the server: {err}");
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn watch(_: u32) {}
 
 pub fn whereabouts() -> Option<(String, PathBuf)> {
     running().home.as_ref().map(|home| (home.base(), home.files.clone()))
 }
 
-pub fn ready() -> Result<String, String> {
-    running().ready().map(|door| door.owner)
+pub fn ready() -> Result<(), String> {
+    running().ready().map(drop)
+}
+
+pub fn is_ours(link: &str) -> bool {
+    place_in(link).is_some()
+}
+
+fn place_in(link: &str) -> Option<String> {
+    link.strip_prefix(BASE.get()?).filter(|place| place.starts_with('/')).map(str::to_string)
+}
+
+pub fn leads_to(link: &str) -> Result<String, String> {
+    let place = place_in(link).ok_or("This is not the phone's own page")?;
+    let door = running().ready()?;
+    leads_from(&door, &place)
+}
+
+fn leads_from(door: &Door, place: &str) -> Result<String, String> {
+    let address = format!("{}{place}", door.base);
+    let answer = asker().get(&address).header(OWNER, &door.owner).call();
+    let mut answer = answer.map_err(|err| format!("{address}: {err}"))?;
+    if answer.status().is_redirection() {
+        let to = answer.headers().get("location").and_then(|to| to.to_str().ok()).unwrap_or_default();
+        let outside = to.starts_with("https://");
+        return if outside { Ok(to.into()) } else { Err("This page doesn't lead out of Yoru".into()) };
+    }
+    let content = answer.body_mut().with_config().limit(LARGEST_ANSWER).read_to_vec().unwrap_or_default();
+    Err(refusal(answer.status().as_u16(), &content))
 }
 
 pub fn stream(path: &str) -> Result<(String, String), String> {
@@ -243,6 +304,9 @@ pub fn tell_mobile() {
 pub fn downloads() -> String {
     let door = {
         let mut running = running();
+        if running.server.as_mut().is_some_and(|server| !server.lives()) && running.may_return(Instant::now()) {
+            let _ = running.ready().inspect_err(|err| log::warn!("{err}"));
+        }
         running.server.as_mut().filter(|server| proves(&server.door)).map(|server| server.door.clone())
     };
     door.map(|door| downloads_at(&door)).unwrap_or_default()
@@ -320,6 +384,7 @@ impl Running {
                 return Ok(self.server.insert(old).door.clone());
             }
             old.end();
+            self.tell(&home.base(), "");
         }
         end_leftovers();
         home.prepare().map_err(|err| format!("The server's folder can't be written: {err}"))?;
@@ -329,6 +394,8 @@ impl Running {
         loop {
             if server.answers() {
                 log::info!("server answered after {} ms", since.elapsed().as_millis());
+                watch(server.child.id());
+                self.tell(&server.door.base, &server.door.owner);
                 return Ok(self.server.insert(server).door.clone());
             }
             if let Ok(Some(status)) = server.child.try_wait() {
@@ -342,8 +409,28 @@ impl Running {
         }
     }
 
+    fn tell(&self, base: &str, key: &str) {
+        if let Some(hold) = self.hold {
+            hold(base, key);
+        }
+    }
+
+    fn lose(&mut self, pid: u32, now: Instant) -> Option<bool> {
+        let server = self.server.as_ref().filter(|server| server.child.id() == pid)?;
+        log::warn!("the server was lost");
+        self.tell(&server.door.base, "");
+        Some(self.may_return(now))
+    }
+
+    fn may_return(&mut self, now: Instant) -> bool {
+        self.lost.retain(|then| now.duration_since(*then) < LOSSES_WITHIN);
+        self.lost.push(now);
+        self.lost.len() <= LOSSES
+    }
+
     fn stop(&mut self) {
         let Some(mut server) = self.server.take() else { return };
+        self.tell(&server.door.base, "");
         let asked = server.answers() && ask("POST", &server.door, "/api/app/exit", None).is_ok();
         let since = Instant::now();
         while asked && since.elapsed() < LEAVE {
@@ -512,6 +599,7 @@ fn refusal(status: u16, content: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
@@ -712,11 +800,71 @@ mod tests {
     fn a_missing_program_is_reported_and_its_folders_are_ready() {
         let files = folder("missing");
         let home = Home { program: files.join(PROGRAM), files: files.clone(), zone: "Asia/Tokyo".into(), port: 1 };
-        let mut running = Running { home: Some(home), server: None };
+        let mut running = Running { home: Some(home), server: None, lost: Vec::new(), hold: None };
         assert!(running.ready().is_err_and(|why| why.starts_with("The server didn't start")));
         let settings = fs::read_to_string(files.join("app/config.toml")).unwrap();
         assert!(settings.starts_with("addr = \"127.0.0.1:1\"\n"));
         assert!(files.join("data").is_dir() && files.join("tmp").is_dir());
+    }
+
+    #[test]
+    fn a_server_that_keeps_stopping_is_left_alone_for_a_minute() {
+        let mut running = Running { home: None, server: None, lost: Vec::new(), hold: None };
+        let first = Instant::now();
+        let after = |seconds| first + Duration::from_secs(seconds);
+        let tries = [0, 5, 10, 15, 90].map(|seconds| running.may_return(after(seconds)));
+        assert_eq!(tries, [true, true, true, false, true]);
+        assert_eq!(running.lose(1, first), None);
+    }
+
+    #[test]
+    fn the_key_is_forgotten_when_the_server_is_gone() {
+        thread_local!(static TOLD: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) });
+        let hold: Hold = |base, key| TOLD.with_borrow_mut(|told| told.push((base.into(), key.into())));
+        let files = folder("forgotten");
+        let home = Home { program: files.join(PROGRAM), files, zone: "Asia/Tokyo".into(), port: 1 };
+        let started = || {
+            let child = Command::new(std::env::current_exe().unwrap()).arg("--list").stdout(Stdio::null()).spawn();
+            Server { child: child.unwrap(), door: Door { base: "http://127.0.0.1:1".into(), owner: MINE.into() } }
+        };
+        let gone = vec![("http://127.0.0.1:1".to_string(), String::new())];
+        let mut running = Running { home: Some(home), server: Some(started()), lost: Vec::new(), hold: Some(hold) };
+        let pid = running.server.as_ref().unwrap().child.id();
+        assert_eq!(running.lose(pid + 1, Instant::now()), None);
+        assert!(TOLD.take().is_empty());
+        assert_eq!(running.lose(pid, Instant::now()), Some(true));
+        assert_eq!(TOLD.take(), gone);
+        assert!(running.ready().is_err());
+        assert_eq!(TOLD.take(), gone);
+        running.server = Some(started());
+        running.stop();
+        assert_eq!(TOLD.take(), gone);
+    }
+
+    #[test]
+    fn the_sign_in_is_asked_for_by_the_app_and_opens_outside() {
+        let leads = |answer: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let asked = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let (line, owner, _) = read(&stream);
+                write!(&stream, "{answer}\r\nConnection: close\r\n\r\n").unwrap();
+                assert_eq!((line.as_str(), owner.as_str()), ("GET /api/auth/login?from=app", MINE));
+            });
+            let to = leads_from(&Door { base, owner: MINE.into() }, "/api/auth/login?from=app");
+            asked.join().unwrap();
+            to
+        };
+        let out =
+            "HTTP/1.1 302 Found\r\nLocation: https://anilist.co/api/v2/oauth/authorize?state=a\r\nContent-Length: 0";
+        assert_eq!(leads(out), Ok("https://anilist.co/api/v2/oauth/authorize?state=a".into()));
+        for inside in ["http://127.0.0.1:1/", "intent://anything", "/settings"] {
+            let inside: &'static str = format!("HTTP/1.1 302 Found\r\nLocation: {inside}\r\nContent-Length: 0").leak();
+            assert!(leads(inside).is_err());
+        }
+        let refused = "HTTP/1.1 412 No\r\nContent-Length: 27\r\n\r\n{\"error\":\"add your client\"}";
+        assert!(leads(refused).is_err_and(|why| why.contains("412")));
     }
 
     #[test]

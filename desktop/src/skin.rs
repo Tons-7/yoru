@@ -30,7 +30,7 @@ pub fn taste(prefs: Option<&Prefs>, comfort: &Comfort) -> Taste {
     let word = |key: &str| prefs.map_or("", |prefs| prefs.word(key));
     let accent = Colour::parse(word("display.accent"));
     let theme = match Theme::of(word("display.theme")) {
-        Theme::Custom if accent.is_none() => Theme::Blurple,
+        Theme::Custom if accent.is_none() => Theme::default(),
         theme => theme,
     };
     Taste {
@@ -103,7 +103,7 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_theme_without_a_colour_is_blurple() {
+    fn a_custom_theme_without_a_colour_is_the_usual_one() {
         let saved = prefs(&[("display.theme", "custom"), ("display.accent", "")]);
         assert_eq!(taste(Some(&saved), &Comfort::default()), Taste::default());
         assert_eq!(taste(None, &Comfort::default()), Taste::default());

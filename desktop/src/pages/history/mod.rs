@@ -19,6 +19,7 @@ use super::library::views::{self, View};
 use crate::look::Class;
 use crate::nav::{self, Spot};
 use crate::parts::glide::Glide;
+use crate::parts::moves::{Moves, Places};
 use crate::parts::{Space, below, layers};
 use crate::rules::finding::Finder;
 use crate::server::library::{Page as Paged, Shelved, Watched};
@@ -52,6 +53,7 @@ pub struct History {
     time: Entity<Time>,
     all: Vec<Watched>,
     roll: Roll<Line>,
+    moves: Moves,
     open: BTreeSet<Key>,
     at: Option<Stop>,
     by_keys: bool,
@@ -128,6 +130,7 @@ impl History {
             time: cx.new(Time::new),
             all: Vec::new(),
             roll: Roll::default(),
+            moves: Moves::default(),
             open: lay::read_open(&spot.note("open", cx)),
             at: None,
             by_keys: false,
@@ -239,12 +242,22 @@ impl History {
         }
         self.space = Some(space);
         self.stale = false;
+        let (old, seen) = (self.places(), self.roll.scrolled());
         self.lay_out(roll::unit(window), cx);
+        if resized || cx.reduce_motion() || window.last_input_was_keyboard() {
+            self.moves.stop();
+        } else {
+            self.moves.start(&old, &self.places(), self.roll.scrolled() - seen);
+        }
         if self.loaded()
             && let Some(offset) = self.restore.take()
         {
             self.roll.see(offset);
         }
+    }
+
+    fn places(&self) -> Places {
+        self.roll.lines.iter().enumerate().map(|(at, line)| (line.key(), self.roll.top(at))).collect()
     }
 
     fn lay_out(&mut self, unit: f32, cx: &App) {

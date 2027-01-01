@@ -57,11 +57,16 @@ const LONG: usize = 100;
 const WAIT: Duration = Duration::from_millis(250);
 const MINUTE: Duration = Duration::from_secs(60);
 const UNFOLDS: Duration = Duration::from_millis(280);
+const DIM: f32 = 0.5;
 const SEARCH: &str = "episodes.search";
 const OPEN: &str = "episodes.open";
 
 type Play = Rc<dyn Fn(i64, &mut Window, &mut App)>;
 type Place = Rc<Cell<Bounds<Pixels>>>;
+
+fn left(since: Instant) -> f32 {
+    (1. - (since.elapsed().as_secs_f32() / UNFOLDS.as_secs_f32()).min(1.)).powi(3)
+}
 
 pub fn leaves_out_filler(show: i64, cx: &App) -> bool {
     kept::no_filler(show, cx)
@@ -159,6 +164,7 @@ pub struct Episodes {
     spot: Option<Spot>,
     playing: Option<i64>,
     beside: bool,
+    pub on_page: bool,
     play: Option<Play>,
     list: Watch<EpisodeList>,
     page: Watch<ShowPage>,
@@ -179,8 +185,11 @@ pub struct Episodes {
     told: Told,
     grid: Grid,
     turned: Option<Instant>,
+    lifts: Option<(f32, Instant)>,
+    came: Option<Instant>,
     size: Size,
     picks: Choosing,
+    left: Option<Choosing>,
     bar_ask: Option<BarAsk>,
     problem: Option<Problem>,
     sending: Option<Sending>,
@@ -283,6 +292,7 @@ impl Episodes {
             spot: None,
             playing: None,
             beside: false,
+            on_page: false,
             play: None,
             list: store::watch(EpisodeList(show), cx),
             page: store::watch(ShowPage(show), cx),
@@ -303,8 +313,11 @@ impl Episodes {
             told: Told::default(),
             grid: Grid::default(),
             turned: None,
+            lifts: None,
+            came: None,
             size: Size::Usual,
             picks: Choosing::default(),
+            left: None,
             bar_ask: None,
             problem: None,
             sending: None,
@@ -492,6 +505,7 @@ impl Episodes {
         let trouble = self.problem.is_some() && !selecting;
         let note = if told.note.is_some() || told.unsearched || trouble { NOTE } else { 0. };
         let card = self.size == Size::Card;
+        let (top, same_width, row) = (self.grid.top, self.grid.width == width, self.grid.row);
         self.grid = Grid {
             count: told.numbers.len(),
             columns: match card {
@@ -512,7 +526,29 @@ impl Episodes {
         if card {
             self.grid.row = card_height(self.grid.column());
         }
-        self.told = told;
+        if beside && row != self.grid.row {
+            self.placed = false;
+        }
+        let old = std::mem::replace(&mut self.told, told);
+        if old.numbers.is_empty() || !same_width || cx.reduce_motion() || window.last_input_was_keyboard() {
+            (self.lifts, self.came) = (None, None);
+            return;
+        }
+        if top != self.grid.top {
+            self.lifts = Some((self.lift() + top - self.grid.top, Instant::now()));
+        }
+        let one_more_or_less = old.numbers.len().abs_diff(self.told.numbers.len()) == 1;
+        if old.numbers != self.told.numbers && !one_more_or_less {
+            self.came = Some(Instant::now());
+        }
+    }
+
+    fn lift(&self) -> f32 {
+        self.lifts.map_or(0., |(far, since)| far * left(since))
+    }
+
+    fn lit(&self) -> f32 {
+        1. - self.came.map_or(0., |since| DIM * left(since))
     }
 
     fn scale(&self, window: &Window) -> f32 {
@@ -542,9 +578,10 @@ impl Episodes {
     }
 
     fn slide_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(turned) = self.turned else { return };
-        if turned.elapsed() >= UNFOLDS {
-            self.turned = None;
+        self.turned.take_if(|since| since.elapsed() >= UNFOLDS);
+        self.came.take_if(|since| since.elapsed() >= UNFOLDS);
+        self.lifts.take_if(|(_, since)| since.elapsed() >= UNFOLDS);
+        if self.turned.is_none() && self.came.is_none() && self.lifts.is_none() {
             return;
         }
         let list = cx.entity().downgrade();
@@ -808,7 +845,7 @@ impl Episodes {
     fn body(&self, late: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let nothing = if self.grid.count == 0 { NOTHING } else { 0. };
         let room = if self.picks.on { BAR_ROOM } else { 0. };
-        let height = self.grid.height() + late + nothing + room;
+        let height = self.grid.height() + late + self.lift() + nothing + room;
         let (before, after) = (cx.entity(), cx.entity());
         let lens = canvas(
             move |bounds, window, cx| {

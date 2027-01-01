@@ -42,24 +42,6 @@ pub enum Rate {
     Lowest,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Here {
-    #[default]
-    Auto,
-    Off,
-    On,
-}
-
-impl Here {
-    pub fn runs(self, shared: bool) -> bool {
-        match self {
-            Self::Auto => shared,
-            Self::Off => false,
-            Self::On => true,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pace {
     Times(u32, f64),
@@ -916,11 +898,5 @@ mod tests {
         assert_eq!(chosen(Rate::Lowest, 120., ANIME), Rate::Middle);
         assert_eq!(chosen(Rate::Lowest, 240., ANIME), Rate::Lowest);
         assert_eq!(chosen(Rate::Auto, 60., ANIME), Rate::Auto);
-    }
-
-    #[test]
-    fn this_pc_can_overrule_the_shared_setting() {
-        assert!(Here::Auto.runs(true) && !Here::Auto.runs(false));
-        assert!(Here::On.runs(false) && !Here::Off.runs(true));
     }
 }

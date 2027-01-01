@@ -93,14 +93,17 @@ clang="$tools/clang.exe --target=$triple$level"
     --disable-avfilter \
     --enable-network \
     --enable-protocol=file,http,tcp \
-    --enable-demuxer=matroska,mov,mpegts \
-    --enable-parser=h264,hevc,av1,vp9,aac,aac_latm,opus,flac,ac3,vorbis,mpegaudio,dca \
-    --enable-bsf=null,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe_split \
-    --enable-decoder=h264,hevc,vp9 \
+    --enable-demuxer=matroska,mov,mpegts,mpegps,avi,ogg,asf,flv,hls \
+    --enable-parser=h264,hevc,av1,vp8,vp9,mpegvideo,mpeg4video,h263,vc1 \
+    --enable-parser=aac,aac_latm,opus,flac,ac3,vorbis,mpegaudio,dca,mlp,dvdsub \
+    --enable-bsf=null,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe_split,mpeg4_unpack_bframes \
+    --enable-decoder=h264,hevc,vp8,vp9,mpeg1video,mpeg2video,mpeg4,h263,flv,theora \
+    --enable-decoder=msmpeg4v1,msmpeg4v2,msmpeg4v3,wmv1,wmv2,wmv3,vc1 \
     --enable-decoder=h264_mediacodec,hevc_mediacodec,vp9_mediacodec,av1_mediacodec \
-    --enable-decoder=aac,aac_latm,opus,flac,ac3,eac3,vorbis,mp2,mp3,dca,truehd,alac \
-    --enable-decoder=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le \
-    --enable-decoder=ass,ssa,subrip,srt,webvtt,movtext,pgssub \
+    --enable-decoder=aac,aac_latm,opus,flac,ac3,eac3,vorbis,mp1,mp2,mp3,dca,truehd,mlp,alac,tta,wavpack \
+    --enable-decoder=wmav1,wmav2,wmapro,wmalossless,adpcm_ms,adpcm_ima_wav \
+    --enable-decoder=pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le,pcm_f64le,pcm_bluray,pcm_dvd \
+    --enable-decoder=ass,ssa,subrip,srt,webvtt,movtext,text,pgssub,dvdsub,xsub \
     --extra-ldflags="-Wl,-z,max-page-size=16384"
 
 grep -q '^#define CONFIG_GPL 0' config.h || fail "This would not be an LGPL build."
@@ -113,9 +116,11 @@ needed() {
     done
 }
 needed PROTOCOL "FILE HTTP TCP"
-needed DEMUXER "MATROSKA MOV MPEGTS"
-needed PARSER "H264 HEVC AV1 VP9 AAC AAC_LATM OPUS FLAC AC3 VORBIS MPEGAUDIO DCA"
-needed BSF "NULL H264_MP4TOANNEXB HEVC_MP4TOANNEXB EXTRACT_EXTRADATA VP9_SUPERFRAME_SPLIT"
+needed DEMUXER "MATROSKA MOV MPEGTS MPEGPS AVI OGG ASF FLV HLS"
+needed PARSER "H264 HEVC AV1 VP9 MPEGVIDEO MPEG4VIDEO VC1 AAC AAC_LATM OPUS FLAC AC3 VORBIS MPEGAUDIO DCA"
+needed BSF "NULL H264_MP4TOANNEXB HEVC_MP4TOANNEXB EXTRACT_EXTRADATA VP9_SUPERFRAME_SPLIT MPEG4_UNPACK_BFRAMES"
+needed DECODER "MPEG4 MSMPEG4V1 MSMPEG4V2 MSMPEG4V3 H263 FLV WMV1 WMV2 WMV3 VC1 MPEG1VIDEO MPEG2VIDEO THEORA VP8"
+needed DECODER "WMAV1 WMAV2 WMAPRO MLP TTA WAVPACK DVDSUB XSUB"
 needed DECODER "H264_MEDIACODEC HEVC_MEDIACODEC VP9_MEDIACODEC AV1_MEDIACODEC"
 needed DECODER "H264 HEVC VP9 AAC AAC_LATM OPUS FLAC AC3 EAC3 VORBIS MP2 MP3 DCA TRUEHD ALAC"
 needed DECODER "PCM_S16LE PCM_S16BE PCM_S24LE PCM_S24BE PCM_S32LE PCM_F32LE"

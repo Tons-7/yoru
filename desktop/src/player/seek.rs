@@ -1,10 +1,10 @@
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
     ClipboardItem, Context, Corners, Entity, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Role, Task, Window, black, canvas, div, px, relative, white,
+    MouseMoveEvent, MouseUpEvent, Pixels, Role, SharedString, Window, black, canvas, div, px, relative, white,
 };
 use gpui_kit::TestSupportExt as _;
 
@@ -15,8 +15,8 @@ use crate::look::{self, Look, Words, u};
 use crate::parts::button::spinner;
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
-use crate::parts::ring;
 use crate::parts::touch::{Touch, Toucher};
+use crate::parts::{icon, motion, ring};
 use crate::rules::library::clock_time;
 use crate::rules::skipping::{Part, bar_marks, part_at, part_name};
 use crate::server::episodes::Skip;
@@ -25,9 +25,11 @@ const LINE: f32 = 4.;
 const LINE_OVER: f32 = 6.;
 const HANDLE: f32 = 14.;
 const GAP: f64 = 3.;
-const AFTER_KEYS: Duration = Duration::from_millis(900);
 const PREVIEW: f32 = 240.;
 const TALLEST: f32 = 180.;
+const PILL: f32 = 30.;
+const PILL_TIME: Duration = Duration::from_millis(130);
+const BOUNCE: Duration = Duration::from_millis(260);
 
 pub enum Moved {
     To(f64),
@@ -41,11 +43,18 @@ pub struct Seek {
     bar: Spot,
     held: Option<f64>,
     over: Option<f64>,
-    keys: Option<f64>,
-    keys_end: Task<()>,
     focus: FocusHandle,
     toucher: Toucher,
     pub scale: f32,
+    pub jump: Jump,
+}
+
+#[derive(Default)]
+pub struct Jump {
+    pub on: bool,
+    pub back: bool,
+    pub count: SharedString,
+    pub since: Option<Instant>,
 }
 
 impl EventEmitter<Moved> for Seek {}
@@ -95,6 +104,14 @@ fn picture_size(wide: f32, tall: f32) -> (f32, f32) {
     if height > most { (most / tall, most) } else { (wide, height) }
 }
 
+fn pill_size(count: &str, scale: f32) -> (f32, f32) {
+    ((44. + 9.5 * count.chars().count() as f32) * scale, PILL * scale)
+}
+
+fn kept_inside(at: f32, long: f32, bar: f32) -> f32 {
+    if bar <= long { 0. } else { at.clamp(long / 2., bar - long / 2.) - at }
+}
+
 fn mark_colour(kind: &str, look: &Look) -> gpui::Hsla {
     match Part::of(kind) {
         Some(Part::Recap | Part::Preview | Part::Eyecatch) => look.wait,
@@ -124,10 +141,9 @@ impl Seek {
             toucher: Toucher::default(),
             held: None,
             over: None,
-            keys: None,
-            keys_end: Task::ready(()),
             focus: cx.focus_handle(),
             scale: 1.,
+            jump: Jump::default(),
         }
     }
 
@@ -137,19 +153,6 @@ impl Seek {
 
     pub fn shown_part(&self) -> Option<f64> {
         self.held
-    }
-
-    pub fn by_keys(&mut self, seconds: f64, cx: &mut Context<Self>) {
-        self.keys = Some(seconds);
-        self.keys_end = cx.spawn(async move |seek, cx| {
-            cx.background_executor().timer(AFTER_KEYS).await;
-            seek.update(cx, |seek, cx| {
-                seek.keys = None;
-                cx.notify();
-            })
-            .ok();
-        });
-        cx.notify();
     }
 
     fn press(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
@@ -350,12 +353,46 @@ impl Render for Seek {
                     .bg(mark_colour(&skip.kind, &look))
             })
             .collect();
-        let peek = self.held.or(self.over).or(self.keys.filter(|_| length > 0.).map(|at| at / length));
-        let preview = peek.filter(|_| length > 0.).map(|at| self.preview(at.clamp(0., 1.), length, ranges, cx));
+        let pointed = self.held.or(self.over).filter(|_| length > 0.);
+        let preview = pointed.map(|at| self.preview(at.clamp(0., 1.), length, ranges, cx));
         if preview.is_none() {
             self.peeks.update(cx, |peeks, _| peeks.rest());
         }
         let handle = HANDLE * self.scale;
+        let counts = self.jump.on && self.held.is_none();
+        let pill = motion::here("seek-pill", counts, PILL_TIME, window, cx);
+        let missing = missing && pill <= 0.;
+        let since = self.jump.since.map_or(1., |at| (at.elapsed().as_secs_f32() / BOUNCE.as_secs_f32()).min(1.));
+        let since = if cx.reduce_motion() { 1. } else { since };
+        if pill > 0. && since < 1. {
+            window.request_animation_frame();
+        }
+        let bounce = 1. + 0.14 * (1. - since).powi(2);
+        let (pill_long, pill_tall) = pill_size(&self.jump.count, self.scale);
+        let long = handle + (pill_long * bounce - handle) * pill;
+        let tall = handle + (pill_tall * bounce - handle) * pill;
+        let bar_long = wide as f32 * 16. / f32::from(window.rem_size());
+        let aside = kept_inside(at as f32 * bar_long, long, bar_long) * pill;
+        let counted = (pill > 0.).then(|| {
+            let sign = if self.jump.back { "rewind" } else { "fast-forward" };
+            div()
+                .id("counted")
+                .role(Role::Status)
+                .aria_label(self.jump.count.clone())
+                .flex()
+                .when(!self.jump.back, |it| it.flex_row_reverse())
+                .items_center()
+                .gap(u(4. * self.scale))
+                .strong_words()
+                .text_size(u(15. * self.scale))
+                .line_height(u(20. * self.scale))
+                .whitespace_nowrap()
+                .text_color(black())
+                .opacity(pill * pill)
+                .child(icon(sign).size(u(14. * self.scale)).text_color(black()))
+                .child(self.jump.count.clone())
+                .test_support()
+        });
         let shadow = if focused { ring(&look) } else { Vec::new() };
         let spoken = format!("{} of {}", clock_time(at * length), clock_time(length));
         div()
@@ -374,6 +411,7 @@ impl Render for Seek {
             .flex()
             .items_center()
             .cursor_pointer()
+            .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|seek, over: &bool, _, cx| {
                 if !over && seek.over.take().is_some() {
                     cx.notify();
@@ -401,16 +439,18 @@ impl Render for Seek {
                 div().relative().w_full().h(u(line)).children(bits).children(marks).child(
                     div()
                         .absolute()
-                        .top(u((line - handle) / 2.))
+                        .top(u((line - tall) / 2.))
                         .left(relative(at as f32))
-                        .ml(u(-handle / 2.))
-                        .size(u(handle))
+                        .ml(u(aside - long / 2.))
+                        .w(u(long))
+                        .h(u(tall))
                         .rounded_full()
                         .shadow(shadow)
                         .flex()
                         .items_center()
                         .justify_center()
                         .bg(if missing { black().opacity(0.7) } else { white() })
+                        .children(counted)
                         .when(missing, |it| it.child(spinner("arriving", handle, white()))),
                 ),
             )
@@ -458,6 +498,14 @@ mod tests {
         assert_eq!(pieces(&[0., 0.001, 1.], 300.).len(), 1);
         assert_eq!(pieces(&[0.5, 0.501, 0.2], 300.).len(), 3);
         assert_eq!(pieces(&[f64::NAN, 0.5], 300.).len(), 2);
+    }
+
+    #[test]
+    fn the_pill_stays_inside_the_bar() {
+        assert_eq!(kept_inside(300., 80., 600.), 0.);
+        assert_eq!(kept_inside(0., 80., 600.), 40.);
+        assert_eq!(kept_inside(595., 80., 600.), -35.);
+        assert_eq!(kept_inside(10., 80., 0.), 0.);
     }
 
     #[test]

@@ -1,3 +1,6 @@
+use std::fs::File;
+use std::io::{BufRead as _, BufReader};
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,7 +25,7 @@ pub const FORWARD: i32 = 2;
 pub const NEXT: i32 = 3;
 pub const PREVIOUS: i32 = 4;
 
-type Job =Box<dyn FnOnce() + Send>;
+type Job = Box<dyn FnOnce() + Send>;
 
 struct App {
     vm: JavaVM,
@@ -35,6 +38,8 @@ static TITLE: Mutex<String> = Mutex::new(String::new());
 static PICK: AtomicU64 = AtomicU64::new(0);
 static SEEN_OPEN: AtomicBool = AtomicBool::new(false);
 static SHOWN: AtomicBool = AtomicBool::new(false);
+static STANDS: AtomicBool = AtomicBool::new(false);
+static PANIC: Mutex<String> = Mutex::new(String::new());
 static TOLD: LazyLock<Mutex<Told>> = LazyLock::new(Mutex::default);
 
 pub fn ask_frame() {
@@ -91,6 +96,16 @@ pub fn near() -> i32 {
 #[cfg(feature = "app")]
 pub fn alerts() -> bool {
     answer("alerts")
+}
+
+#[cfg(feature = "app")]
+pub fn alerts_blocked() -> bool {
+    answer("alertsBlocked")
+}
+
+#[cfg(feature = "app")]
+pub fn alert_settings() {
+    call("alertSettings", "()V", &[]);
 }
 
 #[cfg(feature = "app")]
@@ -218,6 +233,39 @@ pub fn browse(link: &str) {
     call_with("browse", link);
 }
 
+pub fn follow(link: &str) {
+    let link = link.to_string();
+    work("link-out", move || match server::leads_to(&link) {
+        Ok(to) => browse(&to),
+        Err(err) => {
+            warn!("{err}");
+            say("This page didn't open. Try again.");
+        }
+    });
+}
+
+pub fn trouble(words: &str) {
+    call_with("trouble", words);
+}
+
+#[cfg(feature = "app")]
+pub fn serve_again() {
+    on_ui(serve_pages);
+}
+
+#[cfg(feature = "app")]
+pub fn hand_over(plays: bool, link: &str, title: &str) {
+    let Some(app) = APP.get() else { return };
+    let Ok(mut env) = app.vm.attach_current_thread_permanently() else { return };
+    let told = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+        let (link, title) = (env.new_string(link)?, env.new_string(title)?);
+        let values = [JValue::Bool(plays.into()), JValue::Object(&link), JValue::Object(&title)];
+        env.call_static_method(class(app), "handOver", "(ZLjava/lang/String;Ljava/lang/String;)V", &values)?;
+        Ok(())
+    });
+    settle(&mut env, "handOver", told);
+}
+
 pub fn leave() {
     call("leave", "()V", &[]);
 }
@@ -276,12 +324,8 @@ pub fn field(there: bool, text: &str, from: usize, to: usize) {
     let Ok(mut env) = app.vm.attach_current_thread_permanently() else { return };
     let told = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
         let text = env.new_string(text)?;
-        let values = [
-            JValue::Bool(there.into()),
-            JValue::Object(&text),
-            JValue::Int(from as jint),
-            JValue::Int(to as jint),
-        ];
+        let values =
+            [JValue::Bool(there.into()), JValue::Object(&text), JValue::Int(from as jint), JValue::Int(to as jint)];
         env.call_static_method(class(app), "field", "(ZLjava/lang/String;II)V", &values)?;
         Ok(())
     });
@@ -336,8 +380,20 @@ fn settle(env: &mut JNIEnv, name: &str, result: jni::errors::Result<()>) {
 fn guard<T: Default>(name: &str, work: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
         error!("{name} panicked");
+        broke();
         T::default()
     })
+}
+
+pub fn broke() {
+    if !STANDS.load(Ordering::Relaxed) {
+        trouble(&last_panic());
+    }
+}
+
+fn last_panic() -> String {
+    let said = PANIC.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if said.is_empty() { "Yoru stopped without saying why.".into() } else { said }
 }
 
 fn text(env: &mut JNIEnv, value: &JString) -> String {
@@ -345,7 +401,31 @@ fn text(env: &mut JNIEnv, value: &JString) -> String {
 }
 
 fn log_panics() {
-    std::panic::set_hook(Box::new(|panic| error!("{panic}")));
+    std::panic::set_hook(Box::new(|panic| {
+        error!("{panic}");
+        *PANIC.lock().unwrap_or_else(PoisonError::into_inner) = panic.to_string();
+    }));
+}
+
+fn log_errors() -> std::io::Result<()> {
+    let mut ends = [0; 2];
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let (reads, writes) = unsafe { (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1])) };
+    let read = move || {
+        let mut lines = BufReader::new(reads);
+        let mut line = Vec::new();
+        while lines.read_until(b'\n', &mut line).is_ok_and(|length| length > 0) {
+            warn!("{}", String::from_utf8_lossy(&line).trim_end());
+            line.clear();
+        }
+    };
+    std::thread::Builder::new().name("error-lines".into()).stack_size(256 << 10).spawn(read)?;
+    if unsafe { libc::dup2(writes.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn start(env: &mut JNIEnv, main: &JClass, app: &JObject) -> jni::errors::Result<bool> {
@@ -371,26 +451,43 @@ pub extern "system" fn Java_app_yoru_phone_Main_begin<'a>(
     native: JString<'a>,
     fonts: JString<'a>,
     zone: JString<'a>,
-) {
+) -> JString<'a> {
     android_logger::init_once(
         android_logger::Config::default().with_tag("Yoru").with_max_level(log::LevelFilter::Info),
     );
-    guard("begin", || {
+    log_panics();
+    let begun = catch_unwind(AssertUnwindSafe(|| {
         match start(&mut env, &main, &app) {
             Ok(true) => {}
-            Ok(false) => return,
-            Err(err) => return error!("begin failed: {err}"),
+            Ok(false) => return Ok(()),
+            Err(err) => return Err(format!("Android refused the start: {err}")),
         }
-        log_panics();
+        if let Err(err) = log_errors() {
+            error!("error lines stay unseen: {err}");
+        }
         let files = PathBuf::from(text(&mut env, &files));
         let native = PathBuf::from(text(&mut env, &native));
         let fonts = PathBuf::from(text(&mut env, &fonts));
         let zone = text(&mut env, &zone);
         info!("files {}, programs {}, time zone {zone}", files.display(), native.display());
-        server::begin(server::Home::inside(&native, &files, zone));
-        ui::begin(fonts);
-    });
+        server::begin(server::Home::inside(&native, &files, zone), server_lost, hold_key);
+        ui::begin(fonts).map_err(|err| format!("{err:#}"))
+    }));
+    let trouble = begun.unwrap_or_else(|_| Err(last_panic())).err().unwrap_or_default();
+    if !trouble.is_empty() {
+        error!("the app did not start: {trouble}");
+    }
+    env.new_string(trouble).unwrap_or_default()
 }
+
+#[cfg(feature = "app")]
+fn hold_key(base: &str, key: &str) {
+    info!("the key of {base} is {}", if key.is_empty() { "forgotten" } else { "held" });
+    yoru_desktop::phone::hold_key(base, key);
+}
+
+#[cfg(not(feature = "app"))]
+fn hold_key(_: &str, _: &str) {}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_yoru_phone_Main_surface<'a>(
@@ -481,6 +578,9 @@ pub extern "system" fn Java_app_yoru_phone_Main_frame(_: JNIEnv, _: JClass, nano
         if SEEN_OPEN.swap(open, Ordering::Relaxed) && !open {
             call("left", "()V", &[]);
         }
+        if ui::stands() {
+            STANDS.store(true, Ordering::Relaxed);
+        }
     });
 }
 
@@ -498,19 +598,33 @@ pub extern "system" fn Java_app_yoru_phone_Main_shown(_: JNIEnv, _: JClass, show
             hide();
         } else {
             film::rest(false);
-            if !ui::elsewhere() {
-                work("server-start", || {
-                    let started = server::ready();
-                    match &started {
-                        Ok(_) => server::tell_mobile(),
-                        Err(err) => warn!("{err}"),
-                    }
-                    on_ui(move || ui::served(started));
-                });
-            }
+            ui::returned();
+            serve_pages();
         }
         ask_frame();
     });
+}
+
+fn serve_pages() {
+    if ui::elsewhere() {
+        return;
+    }
+    work("server-start", || {
+        let started = server::ready();
+        match &started {
+            Ok(_) => server::tell_mobile(),
+            Err(err) => warn!("{err}"),
+        }
+        on_ui(move || ui::served(started));
+    });
+}
+
+fn server_lost(again: bool) {
+    if !again {
+        on_ui(ui::stopped);
+    } else if SHOWN.load(Ordering::Relaxed) {
+        on_ui(serve_pages);
+    }
 }
 
 fn hide() {
@@ -592,7 +706,10 @@ pub extern "system" fn Java_app_yoru_phone_Main_mobile(_: JNIEnv, _: JClass, mob
     guard("mobile", || {
         server::set_mobile(mobile != 0);
         #[cfg(feature = "app")]
-        yoru_desktop::phone::set_mobile(mobile != 0);
+        {
+            yoru_desktop::phone::set_mobile(mobile != 0);
+            on_ui(ui::network_changed);
+        }
         work("mobile", server::tell_mobile);
     });
 }
@@ -612,16 +729,13 @@ pub extern "system" fn Java_app_yoru_phone_Main_check(_: JNIEnv, _: JClass, show
 fn check(show: bool) -> bool {
     use yoru_desktop::phone;
 
-    let base = server::whereabouts().map(|(base, _)| base).unwrap_or_default();
-    if !phone::uses_pc() {
-        match server::ready() {
-            Ok(key) => phone::hold_key(&base, &key),
-            Err(err) => {
-                error!("{err}");
-                return false;
-            }
-        }
+    if !phone::uses_pc()
+        && let Err(err) = server::ready()
+    {
+        error!("{err}");
+        return false;
     }
+    let base = server::whereabouts().map(|(base, _)| base).unwrap_or_default();
     phone::check_alerts(&base, show)
 }
 

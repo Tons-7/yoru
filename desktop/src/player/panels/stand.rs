@@ -23,7 +23,8 @@ struct Stand {
 }
 
 impl Render for Stand {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.panels.update(cx, |panels, cx| panels.slide(window, cx));
         let player = div().size_full().track_focus(&self.root).child(self.panels.clone());
         div().size_full().child(player).child(self.layers.clone())
     }
@@ -274,6 +275,18 @@ fn looking_at_another_tab_does_not_hide_the_chat_for_good(cx: &mut TestAppContex
         assert_eq!(panels.key(Action::Chat, window, cx), Answer::Done);
         assert!(!kept::on(room::CHAT, true, cx));
     });
+}
+
+#[gpui::test]
+fn the_episodes_button_turns_the_chat_into_the_list(cx: &mut TestAppContext) {
+    let mut lab = Lab::new(cx);
+    lab.in_a_room(true, (7, 3));
+    let seen = |lab: &mut Lab| lab.on(|panels, _, cx| (panels.read(cx).dock_open(cx), panels.read(cx).lists(cx)));
+    assert_eq!(seen(&mut lab), (true, false));
+    lab.panels(|panels, window, cx| panels.toggle_dock(window, cx));
+    assert_eq!(seen(&mut lab), (true, true));
+    lab.panels(|panels, window, cx| panels.toggle_dock(window, cx));
+    assert_eq!(seen(&mut lab), (false, false));
 }
 
 #[gpui::test]

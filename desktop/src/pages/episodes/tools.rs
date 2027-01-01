@@ -405,11 +405,14 @@ impl Episodes {
         };
         let bar = if self.picks.on { TOOLS } else { self.told.bar(self.beside, self.roomy()) };
         let under = stuck.then(|| {
-            div().absolute().top_0().bottom_0().left(u(-8.)).right(u(-8.)).occlude().bg(if self.beside {
-                look.float
-            } else {
-                look.page
-            })
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(u(-8.))
+                .right(u(-8.))
+                .occlude()
+                .bg(if self.beside && !self.on_page { look.float } else { look.page })
         });
         div()
             .id("tools")
@@ -419,7 +422,10 @@ impl Episodes {
             .size_full()
             .children(under)
             .when(bar > 0., |all| all.child(div().relative().h(u(bar)).child(line)))
-            .when(self.grid.top > bar, |all| all.child(div().relative().h(u(NOTE)).child(self.note_row(cx))))
+            .when(self.grid.top > bar, |all| {
+                let shown = 1. - (-self.lift() / NOTE).clamp(0., 1.);
+                all.child(div().relative().h(u(NOTE)).opacity(shown).child(self.note_row(cx)))
+            })
             .into_any_element()
     }
 }

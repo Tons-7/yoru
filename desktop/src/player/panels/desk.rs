@@ -43,8 +43,11 @@ pub struct Playing {
     pub source: String,
     pub hash: String,
     pub release: SharedString,
+    pub picked: String,
     pub size: i64,
     pub local: bool,
+    pub saved: bool,
+    pub step: String,
     pub away: bool,
     pub first_or_last: bool,
     pub film: bool,
@@ -92,6 +95,7 @@ pub struct Tracks {
     pub shown: Words,
     pub unshown: Vec<String>,
     pub no_dub: bool,
+    pub one_voice: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -114,6 +118,9 @@ pub struct Facts {
     pub best_screen: f64,
     pub method: SharedString,
     pub source: SharedString,
+    pub encoder: SharedString,
+    pub sent: SharedString,
+    pub network: Option<f64>,
     pub picture: SharedString,
     pub decoder: SharedString,
     pub hdr: SharedString,
@@ -232,6 +239,18 @@ impl Tune {
             quality: or(&device(QUALITY), "auto"),
         }
     }
+
+    pub fn sharpens(&self) -> bool {
+        forced(&self.sharper_here).unwrap_or(self.sharper)
+    }
+
+    pub fn smooths(&self) -> bool {
+        forced(&self.smooth_here).unwrap_or(self.smooth)
+    }
+}
+
+pub fn forced(here: &str) -> Option<bool> {
+    (here != "auto").then_some(here != "off")
 }
 
 impl Own {
@@ -270,6 +289,7 @@ pub enum Do {
     Screenshot,
     OwnWindow,
     HideDock,
+    Reopen,
     Outside,
     ToShow,
     Say(SharedString),
@@ -280,6 +300,8 @@ pub enum Did {
     Played,
     Paused,
     Sought(f64),
+    SteppedOut,
+    SteppedIn,
 }
 
 pub fn saves_at(key: &str, show: i64, prefs: &Prefs) -> i64 {

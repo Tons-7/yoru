@@ -15,7 +15,7 @@ pub mod views;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, Global, SharedString, Subscription, Task, Window};
@@ -35,6 +35,7 @@ use crate::look::Class;
 use crate::nav::{self, Spot};
 use crate::parts::card::{cover_height, season_height};
 use crate::parts::glide::Glide;
+use crate::parts::moves::{Moves, Places};
 use crate::parts::{Space, below, layers};
 use crate::rules::finding::{Finder, Fit};
 use crate::rules::library::{in_sections, season_of};
@@ -57,6 +58,8 @@ const DOUBT: Duration = Duration::from_secs(3);
 const ASK_AGAIN: Duration = Duration::from_secs(10);
 const TYPED: Duration = Duration::from_millis(400);
 const HOLDS: Duration = Duration::from_secs(4);
+const COMES: Duration = Duration::from_millis(180);
+const DIM: f32 = 0.5;
 const HEADING: f32 = 52.;
 const ROW: f32 = 58.;
 const ACROSS: f32 = 16.;
@@ -136,6 +139,11 @@ pub struct Library {
     waiting: Task<()>,
     held: Option<HashMap<i64, usize>>,
     holding: Task<()>,
+    moves: Moves,
+    folded: Option<f32>,
+    refit: bool,
+    came: Option<Instant>,
+    bar: Option<(Vec<Show>, usize)>,
     query: Entity<InputState>,
     typing: Task<()>,
     at: Option<Stop>,
@@ -234,6 +242,11 @@ impl Library {
             waiting: Task::ready(()),
             held: None,
             holding: Task::ready(()),
+            moves: Moves::default(),
+            folded: None,
+            refit: false,
+            came: None,
+            bar: None,
             query,
             typing: Task::ready(()),
             at,
@@ -319,7 +332,7 @@ impl Library {
         self.want_extras(cx);
         self.roll.see(0.);
         (self.restore, self.at, self.lane) = (None, None, 0);
-        self.held = None;
+        (self.held, self.refit) = (None, true);
         views::left_list(&self.place, cx);
         self.rebuild(cx);
     }
@@ -337,7 +350,7 @@ impl Library {
         let carry = Carry {
             place: place.clone(),
             picked: std::mem::take(&mut self.picked),
-            order: self.told.order.clone().or(self.carried.clone()),
+            order: self.as_seen(sift::read_sort(&place.shelf.sort).1).or_else(|| self.told.order.clone()),
         };
         cx.default_global::<Carried>().0 = Some(carry);
         nav::change(Place::Library(place), window, cx);
@@ -365,6 +378,10 @@ impl Library {
         self.told.waits && self.told.list.is_some()
     }
 
+    fn unsure(&self) -> bool {
+        self.still_waits() && self.told.order.is_none() && self.carried.is_none()
+    }
+
     fn sectioned(&self) -> bool {
         in_sections(&self.place.shelf, self.grid)
     }
@@ -387,16 +404,25 @@ impl Library {
         if !same(&self.told.list, &told.list) {
             self.learn(told.list.clone().unwrap_or_default());
         }
+        self.refit |= !same(&self.told.order, &told.order);
         self.told = told;
         let frozen = !std::mem::take(&mut self.thaw) && !resized && !moved && !first;
         if frozen && (layers::any(window, cx) || self.pull.is_some()) {
             self.look_again(window, cx);
             return;
         }
-        let anchor = ((resized || std::mem::take(&mut self.reshaped)) && !first).then(|| self.anchor()).flatten();
+        let reshaped = std::mem::take(&mut self.reshaped);
+        let anchor = ((resized || reshaped) && !first).then(|| self.anchor()).flatten();
         self.space = Some(space);
         self.stale = false;
+        let was = (self.places(), self.ids.clone(), self.folded.unwrap_or_else(|| self.roll.scrolled()));
         self.lay_out(space.0, roll::unit(window));
+        if resized || first || cx.reduce_motion() || window.last_input_was_keyboard() {
+            self.moves.stop();
+            (self.refit, self.folded, self.came) = (false, None, None);
+        } else {
+            self.move_on(was, reshaped);
+        }
         if let Some((id, into)) = anchor {
             self.back_to(id, into);
         }
@@ -405,6 +431,42 @@ impl Library {
         {
             self.roll.see(offset);
         }
+    }
+
+    fn move_on(&mut self, (places, ids, seen): (Places, Vec<i64>, f32), reshaped: bool) {
+        let (refit, folded) = (std::mem::take(&mut self.refit), self.folded.take().is_some());
+        let other = self.ids != ids;
+        if folded || !refit && !reshaped && !self.grid {
+            let now = self.places();
+            return self.moves.start(&places, &now, self.roll.scrolled() - seen);
+        }
+        if other || reshaped {
+            self.moves.stop();
+            self.came = (!ids.is_empty()).then(Instant::now);
+        }
+    }
+
+    fn came(&self) -> f32 {
+        let part = self.came.map_or(1., |since| since.elapsed().as_secs_f32() / COMES.as_secs_f32());
+        1. - (1. - part.min(1.)).powi(3) * (1. - DIM)
+    }
+
+    fn moving(&self) -> bool {
+        self.moves.running() || self.came.is_some_and(|since| since.elapsed() < COMES)
+    }
+
+    fn key_of(&self, line: &Line) -> String {
+        let id = |at: usize| self.ids.get(at).copied().unwrap_or_default();
+        match line {
+            Line::Head { status, .. } => format!("head {status:?}"),
+            Line::Covers { from, .. } => format!("covers {}", id(*from)),
+            Line::Row(at) => format!("row {}", id(*at)),
+            Line::End => "end".into(),
+        }
+    }
+
+    fn places(&self) -> Places {
+        self.roll.lines.iter().enumerate().map(|(at, line)| (self.key_of(line), self.roll.top(at))).collect()
     }
 
     fn learn(&mut self, shows: Arc<Vec<Shelved>>) {
@@ -457,10 +519,11 @@ impl Library {
         let found = self.found();
         let shelf = &self.place.shelf;
         let old = self.told.order.as_ref().or(self.carried.as_ref());
+        let seen = self.as_seen(sift::read_sort(&shelf.sort).1);
         let order = match self.told.waits {
             true if sift::server_sifts(shelf) => old,
-            true => None,
-            false => self.told.order.as_ref().or(old),
+            true => seen.as_ref().or(self.carried.as_ref()),
+            false => old,
         };
         let sift = Sift {
             shows: &self.shows,
@@ -474,6 +537,10 @@ impl Library {
             rows.sort_by_key(|at| held.get(&self.shows[*at].id).copied().unwrap_or(usize::MAX));
         }
         rows
+    }
+
+    fn as_seen(&self, back: bool) -> Option<Arc<Vec<i64>>> {
+        sift::as_seen(&self.ids, back).map(Arc::new)
     }
 
     pub(super) fn hold_order(&mut self, cx: &mut Context<Self>) {
@@ -578,6 +645,7 @@ impl Library {
         if !folds.remove(&status) {
             folds.insert(status);
         }
+        self.folded = Some(self.roll.scrolled());
         self.keep_own(FOLDS, &sift::write_folds(&folds), cx);
         let head = moves::place_of(&self.roll.lines, &self.ids, Stop::Head(status));
         if let Some(head) = head.filter(|head| self.roll.top(head.line) < self.roll.scrolled()) {

@@ -18,7 +18,7 @@ use crate::parts::card::{CORNER, Tone, badge};
 use crate::parts::controls::{notice, skeleton};
 use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
-use crate::parts::settle::settle;
+use crate::parts::settle::{settle, slot, takes_over};
 use crate::parts::{BAR, Space, TARGET, below, ring, tip};
 use crate::server::people::{CharacterPage, Person};
 use crate::server::{Fault, Trouble};
@@ -465,20 +465,16 @@ impl People {
             )
             .child(div().flex_1().body_words().text_color(look.muted).child(section.cards.len().to_string()))
             .children(more);
-        div()
-            .child(head)
-            .child(
-                div()
-                    .id(("cards", part))
-                    .role(Role::List)
-                    .aria_label(section.title)
-                    .track_focus(&held.focus)
-                    .tab_index(0)
-                    .on_key_down(cx.listener(move |page, event, window, cx| page.key(part, event, window, cx)))
-                    .child(held.strip.draw(tops.last().copied().unwrap_or_default(), rows))
-                    .test_support(),
-            )
-            .into_any_element()
+        let cards = div()
+            .id(("cards", part))
+            .role(Role::List)
+            .aria_label(section.title)
+            .track_focus(&held.focus)
+            .tab_index(0)
+            .on_key_down(cx.listener(move |page, event, window, cx| page.key(part, event, window, cx)))
+            .child(held.strip.draw(tops.last().copied().unwrap_or_default(), rows))
+            .test_support();
+        div().child(head).child(settle(("cards-fold", part), held.open, cards)).into_any_element()
     }
 
     fn lost(&self, state: &State, cx: &Context<Self>) -> AnyElement {
@@ -522,7 +518,13 @@ impl People {
             .flex()
             .flex_col()
             .gap(u(space.class.between_blocks()))
-            .child(div().flex().gap(u(24.)).child(skeleton("face-waits").block(wide, tall)).child(words))
+            .child(
+                div()
+                    .flex()
+                    .gap(u(24.))
+                    .child(div().flex_none().w(u(wide)).child(skeleton("face-waits").block(wide, tall)))
+                    .child(words.min_w_0()),
+            )
             .child(skeleton("cards-wait").covers(grid.wide, grid.across * 3))
             .into_any_element()
     }
@@ -687,25 +689,23 @@ impl Render for People {
         let state = self.learn(cx);
         self.follow_scroll(cx);
         let sheet = self.sheet.clone();
+        let waits = matches!(state, State::Loading);
+        let lit = takes_over("people-here", !waits, window, cx);
         let body = match &state {
             State::Shown | State::Stale => {
                 let sections = sheet.sections.iter().enumerate().take(MOST_SECTIONS);
                 let sections: Vec<_> =
                     sections.map(|(part, section)| self.section(part, section, space, &look, window, cx)).collect();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(u(space.class.between_blocks()))
-                    .when(matches!(state, State::Stale), |all| {
-                        let again = cx.listener(|page: &mut Self, _: &ClickEvent, _: &mut Window, cx| page.again(cx));
-                        all.child(
-                            notice("people-old", Tone::Wait, REFRESH_FAILED)
-                                .button(button("people-again", "Try again").on_click(again)),
-                        )
-                    })
-                    .child(self.head(&sheet, space, &look, window, cx))
-                    .children(sections)
-                    .into_any_element()
+                let between = u(space.class.between_blocks());
+                let old = matches!(state, State::Stale).then(|| {
+                    let again = cx.listener(|page: &mut Self, _: &ClickEvent, _: &mut Window, cx| page.again(cx));
+                    let old = notice("people-old", Tone::Wait, REFRESH_FAILED)
+                        .button(button("people-again", "Try again").on_click(again));
+                    div().pb(between).child(old)
+                });
+                let whole = div().flex().flex_col().gap(between);
+                let whole = whole.child(self.head(&sheet, space, &look, window, cx)).children(sections);
+                div().child(slot("old", old)).child(whole).into_any_element()
             }
             State::Loading => self.waiting(space),
             _ => self.lost(&state, cx),
@@ -716,7 +716,7 @@ impl Render for People {
             .pb(u(64. + below(cx)))
             .pl(u(space.left()))
             .pr(u(space.class.side()))
-            .child(body);
+            .child(div().w_full().opacity(lit).child(body));
         div()
             .id("people")
             .track_focus(&self.focus)

@@ -77,7 +77,7 @@ var Defaults = map[string]string{
 
 	"display.titles": TitleEnglish,
 
-	"display.theme":  "blurple",
+	"display.theme":  "moon",
 	"display.black":  "false",
 	"display.accent": "",
 

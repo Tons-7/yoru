@@ -142,7 +142,7 @@ impl LocalFiles {
             items.push(
                 Item::run("Copy the path", move |_, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.clone()));
-                    undo::say("Copied the path", cx);
+                    undo::copied("Copied the path", cx);
                 })
                 .icon("copy"),
             );

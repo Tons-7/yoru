@@ -10,12 +10,14 @@ use gpui::{App, Context, Entity, SharedString, Subscription, Task};
 use super::follow::Follow;
 use super::own::{self, Own};
 use super::pc;
-use super::table::{self, GROUPS, Group, NEXT, NOT_ON_A_PHONE, Named, OwnRow, own_row, said};
+use super::table::{self, GROUPS, Group, NEVER_ON_A_PHONE, NEXT, NOT_ON_A_PHONE, Named, OwnRow, own_row, said};
+use crate::alerts::{self, Blocked};
 use crate::here::alone;
 use crate::parts::on_phone;
 use crate::rules::keys::Keymap;
 use crate::rules::options::{self, Amount, Choice, Facts, Item, Kept, Kind, Line, Note, Row};
 use crate::rules::schedule::Clock;
+use crate::rules::theme::Tone;
 use crate::server::settings::Prefs;
 use crate::state::fetching::*;
 use crate::state::places::Tab;
@@ -97,7 +99,7 @@ pub struct Ground {
     tabs: Vec<Tab>,
     kept: RefCell<Option<Rc<Vec<Shown>>>>,
     card: Option<Task<()>>,
-    _ears: [Subscription; 2],
+    _ears: [Subscription; 3],
 }
 
 pub fn clock() -> Clock {
@@ -140,8 +142,9 @@ impl Ground {
                 tabs: Vec::new(),
                 kept: RefCell::default(),
                 card: None,
-                _ears: [heard, turned],
+                _ears: [heard, turned, cx.observe_global::<Blocked>(|_, cx| cx.notify())],
             };
+            alerts::look_again(cx);
             ground.want(tabs, cx);
             ground
         })
@@ -298,7 +301,8 @@ impl Ground {
         }
         let own = self.own.read(cx);
         let waits = |id: &str| self.missing(id, cx);
-        let made = Rc::new(self.with(cx, |facts| shown(facts, own, &Which::All, &waits)));
+        let made = self.with(cx, |facts| shown(facts, own, &Which::All, &waits));
+        let made = Rc::new(say_blocked(made, alerts::blocked(cx)));
         *self.kept.borrow_mut() = Some(made.clone());
         made
     }
@@ -309,7 +313,8 @@ impl Ground {
             return Vec::new();
         }
         let own = self.own.read(cx);
-        self.with(cx, |facts| shown(facts, own, &Which::Saying(typed, &words), &|_| None))
+        let found = self.with(cx, |facts| shown(facts, own, &Which::Saying(typed, &words), &|_| None));
+        say_blocked(found, alerts::blocked(cx))
     }
 
     pub fn entry(&self, id: &str, cx: &App) -> Option<Entry> {
@@ -418,6 +423,15 @@ fn unread(id: &'static str, named: &Named, group: &'static Group) -> Option<Entr
     })
 }
 
+fn say_blocked(mut shown: Vec<Shown>, blocked: bool) -> Vec<Shown> {
+    let rows = shown.iter_mut().flat_map(|shown| &mut shown.rows);
+    for row in rows.filter(|row| blocked && row.id == "alerts-here" && row.on()) {
+        row.notes.push(Note { tone: Tone::Bad, text: alerts::BLOCKED.into() });
+        (row.fault, row.told) = (None, None);
+    }
+    shown
+}
+
 fn shown(facts: &Facts, own: &Own, which: &Which, waits: &dyn Fn(&str) -> Option<Missing>) -> Vec<Shown> {
     let prefs = facts.prefs.map(as_new);
     let plain = Facts { prefs: prefs.as_ref(), device: None, keys: None, ..*facts };
@@ -439,13 +453,17 @@ fn shown(facts: &Facts, own: &Own, which: &Which, waits: &dyn Fn(&str) -> Option
     let mut all = Vec::new();
     let alone = alone();
     for group in &GROUPS {
+        if on_phone() && group.tab == Tab::Computer {
+            continue;
+        }
         let whole = match which {
             Which::All => true,
             Which::Saying(_, words) => says(words, &[group.title, group.words, group.tab.title()]),
         };
         let mut rows = Vec::new();
         for named in group.rows {
-            if named.id == pc::ROW && !on_phone() || alone && NOT_ON_A_PHONE.contains(&named.id) {
+            let misplaced = if on_phone() { NEVER_ON_A_PHONE.contains(&named.id) } else { named.id == pc::ROW };
+            if misplaced || alone && NOT_ON_A_PHONE.contains(&named.id) {
                 continue;
             }
             let mut entry = match own_row(named.id) {
@@ -615,7 +633,7 @@ mod tests {
         let pairs = [
             ("playback.autoplay", "true"),
             ("playback.night", "false"),
-            ("display.theme", "blurple"),
+            ("display.theme", "moon"),
             ("display.black", "false"),
             ("cache.prefetch_next", "false"),
             ("cache.prefetch_count", "1"),
@@ -641,6 +659,25 @@ mod tests {
             ..Facts::default()
         };
         shown(&facts, own, which, &|_| None)
+    }
+
+    #[test]
+    fn blocked_alerts_say_so_only_while_they_are_on() {
+        let prefs = prefs(&[]);
+        let facts = Facts { prefs: Some(&prefs), ..Facts::default() };
+        let notes = |blocked, on: bool| {
+            let mut all = shown(&facts, &Own::default(), &Which::All, &|_| None);
+            let row = all.iter_mut().flat_map(|part| &mut part.rows).find(|row| row.id == "alerts-here");
+            if let Some(row) = row {
+                row.value = on.to_string();
+            }
+            let all = say_blocked(all, blocked);
+            let row = all.into_iter().flat_map(|part| part.rows).find(|row| row.id == "alerts-here");
+            row.map(|row| row.notes.iter().any(|note| note.text == alerts::BLOCKED))
+        };
+        assert_eq!(notes(true, true), Some(true));
+        assert_eq!(notes(false, true), Some(false));
+        assert_eq!(notes(true, false), Some(false));
     }
 
     #[test]

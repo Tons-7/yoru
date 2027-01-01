@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Div, Entity, FocusHandle, KeyDownEvent, Pixels, Role, SharedString, Task, Window, canvas, div,
+    App, Bounds, Context, DispatchPhase, Div, Entity, FocusHandle, HitboxBehavior, KeyDownEvent, Pixels, Point, Role,
+    ScrollDelta, ScrollEvent, ScrollSource, SharedString, Task, TouchPhase, Window, canvas, div, px,
 };
 use gpui_kit::TestSupportExt as _;
 
@@ -16,7 +17,7 @@ use crate::pages::show::bits::Letters;
 use crate::parts::button::{Button, button, icon_button};
 use crate::parts::layers::At;
 use crate::parts::stage::{Art, Room, Scene, buttons_box, chip, words_box};
-use crate::parts::{Space, TARGET, layers, ring};
+use crate::parts::{Space, TARGET, layers, on_phone, ring};
 use crate::rules::home::{SLIDE_TIME, Slide as Told};
 use crate::rules::library::{is_film, play_label, status_label};
 use crate::state::places::{Place, Watch};
@@ -25,6 +26,12 @@ const TICK: Duration = Duration::from_secs(1);
 const OUT: f32 = 0.16;
 const IN: f32 = 0.24;
 const LONG: usize = 40;
+const RESTS: f32 = 0.28;
+const FAR: f32 = 96.;
+const LETTER: f32 = 7.7;
+const BUTTONS_BESIDE: f32 = 236.;
+const FLICKED: f32 = 30.;
+const FLICK: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slide {
@@ -57,9 +64,54 @@ impl Slide {
     }
 }
 
+fn next_to(at: usize, on: bool, count: usize) -> usize {
+    let count = count.max(1);
+    (at + if on { 1 } else { count - 1 }) % count
+}
+
 fn after_tick(left: Duration, blocked: bool) -> (Duration, bool) {
     let left = if blocked { SLIDE_TIME } else { left.saturating_sub(TICK) };
     if left.is_zero() { (SLIDE_TIME, true) } else { (left, false) }
+}
+
+struct Swipe {
+    from: f32,
+    moved: f32,
+    since: Instant,
+}
+
+#[derive(Default)]
+struct Hand {
+    wide: f32,
+    caught: bool,
+    swipe: Option<Swipe>,
+    rests: Option<(f32, Instant)>,
+}
+
+impl Hand {
+    fn offset(&self) -> f32 {
+        if let Some(swipe) = &self.swipe {
+            return (swipe.from + swipe.moved).clamp(-self.wide, self.wide);
+        }
+        let Some((from, since)) = self.rests else { return 0. };
+        let left = (1. - since.elapsed().as_secs_f32() / RESTS).max(0.);
+        from * left * left * left
+    }
+
+    fn begin(&mut self, moved: f32) {
+        self.swipe = Some(Swipe { from: self.offset(), moved, since: Instant::now() });
+        (self.caught, self.rests) = (false, None);
+    }
+
+    fn let_go(&mut self) {
+        (self.caught, self.swipe, self.rests) = (false, None, None);
+    }
+}
+
+fn turns(moved: f32, took: Duration, wide: f32) -> Option<bool> {
+    let far = moved.abs() > FAR.min(wide / 5.);
+    let flicked = took < FLICK && moved.abs() > FLICKED;
+    (far || flicked).then_some(moved < 0.)
 }
 
 pub struct Slides {
@@ -68,6 +120,9 @@ pub struct Slides {
     before: Option<Slide>,
     since: Instant,
     scene: Entity<Scene>,
+    beside: Entity<Scene>,
+    beside_at: Option<usize>,
+    hand: Hand,
     spot: Spot,
     whole: FocusHandle,
     main: FocusHandle,
@@ -97,6 +152,9 @@ impl Slides {
             before: None,
             since: Instant::now(),
             scene: cx.new(|_| Scene::new()),
+            beside: cx.new(|_| Scene::new()),
+            beside_at: None,
+            hand: Hand::default(),
             spot,
             whole: cx.focus_handle(),
             main: cx.focus_handle(),
@@ -130,6 +188,8 @@ impl Slides {
         let shown = self.list.get(self.at).map(|slide| slide.show);
         self.at = list.iter().position(|slide| Some(slide.show) == shown).unwrap_or(0);
         (self.list, self.waiting) = (list, waiting);
+        self.beside_at = None;
+        self.hand.let_go();
         cx.notify();
     }
 
@@ -141,6 +201,7 @@ impl Slides {
         let yoru = nav::yoru(cx);
         let yoru = yoru.read(cx);
         self.still
+            || self.hand.swipe.is_some()
             || self.over
             || self.away
             || self.list.len() < 2
@@ -165,6 +226,7 @@ impl Slides {
         if to == self.at {
             return;
         }
+        self.hand.let_go();
         self.before = self.list.get(self.at).cloned();
         self.at = to;
         self.since = Instant::now();
@@ -173,7 +235,93 @@ impl Slides {
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
-        self.go(self.at.checked_sub(1).unwrap_or(self.list.len().saturating_sub(1)), cx);
+        self.go(next_to(self.at, false, self.list.len()), cx);
+    }
+
+    fn swiped(&mut self, event: &ScrollEvent, by: Point<Pixels>, wide: f32, cx: &mut Context<Self>) {
+        let (x, y) = (f32::from(by.x), f32::from(by.y));
+        let sideways = x != 0. && y == 0.;
+        self.hand.wide = wide;
+        if sideways || self.hand.swipe.is_some() {
+            cx.stop_propagation();
+        }
+        match event.touch_phase {
+            TouchPhase::Started if sideways && self.list.len() > 1 => self.hand.begin(x),
+            TouchPhase::Started => self.hand.caught = x == 0. && y == 0.,
+            TouchPhase::Moved => match &mut self.hand.swipe {
+                Some(swipe) => swipe.moved += x,
+                None if self.hand.caught && sideways && self.list.len() > 1 => self.hand.begin(x),
+                None => {
+                    self.hand.caught &= y == 0.;
+                    return;
+                }
+            },
+            TouchPhase::Ended => self.released(x, cx),
+            TouchPhase::Cancelled => self.rest(None, cx),
+        }
+        cx.notify();
+    }
+
+    fn released(&mut self, by: f32, cx: &mut Context<Self>) {
+        let wide = self.hand.wide;
+        let turns = self.hand.swipe.as_mut().and_then(|swipe| {
+            swipe.moved += by;
+            turns(swipe.moved, swipe.since.elapsed(), wide)
+        });
+        self.rest(turns, cx);
+    }
+
+    fn rest(&mut self, turns: Option<bool>, cx: &mut Context<Self>) {
+        self.hand.caught = false;
+        if self.hand.swipe.is_none() {
+            return;
+        }
+        let mut from = self.hand.offset();
+        if let Some(on) = turns {
+            let to = next_to(self.at, on, self.list.len());
+            self.stand_beside(to, cx);
+            std::mem::swap(&mut self.scene, &mut self.beside);
+            self.beside_at = Some(self.at);
+            self.at = to;
+            self.before = None;
+            self.left = SLIDE_TIME;
+            from += if on { self.hand.wide } else { -self.hand.wide };
+        }
+        self.hand.let_go();
+        self.hand.rests = (!cx.reduce_motion()).then(|| (from, Instant::now()));
+    }
+
+    fn stand_beside(&mut self, at: usize, cx: &mut Context<Self>) {
+        if self.beside_at != Some(at) {
+            self.beside = cx.new(|_| Scene::new());
+            self.beside_at = Some(at);
+        }
+    }
+
+    fn touches(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    let ScrollDelta::Pixels(by) = event.delta else { return };
+                    if phase != DispatchPhase::Bubble || event.source != ScrollSource::Touch {
+                        return;
+                    }
+                    let over = hitbox.should_handle_scroll(window);
+                    view.update(cx, |slides, cx| {
+                        if over || slides.hand.swipe.is_some() {
+                            slides.swiped(event, by, f32::from(bounds.size.width), cx);
+                        }
+                    })
+                    .ok();
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     fn keep_still(&mut self, cx: &mut Context<Self>) {
@@ -268,29 +416,62 @@ impl Slides {
         )
     }
 
-    fn buttons(&self, slide: &Slide, space: Space, room: Room, cx: &App) -> Div {
+    fn buttons(&self, slide: &Slide, here: bool, space: Space, room: Room, cx: &App) -> Div {
         let show = slide.show;
+        let focused = |it: Button| if here { it.focus(&self.main) } else { it };
         let details = |main: bool| {
             let it = button("details", "Details").tall().on_click(move |event, window, cx| {
                 nav::open_as(Place::Show(show), nav::how(event, cx), window, cx);
             });
-            if main { it.main().icon("info").focus(&self.main) } else { it }
+            if main { focused(it.main().icon("info")) } else { it }
         };
         let row = buttons_box(space, room);
         let row = match slide.play.clone() {
             None => row.child(details(true)),
             Some((episode, words)) => row
-                .child(button("play-slide", words).main().tall().icon("play").focus(&self.main).on_click(
+                .child(focused(button("play-slide", words).main().tall().icon("play")).on_click(
                     move |_, window, cx| {
                         nav::play(Watch::new(show, episode), window, cx);
                     },
                 ))
                 .child(details(false)),
         };
-        row.child(self.list_status(slide, cx))
+        let play = slide.play.as_ref().map_or(0, |(_, words)| words.chars().count());
+        row.child(self.list_status(slide, here, space.page - BUTTONS_BESIDE - LETTER * play as f32, cx))
     }
 
-    fn list_status(&self, slide: &Slide, cx: &App) -> impl IntoElement + use<> {
+    fn neighbour(
+        &mut self,
+        offset: f32,
+        space: Space,
+        room: Room,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if offset == 0. || self.list.len() < 2 {
+            return None;
+        }
+        let on = offset < 0.;
+        let at = next_to(self.at, on, self.list.len());
+        let slide = self.list.get(at).cloned()?;
+        self.stand_beside(at, cx);
+        let behind = room::faded(room, slide.art.as_ref().map(|art| art.kind));
+        self.beside.update(cx, |scene, cx| scene.show(slide.art.clone(), behind, cx));
+        let left = offset + if on { self.hand.wide } else { -self.hand.wide };
+        Some(
+            div()
+                .id("slide-beside")
+                .absolute()
+                .top_0()
+                .left(px(left))
+                .size_full()
+                .child(self.beside.clone())
+                .child(self.words(&slide, space, room, window, cx))
+                .child(self.buttons(&slide, false, space, room, cx)),
+        )
+    }
+
+    fn list_status(&self, slide: &Slide, here: bool, left: f32, cx: &App) -> impl IntoElement + use<> {
         let own = slide.own.clone();
         let status = own.now(cx).status;
         let words = if status.is_some() { status_label(status) } else { "Add to list" };
@@ -298,7 +479,8 @@ impl Slides {
             Some(_) => format!("Listed as {words}: {}", own.title),
             None => format!("Add to list: {}", own.title),
         };
-        let (place, measured) = (self.list_button.clone(), self.list_button.clone());
+        let place = if here { self.list_button.clone() } else { Rc::default() };
+        let measured = place.clone();
         let sign = if status.is_some() { "bookmark-fill" } else { "bookmark" };
         let click = move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
             actions::list_panel(&own, At::Under(place.get()), Focus::Status, window, cx);
@@ -306,7 +488,14 @@ impl Slides {
         div()
             .relative()
             .child(canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {}).absolute().inset_0())
-            .child(button("list-status", words).tall().icon(sign).name(name).on_click(click))
+            .child(
+                match LETTER * words.chars().count() as f32 <= left {
+                    true => button("list-status", words).icon(sign).name(name),
+                    false => icon_button("list-status", sign, name).usual(),
+                }
+                .tall()
+                .on_click(click),
+            )
     }
 
     fn dots(&self, space: Space, cx: &mut Context<Self>) -> Div {
@@ -432,7 +621,7 @@ impl Render for Slides {
             .relative()
             .w_full()
             .h(u(room.after))
-            .on_hover(cx.listener(|slides, over: &bool, _, _| slides.over = *over));
+            .when(!on_phone(), |all| all.on_hover(cx.listener(|slides, over: &bool, _, _| slides.over = *over)));
         self.get_ready(room, window, cx);
         let Some(slide) = self.list.get(self.at).cloned() else {
             return whole.when(self.waiting, |whole| whole.child(self.grey(space, room, cx))).test_support();
@@ -440,11 +629,28 @@ impl Render for Slides {
         let behind = room::faded(room, slide.art.as_ref().map(|art| art.kind));
         self.scene.update(cx, |scene, cx| scene.show(slide.art.clone(), behind, cx));
         let (old, shown) = self.words_shown(window, cx);
+        let offset = self.hand.offset();
+        if self.hand.rests.is_some() {
+            if offset.abs() < 0.5 {
+                self.hand.rests = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        let beside = self.neighbour(offset, space, room, window, cx);
         let words = if old { self.before.as_ref().unwrap_or(&slide) } else { &slide };
-        whole
+        let here = div()
+            .absolute()
+            .top_0()
+            .left(px(offset))
+            .size_full()
             .child(self.scene.clone())
             .child(self.words(words, space, room, window, cx).opacity(shown))
-            .child(self.buttons(&slide, space, room, cx))
+            .child(self.buttons(&slide, true, space, room, cx));
+        whole
+            .child(self.touches(cx))
+            .children(beside)
+            .child(here)
             .when(self.list.len() > 1, |whole| whole.child(self.controls(space, room, cx)))
             .test_support()
     }
@@ -453,6 +659,35 @@ impl Render for Slides {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_drag_or_a_quick_flick_turns_the_slide() {
+        let (slow, quick) = (Duration::from_millis(900), Duration::from_millis(120));
+        assert_eq!(turns(-80., slow, 360.), Some(true));
+        assert_eq!(turns(80., slow, 360.), Some(false));
+        assert_eq!(turns(-80., slow, 1700.), None);
+        assert_eq!(turns(-100., slow, 1700.), Some(true));
+        assert_eq!(turns(40., quick, 360.), Some(false));
+        assert_eq!(turns(40., slow, 360.), None);
+        assert_eq!(turns(-20., quick, 360.), None);
+    }
+
+    #[test]
+    fn the_slides_go_round_both_ways() {
+        assert_eq!((next_to(0, false, 5), next_to(4, true, 5), next_to(2, true, 5)), (4, 0, 3));
+        assert_eq!((next_to(0, true, 1), next_to(0, false, 0)), (0, 0));
+    }
+
+    #[test]
+    fn the_picture_follows_the_finger_but_never_past_the_next_one() {
+        let mut hand = Hand { wide: 360., ..Hand::default() };
+        hand.begin(-12.);
+        assert_eq!(hand.offset(), -12.);
+        hand.begin(-900.);
+        assert_eq!(hand.offset(), -360.);
+        hand.let_go();
+        assert_eq!(hand.offset(), 0.);
+    }
 
     #[test]
     fn it_turns_after_its_time_and_waits_while_held() {

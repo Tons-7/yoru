@@ -424,14 +424,6 @@ impl Feed {
         };
     }
 
-    pub fn loaded(&self, cx: &App) -> Vec<Card> {
-        if searching(&self.query) {
-            return Vec::new();
-        }
-        let pages = self.pages_shown(cx);
-        merged(&pages).into_iter().map(|(_, card)| card.clone()).collect()
-    }
-
     pub fn turn_alerts_on(&self, cx: &mut Context<Self>) {
         crate::actions::pref_change(0, "notify.enabled", "true", cx).send(cx);
     }

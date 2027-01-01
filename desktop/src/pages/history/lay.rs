@@ -58,6 +58,16 @@ impl Line {
         }
     }
 
+    pub fn key(&self) -> String {
+        match self {
+            Self::Day(words) => format!("day {words}"),
+            Self::Show(group) => format!("show {} {}", group.key.0, group.key.1),
+            Self::Episode { of, own, .. } => format!("episode {} {} {}", of.0, of.1, own.ep_key),
+            Self::More => "more".into(),
+            Self::End => "end".into(),
+        }
+    }
+
     pub fn stop(&self) -> Option<Stop> {
         match self {
             Self::Show(group) => Some(Stop::Show(group.key.clone())),

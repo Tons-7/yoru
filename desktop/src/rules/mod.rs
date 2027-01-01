@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod alerts;
 pub mod choosing;
+pub mod deck;
 pub mod downloads;
 pub mod episodes;
 pub mod finding;

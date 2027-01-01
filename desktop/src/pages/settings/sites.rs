@@ -11,6 +11,7 @@ use crate::look::{self, Words, u};
 use crate::parts::button::{button, icon_button};
 use crate::parts::card::Tone;
 use crate::parts::controls::{Choice, field, select, toggle_pill};
+use crate::parts::settle::{Beneath as _, slot, under};
 use crate::server::live::Stale;
 use crate::server::settings::{KnownSite, Site, Tested};
 use crate::state::fetching::SiteList;
@@ -224,9 +225,9 @@ impl Sites {
                             .on_click(cx.listener(|sites, _, window, cx| sites.add(window, cx))),
                     ),
             )
-            .children(result)
-            .children(answer(TEST, cx))
-            .children(answer(ADD, cx))
+            .beneath(under("result-slot", 8., result))
+            .child(under("test-slot", 8., answer(TEST, cx)))
+            .child(under("add-slot", 8., answer(ADD, cx)))
     }
 }
 
@@ -290,7 +291,7 @@ impl Render for Sites {
             .children(rows)
             .children(nothing.map(|words| small(words, cx)))
             .children(from.map(|words| small(words, cx).pt(u(8.))))
-            .children(answer(ID, cx))
+            .child(slot("answer-slot", answer(ID, cx)))
             .children(elsewhere.map(|words| small(words, cx).pt(u(8.))))
             .children(form)
     }

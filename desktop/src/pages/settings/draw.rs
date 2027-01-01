@@ -10,7 +10,6 @@ use super::devices::{self, Duck, Pair, Pairing, Wall};
 use super::face::Face;
 use super::facts::{Entry, Ground, Missing};
 use super::folders::{self, Leftovers, Local, Places};
-use super::keys::Keys;
 use super::lists::{self, Custom, Hidden, Jimaku, ListField};
 use super::preview::Trial;
 use super::sites::Sites;
@@ -19,6 +18,8 @@ use crate::look::{self, Words, u};
 use crate::parts::button::{button, icon_button};
 use crate::parts::card::Tone;
 use crate::parts::controls::{Choice, SettingRow, segments, select, setting_row};
+use crate::parts::settle::{folds, settle};
+use crate::player::panels::keys;
 use crate::rules::options::Kind;
 use crate::server::settings::Tracker;
 
@@ -236,13 +237,23 @@ fn noted(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, cx: &Ap
     all
 }
 
+fn belows(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, cx: &App) -> AnyElement {
+    let missing = ground.read(cx).missing(entry.id, cx).is_some();
+    let parts = noted(entry, ground, piece, cx);
+    let key = parts.len() as u64 * 2 + u64::from(missing);
+    let parts = parts.into_iter().enumerate().map(|(at, part)| {
+        div().w_full().pt(u(8.)).child(hold(ground, entry.id, &format!("below-{at}"), part, true, cx))
+    });
+    let all = div().w_full().children(parts);
+    div().w_full().child(settle("belows", key, all)).into_any_element()
+}
+
 pub fn panel(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, cx: &App) -> gpui::Stateful<gpui::Div> {
     let look = look::of(cx);
     let fault = entry.fault.clone().filter(|_| !SPEAK.contains(&entry.id));
     let (quiet, piece): (Option<_>, Option<_>) =
         if piece.as_ref().is_some_and(|piece| is_empty(piece, cx)) { (piece, None) } else { (None, piece) };
-    let parts = noted(entry, ground, piece, cx).into_iter().enumerate();
-    let parts = parts.map(|(at, part)| hold(ground, entry.id, &format!("below-{at}"), part, true, cx));
+    let parts = belows(entry, ground, piece, cx);
     div()
         .id(entry.id)
         .role(gpui::Role::Group)
@@ -257,10 +268,11 @@ pub fn panel(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, cx:
         .child(
             div().mx(u(-8.)).px(u(8.)).mb(u(-8.)).pb(u(8.)).overflow_hidden().child(
                 stack()
+                    .gap(u(0.))
                     .mt(gpui::px(-1.))
-                    .children(parts)
+                    .child(div().w_full().mt(u(-8.)).child(parts))
                     .children(quiet.map(unseen))
-                    .children(fault.map(|why| told("panel-fault", Tone::Bad, why, cx))),
+                    .child(folds("fault-slot", 8., fault.map(|why| told("panel-fault", Tone::Bad, why, cx)))),
             ),
         )
 }
@@ -288,7 +300,7 @@ pub fn row(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, how: 
         });
     }
     if id == "keyboard-shortcuts" {
-        made = made.opens(Keys::open);
+        made = made.opens(keys::open);
     }
     let control = piece.as_ref().and_then(|piece| from_piece(piece, cx)).or_else(|| control(entry, ground, off, cx));
     if let Some(control) = control {
@@ -300,14 +312,12 @@ pub fn row(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, how: 
     }
     let (quiet, piece): (Option<_>, Option<_>) =
         if piece.as_ref().is_some_and(|piece| is_empty(piece, cx)) { (piece, None) } else { (None, piece) };
-    for (at, below) in noted(entry, ground, piece, cx).into_iter().enumerate() {
-        made = made.below(hold(ground, id, &format!("below-{at}"), below, true, cx));
-    }
+    made = made.beneath(belows(entry, ground, piece, cx));
     if let Some(quiet) = quiet {
-        made = made.below(unseen(quiet));
+        made = made.beneath(unseen(quiet));
     }
     if let Some(follow) = &ground.read(cx).follow {
-        made = made.below(follow.row(id, cx));
+        made = made.beneath(follow.row(id, cx));
     }
     if !SPEAK.contains(&id) {
         made = made.error(entry.fault.clone());

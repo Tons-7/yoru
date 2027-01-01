@@ -18,6 +18,7 @@ use crate::nav;
 use crate::parts::button::{button, icon_button};
 use crate::parts::controls::switch;
 use crate::parts::layers::{self, At};
+use crate::parts::settle::widens;
 use crate::parts::{icon, ring_inside};
 use crate::rules::choosing::{Get, Left, Press, episode_bytes, queued_words};
 use crate::rules::downloads::{Growth, Sections, Tidy, episode_rows};
@@ -280,6 +281,7 @@ impl Render for Download {
             _ => get.short_label(),
         };
         let name = spoken(&if self.sending || film || coming { label.clone() } else { get.label() });
+        let words = label.clone();
         let press =
             cx.listener(
                 move |download: &mut Self, _: &ClickEvent, window, cx| {
@@ -294,7 +296,8 @@ impl Render for Download {
             if film { main } else { main.after("chevron-down") }
         };
         let ticked = here.then(|| div().absolute().right_0().top_0().size(u(8.)).rounded_full().bg(good));
-        held(&self.at, div().relative().child(main.on_click(press)).children(ticked.filter(|_| self.small)))
+        let whole = div().relative().child(main.on_click(press)).children(ticked.filter(|_| self.small));
+        held(&self.at, widens("download-wide", &words, whole))
     }
 }
 
@@ -529,7 +532,7 @@ impl Panel {
     }
 
     fn to_save(&self, cx: &App) -> Option<Vec<i64>> {
-        let here = saved::on_device(cx)?;
+        let here = saved::on_device(cx).filter(|_| saved::takes_more(cx))?;
         let download = self.download.read(cx);
         let (id, supplied) = (download.id(cx), download.supplied(cx));
         let listed = Listed::of(supplied.episodes(), supplied.now, supplied.unreleased);

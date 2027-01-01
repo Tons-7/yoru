@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use gpui::{
-    ClickEvent, Context, Focusable as _, KeyDownEvent, KeyUpEvent, MouseMoveEvent, Pixels, Point, SharedString, Task,
-    Window,
+    ClickEvent, Context, Focusable as _, KeyDownEvent, KeyUpEvent, MouseMoveEvent, PinchEvent, Pixels, Point,
+    ScrollEvent, ScrollSource, SharedString, Task, TouchPhase, Window,
 };
 
 use super::Player;
@@ -26,13 +26,17 @@ const EDGE: f32 = 0.33;
 const SLIDE: f32 = 0.7;
 const TAP_AGAIN: i64 = 300;
 const RUN: i64 = 700;
-const ADDS_UP: i64 = 900;
+pub const ADDS_UP: Duration = Duration::from_millis(1200);
+pub const JUMP: f64 = 5.;
+const FAR_JUMP: f64 = 10.;
 const MINUTE: f64 = 60.;
 const LAST: f64 = 1.;
 const LOUDER: f32 = 0.1;
 const WHEEL: f32 = 0.05;
 const QUIET: f32 = 0.1;
 const UNMUTED: f32 = 0.5;
+const PINCH_OUT: f32 = 1.25;
+const PINCH_IN: f32 = 0.8;
 const FAST_WORDS: &str = "2× while held";
 
 type Spot = (f32, f32);
@@ -161,7 +165,7 @@ impl Taps {
             self.last = Some((now, part));
             return Tapped::MaybeTwice;
         }
-        let total = going.map_or(0, |(.., total)| total) + 10;
+        let total = going.map_or(0, |(.., total)| total) + JUMP as i64;
         *self = Self { last: None, run: Some((now, back, total)) };
         Tapped::Jump { back, total }
     }
@@ -170,33 +174,55 @@ impl Taps {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Steps {
     at: i64,
-    sum: f64,
+    from: f64,
     to: f64,
+    back: bool,
 }
 
 impl Steps {
-    pub fn add(&mut self, by: f64, from: f64, length: f64, now: i64) -> f64 {
-        let goes_on = self.at != 0 && now - self.at < ADDS_UP;
-        let (sum, from) = if goes_on { (self.sum, self.to) } else { (0., from) };
-        let turned = sum != 0. && (sum > 0.) != (by > 0.);
-        let to = (from + by).max(0.);
+    pub fn add(&mut self, by: f64, seconds: f64, length: f64, now: i64) -> f64 {
+        let goes_on = self.at != 0 && now - self.at < ADDS_UP.as_millis() as i64;
+        let (from, at) = if goes_on { (self.from, self.to) } else { (seconds, seconds) };
+        let to = (at + by).max(0.);
         let to = if length > 0. { to.min(length) } else { to };
-        *self = Self { at: now.max(1), sum: if turned { by } else { sum + by }, to };
+        *self = Self { at: now.max(1), from, to, back: by < 0. };
         to
     }
 
     pub fn forget(&mut self) {
-        *self = Self::default();
+        self.at = 0;
+    }
+
+    pub fn total(&self) -> f64 {
+        self.to - self.from
+    }
+
+    pub fn back(&self) -> bool {
+        let total = self.total().round();
+        if total == 0. { self.back } else { total < 0. }
+    }
+
+    pub fn count(&self) -> String {
+        count_words(self.total())
     }
 
     pub fn words(&self) -> String {
-        moved_words(self.sum, self.to)
+        moved_words(self.total(), self.to)
     }
 }
 
+fn count_words(by: f64) -> String {
+    let by = by.round();
+    let sign = match by {
+        by if by > 0. => "+",
+        by if by < 0. => "−",
+        _ => "",
+    };
+    format!("{sign}{}", by.abs())
+}
+
 pub fn moved_words(by: f64, to: f64) -> String {
-    let sign = if by < 0. { '−' } else { '+' };
-    format!("{sign}{} s · {}", by.abs().round(), clock_time(to))
+    format!("{} s · {}", count_words(by), clock_time(to))
 }
 
 pub fn volume_after(volume: f32, muted: bool, by: f32) -> f32 {
@@ -248,10 +274,14 @@ pub struct Hands {
     tapping: Option<Task<()>>,
     taps: Taps,
     pub steps: Steps,
+    pub stepped: Option<std::time::Instant>,
+    pub aside: bool,
     pub toucher: Toucher,
     pub room: Spot,
     pub shrinks: bool,
     pointer: Option<Point<Pixels>>,
+    pinch: Option<f32>,
+    slid: Option<f32>,
     swallows: bool,
     fast: bool,
 }
@@ -259,6 +289,14 @@ pub struct Hands {
 impl Hands {
     pub fn held_by_finger(&self) -> bool {
         self.toucher.is_held()
+    }
+}
+
+fn pinched(scale: f32) -> Option<bool> {
+    match scale {
+        _ if scale > PINCH_OUT => Some(true),
+        _ if scale < PINCH_IN => Some(false),
+        _ => None,
     }
 }
 
@@ -281,6 +319,7 @@ impl Player {
 
     pub fn seek_to(&mut self, to: f64, cx: &mut Context<Self>) {
         self.hands.steps.forget();
+        self.jumping = false;
         self.go_there(to, cx);
         self.wake(cx);
     }
@@ -292,9 +331,21 @@ impl Player {
         }
         let to = self.hands.steps.add(by, status.seconds, status.length, clock());
         self.go_there(to, cx);
-        self.seek.update(cx, |seek, cx| seek.by_keys(to, cx));
-        self.say(self.hands.steps.words(), cx);
+        self.notice = None;
+        self.hands.stepped = Some(std::time::Instant::now());
+        self.hands.aside = on_phone();
+        self.jumping = true;
+        self.jumped = cx.spawn(async move |player, cx| {
+            cx.background_executor().timer(ADDS_UP).await;
+            player
+                .update(cx, |player, cx| {
+                    player.jumping = false;
+                    cx.notify();
+                })
+                .ok();
+        });
         self.wake(cx);
+        cx.notify();
     }
 
     fn step_frame(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -354,10 +405,10 @@ impl Player {
     pub fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::Play => self.play_pause(cx),
-            Action::Back5 => self.step(-5., cx),
-            Action::Forward5 => self.step(5., cx),
-            Action::Back10 => self.step(-10., cx),
-            Action::Forward10 => self.step(10., cx),
+            Action::Back5 => self.step(-JUMP, cx),
+            Action::Forward5 => self.step(JUMP, cx),
+            Action::Back10 => self.step(-FAR_JUMP, cx),
+            Action::Forward10 => self.step(FAR_JUMP, cx),
             Action::FrameBack => self.step_frame(false, cx),
             Action::FrameForward => self.step_frame(true, cx),
             Action::VolumeUp => self.louder(LOUDER, cx),
@@ -523,6 +574,34 @@ impl Player {
         }
     }
 
+    pub fn pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) {
+        match event.phase {
+            TouchPhase::Started => {
+                (self.hands.finger, self.hands.tapping) = (None, None);
+                self.lets_go(cx);
+                self.hands.pinch = Some(1.);
+            }
+            TouchPhase::Moved => {
+                let Some(scale) = self.hands.pinch.map(|scale| scale * (1. + event.delta)) else { return };
+                let asked = pinched(scale);
+                self.hands.pinch = asked.is_none().then_some(scale);
+                if let Some(fill) = asked {
+                    self.fill_screen(fill, cx);
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => self.hands.pinch = None,
+        }
+    }
+
+    fn fill_screen(&mut self, fill: bool, cx: &mut Context<Self>) {
+        let desk = self.desk.read(cx);
+        if desk.cannot.fill.is_some() || desk.tune(cx).fill == fill {
+            return;
+        }
+        self.desk.update(cx, |desk, cx| desk.own(|own| own.fill = fill, cx));
+        self.say(if fill { "Filling the screen" } else { "Whole picture" }, cx);
+    }
+
     pub fn glass_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.seek.update(cx, |seek, cx| seek.let_go(cx));
         self.hands.holding = None;
@@ -543,16 +622,31 @@ impl Player {
                     self.seek_to((status.seconds + by).clamp(0., status.length - 1.), cx);
                 }
             }
-            Lift::Swipe { down } => {
-                let filled = if on_phone() { self.fills(window) } else { super::filled(window, cx) };
-                match (filled, down) {
-                    (true, true) | (false, false) => self.full_screen(window, cx),
-                    (false, true) => self.leave(window, cx),
-                    (true, false) => {}
-                }
-            }
+            Lift::Swipe { down } => self.swiped(down, window, cx),
             Lift::Tap => self.tap(finger.at.0 / self.hands.room.0.max(1.), cx),
             Lift::Fast | Lift::Nothing => {}
+        }
+    }
+
+    fn swiped(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let filled = if on_phone() { self.fills(window) } else { super::filled(window, cx) };
+        match (filled, down) {
+            (true, true) | (false, false) => self.full_screen(window, cx),
+            (false, true) => self.leave(window, cx),
+            (true, false) => {}
+        }
+    }
+
+    pub fn slid(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.touch_phase == TouchPhase::Started {
+            self.hands.slid = (event.source == ScrollSource::Touch).then_some(0.);
+        }
+        let Some(slid) = &mut self.hands.slid else { return };
+        *slid += f32::from(event.delta.pixel_delta(window.line_height()).y);
+        let down = *slid > 0.;
+        if slid.abs() > SWIPE {
+            self.hands.slid = None;
+            self.swiped(down, window, cx);
         }
     }
 
@@ -567,7 +661,8 @@ impl Player {
             }
             Tapped::Jump { back, .. } => {
                 self.hands.tapping = None;
-                self.step(if back { -10. } else { 10. }, cx);
+                self.step(if back { -JUMP } else { JUMP }, cx);
+                self.hands.aside = true;
             }
         }
     }
@@ -607,6 +702,11 @@ mod tests {
             _ => None,
         };
         (scrubbed, finger.lifts())
+    }
+
+    #[test]
+    fn a_pinch_fills_the_screen_only_when_it_is_meant() {
+        assert_eq!([1.3, 1.2, 1., 0.85, 0.7].map(pinched), [Some(true), None, None, None, Some(false)]);
     }
 
     #[test]
@@ -652,8 +752,8 @@ mod tests {
         let mut taps = Taps::default();
         assert_eq!(taps.tap(0.5, 1000), Tapped::Once);
         assert_eq!(taps.tap(0.9, 2000), Tapped::MaybeTwice);
-        assert_eq!(taps.tap(0.88, 2200), Tapped::Jump { back: false, total: 10 });
-        assert_eq!(taps.tap(0.9, 2800), Tapped::Jump { back: false, total: 20 });
+        assert_eq!(taps.tap(0.88, 2200), Tapped::Jump { back: false, total: 5 });
+        assert_eq!(taps.tap(0.9, 2800), Tapped::Jump { back: false, total: 10 });
         assert_eq!(taps.tap(0.1, 3000), Tapped::MaybeTwice);
         assert_eq!(taps.tap(0.1, 3900), Tapped::MaybeTwice);
     }
@@ -664,10 +764,33 @@ mod tests {
         assert_eq!(steps.add(5., 100., 1440., 1000), 105.);
         assert_eq!(steps.add(5., 100., 1440., 1300), 110.);
         assert_eq!(steps.words(), "+10 s · 1:50");
-        assert_eq!(steps.add(-5., 100., 1440., 1500), 105.);
-        assert_eq!(steps.words(), "−5 s · 1:45");
         assert_eq!(steps.add(5., 200., 1440., 9000), 205.);
-        assert_eq!(steps.add(5., 1439., 1440., 99000), 1440.);
+        assert_eq!(steps.words(), "+5 s · 3:25");
+    }
+
+    fn after(presses: &[f64], from: f64) -> Steps {
+        let mut steps = Steps::default();
+        for (at, by) in presses.iter().enumerate() {
+            steps.add(*by, from, 1440., 1000 + at as i64 * 400);
+        }
+        steps
+    }
+
+    #[test]
+    fn steps_both_ways_count_into_one_total() {
+        let steps = after(&[5., 5., -5., 5., 5.], 100.);
+        assert_eq!((steps.count().as_str(), steps.back()), ("+15", false));
+        let even = after(&[5., -5.], 100.);
+        assert_eq!((even.count().as_str(), even.back()), ("0", true));
+        let back = after(&[5., -5., -5.], 100.);
+        assert_eq!((back.count().as_str(), back.back()), ("−5", true));
+    }
+
+    #[test]
+    fn the_total_is_what_was_really_moved_at_the_ends() {
+        assert_eq!(after(&[-5., -5.], 3.).count(), "−3");
+        assert_eq!(after(&[5., 5.], 1438.).count(), "+2");
+        assert_eq!(after(&[-5., 5.], 3.).count(), "+2");
     }
 
     #[test]

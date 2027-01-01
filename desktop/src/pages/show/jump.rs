@@ -9,6 +9,7 @@ use super::whole::Whole;
 use crate::frame::glow::glow;
 use crate::images::picture;
 use crate::look::{self, Class, Words, u};
+use crate::parts::controls::faded_ends;
 use crate::parts::glide::Glide;
 use crate::parts::{Space, TARGET, rail, ring_inside};
 
@@ -221,6 +222,7 @@ impl Render for Jump {
                             .items_center()
                             .children(stops),
                     )
+                    .child(faded_ends(&self.scroll, look.page))
                     .child(self.glide.wheel()),
             )
             .children(play)

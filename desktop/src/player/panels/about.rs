@@ -7,7 +7,8 @@ use gpui_kit::TestSupportExt as _;
 use super::bits::plain;
 use super::chat::copy;
 use super::copy_out::{self, Copying};
-use super::desk::{Desk, Do, Words};
+use super::desk::{Desk, Do, Playing, Words};
+use super::room::session;
 use super::work::{ask, language};
 use crate::actions::{self, Action, Focus, Show, Thing, clock};
 use crate::look::{self, Look, Words as _, u};
@@ -16,7 +17,7 @@ use crate::parts::button::{Button, button, icon_button};
 use crate::parts::controls::skeleton;
 use crate::parts::glide::Glide;
 use crate::parts::layers::At;
-use crate::parts::{icon, ring_inside};
+use crate::parts::{icon, on_phone, ring_inside};
 use crate::player::bars::{outside_settings, outside_words};
 use crate::rules::activity::size;
 use crate::rules::downloads::{self as pc, Growth, episode_rows};
@@ -30,6 +31,7 @@ use crate::state::fetching::{AccessNow, DownloadsNow, DriveFull, DriveSpace, Epi
 use crate::state::places::{Downloads, Place, Settings, Tab};
 use crate::state::store::{Change, Watch, watch};
 use crate::state::undo;
+use crate::system::shell;
 
 const LONG: usize = 160;
 const COPIED_FOR: Duration = Duration::from_secs(2);
@@ -117,6 +119,11 @@ fn subtitle_words(desk: &Desk) -> String {
     }
 }
 
+fn no_link(playing: &Playing) -> Option<SharedString> {
+    let why = if playing.saved { "Not while the saved copy plays" } else { "Once the episode is open" };
+    playing.source.is_empty().then(|| why.into())
+}
+
 fn fact_line(desk: &Desk, minutes: Option<i64>) -> String {
     let length = desk.moment.length;
     let minutes = if length > 0. { Some((length / 60.).round() as i64) } else { minutes };
@@ -195,9 +202,9 @@ impl About {
         let show = self.desk.read(cx).playing.show;
         if self.show != show {
             (self.show, self.more, self.linked) = (show, false, false);
-            self.page.turn(ShowPage(show), cx);
-            self.list.turn(EpisodeList(show), cx);
-            self.full.turn(DriveFull(show), cx);
+            self.page = watch(ShowPage(show), cx);
+            self.list = watch(EpisodeList(show), cx);
+            self.full = watch(DriveFull(show), cx);
         }
         cx.notify();
     }
@@ -322,6 +329,36 @@ impl About {
                 undo::warn(fault.words.clone(), None, cx);
             })
             .send(cx);
+        cx.notify();
+    }
+
+    fn elsewhere(&mut self, cx: &mut Context<Self>) {
+        let playing = self.desk.read(cx).playing.clone();
+        if self.linking || playing.source.is_empty() {
+            return;
+        }
+        self.linking = true;
+        let title = match playing.film {
+            true => playing.title.to_string(),
+            false => format!("{} · Episode {}", playing.title, playing.episode),
+        };
+        self.work = ask(
+            cx,
+            move |yoru| yoru.outside_link(&playing.source),
+            move |about, reply, cx| {
+                about.linking = false;
+                match reply {
+                    Ok(link) => {
+                        if !session(cx).read(cx).inside() {
+                            about.order(Do::Pause, cx);
+                        }
+                        shell::play_elsewhere(&link.url, &title);
+                    }
+                    Err(fault) => drop(undo::warn(fault.words.clone(), None, cx)),
+                }
+                cx.notify();
+            },
+        );
         cx.notify();
     }
 
@@ -533,7 +570,7 @@ impl About {
             false => desk.update(cx, |desk, cx| desk.asked(Do::Outside, cx)),
         });
         let about = cx.weak_entity();
-        let no_link = self.desk.read(cx).playing.source.is_empty();
+        let no_link = no_link(&self.desk.read(cx).playing);
         let words = match (self.linking, self.linked) {
             (true, _) => "Making the link…",
             (_, true) => "Copied",
@@ -541,10 +578,19 @@ impl About {
         };
         let link = plain("about-link", words, Some(if self.linked { "check" } else { "link" }))
             .under(LINK_LASTS)
-            .off(no_link.then(|| "Once the episode is open".into()))
+            .off(no_link.clone())
             .does(move |_, cx| {
                 about.update(cx, |about, cx| about.link(cx)).ok();
             });
+        let about = cx.weak_entity();
+        let elsewhere = shell::get().is_some().then(|| {
+            plain("about-elsewhere", "Open in another app", Some("external-link"))
+                .under("Plays the original file in VLC, mpv or another player.")
+                .off(no_link.clone())
+                .does(move |_, cx| {
+                    about.update(cx, |about, cx| about.elsewhere(cx)).ok();
+                })
+        });
         let copying = self.copying.clone();
         let save = match copying.read(cx).now() {
             Some((name, far)) => plain("about-save", "Stop saving the copy", Some("x"))
@@ -554,14 +600,20 @@ impl About {
                 let playing = self.desk.read(cx).playing.clone();
                 plain("about-save", "Save a copy", Some("download"))
                     .under("The original file with its subtitles, to watch without Yoru.")
-                    .off(no_link.then(|| "Once the episode is open".into()))
+                    .off(no_link.clone())
                     .does(move |window, cx| {
                         let name = copy_out::named(&playing.release, &playing.title, playing.episode);
                         copy_out::choose(playing.source.clone(), &name, playing.size, window, cx);
                     })
             }
         };
-        list.children(keep).children(folder).child(outside).child(link).child(save).children(discuss)
+        list.children(keep)
+            .children(folder)
+            .children((!on_phone()).then_some(outside))
+            .children(elsewhere)
+            .child(link)
+            .child(save)
+            .children(discuss)
     }
 
     fn notes(&self, look: &Look, cx: &mut Context<Self>) -> Option<Div> {
@@ -715,6 +767,14 @@ mod tests {
             downloads: Items { items: vec![row], ..Items::default() }.into(),
             queue: Queue { items: if queued { vec![wish] } else { Vec::new() }, ..Queue::default() }.into(),
         }
+    }
+
+    #[test]
+    fn a_saved_copy_gives_its_own_reason() {
+        let playing = |source: &str, saved| Playing { source: source.into(), saved, ..Playing::default() };
+        assert_eq!(no_link(&playing("/stream/1", false)), None);
+        assert_eq!(no_link(&playing("", false)).unwrap(), "Once the episode is open");
+        assert_eq!(no_link(&playing("", true)).unwrap(), "Not while the saved copy plays");
     }
 
     #[test]

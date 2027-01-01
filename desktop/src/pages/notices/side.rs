@@ -12,6 +12,7 @@ use gpui_kit::TestSupportExt as _;
 use super::send;
 use super::strip::{Strip, Track, at, even, step};
 use crate::actions::{self, Show, Thing, clock};
+use crate::alerts::{BLOCKED, Blocked, blocked, look_again, settings_button};
 use crate::images::picture;
 use crate::look::{self, Class, Look, Words, u};
 use crate::nav;
@@ -57,6 +58,12 @@ impl Side {
     pub fn new(track: &Track, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let kept = own::install(cx);
         cx.observe(&kept, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<Blocked>(|side, cx| {
+            side.wrong = SharedString::default();
+            cx.notify();
+        })
+        .detach();
+        look_again(cx);
         let side = Self {
             alerts: watch(AlertShows, cx),
             prefs: watch(PrefsOf(0), cx),
@@ -199,10 +206,30 @@ impl Side {
                 .into_any_element();
         }
         let on = own::alerts(cx);
+        let stuck = on && blocked(cx);
         let hint = match on {
             true => concat!("New episodes reach ", here!(), ", even with Yoru closed."),
             false => concat!(here!(This), " doesn't get alerts yet."),
         };
+        let ink = look.bad;
+        let why = stuck.then(|| {
+            let sign = icon("triangle-alert").flex_none().size(u(16.)).text_color(ink);
+            let words = div().flex_1().min_w_0().small_words().text_color(ink).child(BLOCKED);
+            div()
+                .id("alerts-blocked")
+                .role(Role::Status)
+                .aria_label(BLOCKED)
+                .pt(u(8.))
+                .flex()
+                .items_center()
+                .gap(u(8.))
+                .child(sign)
+                .child(words)
+                .test_support()
+        });
+        let settings = settings_button().filter(|_| stuck);
+        let tests = on && settings.is_none() && send::can_test(cx);
+        let hint = if stuck { "New episodes can't show until you allow them." } else { hint };
         let view = cx.weak_entity();
         let change = move |on: bool, _: &mut Window, cx: &mut App| {
             let _ = view.update(cx, |side, cx| side.turn(on, cx));
@@ -218,7 +245,9 @@ impl Side {
             .on_click(cx.listener(|side, _, _, cx| side.test(cx)));
         card(look)
             .child(line)
-            .when(on && send::can_test(cx), |all| all.child(div().pt(u(4.)).ml(u(-16.)).flex().child(test)))
+            .children(why)
+            .children(settings.map(|settings| div().pt(u(8.)).flex().child(settings)))
+            .when(tests, |all| all.child(div().pt(u(4.)).ml(u(-16.)).flex().child(test)))
             .when(!self.wrong.is_empty(), |all| {
                 let words = self.wrong.clone();
                 all.child(
@@ -415,6 +444,7 @@ impl Side {
         let here = own::alerts(cx);
         let state = match (off, here) {
             (true, _) => "Off for every show",
+            (_, true) if blocked(cx) => BLOCKED,
             (_, true) => concat!("On for ", here!()),
             _ => concat!("Off for ", here!()),
         };

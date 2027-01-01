@@ -1,15 +1,21 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, Global, Role, Subscription, Window, deferred, div};
+use gpui::{App, Context, Entity, Global, Role, Subscription, Window, canvas, deferred, div, px, size};
 use gpui_kit::TestSupportExt as _;
 
 use super::button::{button, icon_button};
-use super::{DOCK_ROOM, DOCK_WIDE, docked, icon, layers, motion, rail};
+use super::{DOCK_ROOM, DOCK_WIDE, NARROW, docked, icon, layers, motion, on_phone, rail};
 use crate::look::{self, Words, u};
 use crate::state::undo::{self, Notice, Notices};
 
 const ABOVE_LAYERS: usize = 200;
 const TOAST: f32 = 420.;
 const NARROW_TOAST: f32 = 280.;
+const BETWEEN: f32 = 8.;
+const LEAST: f32 = 56.;
+const SIDE: f32 = 16.;
 
 struct Raised(f32);
 
@@ -53,7 +59,7 @@ impl Toasts {
         }
     }
 
-    fn one(&self, notice: &Notice, shown: f32, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn one(&self, notice: &Notice, shown: f32, tall: Rc<Cell<f32>>, cx: &Context<Self>) -> impl IntoElement + use<> {
         let look = look::of(cx);
         let id = notice.id;
         let (sign, ink) = if notice.bad { ("circle-alert", look.bad) } else { ("circle-check", look.good) };
@@ -63,7 +69,7 @@ impl Toasts {
             .aria_label(notice.words.clone())
             .occlude()
             .w_full()
-            .min_h(u(56.))
+            .min_h(u(LEAST))
             .pl(u(16.))
             .pr(u(6.))
             .py(u(6.))
@@ -76,10 +82,24 @@ impl Toasts {
             .border_color(look.line)
             .shadow(look.floating())
             .text_color(look.text)
-            .relative()
-            .top(u(8. * (1. - shown)))
+            .map(|all| match tall.get() {
+                0. if shown < 1. => all.absolute().left_0().bottom_0(),
+                known => all.relative().mb(u(-(known.max(LEAST) + BETWEEN) * (1. - shown))),
+            })
             .opacity(shown)
-            .on_hover(move |over, _, cx| if *over { undo::hold(id, cx) } else { undo::let_go(id, cx) })
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        tall.set((f32::from(bounds.size.height) + 2.) * 16. / f32::from(window.rem_size()));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .when(!on_phone(), |all| {
+                all.on_hover(move |over, _, cx| if *over { undo::hold(id, cx) } else { undo::let_go(id, cx) })
+            })
             .child(icon(sign).size(u(20.)).text_color(ink))
             .child(div().flex_1().min_w_0().line_clamp(3).text_ellipsis().label_words().child(notice.words.clone()))
             .children(
@@ -95,12 +115,22 @@ impl Render for Toasts {
         let ids: Vec<_> = self.notices.read(cx).list().iter().map(|notice| (notice.id, notice.leaving)).collect();
         let shown: Vec<_> = ids
             .into_iter()
-            .map(|(id, leaving)| motion::here(("toast-here", id as usize), !leaving, motion::QUICK, window, cx))
+            .map(|(id, leaving)| {
+                let tall = window.use_keyed_state(("toast-tall", id as usize), cx, |_, _| Rc::new(Cell::new(0.)));
+                let tall = tall.read(cx).clone();
+                (motion::here(("toast-here", id as usize), !leaving, motion::QUICK, window, cx), tall)
+            })
             .collect();
         let list = self.notices.read(cx).list().iter().zip(shown);
-        let list: Vec<_> = list.map(|(notice, shown)| self.one(notice, shown, cx)).collect();
-        let place = div().absolute().w(u(TOAST)).flex().flex_col().gap(u(8.));
-        let place = if self.over_video {
+        let list: Vec<_> = list.map(|(notice, (shown, tall))| self.one(notice, shown, tall, cx)).collect();
+        let view = window.viewport_size();
+        let wide = f32::from(view.width) / (f32::from(window.rem_size()) / 16.);
+        let slim = TOAST.min(wide - 2. * SIDE);
+        let place = div().absolute().w(u(slim)).flex().flex_col().gap(u(BETWEEN));
+        let upright = on_phone() && view.height > view.width;
+        let place = if self.over_video && upright {
+            place.left(u((wide - slim) / 2.)).bottom(u(SIDE)).children(list)
+        } else if self.over_video {
             div()
                 .absolute()
                 .top(u(80.))
@@ -110,14 +140,17 @@ impl Render for Toasts {
                 .justify_center()
                 .child(place.relative().children(list))
         } else {
-            let wide = f32::from(window.viewport_size().width) / (f32::from(window.rem_size()) / 16.);
             let above = match (raised(cx), docked()) {
                 (room, _) if room > 0. => room - 16.,
                 (_, true) => above_the_dock(wide),
                 (_, false) => 0.,
             };
-            let across = width_beside(wide, layers::sheet_width(window, cx));
-            place.w(u(across)).left(u(rail() + 24.)).bottom(u(24. + above)).children(list)
+            let left = if wide < NARROW { SIDE } else { rail() + 24. };
+            let across = width_beside(wide, layers::sheet_width(window, cx)).min(wide - left - SIDE);
+            let to = size(px(across), px(24. + above));
+            let now = if list.is_empty() { to } else { motion::sized(&"toasts-place".into(), to, window, cx) };
+            let (across, above) = (f32::from(now.width), f32::from(now.height));
+            place.w(u(across)).left(u(left)).bottom(u(above)).children(list)
         };
         deferred(place).with_priority(ABOVE_LAYERS)
     }

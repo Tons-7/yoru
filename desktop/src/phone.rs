@@ -7,7 +7,7 @@ use gpui::{AnyWindowHandle, App, Task, Window, WindowBackgroundAppearance, Windo
 
 use crate::parts::{self, layers};
 use crate::start::{self, Begun};
-use crate::state::{pc, store};
+use crate::state::{pc, saved, store};
 use crate::system::server::{State, Why};
 use crate::system::shell;
 use crate::{alerts, frame, look, nav, player, server};
@@ -55,6 +55,15 @@ pub fn served(started: Result<(), String>, cx: &mut App) {
         Err(why) => State::Missing(Why::NotStarted(why)),
     };
     start::serve(state, cx);
+}
+
+pub fn stopped(cx: &mut App) {
+    start::serve(State::Missing(Why::Stopped(0)), cx);
+    store::try_again(cx);
+}
+
+pub fn network_changed(cx: &mut App) {
+    saved::network_changed(cx);
 }
 
 pub fn uses_pc() -> bool {
@@ -120,4 +129,8 @@ pub fn link(link: &str, window: &mut Window, cx: &mut App) {
 
 pub fn left(cx: &mut App) {
     player::phone::left(cx);
+}
+
+pub fn returned(cx: &mut App) {
+    player::phone::returned(cx);
 }

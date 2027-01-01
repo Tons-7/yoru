@@ -39,7 +39,7 @@ use crate::pages::{self, Living};
 use crate::parts::caption::show_lights;
 use crate::parts::layers::{self, Layers};
 use crate::parts::toast::{self, Toasts};
-use crate::parts::{docked, flight, is_letter, keep_below, motion};
+use crate::parts::{docked, flight, is_letter, keep_below, motion, turn_phone};
 use crate::player::Player;
 use crate::player::media::number_of;
 use crate::player::panels::keys;
@@ -263,8 +263,9 @@ impl Frame {
         let before = self.shown.replace((entry, place.clone()));
         let moved = before.as_ref().is_none_or(|(old, _)| *old != entry);
         if moved {
-            let between_steps = matches!((&before, &place), (Some((_, Place::Setup(_))), Place::Setup(_)));
-            self.steady = between_steps;
+            let one_of_many =
+                matches!(place, Place::Show(_) | Place::Person(_) | Place::Character(_) | Place::Watch(_));
+            self.steady = !one_of_many && before.as_ref().is_some_and(|(_, old)| place.same_page(old));
             layers::close_all(window, cx);
             if let (Some((old, _)), Some(focus)) = (&before, window.focused(cx)) {
                 self.left.insert(*old, focus);
@@ -449,6 +450,7 @@ impl Frame {
 
 impl Render for Frame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        turn_phone(window);
         toast::raise(0., cx);
         keep_below(self.room_below(window, cx), cx);
         let look = look::of(cx);
@@ -591,14 +593,15 @@ impl Render for Frame {
                 if setting_up {
                     return all.child(self.setup_bar(window, cx));
                 }
+                if !docked() {
+                    let all = all.child(self.rail(top.stage, cx)).child(self.bar(top, window, cx));
+                    return all.children(self.edge(cx)).child(self.ends.clone());
+                }
                 let all = all.child(self.bar(top, window, cx));
-                if growing && docked() {
+                if growing {
                     return all;
                 }
-                if docked() {
-                    return all.child(self.dock.clone()).child(self.ends.clone());
-                }
-                all.child(self.rail(top.stage, cx)).children(self.edge(cx)).child(self.ends.clone())
+                all.child(self.dock.clone()).child(self.ends.clone())
             })
             .children(match &self.trailer {
                 Some(trailer) => Some(div().absolute().inset_0().child(trailer.clone())),

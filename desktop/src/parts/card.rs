@@ -20,6 +20,7 @@ const LEAST_PLACE: f32 = 0.04;
 const LIFT: f32 = 6.;
 const BESIDE: f32 = 28.;
 const TIGHT: f32 = 130.;
+const LOW: f32 = 90.;
 
 type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type Menu = Rc<dyn Fn(&mut Window, &mut App) -> Vec<Item>>;
@@ -462,6 +463,7 @@ impl Card {
         let mark = self.mark.take().filter(|(on, _)| !self.tight() || *on && !crowded);
         let mark = mark.map(|(on, click)| mark_button(on, &title, click, look));
         let play = self.play.take().map(|(words, click)| play_button(words, &title, cover, click));
+        let over_play = play.is_some() && mark.is_none() && !cover && self.picture_height() < LOW;
         let edge = if look.plain { look.accent } else { look.accent_text.opacity(0.5) };
         let rest = if look.plain { look.line } else { gpui::white().opacity(0.08) };
         let line = |(place, done): (f32, bool)| {
@@ -500,11 +502,10 @@ impl Card {
                     .border_color(rest)
                     .group_hover("card", move |line| line.border_color(edge)),
             )
-            .children(
-                self.badge
-                    .take()
-                    .map(|(words, tone)| div().absolute().left(u(8.)).top(u(8.)).child(badge(words, tone, cx))),
-            )
+            .children(self.badge.take().map(|(words, tone)| {
+                let place = div().absolute().top(u(8.)).child(badge(words, tone, cx));
+                if over_play { place.right(u(8.)) } else { place.left(u(8.)) }
+            }))
             .children(play)
             .children(mark)
             .test_support()

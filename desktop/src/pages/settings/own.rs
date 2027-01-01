@@ -24,6 +24,8 @@ pub const KEYS: &str = "yoru.keys";
 pub const ALERTS: &str = "yoru.notify.desktop";
 pub const SAVE_NEXT: &str = "yoru.saved.next";
 pub const SAVE_TIDY: &str = "yoru.saved.tidy";
+pub const SAVE_ON_WIFI: &str = "yoru.saved.wifi";
+pub const SAVE_QUALITY: &str = "yoru.saved.quality";
 
 #[derive(Default)]
 pub struct Own {

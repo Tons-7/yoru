@@ -743,7 +743,7 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	})
 
 	var updater *update.Updater
-	if exe != "" && update.Version != "dev" {
+	if exe != "" && update.Version != "dev" && runtime.GOOS != "android" {
 		updater = update.New(st, exe, filepath.Join(cfg.CacheDir, "update"), log).
 			WithRestart(func() {
 				face.close(true)

@@ -195,8 +195,8 @@ await page.keyboard.press('Escape')
 await page.locator('body').click({ position: { x: 5, y: 400 } })
 
 const tip = (name) => page.getByRole('button', { name, exact: true }).first().getAttribute('title').catch(() => null)
-const tips = [await tip(/^(Play|Pause)$/), await tip('Back 10 seconds'), await tip('Forward 10 seconds'), await tip(/^(Mute|Unmute)$/), await tip('Full screen')]
-check(tips.join(' | ') && /\(K\)/.test(tips[0]) && /\(J\)/.test(tips[1]) && /\(L\)/.test(tips[2]) && /\(M\)/.test(tips[3]) && /\(F\)/.test(tips[4]),
+const tips = [await tip(/^(Play|Pause)$/), await tip('Back 5 seconds'), await tip('Forward 5 seconds'), await tip(/^(Mute|Unmute)$/), await tip('Full screen')]
+check(tips.join(' | ') && /\(K\)/.test(tips[0]) && /\(←\)/.test(tips[1]) && /\(→\)/.test(tips[2]) && /\(M\)/.test(tips[3]) && /\(F\)/.test(tips[4]),
   'player buttons name their key in the tooltip', tips.join(' | '))
 check(/\(N\)/.test((await tip(/^Next: Episode/)) ?? ''), 'the Next button names N', await tip(/^Next: Episode/))
 await page.locator('video').first().hover()
@@ -247,6 +247,27 @@ await sleep(500)
 check(page.url().endsWith(`/watch/${ANIME}/1`), 'N typed in the search box stays a letter', page.url())
 await page.keyboard.press('Escape')
 await page.locator('body').click({ position: { x: 5, y: 400 } })
+
+await video.evaluate((v) => {
+  v.pause()
+  v.currentTime = 60
+})
+await until(() => video.evaluate((v) => !v.seeking && v.readyState >= 2))
+await sleep(1300)
+const bar = page.getByRole('slider', { name: 'Seek', exact: true })
+const pill = bar.locator('> [aria-hidden=true]')
+const beside = page.getByRole('region', { name: 'Video player' }).getByText(/^[+−]\d+$/)
+const totals = []
+for (const key of ['ArrowRight', 'ArrowRight', 'ArrowLeft', 'ArrowRight', 'ArrowRight']) {
+  await page.keyboard.press(key)
+  totals.push(await pill.innerText({ timeout: 1000 }).catch(() => 'nothing'))
+}
+check(totals.join(' ') === '+5 +10 +5 +10 +15' && Math.round((await state()).time) === 75, 'the arrows move five seconds and add up both ways on the bar',
+  `${totals.join(' ')}, at ${(await state()).time}`)
+check((await beside.count()) === 1 && !/\d:\d/.test(await bar.innerText()), 'once only, with no time or picture over the bar', await bar.innerText())
+check(await until(async () => (await pill.count()) === 0, 3000), 'and the total goes by itself')
+await page.keyboard.press('j')
+check((await pill.innerText({ timeout: 1000 }).catch(() => 'nothing')) === '−10' && Math.round((await state()).time) === 65, 'J still moves ten, counted afresh', `at ${(await state()).time}`)
 
 await video.evaluate((v) => {
   v.muted = false

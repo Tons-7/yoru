@@ -19,7 +19,7 @@ use crate::parts::button::{button, icon_button};
 use crate::parts::card::{Tone, badge};
 use crate::parts::controls::skeleton;
 use crate::parts::layers::{self, At};
-use crate::parts::{grow, icon, motion};
+use crate::parts::{grow, icon, motion, on_phone};
 use crate::rules::downloads::Row;
 use crate::rules::library::play_label;
 use crate::rules::show::Hover;
@@ -32,7 +32,9 @@ const GAP: f32 = 12.;
 const ABOVE_MIDDLE: f32 = 220.;
 const FILL_AFTER: Duration = Duration::from_millis(130);
 const OPEN_AFTER: Duration = Duration::from_millis(270);
-const CLOSE_AFTER: Duration = Duration::from_millis(300);
+const CLOSE_AFTER: Duration = Duration::from_millis(110);
+const FADES: Duration = Duration::from_millis(110);
+const GONE_BY: Duration = Duration::from_millis(180);
 const JUST: Duration = Duration::from_millis(60);
 const MOVED: f32 = 4.;
 const MOST_SPOTS: usize = 600;
@@ -45,6 +47,7 @@ const GONE: f32 = 0.02;
 struct Infos {
     spots: HashMap<(WindowId, String), WeakEntity<Rest>>,
     open: Option<WeakEntity<Rest>>,
+    leaving: Option<WeakEntity<Rest>>,
     following: bool,
     pointer: Option<(Point<Pixels>, Instant)>,
 }
@@ -94,6 +97,7 @@ struct Rest {
     on_item: bool,
     on_card: bool,
     wait: Option<Task<()>>,
+    gone: Option<Task<()>>,
     keys: Option<Subscription>,
 }
 
@@ -135,6 +139,7 @@ impl Rest {
             on_item: false,
             on_card: false,
             wait: None,
+            gone: None,
             keys: None,
         }
     }
@@ -145,6 +150,13 @@ impl Rest {
 
     fn hovered(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.on_item = on;
+        if on && let Some(other) = open_one(cx).filter(|other| *other != cx.entity()) {
+            other.update(cx, |other, cx| {
+                if !other.by_key {
+                    other.close(cx);
+                }
+            });
+        }
         if on && !self.shown() {
             return self.soon(window, cx);
         }
@@ -206,11 +218,15 @@ impl Rest {
         if let Some(other) = open_one(cx).filter(|other| *other != own) {
             other.update(cx, Self::close);
         }
+        let leaving = cx.default_global::<Infos>().leaving.take().and_then(|other| other.upgrade());
+        if let Some(other) = leaving.filter(|other| *other != own) {
+            other.update(cx, Self::leave);
+        }
         if self.face.is_none() {
             self.fill(cx);
         }
         (self.placed, self.by_key, self.leaves) = (Some(bounds), by_key, None);
-        self.wait = None;
+        (self.wait, self.gone) = (None, None);
         let here = id_of(window);
         let rest = cx.weak_entity();
         self.keys = Some(cx.intercept_keystrokes(move |event, window, cx| {
@@ -229,11 +245,24 @@ impl Rest {
         if let Some(placed) = was {
             self.leaves = self.face.take().filter(|_| !self.by_key).map(|face| (placed, face));
         }
+        if was.is_some() && self.leaves.is_some() {
+            cx.default_global::<Infos>().leaving = Some(cx.weak_entity());
+            self.gone = Some(cx.spawn(async move |rest, cx| {
+                cx.background_executor().timer(GONE_BY).await;
+                rest.update(cx, Self::leave).ok();
+            }));
+        }
         (self.face, self.wait, self.by_key, self.on_card) = (None, None, false, false);
         if self.keys.take().is_some() && open_one(cx).is_some_and(|open| open == cx.entity()) {
             cx.default_global::<Infos>().open = None;
         }
         if was.is_some() {
+            cx.notify();
+        }
+    }
+
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        if self.leaves.take().is_some() {
             cx.notify();
         }
     }
@@ -312,7 +341,7 @@ fn floating(rest: &Entity<Rest>, window: &mut Window, cx: &mut App) -> Option<An
         (_, _, Some((item, face))) => (item, face, false),
         _ => return None,
     };
-    let shown = if by_key { 1. } else { motion::grown("info-here", stays, window, cx) };
+    let shown = if by_key { 1. } else { motion::grown_for("info-here", stays, FADES, window, cx) };
     if !stays && shown < GONE {
         rest.update(cx, |rest, _| rest.leaves = None);
         return None;
@@ -379,7 +408,9 @@ impl RenderOnce for About {
             .relative()
             .flex_none()
             .track_focus(&rest.read(cx).holder)
-            .on_hover(move |on, window, cx| hovered.update(cx, |rest, cx| rest.hovered(*on, window, cx)))
+            .when(!on_phone(), |all| {
+                all.on_hover(move |on, window, cx| hovered.update(cx, |rest, cx| rest.hovered(*on, window, cx)))
+            })
             .child(self.child)
             .child(
                 canvas(move |bounds, window, cx| measured(&seen, bounds, window, cx), |_, _, _, _| {})
@@ -429,6 +460,8 @@ struct Face {
     card: Watch<ShowCard>,
     season: Watch<SeasonNumber>,
     focus: FocusHandle,
+    waited: bool,
+    came: Option<Instant>,
 }
 
 impl Focusable for Face {
@@ -498,7 +531,24 @@ impl Face {
             thing,
             show,
             focus: cx.focus_handle(),
+            waited: false,
+            came: None,
         }
+    }
+
+    fn lit(&mut self, window: &mut Window, cx: &App) -> f32 {
+        if matches!(self.card.look(cx), Known::Loading) {
+            (self.waited, self.came) = (true, None);
+            return 1.;
+        }
+        if std::mem::take(&mut self.waited) && !cx.reduce_motion() && !window.last_input_was_keyboard() {
+            self.came = Some(Instant::now());
+        }
+        let lit = self.came.map_or(1., |came| (came.elapsed().as_secs_f32() / motion::QUICK.as_secs_f32()).min(1.));
+        if lit < 1. {
+            window.request_animation_frame();
+        }
+        lit
     }
 
     fn listed(&self) -> Option<&Episode> {
@@ -609,7 +659,7 @@ impl Face {
         div().min_h(u(26.)).flex().items_center().gap(u(6.)).child(chips).child(Self::links(show))
     }
 
-    fn whole_show(&self, look: &Look, cx: &App) -> Div {
+    fn whole_show(&self, lit: f32, look: &Look, cx: &App) -> Div {
         let show = self.show.now(cx);
         let mut card = self.card.data(cx).map_or_else(|| show.card(), |card| (*card).clone());
         (card.progress, card.list_status) = (show.progress, show.status);
@@ -646,7 +696,10 @@ impl Face {
                 .child(small(words, look.muted))
                 .child(div().h(u(4.)).w_full().rounded_full().bg(look.control).child(line))
         });
-        let waiting = matches!(told, Known::Loading).then(|| skeleton("waiting").block(None, 80.));
+        let waiting = matches!(told, Known::Loading).then(|| {
+            let facts = hover.rows.is_empty().then(|| skeleton("waiting-facts").block(None, 62.));
+            div().flex().flex_col().gap(u(10.)).child(skeleton("waiting").block(None, 72.)).children(facts)
+        });
         let failed = matches!(told, Known::Failed(_) | Known::Away)
             .then(|| small("Couldn't load more about this show.", look.muted));
         let known = Show { mal: card.mal_id.or(show.mal), ..show };
@@ -677,10 +730,12 @@ impl Face {
             )
             .child(Self::numbers(&hover, &known, look))
             .children(coming)
-            .children(synopsis)
+            .children(synopsis.map(|words| words.opacity(lit)))
             .children(waiting)
             .children(failed)
-            .when(!hover.rows.is_empty(), |all| all.child(div().flex().flex_col().gap(u(4.)).children(rows)))
+            .when(!hover.rows.is_empty(), |all| {
+                all.child(div().flex().flex_col().gap(u(4.)).opacity(lit).children(rows))
+            })
             .children(watched);
         let plays = self.plays(&known, &hover);
         div()
@@ -742,11 +797,12 @@ impl Face {
 }
 
 impl Render for Face {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
+        let lit = self.lit(window, cx);
         let all = match self.listed() {
             Some(it) => self.one_episode(it, &look, cx),
-            None => self.whole_show(&look, cx),
+            None => self.whole_show(lit, &look, cx),
         };
         all.track_focus(&self.focus)
     }

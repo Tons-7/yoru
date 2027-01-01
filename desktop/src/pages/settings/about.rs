@@ -12,11 +12,13 @@ use super::act::{self, Ask};
 use super::bits::{Below, answer, bar, ear, gone, item, line, save_as, small, stack, told};
 use super::facts::{Entry, Ground, clock};
 use super::own;
+use crate::here::alone;
 use crate::look::{self, Look, Words, u};
 use crate::nav;
 use crate::pages::setup::part_name;
 use crate::parts::button::{Button, button};
 use crate::parts::card::Tone;
+use crate::parts::settle::{settle, slot};
 use crate::rules::activity::size;
 use crate::rules::options::{self, UpdateStep, restart_lines, restart_words, update_buttons, update_percent};
 use crate::server::Client;
@@ -260,7 +262,9 @@ impl Render for Versions {
                                 })),
                         ),
                     )
-                    .when(open, |all| all.child(notes_body(&notes.notes, &look)))
+                    .child(settle(("notes-fold", at), open, {
+                        div().children(open.then(|| notes_body(&notes.notes, &look)))
+                    }))
             })
             .collect();
         stack()
@@ -361,7 +365,7 @@ pub fn log_buttons(entry: &Entry, cx: &App) -> AnyElement {
             .then(|words, cx| {
                 own::done(LOG, cx);
                 cx.write_to_clipboard(ClipboardItem::new_string(words.clone()));
-                undo::say("Copied", cx);
+                undo::copied("Copied", cx);
             })
             .otherwise(|_, cx| own::blame(LOG, "Couldn't copy the log; Save log keeps it as a file.", cx))
             .send(cx);
@@ -387,7 +391,7 @@ pub fn log_buttons(entry: &Entry, cx: &App) -> AnyElement {
         .w_auto()
         .child(made("log-copy", "Copy log").on_click(copy))
         .child(made("log-save", "Save log").on_click(save))
-        .child(made("log-show", "Show in folder").on_click(show))
+        .children((!alone()).then(|| made("log-show", "Show in folder").on_click(show)))
         .into_any_element()
 }
 
@@ -524,8 +528,13 @@ pub fn programs(entry: &Entry, cx: &App) -> AnyElement {
     let Some(setup) = store::known(&SetupNow, cx) else { return div().into_any_element() };
     let rows = entry.lines.iter().map(|line| {
         let title = part_name(&line.id).map_or_else(|| line.title.clone(), Into::into);
-        item(SharedString::from(format!("part-{}", line.id)), title, line.about.clone(), cx)
-            .children(beside(&line.id, &setup, cx))
+        let parts = beside(&line.id, &setup, cx);
+        let progress = setup.progress.iter().find(|progress| progress.component == line.id);
+        let own = setup.components.iter().find(|part| part.name == line.id);
+        let moving = own.is_some_and(|own| matches!(state(own, progress), State::Moving(..)));
+        let key = parts.len() as u64 * 2 + u64::from(moving);
+        let row = item(SharedString::from(format!("part-{}", line.id)), title, line.about.clone(), cx).children(parts);
+        settle(SharedString::from(format!("part-slot-{}", line.id)), key, row)
     });
     stack().gap(u(0.)).children(rows.collect::<Vec<_>>()).into_any_element()
 }
@@ -587,7 +596,7 @@ impl Render for Jobs {
             .collect();
         let trouble = failed_words(&failed).map(|words| told("jobs-failed", Tone::Wait, words, cx));
         let list = jobs_list(&entry, &self.ground, cx);
-        stack().children(trouble).child(list)
+        stack().gap(u(0.)).child(slot("trouble", trouble.map(|trouble| div().pb(u(8.)).child(trouble)))).child(list)
     }
 }
 
@@ -608,7 +617,9 @@ fn jobs_list(entry: &Entry, ground: &Entity<Ground>, cx: &App) -> AnyElement {
         let on = own::busy(&id, cx) || jobs.any(|job| job.name == line.id && job.running);
         let words = if on { "Running" } else { "Run" };
         let (name, ground) = (line.id.clone(), ground.clone());
-        item(SharedString::from(id.clone()), line.title.clone(), line.about.clone(), cx)
+        let answer = answer(&id, cx);
+        let (slot, there) = (SharedString::from(format!("{id}-slot")), answer.is_some());
+        let row = item(SharedString::from(id), line.title.clone(), line.about.clone(), cx)
             .child(
                 button(SharedString::from(format!("run-{}", line.id)), words)
                     .name(format!("{words} {}", line.title))
@@ -616,7 +627,8 @@ fn jobs_list(entry: &Entry, ground: &Entity<Ground>, cx: &App) -> AnyElement {
                     .off(off.clone())
                     .on_click(move |_, _, cx| run_job(&name, &ground, cx)),
             )
-            .children(answer(&id, cx))
+            .children(answer);
+        settle(slot, there, row)
     });
     let made: Vec<_> = rows.collect();
     stack().id(JOBS).gap(u(0.)).children(made).into_any_element()

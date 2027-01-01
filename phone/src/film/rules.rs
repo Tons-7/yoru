@@ -22,6 +22,7 @@ pub enum Kind {
     Hevc,
     Av1,
     Vp9,
+    Older(i32),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,6 +36,7 @@ pub enum Light {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FilmShape {
     pub kind: Kind,
+    pub tag: u32,
     pub size: (u32, u32),
     pub shown: (u32, u32),
     pub depth: i32,
@@ -84,7 +86,7 @@ impl Kind {
             Self::Hevc => "video/hevc",
             Self::Av1 => "video/av01",
             Self::Vp9 => "video/x-vnd.on2.vp9",
-            Self::Other => "",
+            Self::Older(_) | Self::Other => "",
         }
     }
 }
@@ -100,6 +102,7 @@ impl FilmShape {
             Kind::Hevc => "HEVC",
             Kind::Av1 => "AV1",
             Kind::Vp9 => "VP9",
+            Kind::Older(_) => "older",
             Kind::Other => return "this format".to_string(),
         };
         if self.depth > 8 { format!("{name} {}-bit", self.depth) } else { name.to_string() }
@@ -120,11 +123,12 @@ impl FilmShape {
     }
 
     pub fn needs_own(&self) -> bool {
-        (self.kind == Kind::H264 && self.depth > 8) || !self.subsampled
+        matches!(self.kind, Kind::Older(_)) || (self.kind == Kind::H264 && self.depth > 8) || !self.subsampled
     }
 
     pub fn can_be_own(&self) -> bool {
-        matches!(self.kind, Kind::H264 | Kind::Hevc | Kind::Vp9) && self.light == Light::Plain && self.depth <= 12
+        let known = matches!(self.kind, Kind::H264 | Kind::Hevc | Kind::Vp9 | Kind::Older(_));
+        known && self.light == Light::Plain && self.depth <= 12
     }
 
     pub fn largest_packet(&self) -> i32 {
@@ -417,6 +421,7 @@ mod tests {
         assert!(FilmShape { light: Light::Pq, ..deep }.refused().unwrap().contains("H.264 10-bit"));
         assert!(film(Kind::Hevc, 10).can_be_own() && !film(Kind::Hevc, 10).needs_own());
         assert!(!film(Kind::Av1, 8).can_be_own());
+        assert!(film(Kind::Older(16), 8).refused().is_none() && film(Kind::Older(16), 8).needs_own());
         assert!(film(Kind::Other, 8).refused().is_some());
         assert!(FilmShape { dolby_only: true, ..film(Kind::Hevc, 10) }.refused().unwrap().contains("Dolby"));
         assert!(FilmShape { subsampled: false, ..film(Kind::Hevc, 8) }.refused().is_none());

@@ -144,5 +144,5 @@ pub fn trailer(whole: &Entity<Whole>, window: &mut Window, cx: &mut App) {
 pub fn copy_link(whole: &Entity<Whole>, cx: &mut App) {
     let link = Place::Show(whole.read(cx).id).link();
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
-    crate::state::undo::say("Link copied", cx);
+    crate::state::undo::copied("Link copied", cx);
 }

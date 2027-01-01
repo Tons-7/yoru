@@ -13,8 +13,11 @@ mod ui;
 #[cfg(target_os = "android")]
 #[allow(unused_imports)]
 pub use shell::{
-    BACK, FORWARD, NEXT, PREVIOUS, ask_frame, awake, brighter, browse, buzz, copy, fade, field, float, leave, louder,
-    on_ui, paint, pasted, raise, say, scene, shape, title, turn, under_drop, under_lay, under_make,
+    BACK, FORWARD, NEXT, PREVIOUS, ask_frame, awake, brighter, broke, browse, buzz, copy, fade, field, float, follow,
+    leave, louder, on_ui, paint, pasted, raise, say, scene, shape, title, trouble, turn, under_drop, under_lay,
+    under_make,
 };
 #[cfg(all(target_os = "android", feature = "app"))]
-pub use shell::{again, alert, alerts, near, playing, push, turns, unalert};
+pub use shell::{
+    again, alert, alert_settings, alerts, alerts_blocked, hand_over, near, playing, push, serve_again, turns, unalert,
+};

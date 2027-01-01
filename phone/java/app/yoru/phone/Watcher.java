@@ -31,8 +31,11 @@ public final class Watcher extends JobService {
         if (Main.isVisible() || Alerts.switchedOff(this)) {
             return false;
         }
-        running = job;
         Main.prepare(this);
+        if (!Main.isReady()) {
+            return false;
+        }
+        running = job;
         new Thread(() -> look(job), "alerts").start();
         return true;
     }

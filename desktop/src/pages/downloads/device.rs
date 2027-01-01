@@ -1,12 +1,22 @@
+mod free;
+mod pick;
+mod ready;
+mod rows;
+
+use std::collections::BTreeSet;
+
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Axis, Context, Div, Entity, Role, ScrollHandle, SharedString, Subscription, Window, div, relative,
+    AnyElement, App, Axis, ClickEvent, Context, Div, Entity, Global, Role, ScrollHandle, SharedString, Subscription,
+    Window, div,
 };
 use gpui_kit::TestSupportExt as _;
 
+use self::rows::{named, saving_row};
 use super::Downloads;
-use crate::here::on_the_pc;
-use crate::images::picture;
+use crate::actions::Picked;
+use crate::frame::CloseTop;
+use crate::here::{alone, on_the_pc};
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::pages::settings::own;
@@ -14,17 +24,27 @@ use crate::parts::button::{button, icon_button};
 use crate::parts::controls::{SettingRow, segments, setting_group, setting_row};
 use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
-use crate::parts::layers::{self, Question};
-use crate::parts::{BAR, Space, below, icon};
+use crate::parts::layers::{self, At};
+use crate::parts::menu::Item;
+use crate::parts::{BAR, NARROW, Space, below, on_phone};
 use crate::rules::activity::size;
-use crate::rules::downloads::{Row, SavedHere, to_save};
-use crate::rules::library::count_of;
-use crate::rules::storage::{SavePhase, Saving};
-use crate::state::places::Watch;
-use crate::state::saved::{self, Group, Key, Saved, Stored};
+use crate::rules::downloads::{Row, SavedHere, Sort, Weight, sort_shelf, to_save};
+use crate::state::fetching::ContinueWatching;
+use crate::state::places::Place;
+use crate::state::saved::{self, Group, Key, Saved};
+use crate::state::store::{Watch, watch};
+use crate::state::undo;
+use crate::system::shell;
 
 const WIDE: f32 = 860.;
-const KEEP_OPEN: &str = "Keep Yoru open while it saves. Closing it starts the unfinished one again.";
+const SORT: &str = "yoru.saved.sort";
+const KEEP_OPEN: &str = "Keep Yoru open while it saves. It carries on where it stopped.";
+const NO_NETWORK_KIND: &str = "This phone doesn't say which network it's on";
+
+#[derive(Default)]
+struct Unfolded(BTreeSet<i64>);
+
+impl Global for Unfolded {}
 
 pub struct Side {
     view: Entity<Device>,
@@ -38,9 +58,15 @@ impl Side {
         let scroll = ScrollHandle::new();
         let glide = Glide::new(scroll.clone(), Axis::Vertical);
         let (own, wheel) = (scroll.clone(), glide.clone());
-        let view = cx.new(|cx: &mut Context<Device>| {
-            let heard = cx.observe(&saved, |_, _, cx| cx.notify());
-            Device { saved, scroll: own, glide: wheel, _heard: heard }
+        let view = cx.new(|cx: &mut Context<Device>| Device {
+            _heard: cx.observe(&saved, Device::saved_changed),
+            saved,
+            scroll: own,
+            glide: wheel,
+            resuming: watch(ContinueWatching, cx),
+            sort: Sort::from_word(&own::get(SORT, cx)),
+            open: cx.default_global::<Unfolded>().0.clone(),
+            picked: Picked::default(),
         });
         Some(Self { view, scroll, glide })
     }
@@ -54,152 +80,29 @@ pub struct Device {
     saved: Entity<Saved>,
     scroll: ScrollHandle,
     glide: Glide,
+    resuming: Watch<ContinueWatching>,
+    sort: Sort,
+    open: BTreeSet<i64>,
+    picked: Picked<Key>,
     _heard: Subscription,
 }
 
-fn named(title: &str, episode: i64, film: bool) -> String {
-    if film { title.into() } else { format!("{title} · Episode {episode}") }
-}
-
-fn details(bytes: i64, watched: bool, share: f64) -> String {
-    let percent = (share * 100.).floor();
-    match (watched, percent > 0.) {
-        (true, _) => format!("{} · Watched", size(bytes)),
-        (false, true) => format!("{} · {percent}% watched", size(bytes)),
-        (false, false) => size(bytes),
-    }
-}
-
-fn ask_to_cancel(key: Key, name: &str, saving: &Saving, window: &mut Window, cx: &mut App) {
-    if saving.bytes == 0 || saving.phase == SavePhase::Failed {
-        return saved::cancel(key, cx);
-    }
-    let question = Question {
-        title: saving.cancel_words().into(),
-        words: name.to_string().into(),
-        yes: "Cancel save".into(),
-        no: "Keep saving".into(),
-        red: true,
-    };
-    layers::ask(question, move |_, cx| saved::cancel(key, cx), window, cx);
-}
-
-fn saving_row(name: String, saving: Saving, place: usize, cx: &App) -> AnyElement {
-    let look = look::of(cx);
-    let key = (saving.anime_id, saving.episode);
-    let id = format!("{}-{}", key.0, key.1);
-    let failed = saving.phase == SavePhase::Failed;
-    let words = saving.words(place);
-    let bar = saving.bar().map(|percent| {
-        let share = (percent / 100.).clamp(0., 1.) as f32;
-        let full = div().h_full().w(relative(share)).rounded_full().bg(look.accent);
-        div().mt(u(6.)).h(u(4.)).w_full().rounded_full().bg(look.control).child(full)
-    });
-    let again = failed.then(|| {
-        button(SharedString::from(format!("again-{id}")), "Try again")
-            .name(format!("Try again to save {name}"))
-            .on_click(move |_, _, cx| saved::again(key, cx))
-    });
-    let stop = if failed { format!("Remove {name} from this list") } else { format!("Cancel saving {name}") };
-    let spoken = format!("{name}, {words}");
-    let about = name.clone();
-    let cancel = icon_button(SharedString::from(format!("cancel-{id}")), "x", stop)
-        .on_click(move |_, window, cx| ask_to_cancel(key, &about, &saving, window, cx));
-    div()
-        .id(SharedString::from(format!("saving-{id}")))
-        .role(Role::ListItem)
-        .aria_label(spoken)
-        .min_h(u(64.))
-        .py(u(8.))
-        .flex()
-        .items_center()
-        .gap(u(8.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(div().truncate().label_words().text_color(look.text).child(name))
-                .child(div().small_words().text_color(if failed { look.bad } else { look.muted }).child(words))
-                .children(bar),
-        )
-        .children(again)
-        .child(cancel)
-        .test_support()
-        .into_any_element()
-}
-
-fn saved_row(saved: &Saved, group: &Group, one: &Stored, cx: &App) -> AnyElement {
-    let look = look::of(cx);
-    let (key, film) = (one.key(), saved.is_film(group.show));
-    let id = format!("{}-{}", key.0, key.1);
-    let name = named(&group.title, one.shown, film);
-    let hidden = one.name.is_empty() || saved.hides(one);
-    let title = match (film, hidden) {
-        (true, _) => "Film".to_string(),
-        (false, true) => format!("Episode {}", one.shown),
-        (false, false) => format!("Episode {} · {}", one.shown, one.name),
-    };
-    let (watched, share) = saved.seen(one);
-    let words = details(one.bytes, watched, share);
-    let play = button(SharedString::from(format!("play-{id}")), "Play")
-        .icon("play")
-        .name(format!("Play {name}"))
-        .on_click(move |_, window, cx| nav::play(Watch::new(key.0, key.1), window, cx));
-    let remove =
-        icon_button(SharedString::from(format!("remove-{id}")), "trash", format!("Remove {name} from this device"))
-            .on_click(move |_, _, cx| saved::remove(&[key], cx));
-    div()
-        .id(SharedString::from(format!("saved-{id}")))
-        .role(Role::ListItem)
-        .aria_label(format!("{name}, {words}"))
-        .min_h(u(64.))
-        .py(u(8.))
-        .flex()
-        .items_center()
-        .gap(u(8.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(div().truncate().label_words().text_color(look.text).child(title))
-                .child(div().small_words().text_color(look.muted).child(words)),
-        )
-        .child(play)
-        .child(remove)
-        .test_support()
-        .into_any_element()
+#[derive(Clone, Copy)]
+struct How {
+    linked: bool,
+    narrow: bool,
 }
 
 fn card(cx: &App) -> Div {
     div().mt(u(12.)).px(u(12.)).py(u(8.)).rounded(u(12.)).bg(look::of(cx).card)
 }
 
-fn show_card(saved: &Saved, group: &Group, cx: &App) -> AnyElement {
-    let look = look::of(cx);
-    let muted = look.muted;
-    let bytes: i64 = group.episodes.iter().map(|one| one.bytes).sum();
-    let count = count_of(group.episodes.len() as i64, "episode");
-    let line = if saved.is_film(group.show) { size(bytes) } else { format!("{count} · {}", size(bytes)) };
-    let cover = picture(SharedString::from(group.cover.clone()))
-        .flex_none()
-        .w(u(44.))
-        .h(u(62.))
-        .rounded(u(6.))
-        .bg(look.control)
-        .missing(move |_, _| icon("film").size(u(20.)).text_color(muted));
-    let rows: Vec<AnyElement> = group.episodes.iter().map(|one| saved_row(saved, group, one, cx)).collect();
-    card(cx)
-        .child(
-            div().flex().items_center().gap(u(12.)).pb(u(4.)).child(cover).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().strong_words().text_color(look.text).child(group.title.clone()))
-                    .child(div().small_words().text_color(look.muted).child(line)),
-            ),
-        )
-        .children(rows)
-        .into_any_element()
+fn weight(group: &Group) -> Weight {
+    Weight {
+        recent: group.episodes.iter().map(|one| one.saved_at).max().unwrap_or_default(),
+        size: group.episodes.iter().map(|one| one.bytes).sum(),
+        name: group.title.clone(),
+    }
 }
 
 fn rule_row(name: &'static str, title: &'static str, cx: &App) -> SettingRow {
@@ -209,73 +112,169 @@ fn rule_row(name: &'static str, title: &'static str, cx: &App) -> SettingRow {
 fn rules(cx: &App) -> AnyElement {
     let next = rule_row(own::SAVE_NEXT, "Save the next episode when I finish one", cx)
         .help("For shows saved here, while the PC can be reached.");
+    let wifi = on_phone().then(|| {
+        let unknown = shell::on_mobile().is_none().then(|| SharedString::from(NO_NETWORK_KIND));
+        rule_row(own::SAVE_ON_WIFI, "Save only on Wi-Fi", cx).off(unknown)
+    });
     let tidy = rule_row(own::SAVE_TIDY, "Remove episodes a day after I watch them", cx);
-    div().pt(u(24.)).child(setting_group("Automatic").row(next).row(tidy)).into_any_element()
+    let group = setting_group("Automatic").row(next).rows(wifi).row(tidy);
+    let qualities = segments("quality", "Quality", saved::quality(cx))
+        .part("", "Original")
+        .part(saved::SMALLER, "720p, smaller")
+        .on_change(|quality, _, cx| saved::set_quality(quality, cx));
+    let quality = setting_row(own::SAVE_QUALITY, "Quality")
+        .help("For episodes you save from now on. The PC makes the smaller copy.")
+        .below(div().flex().child(qualities));
+    let saving = setting_group("New copies").row(quality);
+    div().pt(u(24.)).flex().flex_col().gap(u(24.)).child(saving).child(group).into_any_element()
 }
 
-fn remove_watched(saved: &Saved) -> Option<AnyElement> {
-    let (done, bytes) = saved.finished();
-    if done.is_empty() {
-        return None;
-    }
-    let count = count_of(done.len() as i64, "episode");
-    let press = button("remove-watched", "Remove watched")
-        .icon("trash")
-        .name(format!("Remove {count} you watched from this device, {}", size(bytes)))
-        .on_click(move |_, _, cx| saved::remove(&done, cx));
-    Some(press.into_any_element())
+fn browse() -> impl IntoElement {
+    button("browse-shows", "Browse shows").main().on_click(|_, window, cx| {
+        nav::open(Place::Browse(Default::default()), window, cx);
+    })
 }
 
 impl Device {
-    fn list(&self, cx: &App) -> AnyElement {
-        let look = look::of(cx);
-        let saved = self.saved.read(cx);
-        if !saved.loaded() {
-            return div().into_any_element();
+    fn saved_changed(&mut self, saved: Entity<Saved>, cx: &mut Context<Self>) {
+        let here: BTreeSet<Key> =
+            saved.read(cx).groups().iter().flat_map(|group| &group.episodes).map(|one| one.key()).collect();
+        self.picked.keep_only(|key| here.contains(key));
+        if here.is_empty() {
+            self.picked.stop();
         }
-        if saved.is_empty() {
-            return empty("save", "Nothing saved yet")
-                .line(
-                    "Choose Save to this device in an episode's menu to watch it with the PC off. Subtitles come too.",
-                )
+        cx.notify();
+    }
+
+    fn fold(&mut self, show: i64, cx: &mut Context<Self>) {
+        if !self.open.remove(&show) {
+            self.open.insert(show);
+        }
+        cx.default_global::<Unfolded>().0 = self.open.clone();
+        cx.notify();
+    }
+
+    fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        self.sort = sort;
+        if let Err(words) = own::set(SORT, sort.word(), cx) {
+            undo::warn(words, None, cx);
+        }
+        cx.notify();
+    }
+
+    fn sort_menu(&self, at: At, window: &mut Window, cx: &mut Context<Self>) {
+        let device = cx.weak_entity();
+        let one = |sort: Sort| {
+            let device = device.clone();
+            Item::run(sort.label(), move |_, cx| {
+                device.update(cx, |device, cx| device.set_sort(sort, cx)).ok();
+            })
+            .ticked(sort == self.sort)
+        };
+        layers::menu("Sort by", Sort::ALL.into_iter().map(one).collect(), at, window, cx);
+    }
+
+    fn sorts(&self, narrow: bool, cx: &Context<Self>) -> AnyElement {
+        if narrow {
+            return icon_button("sort-saved", "arrow-up-down", format!("Sort by {}", self.sort.label()))
+                .opens(false)
+                .on_click(cx.listener(|device, event: &ClickEvent, window, cx| {
+                    device.sort_menu(At::Point(event.position()), window, cx);
+                }))
                 .into_any_element();
         }
-        let head = |words: &'static str| {
-            div().pt(u(16.)).section_words().text_color(look.text).child(words).into_any_element()
+        let device = cx.weak_entity();
+        Sort::ALL
+            .into_iter()
+            .fold(segments("sort-saved", "Sort by", self.sort), |all, sort| all.part(sort, sort.label()))
+            .on_change(move |sort, _, cx| {
+                device.update(cx, |device, cx| device.set_sort(sort, cx)).ok();
+            })
+            .into_any_element()
+    }
+
+    fn tools(&self, groups: &[Group], narrow: bool, cx: &Context<Self>) -> AnyElement {
+        let look = look::of(cx);
+        let bytes: i64 = groups.iter().flat_map(|group| &group.episodes).map(|one| one.bytes).sum();
+        let sorts = (groups.len() > 1).then(|| self.sorts(narrow, cx));
+        let on = self.picked.on;
+        let tool = |id: &'static str, sign: &'static str, words: &'static str| {
+            if narrow { icon_button(id, sign, words) } else { button(id, words).icon(sign) }
         };
+        let free = tool("free-up-here", "hard-drive", "Free up space");
+        let select = tool("select-saved", "square-check", "Select").on(on);
+        let select = if narrow { select.usual() } else { select };
+        div()
+            .pt(u(16.))
+            .flex()
+            .items_center()
+            .gap(u(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap(u(12.))
+                    .child(div().flex_none().section_words().text_color(look.text).child("Saved"))
+                    .child(div().min_w_0().truncate().small_words().text_color(look.muted).child(size(bytes))),
+            )
+            .children(sorts)
+            .child(free.on_click(cx.listener(|device, _, window, cx| free::open(&device.saved, window, cx))))
+            .child(select.on_click(cx.listener(move |device, _, _, cx| {
+                if on {
+                    return device.stop_picking(cx);
+                }
+                device.picked.start(None);
+                cx.notify();
+            })))
+            .into_any_element()
+    }
+
+    fn inside(&self, window: &Window, cx: &Context<Self>) -> Vec<AnyElement> {
+        let look = look::of(cx);
+        let saved = self.saved.read(cx);
+        let space = Space::of(window);
+        let (narrow, linked) = (space.content < NARROW, !saved::cut_off(cx));
+        if saved.is_empty() {
+            let nothing = empty("save", "Nothing saved yet")
+                .line("Save episodes to watch them with the PC off. Choose Save to this device in an episode's menu.");
+            let nothing = if linked { nothing.button(browse()) } else { nothing };
+            return std::iter::once(nothing.into_any_element()).chain(self.ready(cx)).chain([rules(cx)]).collect();
+        }
+        let more = saved::takes_more(cx);
         let mut all = Vec::new();
         let savings = saved.savings();
         if !savings.is_empty() {
-            all.push(head("Saving"));
-            all.push(div().small_words().text_color(look.muted).child(KEEP_OPEN).into_any_element());
+            let rows = savings.into_iter().map(|(title, saving, place)| {
+                let name = named(&title, saving.episode, saved.is_film(saving.anime_id));
+                saving_row(name, saving, place, cx)
+            });
+            let rows: Vec<AnyElement> = rows.collect();
+            all.push(div().pt(u(16.)).section_words().text_color(look.text).child("Saving").into_any_element());
+            if more {
+                all.push(div().small_words().text_color(look.muted).child(KEEP_OPEN).into_any_element());
+            }
+            all.push(card(cx).children(rows).into_any_element());
         }
-        let some = !savings.is_empty();
-        let rows = savings.into_iter().map(|(title, saving, place)| {
-            let name = named(&title, saving.episode, saved.is_film(saving.anime_id));
-            saving_row(name, saving, place, cx)
-        });
-        let rows: Vec<AnyElement> = rows.collect();
-        all.extend(some.then(|| card(cx).children(rows).into_any_element()));
-        if saved.count() > 0 {
-            let groups = saved.groups();
-            let bytes = groups.iter().flat_map(|group| &group.episodes).map(|one| one.bytes).sum();
-            let about = div().small_words().text_color(look.muted).child(size(bytes));
-            let title = div().flex().items_baseline().gap(u(12.)).child(head("Saved")).child(about);
-            all.push(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_end()
-                    .justify_between()
-                    .gap(u(8.))
-                    .child(title)
-                    .children(remove_watched(saved))
-                    .into_any_element(),
-            );
-            all.extend(groups.iter().map(|group| show_card(saved, group, cx)));
+        let groups = sort_shelf(saved.groups(), self.sort, weight);
+        if !groups.is_empty() {
+            all.push(self.tools(&groups, narrow, cx));
+            all.extend(groups.iter().map(|group| self.show_card(group, How { linked, narrow }, cx)));
         }
-        all.push(rules(cx));
-        let inside = div().flex().flex_col().w_full().max_w(u(WIDE)).pb(u(24. + below(cx))).children(all);
+        if !self.picked.on && more {
+            all.extend(self.ready(cx));
+            all.push(rules(cx));
+        }
+        all
+    }
+
+    fn list(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        if !self.saved.read(cx).loaded() {
+            return div().into_any_element();
+        }
+        let under = if self.picked.on { pick::ROOM } else { 24. } + below(cx);
+        let inside = div().flex().flex_col().w_full().max_w(u(WIDE)).pb(u(under)).children(self.inside(window, cx));
         div()
             .id("device-list")
             .role(Role::List)
@@ -291,8 +290,9 @@ impl Device {
 }
 
 impl Render for Device {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().relative().size_full().child(self.list(cx)).child(self.glide.wheel())
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bar = self.picking_bar(window, cx);
+        div().relative().size_full().child(self.list(window, cx)).child(self.glide.wheel()).children(bar)
     }
 }
 
@@ -300,6 +300,7 @@ impl Downloads {
     pub(super) fn on_this_device(&self, cx: &App) -> bool {
         let some = |saved: &SavedHere| !saved.saved.is_empty();
         self.side.is_some()
+            && (!alone() || self.saved.as_ref().is_some_and(some))
             && self.wanted.unwrap_or_else(|| saved::cut_off(cx) && self.saved.as_ref().is_some_and(some))
     }
 
@@ -323,20 +324,33 @@ impl Downloads {
         self.rebuild(cx);
     }
 
+    fn stop_picking_here(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.side.as_ref().map(|side| side.view.clone()) else { return false };
+        let picking = view.read(cx).is_picking();
+        if picking {
+            view.update(cx, |device, cx| device.stop_picking(cx));
+        }
+        picking
+    }
+
     pub(super) fn turn_to(&mut self, here: bool, cx: &mut Context<Self>) {
         self.wanted = Some(here);
         if self.picked.on {
             self.stop_picking(cx);
         }
+        self.stop_picking_here(cx);
         cx.notify();
     }
 
     pub(super) fn sides(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.side.as_ref()?;
+        if alone() && !self.saved.as_ref().is_some_and(|saved| !saved.saved.is_empty()) {
+            return None;
+        }
         let page = cx.weak_entity();
         let sides = segments("device-side", "Where the episodes are", self.on_this_device(cx))
             .part(false, on_the_pc())
-            .part(true, "This device")
+            .part(true, if alone() { "From the PC" } else { "This device" })
             .on_change(move |here, _, cx| {
                 page.update(cx, |page, cx| page.turn_to(here, cx)).ok();
             });
@@ -371,6 +385,11 @@ impl Downloads {
             .inset_0()
             .bg(page)
             .track_focus(&self.focus)
+            .on_action(cx.listener(|page, _: &CloseTop, _, cx| {
+                if !page.stop_picking_here(cx) {
+                    cx.propagate();
+                }
+            }))
             .child(inside)
             .into_any_element()
     }
@@ -379,19 +398,26 @@ impl Downloads {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::saved::Stored;
 
     #[test]
-    fn a_saved_episode_says_its_size_and_how_far_it_was_watched() {
-        let bytes = 1_400_000_000;
-        assert_eq!(details(bytes, false, 0.), size(bytes));
-        assert_eq!(details(bytes, false, 0.004), size(bytes));
-        assert_eq!(details(bytes, false, 0.426), format!("{} · 42% watched", size(bytes)));
-        assert_eq!(details(bytes, true, 0.95), format!("{} · Watched", size(bytes)));
-    }
-
-    #[test]
-    fn a_film_has_no_episode_number() {
-        assert_eq!(named("Your Name", 1, true), "Your Name");
-        assert_eq!(named("Show", 3, false), "Show · Episode 3");
+    fn saved_shows_are_sorted_like_the_rest_of_the_page() {
+        let group = |show, title: &str, episodes: &[(i64, i64)]| Group {
+            show,
+            title: title.into(),
+            cover: String::new(),
+            episodes: episodes
+                .iter()
+                .map(|(saved_at, bytes)| Stored { show, saved_at: *saved_at, bytes: *bytes, ..Stored::default() })
+                .collect(),
+        };
+        let order = |sort| {
+            let groups =
+                vec![group(1, "Bee", &[(10, 5), (40, 5)]), group(2, "Ant", &[(30, 90)]), group(3, "Cow", &[(50, 1)])];
+            sort_shelf(groups, sort, weight).iter().map(|group| group.show).collect::<Vec<_>>()
+        };
+        assert_eq!(order(Sort::Recent), [3, 1, 2]);
+        assert_eq!(order(Sort::Size), [2, 1, 3]);
+        assert_eq!(order(Sort::Name), [2, 1, 3]);
     }
 }

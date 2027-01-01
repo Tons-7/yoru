@@ -38,20 +38,36 @@ if [ ! -w "$apps" ]; then
   mkdir -p "$apps"
 fi
 
-if pgrep -x yoru >/dev/null 2>&1; then
+runs() {
+  pgrep -x yoru-desktop >/dev/null 2>&1 || pgrep -x yoru >/dev/null 2>&1
+}
+
+if runs; then
   echo "Stopping the running Yoru..."
+  if pgrep -x yoru-desktop >/dev/null 2>&1; then
+    osascript -e 'tell application id "app.yoru.Yoru" to quit' >/dev/null 2>&1 || pkill -TERM -x yoru-desktop || true
+  fi
   pkill -INT -x yoru || true
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    pgrep -x yoru >/dev/null 2>&1 || break
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    runs || break
     sleep 1
   done
-  if pgrep -x yoru >/dev/null 2>&1; then
+  if runs; then
     echo "Yoru: it is still closing. Quit it, then run this again; nothing was changed." >&2
     exit 1
   fi
 fi
 
-rm -rf "$apps/Yoru.app"
-mv "$tmp/app/Yoru.app" "$apps/Yoru.app"
+rm -rf "$apps/.Yoru.new" "$apps/.Yoru.old"
+mv "$tmp/app/Yoru.app" "$apps/.Yoru.new"
+if [ -e "$apps/Yoru.app" ]; then
+  mv "$apps/Yoru.app" "$apps/.Yoru.old"
+fi
+if ! mv "$apps/.Yoru.new" "$apps/Yoru.app"; then
+  [ ! -e "$apps/.Yoru.old" ] || mv "$apps/.Yoru.old" "$apps/Yoru.app"
+  echo "Yoru: it could not be put in $apps; nothing was changed." >&2
+  exit 1
+fi
+rm -rf "$apps/.Yoru.old"
 echo "Installed $apps/Yoru.app. Its files go in ~/Library/Application Support/Yoru."
 open "$apps/Yoru.app"

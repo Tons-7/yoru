@@ -8,11 +8,11 @@ use anyhow::{Result, anyhow};
 use futures::channel::oneshot::Receiver;
 use gpui::{
     Bounds, Capslock, ComposedScene, DevicePixels, DispatchEventResult, Edges, GpuSpecs, KeyDownEvent, KeyUpEvent,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformCompositionSurface,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformSurfaceAttachment, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputStateChange, TouchEvent, TouchId, TouchPhase,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets, WindowVisibility, px,
-    size,
+    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PinchEvent, Pixels, PlatformAtlas,
+    PlatformCompositionSurface, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformSurfaceAttachment,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputStateChange,
+    TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowInsets, WindowVisibility, px, size,
 };
 use gpui_renderer_wgpu::{GpuContext, WgpuRenderer};
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
@@ -218,6 +218,12 @@ impl Pane {
         }
     }
 
+    pub fn pinch(&self, event: PinchEvent) {
+        if !self.held.get() {
+            self.on_input.with(|call| call(PlatformInput::Pinch(event)));
+        }
+    }
+
     pub fn press_number(&self) -> u64 {
         self.press.get()
     }
@@ -229,7 +235,8 @@ impl Pane {
         let (button, position) = (MouseButton::Right, self.pressed.get());
         let down = MouseDownEvent { button, position, click_count: 1, ..MouseDownEvent::default() };
         let up = MouseUpEvent { button, position, click_count: 1, ..MouseUpEvent::default() };
-        let opened = self.on_input.with(|call| call(PlatformInput::MouseDown(down))).is_some_and(|told| !told.propagate);
+        let opened =
+            self.on_input.with(|call| call(PlatformInput::MouseDown(down))).is_some_and(|told| !told.propagate);
         self.on_input.with(|call| call(PlatformInput::MouseUp(up)));
         if opened {
             let phase = TouchPhase::Cancelled;

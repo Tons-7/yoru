@@ -34,33 +34,27 @@ static const uint8_t ORDER[EDGE][EDGE] = {
     {63, 31, 55, 23, 61, 29, 53, 21},
 };
 
-static enum AVCodecID id_of(int32_t kind) {
-    switch (kind) {
-    case YP_H264: return AV_CODEC_ID_H264;
-    case YP_HEVC: return AV_CODEC_ID_HEVC;
-    case YP_VP9: return AV_CODEC_ID_VP9;
-    default: return AV_CODEC_ID_NONE;
-    }
-}
-
-yp_eyes *yp_eyes_new(int32_t kind, const uint8_t *setup, int32_t size, int32_t threads) {
-    const AVCodec *codec = avcodec_find_decoder(id_of(kind));
+yp_eyes *yp_eyes_new(const yp_sight *sight) {
+    const AVCodec *codec = avcodec_find_decoder(yp_codec_of(sight->kind));
     yp_eyes *eyes = codec ? av_mallocz(sizeof(*eyes)) : NULL;
     if (!eyes) return NULL;
     eyes->packet = av_packet_alloc();
     eyes->codec = avcodec_alloc_context3(codec);
     int fine = eyes->packet && eyes->codec;
-    if (fine && setup && size > 0) {
-        eyes->codec->extradata = av_mallocz((size_t)size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (fine && sight->setup && sight->size > 0) {
+        eyes->codec->extradata = av_mallocz((size_t)sight->size + AV_INPUT_BUFFER_PADDING_SIZE);
         fine = eyes->codec->extradata != NULL;
         if (fine) {
-            memcpy(eyes->codec->extradata, setup, size);
-            eyes->codec->extradata_size = size;
+            memcpy(eyes->codec->extradata, sight->setup, sight->size);
+            eyes->codec->extradata_size = sight->size;
         }
     }
     if (fine) {
+        eyes->codec->codec_tag = sight->tag;
+        eyes->codec->width = eyes->codec->coded_width = sight->width;
+        eyes->codec->height = eyes->codec->coded_height = sight->height;
         eyes->codec->pkt_timebase = (AVRational){1, AV_TIME_BASE};
-        eyes->codec->thread_count = threads;
+        eyes->codec->thread_count = sight->threads;
         fine = avcodec_open2(eyes->codec, codec, NULL) >= 0;
     }
     if (fine) return eyes;
@@ -79,13 +73,14 @@ void yp_eyes_flush(yp_eyes *eyes) {
     avcodec_flush_buffers(eyes->codec);
 }
 
-int yp_eyes_send(yp_eyes *eyes, const uint8_t *bytes, int32_t size, int64_t at_us) {
+int yp_eyes_send(yp_eyes *eyes, const uint8_t *bytes, int32_t size, int64_t at_us, int32_t stamped) {
     int code = 0;
     if (bytes) {
         code = av_new_packet(eyes->packet, size);
         if (code < 0) return YV_FAIL;
         memcpy(eyes->packet->data, bytes, size);
-        eyes->packet->pts = at_us;
+        if (stamped) eyes->packet->pts = at_us;
+        else eyes->packet->dts = at_us;
     }
     code = avcodec_send_packet(eyes->codec, bytes ? eyes->packet : NULL);
     av_packet_unref(eyes->packet);

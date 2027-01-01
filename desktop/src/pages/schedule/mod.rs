@@ -36,6 +36,7 @@ use crate::parts::controls::{notice, page_tabs, segments, skeleton, toggle_pill}
 use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
 use crate::parts::layers::{self, At};
+use crate::parts::settle::{settle, takes_over};
 use crate::parts::{BAR, Space, below};
 use crate::rules::schedule::{Control, control, week_of};
 use crate::server::live::Reach;
@@ -100,6 +101,8 @@ pub struct Schedule {
     week_at: (usize, usize),
     focus: FocusHandle,
     strip_focus: FocusHandle,
+    strip_scroll: ScrollHandle,
+    strip_shown: Cell<Option<usize>>,
     list_focus: FocusHandle,
     week_focus: FocusHandle,
     scroll: ScrollHandle,
@@ -193,6 +196,8 @@ impl Schedule {
             week_at: (0, 0),
             focus: cx.focus_handle(),
             strip_focus: cx.focus_handle().tab_stop(true),
+            strip_scroll: ScrollHandle::new(),
+            strip_shown: Cell::default(),
             list_focus: cx.focus_handle().tab_stop(true),
             week_focus: cx.focus_handle().tab_stop(true),
             glide: Glide::new(scroll.clone(), Axis::Vertical),
@@ -712,6 +717,7 @@ impl Schedule {
             .items_center()
             .justify_between()
             .gap_x(u(16.))
+            .gap_y(u(12.))
             .child(div().flex_1().min_w(u(300.)).flex().child(div().min_w_0().child(tabs)))
             .child(div().flex().flex_none().items_center().gap(u(12.)).child(only).children(beside))
     }
@@ -806,11 +812,14 @@ impl Schedule {
             let grey = skeleton("grey").wide(self.grid.width, self.grid.columns * rows.max(1));
             return div().pl(u(side(space))).child(grey).into_any_element();
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap(u(16.))
+        let shape = shape_of(space, self.coming, self.weekly);
+        let up = div().mt(u(4. - UNDER));
+        if shape == Shape::Week {
+            return up.child(Self::week_waiting(space.content)).into_any_element();
+        }
+        up.w(u(list_width(space, shape)))
             .child(skeleton("grey-days").block(None, coming::STRIP))
+            .child(div().h(u(4. + UNDER + lines::HEAD)))
             .child(skeleton("grey-rows").rows(lines::ROW, (40., 56.), 8))
             .into_any_element()
     }
@@ -983,7 +992,11 @@ impl Render for Schedule {
             Shape::Week => self.week_heads(&week.days, space.content, cx).into_any_element(),
             _ => self.strip(&week.days, self.shown_day(window), window, cx),
         });
-        let pin_width = if shape == Shape::ListAndWeek { width } else { space.content };
+        let pin_width = match shape {
+            Shape::ListAndWeek => width,
+            _ if space.narrow() => space.content + space.class.side(),
+            _ => space.content,
+        };
         let pin = pin.map(|pin| {
             div()
                 .tab_group()
@@ -1008,6 +1021,7 @@ impl Render for Schedule {
             (holder.children(pin), None)
         };
         let told = if self.coming { &view.coming.told } else { &view.out.told };
+        let notes = self.notes(told, cx);
         let start = div()
             .tab_group()
             .tab_index(0)
@@ -1018,10 +1032,22 @@ impl Render for Schedule {
             .pr(u(space.class.side()))
             .flex()
             .flex_col()
-            .gap(u(8.))
             .child(self.head(shape, cx))
-            .child(self.tools(space, cx))
-            .children(self.notes(told, cx));
+            .child(div().pt(u(8.)).child(self.tools(space, cx)))
+            .child(
+                settle("notes", notes.len() as u64, {
+                    let some = !notes.is_empty();
+                    div().when(some, |all| all.pt(u(8.)).flex().flex_col().gap(u(8.)).children(notes))
+                })
+                .by_itself(),
+            );
+        let waits = match (self.coming, &told.state) {
+            (_, State::Loading) => true,
+            (true, State::Shown) => week.is_none(),
+            (false, State::Shown) => view.out.cards.is_empty() && told.faded,
+            (_, State::Failed(_)) => false,
+        };
+        let lit = takes_over("main-here", !waits, window, cx);
         let main = if !self.coming {
             self.out(space, from + BAR + UNDER, window, cx)
         } else {
@@ -1048,7 +1074,7 @@ impl Render for Schedule {
             .pl(u(space.left()))
             .pr(u(space.class.side()))
             .child(div().relative().w_full().child(self.measure(|laid, top, _| laid.body_top = top, page)))
-            .child(main);
+            .child(div().w_full().opacity(lit).child(main));
         let pane = week.as_ref().filter(|_| self.coming && shown && laid.body_top > 0.).and_then(|week| {
             let natural = if shape == Shape::ListAndWeek { laid.pin_top + 4. } else { laid.body_top };
             let least = if shape == Shape::ListAndWeek { BAR + 4. } else { self.under_pin() + UNDER };

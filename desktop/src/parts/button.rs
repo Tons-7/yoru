@@ -9,7 +9,7 @@ use gpui::{
 
 use gpui_kit::TestSupportExt as _;
 
-use super::{TARGET, icon, ring, ring_inside, tip};
+use super::{TARGET, icon, on_phone, ring, ring_inside, tip};
 use crate::look::{self, Words, u};
 
 const TURN: Duration = Duration::from_millis(900);
@@ -134,7 +134,7 @@ impl Button {
     }
 
     pub fn key(self, key: impl Into<Option<SharedString>>) -> Self {
-        Self { key: key.into(), ..self }
+        Self { key: key.into().filter(|_| !on_phone()), ..self }
     }
 
     pub fn on(self, on: bool) -> Self {

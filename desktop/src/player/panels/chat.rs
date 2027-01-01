@@ -1,30 +1,35 @@
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FollowMode,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, Role, SharedString, Task, Toggled, Window, div, list, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FollowMode,
+    KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels, Role, SharedString, Stateful, Task,
+    Toggled, Window, canvas, div, list, px, relative,
 };
 use gpui_kit::TestSupportExt as _;
 
 use super::bits::{note, switch};
-use super::compose::{Composer, Told};
+use super::compose::{Composer, Told, presses, walks};
 use super::desk::{Desk, Do};
-use super::faces::{Took, avatar, dot, grid, quick};
+use super::faces::{Took, across, avatar, cells, dot, emoji_button, held, other_emoji, tray, tray_across, walked};
 use super::kept;
 use super::room::{self, OVERLAY, Session, reactable};
+use crate::actions::opens_menu;
 use crate::look::{self, Look, Words as _, u};
 use crate::nav;
 use crate::parts::button::{button, icon_button};
 use crate::parts::layers::{self, At, Question};
 use crate::parts::menu::Item;
-use crate::parts::{TARGET, icon, ring_inside};
+use crate::parts::settle::settle;
+use crate::parts::{TARGET, icon, motion, on_phone, ring_inside, tip};
 use crate::rules::room::{
-    NO_MESSAGES, NOT_FOUND, OWN_FILE, QUICK_REACTIONS, RECONNECTING, UNSEATED, badge, groups, knock_words, leave_words,
-    more_picks_words, only_emoji, presence_words, same_sender, suggested_by, summary, take_back_words, waiting_words,
+    NO_MESSAGES, NOT_FOUND, OWN_FILE, QUICK_REACTIONS, REACTIONS, RECONNECTING, UNSEATED, badge, groups, knock_words,
+    leave_words, more_picks_words, only_emoji, presence_words, same_sender, suggested_by, summary, take_back_words,
+    waiting_words,
 };
-use crate::server::room_board::{Line, LineKind, Status};
+use crate::server::room_board::{Line, LineKind, Reacts, Status};
 use crate::server::rooms::{Act, Member, Presence, Suggestion};
 use crate::state::places::{Browse, Place, Watch};
 use crate::state::undo;
@@ -34,14 +39,46 @@ const REFUSED: &str = "The host didn't let you in this time.";
 const CONNECTING: &str = "Connecting to the room…";
 const ENDED: &str = "The room has ended, or its Yoru can't be reached.";
 const ANYONE: &str = "Anyone with this link can join from their own Yoru.";
+const ADDS_MORE: &str = "Hold Shift to add more";
 pub const NEW_LINK: &str = "The room has a new link";
 const COPIED_FOR: Duration = Duration::from_secs(2);
 const FACE: f32 = 40.;
+const AROUND: f32 = 17.;
+const FRESH: Duration = Duration::from_millis(400);
+const SHEET: Duration = Duration::from_millis(200);
+const PILL: f32 = 28.;
+const WIDEST_PILL: f32 = 96.;
+const PILLS_MEET: f32 = 4.;
+const LAST_GAP: f32 = 8.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Pop {
     People,
     Invite,
+}
+
+struct Turned {
+    line: u64,
+    emoji: String,
+    since: Instant,
+    gone: Option<(usize, Reacts)>,
+}
+
+impl Turned {
+    fn fresh(&self, line: u64) -> bool {
+        self.line == line && self.since.elapsed() < FRESH
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Spot {
+    bounds: Bounds<Pixels>,
+    above: f32,
+}
+
+fn bar_top(same: bool, above: Option<f32>) -> f32 {
+    let wanted: f32 = if same { -42. } else { -20. };
+    wanted.max(2. - above.unwrap_or(f32::MAX))
 }
 
 pub struct Chat {
@@ -53,8 +90,22 @@ pub struct Chat {
     shown: Vec<u64>,
     left_at: Option<u64>,
     pop: Option<Pop>,
+    walk: FocusHandle,
+    at: Option<u64>,
+    lit: Option<u64>,
+    over: Option<u64>,
+    on_bar: Option<u64>,
     picking: Option<u64>,
+    sheet: bool,
+    sudden: bool,
+    spot: usize,
     picker: FocusHandle,
+    before: Option<FocusHandle>,
+    reacts: HashMap<u64, Vec<Reacts>>,
+    turned: Vec<Turned>,
+    fresh: HashMap<u64, Instant>,
+    newer: usize,
+    spots: HashMap<u64, Spot>,
     all_picks: bool,
     asking: bool,
     copied: bool,
@@ -100,6 +151,36 @@ pub fn leave_item(session: &Entity<Session>, cx: &App) -> Item {
     item.icon("log-out").red()
 }
 
+pub fn wide_chat(window: &Window) -> f32 {
+    super::dock_width(window).min(super::window_width(window)) - AROUND
+}
+
+fn turned(old: &[Reacts], new: &[Reacts]) -> (Vec<String>, Vec<(usize, Reacts)>) {
+    let missing = |all: &[Reacts], emoji: &str| all.iter().all(|react| react.emoji != emoji);
+    let came = new.iter().filter(|react| missing(old, &react.emoji)).map(|react| react.emoji.clone());
+    let gone = old.iter().enumerate().filter(|(_, react)| missing(new, &react.emoji));
+    (came.collect(), gone.map(|(at, react)| (at, react.clone())).collect())
+}
+
+fn who(react: &Reacts, me: &str) -> String {
+    let mine = react.by.iter().any(|by| by.member == me).then_some("You");
+    let others = react.by.iter().filter(|by| by.member != me).map(|by| by.name.as_str());
+    mine.into_iter().chain(others).collect::<Vec<_>>().join(", ")
+}
+
+fn stepped(all: &[u64], at: u64, key: &str) -> Option<u64> {
+    let place = all.iter().position(|id| *id == at)?;
+    let last = all.len() - 1;
+    let to = match key {
+        "up" => place.saturating_sub(1),
+        "down" => (place + 1).min(last),
+        "home" => 0,
+        "end" => last,
+        _ => return None,
+    };
+    Some(all[to])
+}
+
 impl Chat {
     pub fn new(desk: Entity<Desk>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = room::session(cx);
@@ -122,8 +203,22 @@ impl Chat {
             shown: Vec::new(),
             left_at: None,
             pop: None,
+            walk: cx.focus_handle().tab_stop(true),
+            at: None,
+            lit: None,
+            over: None,
+            on_bar: None,
             picking: None,
-            picker: cx.focus_handle(),
+            sheet: false,
+            sudden: false,
+            spot: 0,
+            picker: cx.focus_handle().tab_stop(true),
+            before: None,
+            reacts: HashMap::new(),
+            turned: Vec::new(),
+            fresh: HashMap::new(),
+            newer: 0,
+            spots: HashMap::new(),
             all_picks: false,
             asking: false,
             copied: false,
@@ -159,6 +254,15 @@ impl Chat {
             self.new_link = true;
         }
         self.invite = invite;
+        let reacts = session.board().into_iter().flat_map(|board| &board.lines);
+        let reacts = reacts.filter(|line| !line.reacts.is_empty()).map(|line| (line.id, line.reacts.clone()));
+        let reacts: HashMap<u64, Vec<Reacts>> = reacts.collect();
+        self.follow_reacts(reacts);
+        self.fresh.retain(|_, since| since.elapsed() < FRESH);
+        if let Some(last) = self.shown.last() {
+            let now = Instant::now();
+            self.fresh.extend(ids.iter().filter(|id| *id > last).map(|id| (*id, now)));
+        }
         let kept = self.shown.iter().position(|id| ids.first() == Some(id));
         match kept {
             Some(gone) if ids.starts_with(&self.shown[gone..]) => {
@@ -179,10 +283,84 @@ impl Chat {
             self.left_at = self.shown.last().copied();
         }
         if self.picking.is_some_and(|id| !ids.contains(&id)) {
-            self.picking = None;
+            (self.picking, self.sheet) = (None, false);
         }
+        self.at = self.at.filter(|id| ids.contains(id));
         self.shown = ids;
         cx.notify();
+    }
+
+    fn follow_reacts(&mut self, reacts: HashMap<u64, Vec<Reacts>>) {
+        let old = std::mem::replace(&mut self.reacts, reacts);
+        self.turned.retain(|turned| turned.since.elapsed() < FRESH);
+        let since = Instant::now();
+        let lines: HashSet<u64> = old.keys().chain(self.reacts.keys()).copied().collect();
+        for line in lines.into_iter().filter(|line| self.shown.contains(line)) {
+            let of = |all: &HashMap<u64, Vec<Reacts>>| all.get(&line).cloned().unwrap_or_default();
+            let (came, gone) = turned(&of(&old), &of(&self.reacts));
+            let came = came.into_iter().map(|emoji| Turned { line, emoji, since, gone: None });
+            let gone = gone.into_iter().map(|(at, react)| {
+                let emoji = react.emoji.clone();
+                Turned { line, emoji, since, gone: Some((at, react)) }
+            });
+            for new in came.chain(gone).collect::<Vec<_>>() {
+                self.turned.retain(|old| old.line != new.line || old.emoji != new.emoji);
+                self.turned.push(new);
+            }
+        }
+    }
+
+    fn walkable(&self, cx: &App) -> Vec<u64> {
+        let board = self.session.read(cx).board();
+        let lines = board.into_iter().flat_map(|board| &board.lines);
+        lines.filter(|line| reactable(line).is_some()).map(|line| line.id).collect()
+    }
+
+    fn find(&self, id: u64, cx: &App) -> Option<Line> {
+        self.session.read(cx).board()?.lines.iter().find(|line| line.id == id).cloned()
+    }
+
+    fn feed_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let press = &event.keystroke;
+        if !self.walk.is_focused(window) || !walks(press) {
+            return;
+        }
+        let all = self.walkable(cx);
+        let Some(at) = self.at.or(all.last().copied()) else { return };
+        let asks = presses(press) && (press.key == "enter" || self.at.is_some());
+        if asks {
+            self.pick(Some(at), window, cx);
+        } else if opens_menu(press) {
+            let Some(line) = self.find(at, cx) else { return };
+            let Some(spot) = self.spots.get(&at).copied() else { return };
+            self.line_menu(&line, spot.bounds.center(), window, cx);
+        } else {
+            let Some(to) = stepped(&all, at, &press.key) else { return };
+            self.at = Some(to);
+            match self.shown.iter().position(|id| *id == to) {
+                _ if Some(&to) == all.last() => self.to_end(cx),
+                Some(place) => self.feed.scroll_to_reveal_item(place),
+                None => {}
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn hovers(&mut self, id: u64, on: bool, bar: bool, cx: &mut Context<Self>) {
+        let was = (self.over, self.on_bar);
+        if on && !bar {
+            self.on_bar = self.on_bar.filter(|held| *held == id);
+        }
+        let slot = if bar { &mut self.on_bar } else { &mut self.over };
+        if on {
+            *slot = Some(id);
+        } else if *slot == Some(id) {
+            *slot = None;
+        }
+        if was != (self.over, self.on_bar) {
+            cx.notify();
+        }
     }
 
     fn below(&self, cx: &App) -> usize {
@@ -499,7 +677,7 @@ impl Chat {
         )
     }
 
-    fn pinned(&self, look: &Look, cx: &mut Context<Self>) -> Option<Div> {
+    fn pinned(&self, look: &Look, cx: &mut Context<Self>) -> Option<(usize, Div)> {
         let desk = self.desk.read(cx);
         let playing = desk.playing.pick();
         let own_file = desk.playing.local && desk.playing.hash.is_empty();
@@ -585,7 +763,8 @@ impl Chat {
         if rows.is_empty() {
             return None;
         }
-        Some(div().flex_none().py(u(8.)).bg(look.card).border_b_1().border_color(look.line).children(rows))
+        let count = rows.len();
+        Some((count, div().py(u(8.)).bg(look.card).border_b_1().border_color(look.line).children(rows)))
     }
 
     fn suggestion(
@@ -619,129 +798,296 @@ impl Chat {
             )
     }
 
-    fn line(&mut self, at: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn line(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let look = look::of(cx).clone();
         let session = self.session.read(cx);
         let Some(board) = session.board() else { return div().into_any_element() };
         let Some(line) = board.lines.get(at) else { return div().into_any_element() };
         let same = same_sender(at.checked_sub(1).and_then(|before| board.lines.get(before)), line);
+        let last = at + 1 == board.lines.len();
         let line = line.clone();
         let mine = board.mine(&line);
-        if line.kind == LineKind::Event {
-            let words = div().px(u(12.)).py(u(6.)).tiny_words().text_center().text_color(look.muted);
-            return words.child(line.text).into_any_element();
-        }
         let face = match same {
             true => div().flex_none().w(u(FACE)),
             false => avatar(&line.from, session.picture_of(&line), FACE, &look),
         };
-        let name = (!same).then(|| {
-            let name = if mine { "You".to_string() } else { line.from.clone() };
-            div().tiny_words().text_color(look.muted).child(name)
+        let id = line.id;
+        let new = self.fresh.get(&id).is_some_and(|since| since.elapsed() < FRESH);
+        let come = if new { motion::here(("line-here", id as usize), true, motion::QUICK, window, cx) } else { 1. };
+        if line.kind == LineKind::Event {
+            let words = div().px(u(12.)).py(u(6.)).tiny_words().text_center().text_color(look.muted);
+            return words.opacity(come).child(line.text).into_any_element();
+        }
+        let name = (!same).then(|| match mine {
+            true => div().label_words().text_color(look.accent_text).child("You"),
+            false => div().label_words().truncate().text_color(look.muted).child(line.from.clone()),
         });
         let big = line.kind == LineKind::React || only_emoji(&line.text);
         let words = match big {
             true => div().text_size(u(32.)).line_height(u(40.)),
             false => div().body_words().text_color(look.text),
         };
-        let reacts = reactable(&line).map(|message| self.reacts(&line, message, &look, cx));
-        let can = reactable(&line).is_some();
-        let id = line.id;
-        let smile = cx.listener(move |chat, _: &gpui::ClickEvent, window, cx| chat.pick(Some(id), window, cx));
+        let message = reactable(&line);
+        let reacts = message.and_then(|message| self.pills(&line, message, &look, window, cx));
+        let lit = self.lit == Some(id);
+        let chosen = self.sheet && self.picking == Some(id);
+        let pointed = self.over == Some(id) || self.on_bar == Some(id);
+        let bar = motion::here(("bar-here", id as usize), pointed && message.is_some(), motion::QUICK, window, cx);
+        let bar = if lit { 1. } else { bar };
+        let tint = bar.max(if chosen { 1. } else { 0. });
+        let bar = message.filter(|_| bar > 0.).map(|message| self.bar(&line, message, same, bar, &look, cx));
+        let chat = cx.weak_entity();
+        let hold = message.map(|_| {
+            held(move |window, cx| {
+                chat.update(cx, |chat, cx| chat.pick(Some(id), window, cx)).ok();
+            })
+        });
         let menu_line = line.clone();
         let menu = cx.listener(move |chat, event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             chat.line_menu(&menu_line, event.position, window, cx);
         });
-        div()
+        let over = cx.listener(move |chat, on: &bool, _, cx| chat.hovers(id, *on, false, cx));
+        let row = div()
             .id(("message", id as usize))
             .role(Role::ListItem)
             .aria_label(format!("{}: {}", if mine { "You" } else { &line.from }, line.text))
+            .relative()
+            .top(u(6. * (1. - come)))
+            .opacity(come)
             .w_full()
             .flex()
             .items_start()
-            .gap(u(8.))
-            .px(u(12.))
-            .pt(u(if same { 2. } else { 10. }))
+            .gap(u(10.))
+            .px(u(6.))
+            .pt(u(if same { 2. } else { 8. }))
+            .pb(u(2.))
+            .rounded(u(8.))
+            .when(!look.plain, |row| row.bg(look.text.opacity(0.05 * tint)))
+            .when(lit, |row| row.aria_active_descendant().shadow(ring_inside(&look)))
             .on_mouse_down(MouseButton::Right, menu)
+            .when(!on_phone(), |row| row.on_hover(over))
+            .children(hold)
+            .children(bar.is_some().then(|| self.measure(id, cx)))
             .child(face)
             .child(div().flex_1().min_w_0().children(name).child(words.child(line.text.clone())).children(reacts))
-            .when(can, |row| {
-                row.child(
-                    icon_button(
-                        ("react-more", id as usize),
-                        "face-slightly-smiling",
-                        format!("React to {}", line.from),
-                    )
-                    .plain()
-                    .on_click(smile),
-                )
-            })
-            .test_support()
-            .into_any_element()
+            .children(bar)
+            .test_support();
+        div().w_full().px(u(6.)).when(last, |all| all.pb(u(LAST_GAP))).child(row).into_any_element()
     }
 
-    fn reacts(&self, line: &Line, message: i64, look: &Look, cx: &mut Context<Self>) -> Div {
-        let me = self.session.read(cx).me().to_string();
-        let pills = line.reacts.iter().map(|react| {
-            let on = react.by.iter().any(|by| by.member == me);
-            let names: Vec<&str> = react.by.iter().map(|by| by.name.as_str()).collect();
-            let emoji = react.emoji.clone();
-            let flip = cx.listener(move |chat, _: &gpui::ClickEvent, _, cx| {
-                chat.session.update(cx, |session, cx| session.react_to(message, &emoji, cx));
-            });
-            let ring = ring_inside(look);
-            div()
-                .id(SharedString::from(format!("pill-{message}-{}", react.emoji)))
-                .role(Role::Button)
-                .aria_label(format!("{} from {}", react.emoji, names.join(", ")))
-                .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                .tab_index(0)
-                .flex()
-                .items_center()
-                .h(u(TARGET))
-                .cursor_pointer()
-                .rounded(u(8.))
-                .focus_visible(move |pill| pill.shadow(ring))
-                .on_click(flip)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(u(4.))
-                        .h(u(28.))
-                        .px(u(8.))
-                        .rounded_full()
-                        .bg(if on { look.tint_strong } else { look.control })
-                        .border_1()
-                        .border_color(if on { look.accent_text } else { look.line })
-                        .child(div().text_size(u(15.)).child(react.emoji.clone()))
-                        .child(div().tiny_words().child(react.by.len().to_string())),
-                )
-                .test_support()
+    fn measure(&self, id: u64, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (chat, known) = (cx.weak_entity(), self.spots.get(&id).map(|spot| spot.bounds));
+        let look = move |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+            if known != Some(bounds) {
+                window.on_next_frame(move |window, cx| {
+                    chat.update(cx, |chat, cx| chat.found(id, bounds, window, cx)).ok();
+                });
+            }
+        };
+        canvas(look, |_, _, _, _| {}).absolute().inset_0()
+    }
+
+    fn found(&mut self, id: u64, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let above = f32::from(bounds.top() - self.feed.viewport_bounds().top());
+        let above = above * 16. / f32::from(window.rem_size());
+        self.spots.retain(|id, _| self.shown.contains(id));
+        self.spots.insert(id, Spot { bounds, above });
+        cx.notify();
+    }
+
+    fn bar(
+        &self,
+        line: &Line,
+        message: i64,
+        same: bool,
+        shown: f32,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (id, session) = (line.id, self.session.read(cx));
+        let given = |emoji: &str| session.board().is_some_and(|board| board.reacted(message, emoji));
+        let chat = cx.weak_entity();
+        let took: Took = Rc::new(move |emoji, _, _, cx| {
+            chat.update(cx, |chat, cx| chat.react_to(message, emoji, cx)).ok();
         });
-        div().flex().flex_wrap().gap(u(4.)).children(pills.collect::<Vec<_>>())
+        let quick = QUICK_REACTIONS.map(|emoji| {
+            let one = emoji_button(&format!("bar-{id}"), emoji, given(emoji), look, &took);
+            one.flex_none().w(u(TARGET)).test_support()
+        });
+        let over = cx.listener(move |chat, on: &bool, _, cx| chat.hovers(id, *on, true, cx));
+        let smile = cx.listener(move |chat, _: &gpui::ClickEvent, window, cx| chat.pick(Some(id), window, cx));
+        let more = icon_button(("react-more", id as usize), "face-slightly-smiling", "More reactions")
+            .name(format!("React to {}", line.from))
+            .plain()
+            .on_click(smile);
+        div()
+            .id(("message-bar", id as usize))
+            .block_mouse_except_scroll()
+            .on_hover(over)
+            .absolute()
+            .right(u(2.))
+            .top(u(bar_top(same, self.spots.get(&id).map(|spot| spot.above))))
+            .p(u(2.))
+            .flex()
+            .items_center()
+            .rounded(u(12.))
+            .bg(look.card)
+            .border_1()
+            .border_color(look.line)
+            .shadow(look.floating())
+            .opacity(shown)
+            .children(quick)
+            .child(more)
+    }
+
+    fn react_to(&mut self, message: i64, emoji: &str, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| session.react_to(message, emoji, cx));
+    }
+
+    fn pills(
+        &self,
+        line: &Line,
+        message: i64,
+        look: &Look,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let mut all: Vec<(Reacts, bool)> = line.reacts.iter().map(|react| (react.clone(), true)).collect();
+        for left in self.turned.iter().filter(|turned| turned.fresh(line.id)) {
+            if let Some((at, react)) = &left.gone {
+                all.insert((*at).min(all.len()), (react.clone(), false));
+            }
+        }
+        let mut most = 0_f32;
+        let mut drawn = Vec::new();
+        for (react, stays) in all {
+            let id = SharedString::from(format!("pill-here-{message}-{}", react.emoji));
+            let part = motion::here(id, stays, motion::QUICK, window, cx);
+            let moves = self.turned.iter().any(|turned| turned.fresh(line.id) && turned.emoji == react.emoji);
+            let part = if stays && !moves { 1. } else { part };
+            if stays || part > 0. {
+                most = most.max(part);
+                drawn.push(self.pill(&react, message, part, stays, look, cx));
+            }
+        }
+        let close = PILLS_MEET + 2. - (TARGET - PILL) / 2.;
+        let row = || div().flex().flex_wrap().gap_x(u(4.)).mt(u(close * most)).mb(u(close * most));
+        (!drawn.is_empty()).then(|| row().children(drawn))
+    }
+
+    fn pill(
+        &self,
+        react: &Reacts,
+        message: i64,
+        part: f32,
+        stays: bool,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let me = self.session.read(cx).me();
+        let on = react.by.iter().any(|by| by.member == me);
+        let (names, count) = (who(react, me), react.by.len());
+        let emoji = react.emoji.clone();
+        let flip = cx.listener(move |chat, _: &gpui::ClickEvent, _, cx| chat.react_to(message, &emoji, cx));
+        let (ring, over) = (ring_inside(look), look.control_hover);
+        let (fill, edge, ink) = match on {
+            true => (look.tint_strong, look.accent_text, look.on_tint),
+            false => (look.control, look.line, look.control_text),
+        };
+        div()
+            .id(SharedString::from(format!("pill-{message}-{}", react.emoji)))
+            .group("pill")
+            .role(Role::Button)
+            .aria_label(format!("{} {count}, from {names}", react.emoji))
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .tab_index(0)
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(u(TARGET * part))
+            .my(u(-PILLS_MEET * part))
+            .when(part < 1., |pill| pill.max_w(u(WIDEST_PILL * part)).opacity(part).overflow_hidden())
+            .rounded(u(8.))
+            .focus_visible(move |pill| pill.shadow(ring))
+            .when(stays, |pill| pill.cursor_pointer().tooltip(tip(names)).on_click(flip))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .gap(u(5.))
+                    .h(u(PILL))
+                    .min_w(u(TARGET))
+                    .px(u(8.))
+                    .rounded_full()
+                    .bg(fill)
+                    .border_1()
+                    .border_color(edge)
+                    .text_color(ink)
+                    .when(!on && !look.plain, |face| face.group_hover("pill", move |face| face.bg(over)))
+                    .child(div().text_size(u(15.)).line_height(u(20.)).child(react.emoji.clone()))
+                    .child(div().tiny_words().child(count.to_string())),
+            )
+            .test_support()
     }
 
     fn pick(&mut self, line: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
-        self.picking = line;
-        if line.is_some() { &self.picker } else { &self.focus }.focus(window, cx);
+        self.sudden = window.last_input_was_keyboard();
+        match line {
+            Some(id) => {
+                if !self.sheet {
+                    self.before = window.focused(cx);
+                }
+                (self.picking, self.sheet, self.spot) = (Some(id), true, 0);
+                (self.over, self.on_bar) = (None, None);
+                self.picker.focus(window, cx);
+            }
+            None if self.sheet => {
+                self.sheet = false;
+                self.before.take().unwrap_or_else(|| self.focus.clone()).focus(window, cx);
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    fn give(&mut self, emoji: &str, more: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self.picking.filter(|_| self.sheet).and_then(|id| self.find(id, cx));
+        let Some(message) = line.as_ref().and_then(reactable) else { return };
+        self.react_to(message, emoji, cx);
+        if !more {
+            self.pick(None, window, cx);
+        }
+    }
+
+    fn sheet_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let press = &event.keystroke;
+        if !self.picker.is_focused(window) || !walks(press) {
+            return;
+        }
+        let others = other_emoji();
+        let count = REACTIONS.len() + others.len();
+        if presses(press) {
+            let emoji = REACTIONS.iter().chain(&others).nth(self.spot).copied().unwrap_or_default();
+            self.give(emoji, press.modifiers.shift, window, cx);
+        } else {
+            let Some(to) = walked(self.spot, &press.key, count, tray_across(wide_chat(window))) else { return };
+            self.spot = to;
+        }
+        cx.stop_propagation();
         cx.notify();
     }
 
     fn line_menu(&mut self, line: &Line, at: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let mut items = Vec::new();
-        if let Some(message) = reactable(line) {
-            let react = QUICK_REACTIONS.map(|emoji| {
-                let session = self.session.clone();
-                Item::run(emoji, move |_, cx| session.update(cx, |session, cx| session.react_to(message, emoji, cx)))
-            });
+        if reactable(line).is_some() {
             let (chat, id) = (cx.weak_entity(), line.id);
-            let more = Item::run("More…", move |window, cx| {
+            let react = Item::run("React…", move |window, cx| {
                 chat.update(cx, |chat, cx| chat.pick(Some(id), window, cx)).ok();
             });
-            let react = react.into_iter().chain([Item::line(), more]).collect();
-            items.push(Item::more("React", react).icon("face-slightly-smiling"));
+            items.push(react.icon("face-slightly-smiling"));
         }
         let text = line.text.clone();
         items.push(
@@ -754,79 +1100,150 @@ impl Chat {
         layers::menu("Message", items, At::Point(at), window, cx);
     }
 
-    fn picker(&self, look: &Look, cx: &mut Context<Self>) -> Option<Div> {
-        let session = self.session.read(cx);
-        let line = session.board()?.lines.iter().find(|line| Some(line.id) == self.picking)?.clone();
-        let message = reactable(&line)?;
-        let me = session.me().to_string();
-        let on = |emoji: &str| {
-            line.reacts.iter().any(|react| react.emoji == emoji && react.by.iter().any(|by| by.member == me))
+    fn picker(&self, look: &Look, window: &mut Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let part = motion::here("react-sheet-here", self.sheet, SHEET, window, cx);
+        let part = match (self.sudden, self.sheet) {
+            (true, true) => 1.,
+            (true, false) => 0.,
+            _ => part,
         };
+        if !self.sheet && part <= 0. {
+            return None;
+        }
+        let line = self.find(self.picking?, cx)?;
+        let message = reactable(&line)?;
+        let session = self.session.read(cx);
+        let me = session.me().to_string();
+        let on = |emoji: &str| session.board().is_some_and(|board| board.reacted(message, emoji));
         let chat = cx.weak_entity();
         let took: Took = Rc::new(move |emoji, more, window, cx| {
-            chat.update(cx, |chat, cx| {
-                chat.session.update(cx, |session, cx| session.react_to(message, emoji, cx));
-                if !more {
-                    chat.pick(None, window, cx);
-                }
-            })
-            .ok();
+            chat.update(cx, |chat, cx| chat.give(emoji, more, window, cx)).ok();
         });
+        let wide = wide_chat(window);
+        let spot = self.picker.is_focused(window) && window.last_input_was_keyboard();
+        let spot = Some(self.spot).filter(|_| spot);
+        let first = spot.filter(|spot| *spot < REACTIONS.len());
+        let other = spot.and_then(|spot| spot.checked_sub(REACTIONS.len()));
+        let quick = tray("pick", wide, first, on, look, &took);
+        let others = cells("pick", &other_emoji(), across(wide, REACTIONS.len()), other, on, look, &took);
         let close = cx.listener(|chat, _: &gpui::ClickEvent, window, cx| chat.pick(None, window, cx));
+        let away = cx.listener(|chat, _: &gpui::ClickEvent, window, cx| chat.pick(None, window, cx));
         let text = line.text.clone();
         let copy_text = cx.listener(move |chat, _: &gpui::ClickEvent, window, cx| {
             copy(text.clone(), cx);
             undo::say("Message copied", cx);
             chat.pick(None, window, cx);
         });
-        let who = line.reacts.iter().map(|react| {
-            let names: Vec<&str> = react.by.iter().map(|by| by.name.as_str()).collect();
-            div().small_words().text_color(look.body).child(format!("{} {}", react.emoji, names.join(", ")))
+        let reacted = line.reacts.iter().enumerate().map(|(at, react)| {
+            let names = who(react, &me);
+            div()
+                .id(("reacted", at))
+                .role(Role::ListItem)
+                .aria_label(format!("{} {names}", react.emoji))
+                .flex()
+                .items_start()
+                .gap(u(8.))
+                .child(div().flex_none().w(u(24.)).text_center().text_size(u(16.)).child(react.emoji.clone()))
+                .child(div().flex_1().min_w_0().small_words().text_color(look.body).child(names))
         });
-        let who: Vec<Div> = who.collect();
-        let title = format!("React to {}", line.from);
-        Some(
-            div().absolute().inset_0().flex().flex_col().justify_end().occlude().bg(look.shade(0.5)).child(
+        let reacted: Vec<_> = reacted.collect();
+        let whose = if line.member == me { "You".to_string() } else { line.from.clone() };
+        let sheet = div()
+            .w_full()
+            .p(u(8.))
+            .flex()
+            .flex_col()
+            .gap(u(8.))
+            .child(
                 div()
-                    .id("react-sheet")
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .pl(u(4.))
+                    .child(div().flex_none().max_w(relative(0.4)).truncate().strong_words().child(whose))
+                    .child(div().flex_1().min_w_0().truncate().small_words().text_color(look.muted).child(line.text))
+                    .child(icon_button("react-close", "x", "Close").tip("Close (Esc)").plain().on_click(close)),
+            )
+            .child(
+                div()
+                    .id("react-cells")
+                    .role(Role::Group)
+                    .aria_label("Reactions")
                     .track_focus(&self.picker)
-                    .role(Role::Dialog)
-                    .aria_label(title.clone())
-                    .bg(look.float)
-                    .border_t_1()
-                    .border_color(look.line)
-                    .p(u(12.))
+                    .on_key_down(cx.listener(Self::sheet_key))
                     .flex()
                     .flex_col()
                     .gap(u(8.))
-                    .on_key_down(cx.listener(|chat, event: &gpui::KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" {
-                            cx.stop_propagation();
-                            chat.pick(None, window, cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .child(div().flex_1().min_w_0().truncate().strong_words().child(title))
-                            .child(icon_button("react-close", "x", "Close").plain().on_click(close)),
-                    )
-                    .child(quick("pick", on, look, &took))
-                    .child(div().h(px(1.)).bg(look.line))
-                    .child(grid("pick", false, on, look, &took))
-                    .when(!who.is_empty(), |all| {
-                        all.child(div().tiny_words().text_color(look.quiet).child("Who reacted")).children(who)
-                    })
-                    .child(button("copy-text", "Copy text").icon("copy").on_click(copy_text))
+                    .child(quick)
+                    .child(others)
                     .test_support(),
-            ),
+            )
+            .when(!reacted.is_empty(), |all| {
+                all.child(
+                    div()
+                        .id("who-reacted")
+                        .role(Role::List)
+                        .aria_label("Who reacted")
+                        .flex()
+                        .flex_col()
+                        .gap(u(6.))
+                        .px(u(4.))
+                        .pt(u(8.))
+                        .border_t_1()
+                        .border_color(look.line)
+                        .child(div().small_words().text_color(look.muted).child("Who reacted"))
+                        .children(reacted)
+                        .test_support(),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl(u(4.))
+                    .child(div().small_words().text_color(look.quiet).when(!on_phone(), |it| it.child(ADDS_MORE)))
+                    .child(button("copy-text", "Copy text").plain().icon("copy").on_click(copy_text)),
+            );
+        let sheet = div()
+            .id("react-sheet")
+            .role(Role::Dialog)
+            .aria_label(format!("React to {}", line.from))
+            .relative()
+            .top(u(24. * (1. - part)))
+            .w_full()
+            .max_h_full()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .rounded_t(u(12.))
+            .bg(look.float)
+            .border_t_1()
+            .border_color(look.line)
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(sheet)
+            .test_support();
+        Some(
+            div()
+                .id("react-back")
+                .absolute()
+                .inset_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .when(self.sheet, |back| back.occlude().on_click(away))
+                .bg(look.shade(0.5))
+                .opacity(part)
+                .child(sheet),
         )
     }
 
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.picking.is_some() {
+        if self.sheet {
             self.pick(None, window, cx);
+            return true;
+        }
+        if self.composer.update(cx, |composer, cx| composer.fold_emoji(window, cx)) {
             return true;
         }
         self.pop.take().inspect(|_| cx.notify()).is_some()
@@ -844,8 +1261,11 @@ impl IntoDiv for gpui::Stateful<Div> {
 }
 
 impl Render for Chat {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
+        let by_keys = window.last_input_was_keyboard();
+        let walks = self.walk.is_focused(window) || self.lit.is_some() && self.walk.contains_focused(window, cx);
+        self.lit = (by_keys && walks).then(|| self.at.or_else(|| self.walkable(cx).last().copied())).flatten();
         let session = self.session.read(cx);
         let state = session.board().map(|board| (board.status, board.unreachable));
         let members = session.room().map(|room| room.members.clone());
@@ -874,39 +1294,72 @@ impl Render for Chat {
             Some(Pop::Invite) => self.invite(&look, cx).map(|all| all.border_b_1().border_color(look.line)),
             None => None,
         };
+        let popped = self.pop.map_or(0_u64, |pop| pop as u64 + 1);
         let pinned = self.pinned(&look, cx);
+        let pinned_rows = pinned.as_ref().map_or(0, |(count, _)| *count as u64);
         let lines = list(self.feed.clone(), cx.processor(Self::line)).size_full();
-        let jump = cx.listener(|chat, _: &gpui::ClickEvent, _, cx| chat.to_end(cx));
-        let words = if below == 1 { "1 new message".into() } else { format!("{below} new messages") };
-        let picker = self.picker(&look, cx);
+        let jump = cx.listener(|chat, _: &gpui::ClickEvent, window, cx| {
+            if window.last_input_was_keyboard() {
+                chat.at = None;
+                chat.walk.focus(window, cx);
+            }
+            chat.to_end(cx);
+        });
+        if below > 0 {
+            self.newer = below;
+        }
+        let risen = motion::here("jump-here", below > 0, motion::QUICK, window, cx);
+        let words = if self.newer == 1 { "1 new message".into() } else { format!("{} new messages", self.newer) };
+        let picker = self.picker(&look, window, cx);
         all.child(header)
-            .children(pop)
-            .children(pinned)
+            .child(div().flex_none().w_full().child(settle("chat-pop", popped, div().children(pop))))
+            .child(
+                div()
+                    .id("chat-pinned")
+                    .flex_none()
+                    .w_full()
+                    .max_h(relative(0.45))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(settle("pinned-rows", pinned_rows, div().children(pinned.map(|(_, rows)| rows)))),
+            )
             .child(
                 div()
                     .id("feed")
                     .role(Role::List)
                     .aria_label("Room messages")
+                    .track_focus(&self.walk)
+                    .on_key_down(cx.listener(Self::feed_key))
+                    .capture_any_mouse_down(|_, window, _| window.prevent_default())
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .pb(u(8.))
                     .child(match empty {
-                        true => div().p(u(24.)).text_center().child(note(NO_MESSAGES, &look)).into_any_element(),
+                        true => div()
+                            .size_full()
+                            .p(u(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_center()
+                            .child(note(NO_MESSAGES, &look))
+                            .into_any_element(),
                         false => lines.into_any_element(),
                     })
-                    .when(below > 0, |feed| {
+                    .when(risen > 0., |feed| {
                         feed.child(
                             div()
                                 .absolute()
-                                .bottom(u(8.))
+                                .bottom(u(8. * risen))
                                 .left_0()
                                 .right_0()
                                 .flex()
                                 .justify_center()
-                                .child(button("new-messages", words).main().after("arrow-down").on_click(jump)),
+                                .opacity(risen)
+                                .child(button("new-messages", words).main().pill().after("arrow-down").on_click(jump)),
                         )
-                    }),
+                    })
+                    .test_support(),
             )
             .child(div().flex_none().p(u(8.)).border_t_1().border_color(look.line).child(self.composer.clone()))
             .children(picker)
@@ -980,5 +1433,46 @@ impl Render for RoomSettings {
                     layers::close(window, cx);
                 },
             )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::room_board::Reactor;
+
+    fn react(emoji: &str, by: &[&str]) -> Reacts {
+        let by = by.iter().map(|name| Reactor { member: name.to_lowercase(), name: name.to_string() });
+        Reacts { emoji: emoji.into(), by: by.collect() }
+    }
+
+    #[test]
+    fn your_own_reaction_is_named_first() {
+        let all = react("x", &["Mia", "Tom", "Ann"]);
+        assert_eq!((who(&all, "tom"), who(&all, "me")), ("You, Mia, Ann".into(), "Mia, Tom, Ann".into()));
+    }
+
+    #[test]
+    fn reactions_that_come_and_go_are_told_apart_from_counts() {
+        let old = [react("a", &["Mia"]), react("b", &["Tom"])];
+        let new = [react("a", &["Mia", "Tom"]), react("c", &["Tom"])];
+        assert_eq!(turned(&old, &new), (vec!["c".to_string()], vec![(1, old[1].clone())]));
+        assert_eq!(turned(&old, &old), (vec![], vec![]));
+    }
+
+    #[test]
+    fn the_message_bar_stays_inside_the_list() {
+        assert_eq!((bar_top(false, None), bar_top(true, Some(300.))), (-20., -42.));
+        assert_eq!((bar_top(false, Some(0.)), bar_top(true, Some(10.)), bar_top(true, Some(-14.))), (2., -8., 16.));
+    }
+
+    #[test]
+    fn arrows_walk_the_messages() {
+        let all = [2, 5, 9];
+        assert_eq!(
+            [(9, "up"), (2, "up"), (9, "down"), (5, "home"), (5, "end")].map(|(at, key)| stepped(&all, at, key)),
+            { [Some(5), Some(2), Some(9), Some(2), Some(9)] }
+        );
+        assert_eq!((stepped(&all, 5, "x"), stepped(&all, 7, "up")), (None, None));
     }
 }

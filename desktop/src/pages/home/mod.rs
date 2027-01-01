@@ -30,6 +30,7 @@ use crate::parts::button::{Button, button, icon_button};
 use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
 use crate::parts::layers;
+use crate::parts::moves::{Moves, Places};
 use crate::parts::{BAR, Space, below, on_phone, rail};
 use crate::rules::home::{Layout, Opens, Period, Row};
 use crate::rules::search::Query;
@@ -51,6 +52,7 @@ pub struct Home {
     slides: Entity<Slides>,
     strips: [Entity<Strip>; 8],
     order: Vec<Row>,
+    moves: Moves,
     scroll: ScrollHandle,
     glide: Glide,
     focus: FocusHandle,
@@ -76,6 +78,26 @@ fn lay(rows: impl IntoIterator<Item = (Row, f32)>, start: f32, gap: f32) -> (Vec
         top += tall + gap;
     }
     (lain, top)
+}
+
+fn key_of(row: Row) -> String {
+    format!("{row:?}")
+}
+
+fn places(plan: &[Lain]) -> Places {
+    plan.iter().map(|it| (key_of(it.row), it.top)).collect()
+}
+
+fn drawn(plan: &[Lain], gap: f32, moves: &Moves) -> Vec<(Lain, f32)> {
+    let placed: Vec<(f32, f32)> = plan.iter().map(|it| moves.at(&key_of(it.row))).collect();
+    let one = |(at, it): (usize, &Lain)| {
+        let (far, shown) = placed[at];
+        let top = it.top + far;
+        let next = plan.get(at + 1).filter(|_| far == 0.);
+        let free = next.map_or(it.tall, |next| next.top + placed[at + 1].0 - gap - top);
+        (Lain { row: it.row, top, tall: it.tall.min(free.max(0.)) }, shown)
+    };
+    plan.iter().enumerate().map(one).collect()
 }
 
 fn kept_in_place(before: &[Lain], after: &[Lain], seen: f32) -> f32 {
@@ -156,6 +178,7 @@ impl Home {
             slides,
             strips,
             order: Vec::new(),
+            moves: Moves::default(),
             glide: Glide::new(scroll.clone(), Axis::Vertical),
             scroll,
             focus,
@@ -215,6 +238,11 @@ impl Home {
         let shift = kept_in_place(&before, &after, seen);
         if shift != 0. {
             self.see(seen + shift, window);
+        }
+        if cx.reduce_motion() || window.last_input_was_keyboard() {
+            self.moves.stop();
+        } else {
+            self.moves.start(&places(&before), &places(&after), self.seen(window) - seen);
         }
         if self.focus.is_focused(window) {
             self.land(window, cx);
@@ -449,7 +477,10 @@ impl Home {
 
     fn nothing(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.feed.read(cx).page().away {
-            let again = button("try", "Try again").main().on_click(|_, _, cx| store::try_again(cx));
+            let again = button("try", "Try again").main().on_click(|_, _, cx| {
+                crate::start::wake_phone(cx);
+                store::try_again(cx);
+            });
             let told = empty("cloud-off", "Yoru isn't answering.").line("Your rows come back as soon as it does.");
             return told.button(again).into_any_element();
         }
@@ -493,15 +524,20 @@ impl Render for Home {
         let gone = seen > room::of(space).after;
         self.slides.update(cx, |slides, _| slides.scrolled_away(gone));
         let (from, until) = (seen - space.height, seen + 2. * space.height);
-        let rows: Vec<_> = plan
+        let moving = self.moves.running();
+        if moving {
+            window.request_animation_frame();
+        }
+        let rows: Vec<_> = drawn(&plan, space.class.between_blocks(), &self.moves)
             .iter()
-            .filter(|it| {
+            .filter(|(it, _)| {
                 let near = it.top < until && it.top + it.tall > from;
                 near || self.strip(it.row).read(cx).whole().contains_focused(window, cx)
             })
-            .map(|it| {
+            .map(|(it, shown)| {
                 let strip = self.strip(it.row).clone();
-                div().absolute().left_0().top(u(it.top)).w_full().h(u(it.tall)).child(strip)
+                let place = div().absolute().left_0().top(u(it.top)).w_full().h(u(it.tall)).child(strip);
+                place.when(moving, |all| all.opacity(*shown).overflow_hidden())
             })
             .collect();
         let bare = plan.is_empty() && !staged;
@@ -558,6 +594,17 @@ mod tests {
         assert_eq!(kept_in_place(&rows(0.), &rows(250.), 400.), 278.);
         assert_eq!(kept_in_place(&rows(0.), &rows(250.), 0.), 0.);
         assert_eq!(kept_in_place(&rows(250.), &rows(0.), 700.), -278.);
+    }
+
+    #[test]
+    fn a_row_that_opens_shows_no_more_than_the_next_one_leaves_free() {
+        let plan = |up_next: f32| lay([(Row::UpNext, up_next), (Row::Season, 300.)], 100., 28.).0;
+        let still = drawn(&plan(200.), 28., &Moves::default());
+        assert!(still.iter().map(|(it, _)| *it).eq(plan(200.)));
+        let mut moves = Moves::default();
+        moves.start(&places(&plan(44.)), &places(&plan(200.)), 0.);
+        let first = drawn(&plan(200.), 28., &moves);
+        assert!(first[0].0.tall < 200. && first[1].0.top < 328.);
     }
 
     #[test]

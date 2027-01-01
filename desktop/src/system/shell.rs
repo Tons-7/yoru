@@ -52,9 +52,13 @@ pub struct Shell {
     pub near: fn() -> Near,
     pub again: fn(),
     pub alerts: fn() -> bool,
+    pub alerts_blocked: fn() -> bool,
+    pub alert_settings: fn(),
     pub alert: fn(&Alert),
     pub unalert: fn(&str),
     pub push: fn(&str),
+    pub hand_over: fn(bool, &str, &str),
+    pub serve: fn(),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -145,6 +149,18 @@ pub fn near() -> Near {
 pub fn again() {
     if let Some(shell) = get() {
         (shell.again)();
+    }
+}
+
+pub fn play_elsewhere(link: &str, title: &str) {
+    if let Some(shell) = get() {
+        (shell.hand_over)(true, link, title);
+    }
+}
+
+pub fn share(link: &str, title: &str) {
+    if let Some(shell) = get() {
+        (shell.hand_over)(false, link, title);
     }
 }
 

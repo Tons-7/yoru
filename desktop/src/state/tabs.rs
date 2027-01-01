@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use super::places::{Place, Watch, typed};
+use super::places::{Place, Section, Watch, typed};
 
 pub const MOST_TABS: usize = 40;
 pub const MOST_WINDOWS: usize = 6;
@@ -199,6 +199,10 @@ impl Tab {
 
     pub fn behind(&self) -> impl Iterator<Item = (isize, &Entry)> {
         self.entries[..self.at].iter().rev().enumerate().map(|(back, entry)| (-(back as isize) - 1, entry))
+    }
+
+    pub fn section(&self) -> Option<Section> {
+        self.entries[..=self.at].iter().rev().find_map(|entry| entry.place.section())
     }
 
     pub fn ahead(&self) -> impl Iterator<Item = (isize, &Entry)> {
@@ -715,10 +719,23 @@ fn beside(file: &Path, end: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::places::{Library, Section};
+    use crate::state::places::Library;
 
     fn show(id: i64) -> Place {
         Place::Show(id)
+    }
+
+    #[test]
+    fn a_show_belongs_to_the_page_it_was_opened_from() {
+        let mut tabs = Tabs::new(Tab::new(Place::Home));
+        tabs.go(show(1));
+        assert_eq!(tabs.open().section(), Some(Section::Home));
+        tabs.go(Place::Library(Library::default()));
+        tabs.go(show(2));
+        assert_eq!(tabs.open().section(), Some(Section::Library));
+        tabs.step(-2);
+        assert_eq!(tabs.open().section(), Some(Section::Home));
+        assert_eq!(Tab::new(show(1)).section(), None);
     }
 
     fn desk() -> (Desk, u64) {

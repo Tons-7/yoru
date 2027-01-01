@@ -136,6 +136,11 @@ impl Sift<'_> {
     }
 }
 
+pub fn as_seen(ids: &[i64], back: bool) -> Option<Vec<i64>> {
+    let seen = |ids: &[i64]| if back { ids.iter().rev().copied().collect() } else { ids.to_vec() };
+    (!ids.is_empty()).then(|| seen(ids))
+}
+
 pub fn counts(shows: &[Shelved]) -> Counts {
     let mut counts = Counts::default();
     let add = |into: &mut BTreeMap<String, i64>, status: ListStatus| {
@@ -287,6 +292,17 @@ mod tests {
         assert_eq!((sorted("title"), sorted("-title")), (vec![2, 1, 3], vec![3, 1, 2]));
         assert_eq!(sorted("score"), [3, 1, 2]);
         assert_eq!(sorted("status"), [1, 3, 2]);
+    }
+
+    #[test]
+    fn a_new_list_keeps_the_order_on_screen_until_its_own_arrives() {
+        for sort in ["", "-title"] {
+            let shelf = || Shelf { sort: sort.into(), ..Shelf::default() };
+            let shown = ids(Some(&[3, 1, 2]), shelf());
+            let seen = as_seen(&shown, !sort.is_empty());
+            assert_eq!(ids(seen.as_deref(), shelf()), shown);
+        }
+        assert_eq!(as_seen(&[], false), None);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use gpui_kit::TestSupportExt as _;
 
 use crate::look::{self, Look, Words, u};
 use crate::parts::button::button;
+use crate::parts::settle::arrives;
 use crate::parts::{below, icon};
 use crate::server::devices::{Access, Approval, Device, DeviceStatus, Devices};
 use crate::state::fetching::{AccessNow, DeviceList};
@@ -13,6 +14,7 @@ use crate::state::store::{Change, Watch, watch};
 
 const SHOWN: usize = 3;
 const WIDE: f32 = 340.;
+const RISES: f32 = 12.;
 const GUARD: Duration = Duration::from_millis(500);
 
 fn waiting(devices: Option<&Devices>, access: Option<&Access>) -> Vec<Device> {
@@ -30,6 +32,7 @@ pub struct DeviceCards {
     devices: Watch<DeviceList>,
     access: Watch<AccessNow>,
     shown: Vec<String>,
+    last: Vec<Device>,
     since: Instant,
     declining: Option<String>,
     sending: Option<String>,
@@ -45,6 +48,7 @@ impl DeviceCards {
             devices: watch(DeviceList, cx),
             access: watch(AccessNow, cx),
             shown: Vec::new(),
+            last: Vec::new(),
             since: Instant::now(),
             declining: None,
             sending: None,
@@ -197,9 +201,16 @@ impl Render for DeviceCards {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let waiting = waiting(self.devices.data(cx).as_deref(), self.access.data(cx).as_deref());
         self.settle(&waiting, window, cx);
-        if waiting.is_empty() {
+        let on = !waiting.is_empty();
+        let part = if self.inside { 1. } else { arrives("device-cards", on, window, cx) };
+        if !on && (self.inside || part == 0.) {
+            self.last.clear();
             return div();
         }
+        if on {
+            self.last = waiting;
+        }
+        let waiting = &self.last;
         let look = look::of(cx).clone();
         let shown = if self.inside { 1 } else { SHOWN };
         let cards: Vec<_> =
@@ -214,8 +225,9 @@ impl Render for DeviceCards {
                 false => all
                     .absolute()
                     .right(u(16.))
-                    .bottom(u(16. + below(cx)))
+                    .bottom(u(16. + below(cx) - RISES * (1. - part)))
                     .w(u(WIDE))
+                    .opacity(part)
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
             })
@@ -225,6 +237,7 @@ impl Render for DeviceCards {
                 let chip = div().px(u(12.)).py(u(4.)).rounded_full().bg(look.float).small_words();
                 all.child(div().flex().justify_end().child(chip.text_color(look.body).child(words)))
             })
+            .when(!on, |all| all.child(div().absolute().inset_0().occlude()))
     }
 }
 

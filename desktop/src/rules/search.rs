@@ -756,36 +756,6 @@ pub fn coming_groups<'a>(
     Some(groups)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Surprise {
-    Show(i64),
-    LoadFirst,
-    Ask { genres: Vec<String>, format: String, year: i64 },
-}
-
-fn drawn<T>(items: &[T], chance: f64) -> Option<&T> {
-    let at = (chance.clamp(0., 1.) * items.len() as f64) as usize;
-    items.get(at.min(items.len().saturating_sub(1)))
-}
-
-pub fn surprise(query: &Query, loaded: &[Card], chance: f64) -> Surprise {
-    let wanted = &query.wanted;
-    let narrowed =
-        !wanted.tags.is_empty() || !wanted.statuses.is_empty() || wanted.studio != 0 || !wanted.season.is_empty();
-    if narrowed {
-        return surprise_from(loaded, chance).map_or(Surprise::LoadFirst, Surprise::Show);
-    }
-    Surprise::Ask {
-        genres: wanted.genres.clone(),
-        format: drawn(&wanted.formats, chance).cloned().unwrap_or_default(),
-        year: wanted.year,
-    }
-}
-
-pub fn surprise_from(loaded: &[Card], chance: f64) -> Option<i64> {
-    drawn(loaded, chance).map(|card| card.id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,15 +865,5 @@ mod tests {
     fn sorts_offer_the_best_match_while_searching() {
         assert_eq!(sort_choices(&[], true)[0], (String::new(), "Best match".into()));
         assert_eq!((sort_choices(&[], false).len(), sort_label("", false)), (8, "Most popular".into()));
-    }
-
-    #[test]
-    fn a_surprise_respects_the_filters() {
-        let cards = [card(4, None), card(5, None)];
-        let narrow = Query::default().toggled(Filter::Tags, "Isekai");
-        assert_eq!(surprise(&narrow, &cards, 0.99), Surprise::Show(5));
-        assert_eq!(surprise(&narrow, &[], 0.5), Surprise::LoadFirst);
-        let wide = Query::default().toggled(Filter::Formats, "TV").toggled(Filter::Formats, "OVA");
-        assert_eq!(surprise(&wide, &cards, 0.), Surprise::Ask { genres: vec![], format: "TV".into(), year: 0 });
     }
 }

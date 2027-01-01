@@ -43,6 +43,22 @@ pub fn post<T>() -> (Post<T>, News<T>) {
     (Post(Arc::new(Mutex::new(way))), news)
 }
 
+#[cfg(target_os = "android")]
+pub fn tells_of_copies() -> bool {
+    const ANDROID_13: libc::c_int = 33;
+    unsafe extern "C" {
+        fn android_get_device_api_level() -> libc::c_int;
+    }
+    static TELLS: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| unsafe { android_get_device_api_level() } >= ANDROID_13);
+    *TELLS
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn tells_of_copies() -> bool {
+    false
+}
+
 #[cfg(unix)]
 fn apart(command: &mut std::process::Command) -> &mut std::process::Command {
     use std::os::unix::process::CommandExt as _;

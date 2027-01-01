@@ -9,6 +9,8 @@ use super::super::{TARGET, icon, ring, tip};
 use super::{Did, along};
 use crate::look::{self, Words, u};
 
+pub const FLOATS: f32 = TARGET + 8.;
+
 struct Part<T> {
     value: T,
     name: SharedString,
@@ -24,6 +26,7 @@ pub struct Segments<T: Clone + PartialEq + 'static> {
     parts: Vec<Part<T>>,
     wide: bool,
     light: bool,
+    floats: bool,
     off: Option<SharedString>,
     change: Option<Did<T>>,
 }
@@ -34,7 +37,7 @@ pub fn segments<T: Clone + PartialEq + 'static>(
     value: T,
 ) -> Segments<T> {
     let (id, name) = (id.into(), name.into());
-    Segments { id, name, value, parts: Vec::new(), wide: false, light: false, off: None, change: None }
+    Segments { id, name, value, parts: Vec::new(), wide: false, light: false, floats: false, off: None, change: None }
 }
 
 impl<T: Clone + PartialEq + 'static> Segments<T> {
@@ -63,6 +66,10 @@ impl<T: Clone + PartialEq + 'static> Segments<T> {
         Self { light: true, ..self }
     }
 
+    pub fn floats(self) -> Self {
+        Self { floats: true, ..self }
+    }
+
     pub fn off(self, why: impl Into<Option<SharedString>>) -> Self {
         Self { off: why.into(), ..self }
     }
@@ -81,10 +88,17 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segments<T> {
         let change = self.change.filter(|_| !off);
         let values: Vec<T> = self.parts.iter().map(|part| part.value.clone()).collect();
         let count = values.len();
-        let light = self.light;
-        let (tall, sides, round) = if light { (30., 12., 15.) } else { (34., 14., 8.) };
-        let (fill, chosen_ink) =
-            if look.plain { (look.accent, look.on_accent) } else { (look.control, look.control_text) };
+        let (light, floats) = (self.light, self.floats);
+        let (tall, sides, round) = match (floats, light) {
+            (true, _) => (TARGET, 16., TARGET / 2.),
+            (_, true) => (30., 12., 15.),
+            _ => (34., 14., 8.),
+        };
+        let (fill, chosen_ink, sign) = match (look.plain, floats) {
+            (true, _) => (look.accent, look.on_accent, look.on_accent),
+            (_, true) => (look.accent.opacity(0.34), look.text, look.accent_text),
+            _ => (look.control, look.control_text, look.control_text),
+        };
         let spot = Spot::default();
         let parts: Vec<_> = self
             .parts
@@ -133,7 +147,10 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segments<T> {
                             .when(chosen, |it| it.child(spot.here()))
                             .text_color(ink)
                             .when(!off, |it| it.group_hover("part", move |it| it.text_color(over)))
-                            .children(part.icon.map(|name| icon(name).size(u(18.)).text_color(ink)))
+                            .children(
+                                part.icon
+                                    .map(|name| icon(name).size(u(18.)).text_color(if chosen { sign } else { ink })),
+                            )
                             .when(!part.only_icon, |it| it.child(part.name)),
                     )
                     .test_support()
@@ -146,8 +163,12 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segments<T> {
             .tab_index(0)
             .relative()
             .flex_none()
-            .h(u(TARGET))
-            .rounded(u(12.))
+            .h(u(if floats { FLOATS } else { TARGET }))
+            .rounded(u(if floats { FLOATS / 2. } else { 12. }))
+            .when(floats, |all| {
+                let ground = if look.plain { look.page } else { look.float.opacity(0.9) };
+                all.px(u(3.)).py(u(3.)).bg(ground).border_1().border_color(look.line).shadow(look.floating())
+            })
             .focus_visible(move |all| all.shadow(ring))
             .when(self.wide, |all| all.w_full())
             .when(off, |all| all.opacity(0.4).aria_disabled(true))
@@ -164,7 +185,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segments<T> {
                     }
                 })
             })
-            .when(!light, |all| {
+            .when(!light && !floats, |all| {
                 all.child(
                     div()
                         .absolute()
@@ -179,7 +200,12 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segments<T> {
                 )
             })
             .child(
-                div().relative().when(!light, |all| all.px(u(3.))).flex().child(spot.mark(fill, round)).children(parts),
+                div()
+                    .relative()
+                    .when(!light && !floats, |all| all.px(u(3.)))
+                    .flex()
+                    .child(spot.mark(fill, round))
+                    .children(parts),
             )
             .test_support()
     }

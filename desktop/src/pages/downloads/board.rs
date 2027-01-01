@@ -7,6 +7,7 @@ use gpui_kit::base::VirtualListScrollHandle;
 use super::face::Face;
 use super::log::Finished;
 use crate::parts::glide::Glide;
+use crate::parts::moves::{Moves, Places};
 use crate::rules::activity::capital;
 use crate::rules::downloads::{
     Block, Entry, Folds, Group, GroupKind, Item, Row, Run, Sections, Show, line_id, offer_key,
@@ -487,6 +488,7 @@ pub struct Column {
     pub sizes: Rc<Vec<Size<Pixels>>>,
     pub scroll: VirtualListScrollHandle,
     pub glide: Glide,
+    pub moves: Moves,
     tops: Vec<f32>,
     unit: f32,
 }
@@ -500,6 +502,7 @@ impl Default for Column {
             sizes: Rc::default(),
             glide: Glide::new(scroll.base_handle().clone(), Axis::Vertical),
             scroll,
+            moves: Moves::default(),
             tops: Vec::new(),
             unit: 1.,
         }
@@ -527,6 +530,16 @@ impl Column {
             self.sizes = Rc::new(sizes);
         }
         (self.lines, self.tops, self.unit) = (lines, tops, unit);
+        let handle = self.scroll.base_handle();
+        let room = f32::from(handle.bounds().size.height);
+        let last = (self.tops.last().copied().unwrap_or_default() * unit - room).max(0.);
+        if room > 0. && !self.lines.is_empty() && self.scrolled() > last {
+            handle.set_offset(point(handle.offset().x, px(-last)));
+        }
+    }
+
+    pub fn places(&self) -> Places {
+        self.lines.iter().zip(&self.tops).map(|(line, top)| (line.key.clone(), *top)).collect()
     }
 
     pub fn place(&self, key: &str) -> Option<usize> {

@@ -184,7 +184,15 @@ impl Downloads {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let wide = self.list_width(column);
-        range.map(|at| self.one(column, at, wide, window, cx)).collect()
+        let one = |at: usize| {
+            let row = self.one(column, at, wide, window, cx);
+            let own = &self.columns[column];
+            match own.lines.get(at) {
+                Some(line) => own.moves.put(&line.key, row),
+                None => row,
+            }
+        };
+        range.map(one).collect()
     }
 
     fn one(&mut self, column: usize, at: usize, wide: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

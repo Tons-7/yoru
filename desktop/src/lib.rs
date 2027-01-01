@@ -73,6 +73,10 @@ fn saved_folder() -> Option<PathBuf> {
     }
 }
 
+fn episodes_folder() -> Option<PathBuf> {
+    if cfg!(target_os = "android") { state::folder("saved-pc") } else { saved_folder() }
+}
+
 fn install_pictures(place: &server::Place, cx: &mut App) {
     let place = images::Place { base: place.base.clone(), headers: place.headers() };
     images::Pictures::install(images::Setup { place, ..images::Setup::default() }, cx);
@@ -96,7 +100,7 @@ fn set_up(place: &server::Place, cx: &mut App) {
     }
     look::apply(Taste::default(), cx);
     state::store::start(Client::new(place.clone()), saved_folder(), cx);
-    state::saved::start(saved_folder(), cx);
+    state::saved::start(episodes_folder(), cx);
     state::store::follow_changes(cx);
     skin::wear(cx);
     install_pictures(place, cx);

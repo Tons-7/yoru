@@ -17,6 +17,7 @@ use super::subtitle_look::Wish;
 use super::tones::Tones;
 use super::voice::{Settings, Voice};
 use super::words::{Draft, LOOK_BACK, Own, Setting, Words, Writer};
+use crate::rules::watching::UNREADABLE;
 
 const FRAMES: usize = 4;
 const MOST_FAILED: u32 = 12;
@@ -1412,12 +1413,14 @@ fn explain(error: &str, web: bool, opening: bool) -> (&'static str, u32) {
         ("The video changed. Open it again.", HARD_TRIES)
     } else if says(&[ENDS_EARLY]) {
         ("The rest of the video isn't here yet.", HARD_TRIES)
+    } else if says(&["returned 4XX"]) {
+        (UNREADABLE, HARD_TRIES)
     } else if says(&["Server returned"]) {
         ("The server can't send the video right now.", soft)
     } else if web {
         ("The connection to the video broke.", if opening { HARD_TRIES } else { u32::MAX })
     } else {
-        ("The file can't be read.", SOFT_TRIES)
+        (UNREADABLE, SOFT_TRIES)
     }
 }
 
@@ -1579,6 +1582,12 @@ impl Flow {
 
     pub fn tune(&self) -> Settings {
         self.core.lock().tune
+    }
+
+    pub fn may_have_letters(&self) -> bool {
+        let state = self.core.lock();
+        let known = state.tracks.iter().any(|track| track.kind == Kind::Video);
+        known && state.script.setting.own.is_empty() && state.tracks.iter().all(|track| track.kind != Kind::Subtitles)
     }
 
     pub fn set_tune(&self, tune: Settings) {
@@ -1888,6 +1897,8 @@ mod tests {
         assert_eq!(explain("Server returned 5XX Server Error reply", true, true).1, SOFT_TRIES);
         assert_eq!(explain("Server returned 5XX Server Error reply", true, false).1, u32::MAX);
         assert_eq!(explain("Server returned 404 Not Found", true, false).1, HARD_TRIES);
-        assert_eq!(explain("I/O error", false, false).1, SOFT_TRIES);
+        assert_eq!(explain("I/O error", false, false), (UNREADABLE, SOFT_TRIES));
+        let refused = "Server returned 4XX Client Error, but not one of 40{0,1,3,4}";
+        assert_eq!(explain(refused, true, false), (UNREADABLE, HARD_TRIES));
     }
 }

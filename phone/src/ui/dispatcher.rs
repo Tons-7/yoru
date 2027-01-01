@@ -88,6 +88,7 @@ impl Dispatcher {
 fn run(job: RunnableVariant) {
     if catch_unwind(AssertUnwindSafe(|| job.run())).is_err() {
         log::error!("a job of the controls panicked");
+        crate::broke();
     }
 }
 

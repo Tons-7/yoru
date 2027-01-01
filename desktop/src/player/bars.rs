@@ -4,6 +4,7 @@ use gpui_kit::TestSupportExt as _;
 
 use super::Player;
 use super::bits::{control, glass, left_words, shade, volume_icon};
+use super::hands::JUMP;
 use super::seek::Seek;
 use super::{Turned, filled};
 use crate::look::{self, Words, u};
@@ -12,10 +13,11 @@ use crate::parts::caption::{lights_room, moves_window, window_buttons};
 use crate::parts::controls::slider;
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
-use crate::parts::{BAR, on_phone, ring, tip};
+use crate::parts::{BAR, motion, on_phone, ring, tip};
 use crate::player::panels::{self, Which, keymap};
 use crate::rules::keys::Action;
 use crate::rules::library::clock_time;
+use crate::rules::skipping::{part_at, part_name};
 use crate::rules::watching::{By, Sleep};
 use crate::state::places::{Place, Settings, Tab};
 use crate::system::afloat;
@@ -24,6 +26,27 @@ const TOP: f32 = 96.;
 const BOTTOM: f32 = 180.;
 const WORDS_FROM: f32 = 1200.;
 const VOLUME: f32 = 96.;
+const SAY: &str = "Say something";
+const SAYS_FROM: f32 = 520.;
+const SAY_BESIDE_FROM: f32 = 736.;
+const SAY_WORDS_FROM: f32 = 1300.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Says {
+    Nothing,
+    Sign,
+    Words,
+}
+
+impl Says {
+    fn of(wide: f32, docked: bool) -> Self {
+        match wide {
+            wide if wide < if docked { SAY_BESIDE_FROM } else { SAYS_FROM } => Self::Nothing,
+            wide if wide < SAY_WORDS_FROM => Self::Sign,
+            _ => Self::Words,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Room {
@@ -78,7 +101,7 @@ impl Player {
     }
 
     pub fn top_bar(&self, room: Room, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let strip = self.panels.read(cx).dock_open(cx) && !window.is_fullscreen();
+        let strip = self.panels.read(cx).holds_buttons(cx) && !window.is_fullscreen();
         let core = self.core.read(cx);
         let facts = core.facts().clone();
         let show = core.place().map(|place| place.show);
@@ -169,6 +192,13 @@ impl Player {
             length => left_words(at, length),
         };
         (clock_time(at), right)
+    }
+
+    fn part_here(&self, cx: &Context<Self>) -> Option<String> {
+        let core = self.core.read(cx);
+        let status = core.seen();
+        let at = self.seek.read(cx).shown_part().map_or(status.seconds, |part| part * status.length);
+        part_at(&core.skips(cx)?.ranges, at).map(|skip| part_name(&skip.kind))
     }
 
     fn time_button(&self, words: String, scale: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -277,8 +307,64 @@ impl Player {
             .into_any_element()
     }
 
-    pub fn bottom_bar(&self, room: Room, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn room_buttons(&self, room: Room, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (docked, inside) = (self.panels.read(cx).dock_open(cx), self.panels.read(cx).in_room(cx));
+        let says = Says::of(room.wide, docked);
+        if !inside || room.wide < SAYS_FROM {
+            return Vec::new();
+        }
         let look = look::of(cx).clone();
+        let (keys, scale) = (keymap(cx), room.scale());
+        let session = panels::room::session(cx);
+        let unread = panels::chat::unread_words(session.read(cx));
+        let risen = motion::here("unread-here", unread.is_some(), motion::QUICK, window, cx);
+        let shown = docked && session.read(cx).seeing();
+        let name = match &unread {
+            _ if shown => "Hide chat".to_string(),
+            Some(new) => format!("Show chat, {new} new"),
+            None => "Show chat".to_string(),
+        };
+        let chat = control("room-chat", "message-circle", name.clone())
+            .tip(with_key(&name, keys.hint(Action::Chat)))
+            .on(shown)
+            .scale(scale)
+            .on_click(cx.listener(|player, _, window, cx| player.act(Action::Chat, window, cx)));
+        let badge = unread.map(|new| {
+            div()
+                .absolute()
+                .top(u(2. * scale))
+                .right(u(0.))
+                .h(u(18. * scale))
+                .min_w(u(18. * scale))
+                .px(u(4. * scale))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(look.accent)
+                .text_color(look.on_accent)
+                .text_size(u(11. * scale))
+                .line_height(u(14. * scale))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .opacity(risen)
+                .child(new)
+        });
+        let say = (says != Says::Nothing).then(|| {
+            control("say-something", "pencil", SAY)
+                .tip(with_key(SAY, keys.hint(Action::Say)))
+                .words((says == Says::Words).then(|| SAY.into()))
+                .scale(scale)
+                .on_click(cx.listener(|player, _, window, cx| player.act(Action::Say, window, cx)))
+                .into_any_element()
+        });
+        let chat = div().relative().flex_none().child(chat).children(badge).into_any_element();
+        say.into_iter().chain([chat]).collect()
+    }
+
+    pub fn bottom_bar(&self, room: Room, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let look = look::of(cx).clone();
+        let in_room = self.panels.read(cx).in_room(cx);
+        let room_buttons = self.room_buttons(room, window, cx);
         let solid = look.plain.then_some(look.page).or((!afloat::blends()).then(black));
         let (fit, scale) = (room.fit(), room.scale());
         let core = self.core.read(cx);
@@ -288,6 +374,7 @@ impl Player {
         let live = core.place().is_some();
         let over = core.over();
         let (at, right) = self.times(cx);
+        let part = self.part_here(cx).filter(|_| fit != Fit::Small);
         let keys = keymap(cx);
         let hint = |words: &str, action| with_key(words, keys.hint(action));
         let (sign, name) = match (over, playing) {
@@ -303,7 +390,7 @@ impl Player {
             .on_click(cx.listener(|player, _, _, cx| player.play_pause(cx)));
         let jump = |id: &'static str, sign: &'static str, name: &'static str, action, by: f64| {
             control(id, sign, name)
-                .inside("10")
+                .inside("5")
                 .tip(hint(name, action))
                 .scale(scale)
                 .on_click(cx.listener(move |player, _, _, cx| player.step(by, cx)))
@@ -327,14 +414,14 @@ impl Player {
                 .on_click(cx.listener(|player, _, _, cx| player.next(By::Button, cx)))
         });
         let panels = self.panels.read(cx);
-        let (docked, tracks, tune) = (panels.dock_open(cx), panels.shows(Which::Tracks), panels.shows(Which::Settings));
+        let (listed, tracks, tune) = (panels.lists(cx), panels.shows(Which::Tracks), panels.shows(Which::Settings));
         let words = |words: &'static str| (room.wide >= WORDS_FROM).then(|| SharedString::from(words));
         let episodes = (live && fit != Fit::Small).then(|| {
             let (sign, name) = facts.panel();
             control("episodes", sign, name)
                 .tip(with_key(name, "E".into()))
                 .words(words(name))
-                .opens(docked)
+                .opens(listed)
                 .scale(scale)
                 .on_click(cx.listener(|player, _, window, cx| player.toggle_dock(window, cx)))
         });
@@ -352,9 +439,8 @@ impl Player {
             .opens(tune)
             .scale(scale)
             .on_click(cx.listener(|player, _, window, cx| player.toggle(Which::Settings, window, cx)));
-        let together = (live && fit == Fit::Large).then(|| {
+        let together = (live && fit == Fit::Large && !in_room).then(|| {
             control("together", "users", "Watch together")
-                .on(panels.in_room(cx))
                 .scale(scale)
                 .on_click(cx.listener(|player, _, window, cx| player.watch_together(window, cx)))
         });
@@ -382,8 +468,8 @@ impl Player {
         let small = fit == Fit::Small;
         let jumps = (!small).then(|| {
             [
-                jump("back-ten", "rotate-ccw", "Back 10 seconds", Action::Back10, -10.),
-                jump("forward-ten", "rotate-cw", "Forward 10 seconds", Action::Forward10, 10.),
+                jump("jump-back", "rotate-ccw", "Back 5 seconds", Action::Back5, -JUMP),
+                jump("jump-forward", "rotate-cw", "Forward 5 seconds", Action::Forward5, JUMP),
             ]
         });
         let left_time = div()
@@ -392,6 +478,10 @@ impl Player {
             .label_words()
             .text_size(u(14. * scale))
             .text_color(white())
+            .relative()
+            .children(part.map(|part| {
+                div().absolute().left_0().bottom(u(28. * scale)).whitespace_nowrap().text_color(glass(0.75)).child(part)
+            }))
             .child(at);
         div()
             .id("bottom-bar")
@@ -434,6 +524,7 @@ impl Player {
                             .children(next)
                             .child(self.volume(fit, scale, cx))
                             .child(div().flex_1())
+                            .children(room_buttons)
                             .children(episodes)
                             .child(sound)
                             .child(settings)
@@ -498,7 +589,14 @@ impl Player {
                         .keys("W"),
                 );
             }
-            items.push(act("Watch together", |player, window, cx| player.watch_together(window, cx)).icon("users"));
+            let chat = act("Show chat", |player, window, cx| player.watch_together(window, cx)).icon("message-circle");
+            let say = act(SAY, |player, window, cx| player.act(Action::Say, window, cx)).icon("pencil");
+            match (self.panels.read(cx).in_room(cx), fit == Fit::Small || on_phone()) {
+                (true, true) => items.extend([chat, say.keys(keys.hint(Action::Say))]),
+                (true, false) => {}
+                _ => items
+                    .push(act("Watch together", |player, window, cx| player.watch_together(window, cx)).icon("users")),
+            }
             items.push(Item::line());
         }
         if live {
@@ -531,12 +629,19 @@ impl Player {
                 .icon("info")
                 .keys(keys.hint(Action::Info)),
         );
-        if live {
+        if live && !on_phone() {
             items.push(Item::line());
             items.push(
                 act("Cast to a TV", |player, window, cx| player.cast(window, cx))
                     .icon("cast")
                     .note("Opens in your browser")
+                    .off(self.cannot_cast(cx).map(SharedString::from)),
+            );
+            #[cfg(target_os = "macos")]
+            items.push(
+                act("AirPlay", |player, window, cx| player.airplay(window, cx))
+                    .icon("tv")
+                    .note("Opens in Safari")
                     .off(self.cannot_cast(cx).map(SharedString::from)),
             );
             let chosen = core.prefs(cx).map(|prefs| prefs.word("playback.player").to_string()).unwrap_or_default();
@@ -607,6 +712,14 @@ mod tests {
         });
         assert_eq!([900., 1360., 2560.].map(|wide| room(wide).side()), [12., 24., 40.]);
         assert_eq!((room(1360.).scale(), room(2560.).scale()), (1., 1.25));
+    }
+
+    #[test]
+    fn say_something_gives_way_when_the_bar_is_narrow() {
+        assert_eq!([500., 700., 1200., 1360.].map(|wide| Says::of(wide, false)), {
+            [Says::Nothing, Says::Sign, Says::Sign, Says::Words]
+        });
+        assert_eq!([700., 1000., 1307.].map(|wide| Says::of(wide, true)), [Says::Nothing, Says::Sign, Says::Words]);
     }
 
     #[test]

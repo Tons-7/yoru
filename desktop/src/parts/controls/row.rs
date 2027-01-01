@@ -4,7 +4,8 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, ElementId, Role, SharedString, Window, div};
 use gpui_kit::TestSupportExt as _;
 
-use super::super::{TARGET, icon, ring_inside};
+use super::super::settle::{folds, under};
+use super::super::{Space, TARGET, icon, ring_inside};
 use super::Did;
 use super::switch::track;
 use crate::look::{self, Words, u};
@@ -95,7 +96,12 @@ impl SettingRow {
     }
 
     pub fn below(mut self, below: impl IntoElement) -> Self {
-        self.below.push(below.into_any_element());
+        self.below.push(div().w_full().pt(u(8.)).child(below).into_any_element());
+        self
+    }
+
+    pub fn beneath(mut self, beneath: impl IntoElement) -> Self {
+        self.below.push(beneath.into_any_element());
         self
     }
 
@@ -150,30 +156,33 @@ impl RenderOnce for SettingRow {
             .min_w(u(if self.help.is_empty() { 120. } else { 200. }))
             .flex()
             .flex_col()
-            .gap(u(2.))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_x(u(8.))
-                    .child(div().label_words().text_color(ink).child(self.name.clone()))
+                    .child(div().min_w_0().label_words().text_color(ink).child(self.name.clone()))
                     .when(self.new, |all| all.child(div().size(u(8.)).rounded_full().bg(look.accent)))
                     .when(labelled, |all| all.child(div().tiny_words().text_color(look.quiet).child(here!(This)))),
             )
-            .when(!self.help.is_empty(), |all| all.child(line(self.help.clone())))
-            .children(usual.map(|usual| line(format!("Default: {usual}").into())))
-            .children(self.off.filter(|why| !why.is_empty()).map(line))
-            .children(self.error.map(|error| {
-                div()
-                    .id("error")
-                    .role(Role::Alert)
-                    .aria_label(error.clone())
-                    .small_words()
-                    .text_color(look.bad)
-                    .child(error)
-                    .test_support()
-            }));
+            .when(!self.help.is_empty(), |all| all.child(line(self.help.clone()).pt(u(2.))))
+            .child(folds("usual-slot", 2., usual.map(|usual| line(format!("Default: {usual}").into()))))
+            .child(under("off-slot", 2., self.off.filter(|why| !why.is_empty()).map(line)))
+            .child(under(
+                "error-slot",
+                2.,
+                self.error.map(|error| {
+                    div()
+                        .id("error")
+                        .role(Role::Alert)
+                        .aria_label(error.clone())
+                        .small_words()
+                        .text_color(look.bad)
+                        .child(error)
+                        .test_support()
+                }),
+            ));
         let side = div()
             .flex()
             .flex_none()
@@ -200,11 +209,10 @@ impl RenderOnce for SettingRow {
             .w_full()
             .min_h(u(56.))
             .px(u(16.))
-            .py(u(6.))
+            .py(u(if Space::of(window).narrow() { 10. } else { 6. }))
             .flex()
             .flex_col()
             .justify_center()
-            .gap(u(8.))
             .when(self.first, |all| all.rounded_t(u(12.)))
             .when(self.last, |all| all.rounded_b(u(12.)))
             .when(!self.first && !self.under, |all| all.border_t_1().border_color(look.line))
@@ -216,9 +224,8 @@ impl RenderOnce for SettingRow {
                     .flex_wrap()
                     .items_center()
                     .gap_x(u(16.))
-                    .gap_y(u(4.))
-                    .child(words)
-                    .child(side),
+                    .child(words.py(u(2.)))
+                    .child(side.py(u(2.))),
             )
             .children(self.below);
         whole

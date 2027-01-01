@@ -111,7 +111,8 @@ pub fn ask_leave(window: &mut Window, cx: &mut App) {
 
 impl Connect {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let address = input("192.168.1.20", "", window, cx);
+        let before = pc::now().map(|pc| pc.name().to_string()).unwrap_or_default();
+        let address = input("192.168.1.20", before, window, cx);
         let ear = cx.subscribe_in(&address, window, |connect: &mut Self, _, event: &InputEvent, _, cx| match event {
             InputEvent::PressEnter { .. } => connect.begin(cx),
             InputEvent::Change => {

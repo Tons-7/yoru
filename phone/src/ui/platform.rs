@@ -7,9 +7,9 @@ use anyhow::{Result, anyhow};
 use futures::channel::oneshot::{self, Receiver};
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, DummyKeyboardMapper, ForegroundExecutor,
-    Keymap, Menu, MenuItem, OperatingSystem, PathPromptOptions, Platform, PlatformDisplay, PlatformInfo,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PlatformWindow, Task,
-    ThermalState, WindowAppearance, WindowParams,
+    GestureTuning, Keymap, Menu, MenuItem, OperatingSystem, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformGestures, PlatformInfo, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem,
+    PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance, WindowParams,
 };
 
 use super::window::{Pane, PhoneWindow};
@@ -18,6 +18,14 @@ pub struct Phone {
     pub pane: Rc<Pane>,
     pub executor: ForegroundExecutor,
     pub text: Arc<dyn PlatformTextSystem>,
+}
+
+struct Touches;
+
+impl PlatformGestures for Touches {
+    fn tuning(&self) -> GestureTuning {
+        GestureTuning { scroll_physics: ScrollPhysics::android(), ..GestureTuning::default() }
+    }
 }
 
 struct Keys;
@@ -45,6 +53,10 @@ fn no_path<T>() -> Receiver<Result<Option<T>>> {
 impl Platform for Phone {
     fn platform_info(&self) -> PlatformInfo {
         PlatformInfo { os: OperatingSystem::Android, target: PlatformTarget::Native }
+    }
+
+    fn gestures(&self) -> Option<Rc<dyn PlatformGestures>> {
+        Some(Rc::new(Touches))
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
@@ -96,7 +108,9 @@ impl Platform for Phone {
     }
 
     fn open_url(&self, link: &str) {
-        if link.starts_with("https://") || link.starts_with("http://") {
+        if crate::server::is_ours(link) {
+            crate::follow(link);
+        } else if link.starts_with("https://") || link.starts_with("http://") {
             crate::browse(link);
         }
     }

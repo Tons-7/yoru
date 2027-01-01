@@ -224,6 +224,10 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		if s.browserSignsIn(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		proxied := isLoopback(r.RemoteAddr) && relayed(r)
 		if proxied {
 			s.noteProxy(r, false)

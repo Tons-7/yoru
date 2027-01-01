@@ -1,5 +1,6 @@
 mod fetch;
 mod list;
+mod smaller;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -9,31 +10,39 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::unbounded;
+use futures::future::{Either, select};
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, Global, Task};
 
 use self::fetch::{End, News, Order};
-use self::list::{List, Shelf, Taken, Wish};
+use self::list::{FONTS, List, OWN, Shelf, Taken, Wish, drop_parts};
+use self::smaller::made_of;
 use super::store::{self, Change, here};
 use super::undo;
 use crate::pages::settings::own;
+use crate::parts::on_phone;
 use crate::rules::downloads::SavedHere;
 use crate::rules::storage::{
-    OUT_OF_REACH, SavePhase, Saving, ask_pc_again_after, hides_saved_title, saving_places, start_again_after,
+    OUT_OF_REACH, SavePhase, Saving, WAITS_FOR_WIFI, ask_pc_again_after, hides_saved_title, saving_places,
+    start_again_after,
 };
 use crate::rules::watching::saved_gap;
 use crate::server::episodes::{Episode, Episodes, Skips};
 use crate::server::live::{Reach, Stale, Topic};
 use crate::server::settings::Prefs;
 use crate::server::shows::{Facts, Page};
+use crate::server::stream::{OwnSubtitle, Stream};
 use crate::server::watching::{At, Offline};
 use crate::server::{Client, Fault, Reply, Trouble, now_millis};
+use crate::system::shell;
 
 pub use self::list::{Key, Stored};
 
+pub const SMALLER: &str = "720";
 const FOLDER: &str = "episodes";
 const NO_ROOM: &str = "This device ran out of room for it";
 const LET_IN: &str = "Waiting until this device is let in again";
+const WAITS_FOR_PC: &str = "Waits until this phone is connected to the PC again";
 const AGAIN: &str = "Starting again";
 const NOT_KEPT: &str = "Couldn't write the list of saved episodes. Check this device's free space.";
 const STALLED: i64 = 90_000;
@@ -41,6 +50,8 @@ const NETWORK_AGAIN: i64 = 30_000;
 const LET_IN_AGAIN: i64 = 60_000;
 const SEND_EVERY: i64 = 30_000;
 const SEND_AGAIN: i64 = 60_000;
+const PLACE_ANSWERS: u64 = 2;
+const PLACE_WAIT: Duration = Duration::from_millis(1500);
 const KEEP_FILE: Duration = Duration::from_secs(45);
 const TIDY_EVERY: Duration = Duration::from_secs(60 * 60);
 
@@ -57,11 +68,16 @@ struct Job {
 
 impl Job {
     fn new(wish: &Wish) -> Self {
-        let phase = if wish.failed.is_empty() { SavePhase::Queued } else { SavePhase::Failed };
+        let phase = match (wish.failed.is_empty(), wish.paused) {
+            (false, _) => SavePhase::Failed,
+            (true, true) => SavePhase::Paused,
+            (true, false) => SavePhase::Queued,
+        };
         let saving = Saving {
             anime_id: wish.show,
             episode: wish.episode,
             phase,
+            smaller: !wish.quality.is_empty(),
             message: wish.failed.clone(),
             ..Saving::default()
         };
@@ -69,9 +85,16 @@ impl Job {
     }
 
     fn rest(&mut self, phase: SavePhase, message: &str, until: i64) {
-        let (anime_id, episode) = (self.saving.anime_id, self.saving.episode);
-        self.saving = Saving { anime_id, episode, phase, message: message.into(), ..Saving::default() };
+        let Saving { anime_id, episode, smaller, done, total, bytes, .. } = self.saving;
+        let goes_on = matches!(phase, SavePhase::Stopped | SavePhase::Paused);
+        let (done, total, bytes) = if goes_on { (done, total, bytes) } else { (0, 0, 0) };
+        let message = message.into();
+        self.saving = Saving { anime_id, episode, smaller, phase, message, done, total, bytes, ..Saving::default() };
         self.again_at = until;
+    }
+
+    fn rests(&self) -> bool {
+        matches!(self.saving.phase, SavePhase::Failed | SavePhase::Paused)
     }
 }
 
@@ -81,10 +104,12 @@ struct Running {
     stop: Arc<AtomicBool>,
     heard: i64,
     begun: i64,
+    from: Option<i64>,
 }
 
 pub struct Saved {
     yoru: Client,
+    apart: bool,
     shelf: Arc<Shelf>,
     list: List,
     loaded: bool,
@@ -107,6 +132,8 @@ pub struct Held {
     pub list: Arc<Episodes>,
     pub prefs: Arc<Prefs>,
     pub skips: Arc<Skips>,
+    pub made: Option<Arc<Stream>>,
+    pub fonts: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,7 +154,8 @@ pub fn start(folder: Option<PathBuf>, cx: &mut App) {
     let store = here(cx);
     let yoru = store.read(cx).yoru().clone();
     let reach = store.read(cx).reach().clone();
-    let Some(folder) = folder.filter(|_| !yoru.is_here()) else { return };
+    let apart = yoru.is_here();
+    let Some(folder) = folder.filter(|_| !apart || on_phone()) else { return };
     let shelf = Arc::new(Shelf::new(folder.join(FOLDER)));
     let own = shelf.clone();
     let saved = cx.new(|cx| {
@@ -138,6 +166,7 @@ pub fn start(folder: Option<PathBuf>, cx: &mut App) {
         .detach();
         Saved {
             yoru,
+            apart,
             shelf: own,
             list: List::default(),
             loaded: false,
@@ -180,29 +209,63 @@ pub fn own(cx: &App) -> Option<Entity<Saved>> {
     cx.try_global::<Here>().map(|here| here.0.clone())
 }
 
+pub fn takes_more(cx: &App) -> bool {
+    own(cx).is_some_and(|own| !own.read(cx).apart)
+}
+
 pub fn cut_off(cx: &App) -> bool {
     own(cx).is_some() && *here(cx).read(cx).reach() != Reach::Fine
 }
 
 pub fn save(show: i64, title: &str, numbers: &[i64], cx: &mut App) {
-    let Some(own) = own(cx) else { return };
+    let Some(own) = own(cx).filter(|_| takes_more(cx)) else { return };
+    let quality = quality(cx);
     own.update(cx, |saved, cx| {
         for number in numbers {
-            saved.wish((show, *number), title);
+            saved.wish((show, *number), title, quality);
         }
         saved.keep(cx);
         saved.pump(cx);
     });
 }
 
-pub fn again(key: Key, cx: &mut App) {
+fn try_in(key: Key, quality: Option<&str>, cx: &mut App) {
     let Some(own) = own(cx) else { return };
     own.update(cx, |saved, cx| {
-        let title = saved.list.title(key.0);
-        saved.wish(key, &title);
+        let Some(wish) = saved.list.line.iter().find(|wish| wish.key() == key).cloned() else { return };
+        saved.wish(key, &wish.title, quality.unwrap_or(&wish.quality));
         saved.keep(cx);
         saved.pump(cx);
     });
+}
+
+pub fn again(key: Key, cx: &mut App) {
+    try_in(key, None, cx);
+}
+
+pub fn save_original(key: Key, cx: &mut App) {
+    try_in(key, Some(""), cx);
+}
+
+pub fn quality(cx: &App) -> &'static str {
+    if own::get(own::SAVE_QUALITY, cx) == SMALLER { SMALLER } else { "" }
+}
+
+pub fn set_quality(quality: &str, cx: &mut App) {
+    if let Err(words) = own::set(own::SAVE_QUALITY, quality, cx) {
+        undo::warn(words, None, cx);
+    }
+    if let Some(own) = own(cx) {
+        own.update(cx, |_, cx| cx.notify());
+    }
+}
+
+pub fn own_subtitle(key: Key, cx: &App) -> Option<impl FnOnce() -> Option<OwnSubtitle> + Send + use<>> {
+    let own = own(cx)?;
+    let saved = own.read(cx);
+    let one = saved.list.find(key).filter(|one| !one.own.is_empty())?;
+    let (name, path) = (one.own.clone(), saved.shelf.path(&one.side(OWN)));
+    Some(move || std::fs::read_to_string(path).ok().map(|ass| OwnSubtitle { name, ass }))
 }
 
 pub fn cancel(key: Key, cx: &mut App) {
@@ -213,6 +276,26 @@ pub fn cancel(key: Key, cx: &mut App) {
         }
         saved.jobs.remove(&key);
         saved.list.line.retain(|wish| wish.key() != key);
+        let folder = saved.shelf.folder.clone();
+        cx.background_spawn(async move { drop_parts(&folder, key, &[]) }).detach();
+        saved.keep(cx);
+        saved.pump(cx);
+    });
+}
+
+pub fn pause(key: Key, cx: &mut App) {
+    let Some(own) = own(cx) else { return };
+    own.update(cx, |saved, cx| {
+        let Some(wish) = saved.list.line.iter_mut().find(|wish| wish.key() == key && wish.failed.is_empty()) else {
+            return;
+        };
+        wish.paused = true;
+        if let Some(running) = saved.running.take_if(|running| running.key == key) {
+            running.stop.store(true, Ordering::Release);
+        }
+        if let Some(job) = saved.jobs.get_mut(&key) {
+            job.rest(SavePhase::Paused, "", 0);
+        }
         saved.keep(cx);
         saved.pump(cx);
     });
@@ -238,10 +321,15 @@ pub fn remove(keys: &[Key], cx: &mut App) {
     let back = move |cx: &mut App| {
         own.update(cx, |saved, cx| {
             for one in taken {
-                saved.jobs.remove(&one.one.key());
+                let key = one.one.key();
+                if let Some(running) = saved.running.take_if(|running| running.key == key) {
+                    running.stop.store(true, Ordering::Release);
+                }
+                saved.jobs.remove(&key);
                 saved.list.put_back(one);
             }
             saved.keep(cx);
+            saved.pump(cx);
         });
     };
     undo::offer(words, &name, back, cx);
@@ -258,6 +346,21 @@ pub fn set_rule(name: &str, on: bool, cx: &mut App) {
     if let Some(own) = own(cx) {
         own.update(cx, |saved, cx| saved.tidy_away(cx));
     }
+    network_changed(cx);
+}
+
+pub fn network_changed(cx: &mut App) {
+    let Some(own) = own(cx) else { return };
+    own.update(cx, |saved, cx| {
+        for job in saved.jobs.values_mut().filter(|job| job.saving.message == WAITS_FOR_WIFI) {
+            job.again_at = 0;
+        }
+        saved.pump(cx);
+    });
+}
+
+fn waits_for_wifi(cx: &App) -> bool {
+    shell::on_mobile() == Some(true) && rule(own::SAVE_ON_WIFI, cx)
 }
 
 pub fn save_after(finished: Key, next: i64, cx: &mut App) {
@@ -288,17 +391,45 @@ pub fn held(key: Key, cx: &App) -> Option<Held> {
     own(cx)?.read(cx).held(key)
 }
 
-pub fn watched(at: &At, last: bool, cx: &mut App) {
-    let Some(own) = own(cx).filter(|_| at.duration > 0.) else { return };
+pub fn starts_at(key: Key, cx: &App) -> Task<f64> {
+    let Some(own) = own(cx) else { return Task::ready(0.) };
+    let saved = own.read(cx);
+    if saved.reach != Reach::Fine {
+        return Task::ready(saved.list.find(key).map_or(0., |one| saved.list.resume(one)));
+    }
+    let yoru = saved.yoru.within(PLACE_ANSWERS).once();
+    let asked = cx.background_spawn(async move { yoru.saved_place(key.0, key.1) });
+    let wait = cx.background_executor().timer(PLACE_WAIT);
+    let own = own.downgrade();
+    cx.spawn(async move |cx| {
+        let there = match select(asked, wait).await {
+            Either::Left((told, _)) => told.ok(),
+            Either::Right(_) => None,
+        };
+        let resumes = own.read_with(cx, |saved, _| {
+            let one = saved.list.find(key)?;
+            Some(saved.list.resume_after(one, there.as_ref(), now_millis()))
+        });
+        resumes.ok().flatten().unwrap_or_default()
+    })
+}
+
+pub fn finishes(at: &At, last: bool, cx: &mut App) -> bool {
+    let Some(own) = own(cx).filter(|_| at.duration > 0.) else { return false };
     own.update(cx, |saved, cx| {
         let now = now_millis();
+        let key = (at.anime_id, at.episode);
+        let done = |list: &List| list.find(key).is_some_and(|one| list.seen(one).0);
+        let before = done(&saved.list);
         saved.list.watched(at, now);
+        let finished = !before && done(&saved.list);
         saved.keep(cx);
         if last || now - saved.sent_at >= SEND_EVERY {
             saved.send(cx);
         }
         saved.pump(cx);
-    });
+        finished
+    })
 }
 
 pub fn moved_online(at: &At, cx: &mut App) -> bool {
@@ -387,11 +518,12 @@ impl Saved {
     fn told(&self, wish: &Wish) -> Saving {
         let saving = self.jobs.get(&wish.key()).map_or_else(|| Job::new(wish).saving, |job| job.saving.clone());
         let why = match &self.reach {
+            _ if self.apart => WAITS_FOR_PC,
             Reach::Fine => return saving,
             Reach::Away => OUT_OF_REACH,
             Reach::Shut(_) => LET_IN,
         };
-        if saving.phase == SavePhase::Failed {
+        if matches!(saving.phase, SavePhase::Failed | SavePhase::Paused) {
             return saving;
         }
         Saving { phase: SavePhase::Stopped, message: why.into(), ..saving }
@@ -437,6 +569,8 @@ impl Saved {
             list: Arc::new(Episodes { count: items.len() as i64, items, ..Episodes::default() }),
             prefs: Arc::new(Prefs { effective: about.prefs, ..Prefs::default() }),
             skips: Arc::new(Skips { ranges: stored.skips(), ..Skips::default() }),
+            made: stored.smaller().then(|| Arc::new(made_of(&stored, |name| self.shelf.path(name)))),
+            fonts: stored.fonts.then(|| self.shelf.path(&stored.side(FONTS))),
             stored,
         })
     }
@@ -469,8 +603,8 @@ impl Saved {
         self.pump(cx);
     }
 
-    fn wish(&mut self, key: Key, title: &str) {
-        if self.list.wish(key, title)
+    fn wish(&mut self, key: Key, title: &str, quality: &str) {
+        if self.list.wish(key, title, quality)
             && let Some(wish) = self.list.line.iter().find(|wish| wish.key() == key)
         {
             self.jobs.insert(key, Job::new(wish));
@@ -506,19 +640,19 @@ impl Saved {
             cx.background_executor().timer(KEEP_FILE).await;
             let back = saved.update(cx, |saved, _| saved.list.find(one.key()).is_some_and(|own| own.made == one.made));
             if !back.unwrap_or(true) {
-                cx.background_executor().spawn(async move { shelf.remove(&one.file()) }).await;
+                cx.background_executor().spawn(async move { shelf.forget(&one) }).await;
             }
         })
         .detach();
     }
 
     fn drop_file(&self, one: &Stored, cx: &mut Context<Self>) {
-        let (shelf, name) = (self.shelf.clone(), one.file());
-        cx.background_spawn(async move { shelf.remove(&name) }).detach();
+        let (shelf, one) = (self.shelf.clone(), one.clone());
+        cx.background_spawn(async move { shelf.forget(&one) }).detach();
     }
 
     fn pump(&mut self, cx: &mut Context<Self>) {
-        if !self.loaded {
+        if !self.loaded || self.apart {
             return;
         }
         let now = now_millis();
@@ -532,7 +666,7 @@ impl Saved {
         if let Some(running) = &self.running {
             by(running.heard + STALLED);
         } else if fine {
-            self.jobs.values().filter(|job| job.saving.phase != SavePhase::Failed).for_each(|job| by(job.again_at));
+            self.jobs.values().filter(|job| !job.rests()).for_each(|job| by(job.again_at));
         }
         if fine && !self.sending && self.list.places.iter().any(|spot| spot.unsent) {
             by(self.sent_at + SEND_AGAIN);
@@ -569,8 +703,14 @@ impl Saved {
 
     fn begin_next(&mut self, now: i64, cx: &mut Context<Self>) {
         let rested = |key: Key| self.jobs.get(&key).is_some_and(|job| job.again_at <= now);
-        let due = self.list.line.iter().find(|wish| wish.failed.is_empty() && rested(wish.key()));
+        let due = self.list.line.iter().find(|wish| wish.failed.is_empty() && !wish.paused && rested(wish.key()));
         let Some(wish) = due.cloned() else { return };
+        if waits_for_wifi(cx) {
+            for job in self.jobs.values_mut().filter(|job| !job.rests() && job.again_at <= now) {
+                job.rest(SavePhase::Stopped, WAITS_FOR_WIFI, now + NETWORK_AGAIN);
+            }
+            return cx.notify();
+        }
         let (key, stop) = (wish.key(), Arc::new(AtomicBool::new(false)));
         self.turn += 1;
         let turn = self.turn;
@@ -585,7 +725,7 @@ impl Saved {
             }
             return;
         }
-        self.running = Some(Running { key, turn, stop, heard: now, begun: now });
+        self.running = Some(Running { key, turn, stop, heard: now, begun: now, from: None });
         cx.spawn(async move |saved, cx| {
             while let Some(news) = told.next().await {
                 if saved.update(cx, |saved, cx| saved.hear(turn, news, cx)).is_err() {
@@ -606,10 +746,14 @@ impl Saved {
         };
         running.heard = now;
         let key = running.key;
-        if matches!(news, News::Saving(_)) {
-            running.begun = now;
+        match &news {
+            News::Saving(_) => (running.begun, running.from) = (now, None),
+            News::Arrived(bytes) | News::Joined { bytes, .. } if running.from.is_none() => {
+                (running.begun, running.from) = (now, Some(*bytes));
+            }
+            _ => {}
         }
-        let passed = (now - running.begun).max(1);
+        let (passed, from) = ((now - running.begun).max(1), running.from.unwrap_or_default());
         if let News::Ended(end) = news {
             self.running = None;
             self.ended(key, end, now, cx);
@@ -617,6 +761,14 @@ impl Saved {
             return self.pump(cx);
         }
         let Some(job) = self.jobs.get_mut(&key) else { return };
+        if matches!(news, News::Arrived(_) | News::Joined { .. }) && waits_for_wifi(cx) {
+            job.rest(SavePhase::Stopped, WAITS_FOR_WIFI, now + NETWORK_AGAIN);
+            if let Some(running) = self.running.take() {
+                running.stop.store(true, Ordering::Release);
+            }
+            cx.notify();
+            return self.pump(cx);
+        }
         let saving = &mut job.saving;
         match news {
             News::Preparing => {
@@ -627,7 +779,11 @@ impl Saved {
             News::Arrived(bytes) => {
                 (saving.done, saving.bytes) = (bytes, bytes);
                 saving.total = if saving.total > 0 { saving.total.max(bytes) } else { 0 };
-                saving.rate = bytes as f64 * 1000. / passed as f64;
+                saving.rate = (bytes - from).max(0) as f64 * 1000. / passed as f64;
+            }
+            News::Joined { done, bytes } => {
+                (saving.done, saving.bytes) = (done, bytes);
+                saving.rate = (bytes - from).max(0) as f64 * 1000. / passed as f64;
             }
             News::Finishing => saving.finishing = true,
             News::Ended(_) => {}
@@ -694,7 +850,7 @@ impl Saved {
     }
 
     fn send(&mut self, cx: &mut Context<Self>) {
-        if !self.loaded || self.sending || self.reach != Reach::Fine {
+        if !self.loaded || self.apart || self.sending || self.reach != Reach::Fine {
             return;
         }
         let items = self.list.unsent();
@@ -723,5 +879,51 @@ impl Saved {
         self.list.sent(items, failed);
         self.keep(cx);
         self.pump(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::list::About;
+    use super::*;
+    use crate::server::Place;
+
+    #[gpui_kit::test]
+    fn without_a_pc_the_saved_ones_stay_and_nothing_new_is_taken(cx: &mut TestAppContext) {
+        let mut list = List::default();
+        list.put(Stored { show: 7, episode: 1, shown: 1, ..Stored::default() }, About::default());
+        assert!(list.wish((7, 2), "Show", ""));
+        let saved = cx.new(|_| Saved {
+            yoru: Client::new(Place::at("http://127.0.0.1:9")),
+            apart: true,
+            shelf: Arc::new(Shelf::new(std::env::temp_dir().join("yoru-saved-apart"))),
+            list,
+            loaded: true,
+            reach: Reach::Fine,
+            jobs: BTreeMap::new(),
+            running: None,
+            turn: 0,
+            wake: Task::ready(()),
+            sending: false,
+            sent_at: 0,
+            warned: false,
+        });
+        cx.update(|cx| {
+            cx.set_global(Here(saved.clone()));
+            assert!(!takes_more(cx));
+            save(7, "Show", &[3], cx);
+            let here = on_device(cx).unwrap();
+            assert_eq!((here.saved, here.saving), ([(7, 1)].into(), [(7, 2)].into()));
+            saved.update(cx, |saved, cx| saved.pump(cx));
+            assert!(saved.read(cx).running.is_none());
+            let shown: Vec<Key> =
+                saved.read(cx).groups().iter().flat_map(|group| &group.episodes).map(Stored::key).collect();
+            assert_eq!(shown, [(7, 1)]);
+            let waits: Vec<_> = saved.read(cx).savings().into_iter().map(|(_, one, _)| one).collect();
+            assert_eq!(waits.len(), 1);
+            assert_eq!((waits[0].phase, waits[0].message.as_str()), (SavePhase::Stopped, WAITS_FOR_PC));
+        });
     }
 }

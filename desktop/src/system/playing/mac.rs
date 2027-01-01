@@ -17,7 +17,7 @@ use objc2_foundation::{
 use super::super::Post;
 use super::{Beat, Now, Press, Progress};
 
-const STEP: f64 = 10.;
+const STEP: f64 = 5.;
 const DONE: isize = 0;
 const VIDEO: usize = 2;
 const PLAYING: usize = 1;

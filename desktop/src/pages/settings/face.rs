@@ -24,6 +24,7 @@ use crate::look::{self, Words, u};
 use crate::parts::button::button;
 use crate::parts::card::Tone;
 use crate::parts::controls::slider;
+use crate::parts::settle::{Beneath as _, under};
 use crate::parts::{icon, layers, ring_inside};
 use crate::server::settings::Profile;
 use crate::state::fetching::MyProfile;
@@ -339,9 +340,14 @@ impl Render for Editor {
                         view.update(cx, |editor, cx| editor.turn(editor.framed.zoomed(zoom), cx));
                     }),
             )
-            .children(self.problem.clone().map(|words| told("picture-problem", Tone::Bad, words, cx)))
+            .beneath(under(
+                "problem-slot",
+                12.,
+                self.problem.clone().map(|words| told("picture-problem", Tone::Bad, words, cx)),
+            ))
             .child(
                 line()
+                    .pt(u(12.))
                     .justify_end()
                     .child(button("cancel", "Cancel").plain().on_click(|_, window, cx| {
                         layers::close(window, cx);

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, SharedString, Subscription, Window, div};
+use gpui::{AnyElement, App, Context, Entity, Role, SharedString, Subscription, Window, div};
 use gpui_kit::component::input::{InputEvent, InputState};
 
 use super::act;
@@ -16,7 +16,7 @@ use crate::nav;
 use crate::parts::button::button;
 use crate::parts::card::Tone;
 use crate::parts::controls::field;
-use crate::parts::layers;
+use crate::parts::{icon, layers};
 use crate::rules::activity::size;
 use crate::rules::options;
 use crate::rules::storage::{NewFolder, add_folder, scan_trouble};
@@ -296,30 +296,68 @@ impl Render for Places {
                 let name = format!("Open {}", folder.title);
                 let own = spot.is_none();
                 let (usual, now) = (setup.default_data_dir.clone(), setup.data_dir.clone());
-                let used = folder.id == "cache" && !away;
-                let (about, path) = if used { (path, String::new()) } else { (breaks(&folder.about), path) };
-                item(id.clone(), folder.title.clone(), about, cx)
+                let buttons = div()
+                    .flex()
+                    .flex_none()
+                    .gap(u(8.))
+                    .when(host && folder.id == "data", |all| {
+                        all.child(button("data-move", "Move").plain().off(off.clone()).on_click(
+                            move |_, window, cx| {
+                                Mover::open(usual.clone(), now.clone(), window, cx);
+                            },
+                        ))
+                    })
                     .children(spot.filter(|_| host).map(|spot| {
                         button((id.clone(), 0usize), "Open")
                             .name(name)
                             .off(off.clone().or(lost))
                             .on_click(move |_, _, cx| show(PLACES, spot.clone(), String::new(), cx))
                     }))
-                    .when(host && folder.id == "data", |row| {
-                        row.child(button("data-move", "Move").off(off.clone()).on_click(move |_, window, cx| {
-                            Mover::open(usual.clone(), now.clone(), window, cx);
-                        }))
-                    })
-                    .when(host && own, |row| {
+                    .when(host && own, |all| {
                         let words = if setup.library_folders > 0 { "Manage" } else { "Add a folder" };
-                        row.child(button("own-files", words).on_click(|_, window, cx| {
+                        all.child(button("own-files", words).on_click(|_, window, cx| {
                             nav::open(Place::Settings(Settings::on(Tab::Library)), window, cx);
                         }))
-                    })
-                    .when(!path.is_empty(), |row| {
-                        row.child(div().w_full().small_words().text_color(look.quiet).child(path))
-                    })
+                    });
+                let about = div().small_words().text_color(look.muted).child(folder.about.clone());
+                let path = (!path.is_empty()).then(|| {
+                    div()
+                        .pt(u(4.))
+                        .flex()
+                        .gap(u(8.))
+                        .small_words()
+                        .text_color(look.body)
+                        .child(icon("folder").flex_none().mt(u(2.)).size(u(16.)).text_color(look.muted))
+                        .child(div().flex_1().min_w_0().child(breaks(&path)))
+                });
+                div()
+                    .id(id)
+                    .role(Role::ListItem)
+                    .aria_label(folder.title.clone())
+                    .w_full()
+                    .py(u(14.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(u(16.))
+                    .gap_y(u(10.))
+                    .border_t_1()
+                    .border_color(look.line)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(u(240.))
+                            .flex()
+                            .flex_col()
+                            .gap(u(2.))
+                            .child(div().label_words().text_color(look.text).child(folder.title.clone()))
+                            .child(about)
+                            .children(path),
+                    )
+                    .child(buttons)
             })
+            .enumerate()
+            .map(|(at, row)| if at == 0 { row.border_t_0().pt(u(6.)) } else { row })
             .collect();
         let foot = "To move episodes or programs, exit Yoru, move the whole folder yourself, then change cache_dir or \
                     bin_dir in config.toml.";
@@ -328,8 +366,8 @@ impl Render for Places {
             |all| {
                 all.child(
                     line()
-                        .mt(u(4.))
-                        .pt(u(8.))
+                        .pt(u(14.))
+                        .gap_x(u(16.))
                         .border_t_1()
                         .border_color(look.line)
                         .child(small(foot, cx).flex_1().min_w(u(240.)))

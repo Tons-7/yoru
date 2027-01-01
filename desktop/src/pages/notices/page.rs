@@ -21,6 +21,8 @@ use crate::parts::controls::{notice, skeleton};
 use crate::parts::empty::{BROKEN, empty};
 use crate::parts::glide::Glide;
 use crate::parts::layers::At;
+use crate::parts::moves::{Moves, Places};
+use crate::parts::settle::slot;
 use crate::parts::{BAR, Space, below};
 use crate::rules::alerts::{self, MOST, NEWEST_ONLY, PAGE};
 use crate::rules::schedule::Clock;
@@ -33,6 +35,7 @@ use crate::state::tabs::Scroll;
 const MINUTE: Duration = Duration::from_secs(60);
 const HEADING: f32 = 40.;
 const FOOT: f32 = 60.;
+const TIGHT: f32 = 384.;
 const REFRESH_FAILED: &str = "Couldn't refresh. You see what was loaded before.";
 
 enum Line {
@@ -47,6 +50,7 @@ pub struct Notifications {
     rows: Vec<Shown>,
     lines: Vec<Line>,
     tops: Vec<f32>,
+    moves: Moves,
     at: usize,
     track: Track,
     strip: Strip,
@@ -79,6 +83,7 @@ impl Notifications {
             rows: Vec::new(),
             lines: Vec::new(),
             tops: vec![0.],
+            moves: Moves::default(),
             at: 0,
             strip: Strip::new(&track),
             track,
@@ -142,6 +147,17 @@ impl Notifications {
         self.at = self.at.min(self.rows.len().saturating_sub(1));
     }
 
+    fn key_of(&self, line: &Line) -> String {
+        match line {
+            Line::Heading(words) => (*words).into(),
+            Line::Row(index) => self.rows[*index].id.to_string(),
+        }
+    }
+
+    fn places(&self) -> Places {
+        self.lines.iter().zip(&self.tops).map(|(line, top)| (self.key_of(line), *top)).collect()
+    }
+
     fn top_of(&self, wanted: usize) -> f32 {
         let line = self.lines.iter().position(|line| matches!(line, Line::Row(index) if *index == wanted));
         line.and_then(|line| self.tops.get(line).copied()).unwrap_or_default()
@@ -164,7 +180,9 @@ impl Notifications {
         }
     }
 
-    fn head(&self, notes: Option<&Notes>, narrow: bool, look: &Look) -> impl IntoElement + use<> {
+    fn head(&self, notes: Option<&Notes>, space: Space, look: &Look) -> impl IntoElement + use<> {
+        let narrow = space.narrow();
+        let all = if space.page < TIGHT { "Read all" } else { "Mark all read" };
         let unread = notes.map_or(0, |notes| notes.unread);
         let last = notes.map_or(0, |notes| notes.last);
         let any = !self.rows.is_empty();
@@ -188,7 +206,9 @@ impl Notifications {
             .child(div().flex_1().body_words().text_color(look.air).children(beyond_badge(unread)))
             .when(unread > 0, |line| {
                 line.child(
-                    button("read-all", "Mark all read").on_click(move |_, _, cx| send::read(Which::Through(last), cx)),
+                    button("read-all", all)
+                        .name("Mark all read")
+                        .on_click(move |_, _, cx| send::read(Which::Through(last), cx)),
                 )
             })
             .when(any, |line| {
@@ -227,7 +247,7 @@ impl Notifications {
                 ),
                 Line::Row(index) => (row::draw(&self.rows[*index], lit && *index == self.at, true, cx), row::HEIGHT),
             };
-            at(self.tops[line], height, child)
+            at(self.tops[line], height, self.moves.put(&self.key_of(&self.lines[line]), child))
         });
         let drawn: Vec<_> = drawn.collect();
         div()
@@ -260,7 +280,10 @@ impl Notifications {
         let again = || cx.listener(|page: &mut Self, _, _, cx| page.notes.again(cx));
         let stale = matches!(got, Got::Old(_, Why::Failed(_)));
         let body = match got {
-            Got::Loading => skeleton("notes-wait").rows(row::HEIGHT, (80., 45.), 8).into_any_element(),
+            Got::Loading => {
+                let rows = skeleton("notes-wait").rows(row::HEIGHT, (80., 45.), 8);
+                div().pt(u(HEADING)).child(rows).into_any_element()
+            }
             Got::Failed(fault) => empty(BROKEN, "Couldn't load notifications")
                 .line(SharedString::from(fault.words.clone()))
                 .button(button("notes-again", "Try again").main().on_click(again()))
@@ -272,18 +295,12 @@ impl Notifications {
             _ if self.rows.is_empty() => self.nothing(clock, cx),
             _ => self.feed(look, window, cx),
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(u(16.))
-            .when(stale, |all| {
-                all.child(
-                    notice("notes-old", Tone::Wait, REFRESH_FAILED)
-                        .button(button("notes-again", "Try again").on_click(again())),
-                )
-            })
-            .child(body)
-            .into_any_element()
+        let old = stale.then(|| {
+            let old = notice("notes-old", Tone::Wait, REFRESH_FAILED)
+                .button(button("notes-again", "Try again").on_click(again()));
+            div().pb(u(16.)).child(old)
+        });
+        div().flex().flex_col().child(slot("old", old)).child(body).into_any_element()
     }
 
     fn follow_scroll(&mut self, cx: &mut Context<Self>) {
@@ -337,7 +354,17 @@ impl Render for Notifications {
         let clock = clock();
         let got = self.notes.look(cx);
         let notes = got.data().cloned();
+        let old = self.places();
         self.fill(notes.as_deref(), &clock);
+        if cx.reduce_motion() || window.last_input_was_keyboard() {
+            self.moves.stop();
+        } else {
+            let new = self.places();
+            self.moves.start(&old, &new, 0.);
+        }
+        if self.moves.running() {
+            window.request_animation_frame();
+        }
         let limit = self.notes.ask(cx).0;
         let before = if self.most.0 == limit { self.most.1 } else { 0 };
         self.most = (limit, before.max(notes.as_ref().map_or(0, |notes| notes.items.len() as i64)));
@@ -348,7 +375,7 @@ impl Render for Notifications {
             _ if space.content >= 1500. => 340.,
             _ => 300.,
         };
-        let head = self.head(notes.as_deref(), space.narrow(), &look);
+        let head = self.head(notes.as_deref(), space, &look);
         let foot = self.foot(&got, &look, cx).map(|foot| self.track.hold("foot", foot, window, cx).pt(u(16.)));
         let main = div().child(self.main(&got, &clock, &look, window, cx)).children(foot);
         let body = if two {

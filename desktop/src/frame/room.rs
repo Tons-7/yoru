@@ -62,7 +62,7 @@ impl Frame {
         if let Some(link) = self.session.read(cx).invite() {
             let copy_it = move |_: &mut Window, cx: &mut gpui::App| {
                 copy(link.clone(), cx);
-                undo::say(COPIED, cx);
+                undo::copied(COPIED, cx);
             };
             items.push(Item::run("Copy link", copy_it).icon("link"));
         }

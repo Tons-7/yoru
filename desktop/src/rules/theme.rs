@@ -53,9 +53,9 @@ impl Colour {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Theme {
-    #[default]
     Blurple,
     Violet,
+    #[default]
     Moon,
     Sakura,
     Tide,
@@ -65,7 +65,7 @@ pub enum Theme {
 
 impl Theme {
     pub const ALL: [Self; 7] =
-        [Self::Blurple, Self::Violet, Self::Moon, Self::Sakura, Self::Tide, Self::Mono, Self::Custom];
+        [Self::Moon, Self::Blurple, Self::Violet, Self::Sakura, Self::Tide, Self::Mono, Self::Custom];
 
     pub fn of(id: &str) -> Self {
         Self::ALL.into_iter().find(|theme| theme.id() == id).unwrap_or_default()
@@ -579,9 +579,9 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_theme_is_blurple() {
+    fn an_unknown_theme_is_moon() {
         assert_eq!(Theme::of("tide"), Theme::Tide);
-        assert_eq!(Theme::of("light"), Theme::Blurple);
+        assert_eq!(Theme::of("light"), Theme::Moon);
         assert_eq!(Palette::of(Theme::Custom, None, false, false), BLURPLE);
         let moon = |accent| Palette::of(Theme::Moon, accent, false, false);
         assert_eq!(moon(Some(hex("#ff0000"))), moon(None));

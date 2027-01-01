@@ -126,6 +126,53 @@ func TestAStrangerOnThePhoneMeetsTheSameClosedNetworkAsAnyDevice(t *testing.T) {
 	}
 }
 
+func TestThePhonesBrowserOnlyFinishesASignIn(t *testing.T) {
+	h, _ := phoneHarness(t, appSecret, true)
+	h.server.OnRebind(func(string) error { return nil })
+	ctx := t.Context()
+	h.store.SetSetting(ctx, "anilist.client_id", "1")
+	mine := map[string]string{owner.Header: appSecret}
+	browser := map[string]string{"Accept": "text/html", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+
+	for _, target := range []string{"/api/auth/login?from=app", "/api/mal/auth/login", "/api/access", "/settings", "/"} {
+		if rec := h.aside("GET", target, browser); rec.Code != http.StatusForbidden {
+			t.Errorf("the browser got %s: %d, want 403", target, rec.Code)
+		}
+	}
+	begun := h.aside("GET", "/api/auth/login?from=app", mine)
+	state, _ := h.store.Setting(ctx, "anilist.state")
+	if to := begun.Header().Get("Location"); begun.Code != http.StatusFound || state == "" || !strings.Contains(to, state) {
+		t.Fatalf("the app's own sign-in: %d to %q", begun.Code, to)
+	}
+
+	back := func(rec *httptest.ResponseRecorder) string { return rec.Header().Get("Location") }
+	want := func(why string) string {
+		return "intent://signed-in/anilist?why=" + why + "#Intent;scheme=yoru;package=app.yoru.phone;" +
+			"S.browser_fallback_url=http%3A%2F%2Flocalhost%3A4321%2Fsigned-in%2Fanilist%3Fwhy%3D" + why + ";end"
+	}
+	if to := back(h.aside("GET", "/callback?state=guess&code=c", browser)); to != want("expired") {
+		t.Errorf("a guessed state went to %q", to)
+	}
+	if now, _ := h.store.Setting(ctx, "anilist.state"); now != state {
+		t.Error("a guessed state ended the real sign-in")
+	}
+	if to := back(h.aside("GET", "/callback?error=access_denied&state="+state, browser)); to != want("declined") {
+		t.Errorf("a declined sign-in went to %q", to)
+	}
+	page := h.aside("GET", "/signed-in/anilist", browser)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `href="yoru://signed-in/anilist"`) {
+		t.Errorf("the page to go back with: %d", page.Code)
+	}
+
+	inside := map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image"}
+	if rec := h.aside("GET", "/callback?state=guess", inside); rec.Code != http.StatusForbidden {
+		t.Errorf("a picture on another site: %d, want 403", rec.Code)
+	}
+	if rec := h.aside("POST", "/callback?state=guess", nil); rec.Code == http.StatusFound {
+		t.Error("a callback was taken from a POST")
+	}
+}
+
 func TestTheServerProvesItselfBeforeItIsToldTheSecret(t *testing.T) {
 	h, _ := phoneHarness(t, appSecret, true)
 	one, two := strings.Repeat("a1", 16), strings.Repeat("b2", 16)

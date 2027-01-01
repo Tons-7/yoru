@@ -155,6 +155,7 @@ impl Episodes {
             Some(now - y)
         });
         let Some(moved) = after.filter(|moved| moved.abs() > 0.5) else { return };
+        self.lifts = None;
         let now = self.scroll.offset();
         self.scroll.set_offset(point(now.x, (now.y - px(moved * self.scale(window))).min(px(0.))));
         if let Some(pull) = &mut self.pull {
@@ -230,9 +231,10 @@ impl Episodes {
         }
         let look = look::of(cx).clone();
         let mask = window.content_mask().bounds;
-        let (from, to) = (self.list_y(mask.top(), window), self.list_y(mask.bottom(), window));
-        let whole =
-            size(bounds.size.width, px((self.grid.height() + late).max(self.grid.top + super::NOTHING) * scale));
+        let (lift, lit) = (self.lift(), self.lit());
+        let (from, to) = (self.list_y(mask.top(), window) - lift, self.list_y(mask.bottom(), window) - lift);
+        let height = (self.grid.height() + late + lift).max(self.grid.top + super::NOTHING);
+        let whole = size(bounds.size.width, px(height * scale));
         let indexes = self.grid.sliding(late, from, to);
         let looks = self.looks(&indexes, window, cx);
         let column = self.grid.column();
@@ -245,7 +247,8 @@ impl Episodes {
                 let row = episode_row(("episode", number as u64), look, move |press, window, cx| {
                     list.update(cx, |list, cx| list.press(number, press, window, cx)).ok();
                 });
-                Some(div().absolute().left(u(x)).top(u(y)).w(u(column)).opacity(shown).child(row).into_any_element())
+                let place = div().absolute().left(u(x)).top(u(y + lift)).w(u(column)).opacity(shown * lit);
+                Some(place.child(row).into_any_element())
             })
             .collect();
         let frame = self.pull.as_ref().filter(|pull| pull.moving).map(|pull| {
@@ -267,7 +270,8 @@ impl Episodes {
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(u(self.grid.top))
+                .top(u(self.grid.top + lift))
+                .opacity(lit)
                 .h(u(88.))
                 .flex()
                 .items_center()
@@ -303,7 +307,7 @@ impl Episodes {
             let place = point(bounds.left(), bounds.top() + px(y * scale));
             parts.push((place, size(bounds.size.width, px(self.grid.top * scale)), tools));
         }
-        let floats = [self.picks.on.then(|| self.bar(window, cx)), self.label(window, cx)];
+        let floats = [self.floating_bar(window, cx), self.label(window, cx)];
         parts.extend(floats.into_iter().flatten().map(|float| (bounds.origin, bounds.size, float)));
         parts
     }
@@ -324,7 +328,7 @@ impl Episodes {
             .tab_index(0)
             .absolute()
             .left(u(-8.))
-            .top(u(self.grid.top))
+            .top(u(self.grid.top + self.lift()))
             .h(u(FOLD))
             .px(u(8.))
             .flex()

@@ -11,7 +11,6 @@ mod face;
 mod facts;
 mod folders;
 mod follow;
-mod keys;
 mod lists;
 mod live;
 pub mod own;
@@ -31,7 +30,6 @@ pub use self::{
     act::put,
     bits::save_as,
     facts::{Entry, Ground, Shown},
-    keys::Keys,
     live::{fit, follow as start, grow, here, size, test_alert_with},
     page::Settings,
 };

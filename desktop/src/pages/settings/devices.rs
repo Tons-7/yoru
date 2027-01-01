@@ -16,6 +16,7 @@ use crate::look::{self, Words, u};
 use crate::parts::button::button;
 use crate::parts::card::Tone;
 use crate::parts::controls::{field, setting_row};
+use crate::parts::settle::{Beneath as _, settle, under};
 use crate::server::devices::{Access, Approval, DeviceStatus, Firewall, Https, HttpsState, PeersFirewall, Rotated};
 use crate::state::fetching::{AccessNow, DeviceList, FirewallNow, HttpsNow, PeersFirewallNow};
 use crate::state::store::{self, Look};
@@ -172,7 +173,7 @@ impl Render for Pair {
                         .on_click(cx.listener(|pair, _, window, cx| pair.send(window, cx))),
                 ),
             )
-            .children(answer(PAIR, cx))
+            .beneath(under("answer", 8., answer(PAIR, cx)))
     }
 }
 
@@ -304,33 +305,33 @@ impl Render for Duck {
         if !(nothing && https.own.is_empty() || self.editing) {
             let blocked = https.state == HttpsState::Ready && https.at_home == Some(false);
             let saved = https.domain.clone();
-            return stack()
-                .when(!nothing, |all| {
-                    all.child(
-                        line()
-                            .when(blocked, |all| {
-                                all.child(
-                                    button("https-check", if busy { "Checking…" } else { "Check again" })
-                                        .main()
-                                        .busy(busy)
-                                        .off(off.clone())
-                                        .on_click(cx.listener(|duck, _, _, cx| duck.check(cx))),
-                                )
-                            })
-                            .child(
-                                button("https-change", "Change").off(off.clone()).on_click(
+            let status =
+                stack()
+                    .when(!nothing, |all| {
+                        all.child(
+                            line()
+                                .when(blocked, |all| {
+                                    all.child(
+                                        button("https-check", if busy { "Checking…" } else { "Check again" })
+                                            .main()
+                                            .busy(busy)
+                                            .off(off.clone())
+                                            .on_click(cx.listener(|duck, _, _, cx| duck.check(cx))),
+                                    )
+                                })
+                                .child(button("https-change", "Change").off(off.clone()).on_click(
                                     cx.listener(move |duck, _, window, cx| duck.turn(true, &saved, window, cx)),
+                                ))
+                                .child(
+                                    button("https-off", "Turn off")
+                                        .plain()
+                                        .off(off)
+                                        .on_click(cx.listener(|duck, _, window, cx| duck.turn_off(window, cx))),
                                 ),
-                            )
-                            .child(
-                                button("https-off", "Turn off")
-                                    .plain()
-                                    .off(off)
-                                    .on_click(cx.listener(|duck, _, window, cx| duck.turn_off(window, cx))),
-                            ),
-                    )
-                })
-                .children(answer(HTTPS, cx));
+                        )
+                    })
+                    .beneath(under("answer", if nothing { 0. } else { 8. }, answer(HTTPS, cx)));
+            return stack().child(settle("duck", false, status));
         }
         let name = typed(&self.domain, cx);
         let empty = name.is_empty().then(|| SharedString::from("Type the name first"));
@@ -341,7 +342,7 @@ impl Render for Duck {
                 https.domain
             )
         });
-        stack()
+        let form = stack()
             .child(
                 line()
                     .child(div().flex_1().min_w(u(200.)).child(field("duck-name", &self.domain, "DuckDNS name")))
@@ -370,8 +371,9 @@ impl Render for Duck {
                             .on_click(|_, _, cx| cx.open_url("https://www.duckdns.org")),
                     ),
             )
-            .children(warns.map(|words| told("duck-rename", Tone::Wait, words, cx)))
-            .children(answer(HTTPS, cx))
+            .beneath(under("warns", 8., warns.map(|words| told("duck-rename", Tone::Wait, words, cx))))
+            .child(under("answer", 8., answer(HTTPS, cx)));
+        stack().child(settle("duck", true, form))
     }
 }
 
@@ -462,8 +464,8 @@ impl Render for Wall {
                     ),
                 )
             })
-            .children(answer(WALL, cx))
-            .when(firewall.is_some(), |all| all.child(small(WALL_FOOT, cx)))
+            .beneath(under("answer", 8., answer(WALL, cx)))
+            .when(firewall.is_some(), |all| all.child(small(WALL_FOOT, cx).pt(u(8.))))
     }
 }
 

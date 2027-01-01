@@ -14,6 +14,7 @@ use super::core::{Core, RING_AFTER, Step};
 use super::device;
 use super::ending::STAYED;
 use super::float::{self, EDGES, GLIDES, Grab, NARROW};
+use super::hands::JUMP;
 use super::media::number_of;
 use super::rate::{self, Rate};
 use super::small::{End, eased};
@@ -532,8 +533,8 @@ impl OwnView {
         let core = self.core.read(cx);
         let next = core.facts().next.is_some() && !core.room().guest();
         let play = if core.status().playing { ("pause", "Pause") } else { ("play", "Play") };
-        let back = ("rotate-ccw", "Back 10 seconds");
-        let forward = ("rotate-cw", "Forward 10 seconds");
+        let back = ("rotate-ccw", "Back 5 seconds");
+        let forward = ("rotate-cw", "Forward 5 seconds");
         let onward = ("skip-forward", "Next episode");
         let main = self.act_on("own-play", play, |player, cx| player.play_pause(cx), cx).sized(PLAY, 28.);
         div()
@@ -541,7 +542,7 @@ impl OwnView {
             .items_center()
             .gap(u(8.))
             .child(div().size(u(BUTTON)))
-            .child(self.act_on("own-back-ten", back, |player, cx| player.step(-10., cx), cx).inside("10"))
+            .child(self.act_on("own-jump-back", back, |player, cx| player.step(-JUMP, cx), cx).inside("5"))
             .child(
                 div()
                     .relative()
@@ -550,7 +551,7 @@ impl OwnView {
                     .child(main)
                     .when(waits, |it| it.child(div().absolute().inset_0().child(spinner("own-ring", PLAY, white())))),
             )
-            .child(self.act_on("own-forward-ten", forward, |player, cx| player.step(10., cx), cx).inside("10"))
+            .child(self.act_on("own-jump-forward", forward, |player, cx| player.step(JUMP, cx), cx).inside("5"))
             .child(self.act_on("own-next", onward, |player, cx| player.next(By::Button, cx), cx).off(!next))
             .into_any_element()
     }

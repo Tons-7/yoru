@@ -19,7 +19,7 @@ use crate::pages::episodes::leave_out_filler;
 use crate::parts::button::button;
 use crate::parts::card::Tone;
 use crate::parts::controls::{Choice, field, notice, select, setting_group, setting_row, skeleton};
-use crate::parts::{icon, layers};
+use crate::parts::{icon, layers, on_phone};
 use crate::rules::show::{GroupList, ThisShow, has_filler, note_to_save, sync_line, waits, words_in, words_to_save};
 use crate::rules::skipping::Mode;
 use crate::server::live::Stale;
@@ -185,7 +185,8 @@ impl Sheet {
             };
             cx.subscribe_in(input, window, wrote).detach();
         }
-        let note = cx.new(|cx| TextareaState::new(window, cx).placeholder(NOTE_HINT).auto_grow(2, 8));
+        let note = cx
+            .new(|cx| TextareaState::new(window, cx).placeholder(NOTE_HINT).auto_grow(2, 8).context_menu(!on_phone()));
         cx.subscribe_in(&note, window, |sheet, _, event: &InputEvent, _, cx| {
             if !matches!(event, InputEvent::PressEnter { .. }) {
                 sheet.wrote(NOTE, event, cx);

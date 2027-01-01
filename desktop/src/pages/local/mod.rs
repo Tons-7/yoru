@@ -17,6 +17,7 @@ use super::library::views::{self, View};
 use crate::actions::Picked;
 use crate::nav::Spot;
 use crate::parts::glide::Glide;
+use crate::parts::moves::{Moves, Places};
 use crate::parts::{Space, below, layers};
 use crate::server::library::{LocalFile, LocalKind, Page as Paged};
 use crate::server::live::Stale;
@@ -50,8 +51,12 @@ pub struct LocalFiles {
     access: Watch<AccessNow>,
     files: Vec<LocalFile>,
     roll: Roll<Line>,
+    lain: Places,
+    moves: Moves,
     picked: Picked<i64>,
+    bar: Option<(usize, usize)>,
     assign: Option<Open>,
+    left: Option<Open>,
     many: Option<(u64, Subscription)>,
     at: Option<i64>,
     by_keys: bool,
@@ -106,8 +111,12 @@ impl LocalFiles {
             access: watch(AccessNow, cx),
             files: Vec::new(),
             roll: Roll::default(),
+            lain: Places::new(),
+            moves: Moves::default(),
             picked: Picked::default(),
+            bar: None,
             assign: None,
+            left: None,
             many: None,
             at: None,
             by_keys: false,
@@ -201,7 +210,7 @@ impl LocalFiles {
         }
         self.space = Some(space);
         self.stale = false;
-        self.lay_out(roll::unit(window), cx);
+        self.lay_out(resized, window, cx);
         if self.loaded()
             && let Some(offset) = self.restore.take()
         {
@@ -228,7 +237,15 @@ impl LocalFiles {
         }
     }
 
-    fn lay_out(&mut self, unit: f32, cx: &App) {
+    fn key_of(&self, line: &Line) -> String {
+        match line {
+            Line::File(at) => self.files.get(*at).map_or_else(String::new, |file| file.id.to_string()),
+            Line::More => "more".into(),
+            Line::End => "end".into(),
+        }
+    }
+
+    fn lay_out(&mut self, resized: bool, window: &Window, cx: &App) {
         let mut lines: Vec<Line> = (0..self.files.len()).map(Line::File).collect();
         if self.loaded() && self.more_there() {
             lines.push(Line::More);
@@ -245,7 +262,16 @@ impl LocalFiles {
             Line::End => LAST + self.below + if self.picked.on { PICKING } else { 0. },
         };
         let heights: Vec<f32> = lines.iter().map(tall).collect();
-        self.roll.fill(lines, &heights, unit);
+        let seen = self.roll.scrolled();
+        self.roll.fill(lines, &heights, roll::unit(window));
+        let placed = |(at, line): (usize, &Line)| (self.key_of(line), self.roll.top(at));
+        let lain: Places = self.roll.lines.iter().enumerate().map(placed).collect();
+        if resized || cx.reduce_motion() || window.last_input_was_keyboard() {
+            self.moves.stop();
+        } else {
+            self.moves.start(&self.lain, &lain, self.roll.scrolled() - seen);
+        }
+        self.lain = lain;
     }
 
     fn look_again(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -290,7 +316,7 @@ impl LocalFiles {
         self.at = Some(id);
         self.assign = Some(Open { file: id, view, _ear: ear });
         self.stale = true;
-        self.lay_out(roll::unit(window), cx);
+        self.lay_out(false, window, cx);
         if let Some(at) = self.files.iter().position(|file| file.id == id) {
             self.bring(at, window, cx);
         }
@@ -298,7 +324,8 @@ impl LocalFiles {
     }
 
     fn stop_assigning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.assign.take().is_some() {
+        if let Some(open) = self.assign.take() {
+            self.left = Some(open);
             self.focus.focus(window, cx);
             self.rebuild(cx);
         }

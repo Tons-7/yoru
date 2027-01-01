@@ -307,6 +307,7 @@ fn paint(
     let mut shown = Shown::default();
     let mut sharper = Sharper::new();
     let mut brighter = Brighter::new();
+    let mut brush = None;
     let (mut bad, mut ready, mut moved, mut owed, mut turned) = (0, false, false, false, false);
     let (mut deep, mut lit, mut refused) = (false, false, None);
     while !stop.load(Ordering::Acquire) {
@@ -329,7 +330,13 @@ fn paint(
             | sharper.set_wish(*shared.sharper.lock().expect("sharper wish"))
             | sharper.lower(smooth.status().sharper_down)
             | sharper.arrived();
-        smooth.set_wish(smooth::Wish { screen, speed: flow.tune().speed, sharper: sharper.can_lower(), ..motion });
+        smooth.set_wish(smooth::Wish {
+            screen,
+            speed: flow.tune().speed,
+            sharper: sharper.can_lower(),
+            letters: flow.may_have_letters(),
+            ..motion
+        });
         let size = *shared.size.lock().expect("video size");
         let resized =
             film.set_fill(shared.fill.load(Ordering::Relaxed)) | (size != chain.size() && size.0 > 0 && size.1 > 0);
@@ -354,6 +361,9 @@ fn paint(
         }
         if let Some(made) = shown.made() {
             film.become_made(made.size, made.shape);
+            if let Err(error) = made.finish(gpu, &mut brush) {
+                eprintln!("leaving the letters as they were made: {error:#}");
+            }
         }
         let words = words.filter(|words| !Arc::ptr_eq(words, &said));
         if let Some(words) = &words {

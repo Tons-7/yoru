@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="night">#0b0d12</color>
-    <color name="moon">#6f5cff</color>
-    <color name="light">#eef1f6</color>
+    <color name="moon">#5f9bf7</color>
+    <color name="light">#f4f7fd</color>
 
     <style name="Yoru" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:colorAccent">@color/moon</item>

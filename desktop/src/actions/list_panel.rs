@@ -15,6 +15,7 @@ use crate::look::{self, Look, Words, u};
 use crate::parts::button::button;
 use crate::parts::controls::{stars, stepper};
 use crate::parts::layers::{self, At};
+use crate::parts::settle::{Beneath as _, folds};
 use crate::parts::{TARGET, icon, ring_inside};
 use crate::rules::library::{STATUSES, status_after, status_label};
 use crate::rules::show::{Edit, REWATCH_NOTE, asks_to_rewatch, remove_note, score_note};
@@ -438,7 +439,7 @@ impl Panel {
                 .test_support()
         };
         let rows: Vec<_> = STATUSES.into_iter().enumerate().map(one).collect();
-        div().id("status").role(Role::RadioGroup).aria_label("Status").children(rows).when(self.asking, |all| {
+        let asks = self.asking.then(|| {
             let cancel = button("cancel-rewatch", "Cancel").plain().on_click(cx.listener(|panel, _, _, cx| {
                 panel.asking = false;
                 cx.notify();
@@ -447,14 +448,14 @@ impl Panel {
                 panel.set_status(ListStatus::Repeating, cx);
                 panel.close(window, cx);
             }));
-            all.child(
-                div()
-                    .px(u(12.))
-                    .py(u(6.))
-                    .child(div().small_words().text_color(look.muted).child(REWATCH_NOTE))
-                    .child(div().flex().justify_end().gap(u(6.)).child(cancel).child(yes)),
-            )
-        })
+            div()
+                .px(u(12.))
+                .py(u(6.))
+                .child(div().small_words().text_color(look.muted).child(REWATCH_NOTE))
+                .child(div().flex().justify_end().gap(u(6.)).child(cancel).child(yes))
+        });
+        let all = div().id("status").role(Role::RadioGroup).aria_label("Status").children(rows);
+        all.child(folds("asks", 0., asks))
     }
 
     fn episodes(&self, look: &Look, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -477,7 +478,6 @@ impl Panel {
             }))
             .flex()
             .flex_col()
-            .gap(u(4.))
             .child(
                 div()
                     .flex()
@@ -492,8 +492,10 @@ impl Panel {
                             .on_change(move |to, _, cx| view.update(cx, |panel, cx| panel.turn(to, cx))),
                     ),
             )
-            .when(!note.is_empty(), |all| {
-                all.child(
+            .child(folds(
+                "note-slot",
+                4.,
+                (!note.is_empty()).then(|| {
                     div()
                         .id("note")
                         .role(Role::Status)
@@ -501,9 +503,9 @@ impl Panel {
                         .small_words()
                         .text_color(look.muted)
                         .child(note)
-                        .test_support(),
-                )
-            })
+                        .test_support()
+                }),
+            ))
     }
 
     fn score(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -570,7 +572,7 @@ impl Panel {
             })
             .child(line())
             .child(self.foot(look, cx))
-            .children(self.wrong(look).map(|wrong| inside().child(wrong)))
+            .child(folds("wrong-slot", 0., self.wrong(look).map(|wrong| inside().child(wrong))))
     }
 
     fn single(&self, look: &Look, cx: &Context<Self>) -> Div {
@@ -580,7 +582,7 @@ impl Panel {
             self.episodes(look, cx).into_any_element()
         };
         let all = div().p(u(16.)).flex().flex_col().gap(u(10.));
-        all.children(self.title(look)).child(own).children(self.wrong(look))
+        all.children(self.title(look)).child(own.beneath(folds("wrong-slot", 10., self.wrong(look))))
     }
 }
 

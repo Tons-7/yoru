@@ -34,6 +34,7 @@
 #endif
 
 #define EXTRA_SURFACES 8
+#define KEPT 48
 #define LAST_SECOND 1e9
 #define KEY_BYTES (96 << 20)
 #define KEY_LATER 500000
@@ -58,6 +59,10 @@ struct yv_decoder {
     int32_t hard_only;
     int32_t on_chip;
     int32_t wants_key;
+    int32_t proven;
+    AVPacket *kept[KEPT];
+    int kept_count;
+    int kept_sent;
     int32_t dolby_only;
     int32_t transfer;
     int32_t primaries;
@@ -436,8 +441,15 @@ int yv_decoder_new(yv_decoder **out, yv_media *media, int index, void *device, c
     return YV_OK;
 }
 
+static void drop_kept(yv_decoder *decoder) {
+    for (int at = decoder->kept_sent; at < decoder->kept_count; at++) av_packet_free(&decoder->kept[at]);
+    decoder->kept_count = 0;
+    decoder->kept_sent = 0;
+}
+
 void yv_decoder_free(yv_decoder *decoder) {
     if (!decoder) return;
+    drop_kept(decoder);
     avcodec_free_context(&decoder->codec);
     sws_freeContext(decoder->convert);
     av_free(decoder);
@@ -469,11 +481,27 @@ static int go_soft(yv_decoder *decoder) {
 static int leave_chip(yv_decoder *decoder) {
     if (!decoder->on_chip) return 0;
     decoder->on_chip = 0;
-    decoder->wants_key = go_soft(decoder);
-    return decoder->wants_key;
+    int soft = go_soft(decoder);
+    if (!soft) drop_kept(decoder);
+    decoder->wants_key = soft && !decoder->kept_count;
+    return soft;
+}
+
+static int send_kept(yv_decoder *decoder) {
+    while (!decoder->on_chip && decoder->kept_sent < decoder->kept_count) {
+        AVPacket **next = &decoder->kept[decoder->kept_sent];
+        if (avcodec_send_packet(decoder->codec, *next) == AVERROR(EAGAIN)) return 0;
+        av_packet_free(next);
+        decoder->kept_sent++;
+    }
+    if (!decoder->on_chip) drop_kept(decoder);
+    return 1;
 }
 
 int yv_send(yv_decoder *decoder, const yv_packet *packet) {
+    int blind = decoder->on_chip && !decoder->proven;
+    if (blind && decoder->kept_count && (!packet || decoder->kept_count == KEPT)) blind = !leave_chip(decoder);
+    if (!send_kept(decoder)) return YV_WAIT;
     if (decoder->wants_key && packet) {
         if (!(packet->flags & AV_PKT_FLAG_KEY)) return YV_OK;
         decoder->wants_key = 0;
@@ -483,6 +511,10 @@ int yv_send(yv_decoder *decoder, const yv_packet *packet) {
     if (code == AVERROR(ENOSYS) && decoder->hard_only && go_soft(decoder)) code = avcodec_send_packet(decoder->codec, packet);
     if (code == AVERROR(EAGAIN)) return YV_WAIT;
     if (code == AVERROR_EOF) return YV_END;
+    if (blind && decoder->on_chip && code >= 0 && packet && decoder->kept_count < KEPT) {
+        AVPacket *kept = av_packet_clone(packet);
+        if (kept) decoder->kept[decoder->kept_count++] = kept;
+    }
     return code < 0 ? YV_FAIL : YV_OK;
 }
 
@@ -491,6 +523,14 @@ int yv_receive(yv_decoder *decoder, yv_frame **out) {
     AVFrame *frame = av_frame_alloc();
     if (!frame) return YV_FAIL;
     int code = avcodec_receive_frame(decoder->codec, frame);
+    while (code == AVERROR(EAGAIN) && !decoder->on_chip && decoder->kept_count) {
+        send_kept(decoder);
+        code = avcodec_receive_frame(decoder->codec, frame);
+    }
+    if (code >= 0 && !decoder->proven) {
+        decoder->proven = 1;
+        if (decoder->on_chip) drop_kept(decoder);
+    }
     if (code < 0) {
         av_frame_free(&frame);
         if (code == AVERROR(EAGAIN)) return YV_WAIT;
@@ -502,6 +542,7 @@ int yv_receive(yv_decoder *decoder, yv_frame **out) {
 }
 
 void yv_flush(yv_decoder *decoder) {
+    drop_kept(decoder);
     avcodec_flush_buffers(decoder->codec);
 }
 

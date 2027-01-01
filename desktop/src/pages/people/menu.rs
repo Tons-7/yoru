@@ -291,7 +291,7 @@ impl You {
 
     fn order(&self, cx: &App) -> Vec<Vec<What>> {
         let news = news::any(self.update.data(cx).as_deref());
-        let mut rows = rows(docked(), self.fresh(cx) || on_phone(), news, self.exits(cx) && !on_phone());
+        let mut rows = rows(docked() || on_phone(), self.fresh(cx) || on_phone(), news, self.exits(cx) && !on_phone());
         rows.retain(|row| !on_phone() || row != &[What::Keys]);
         rows
     }
@@ -625,7 +625,7 @@ impl Render for You {
         }
         let one = window.rem_size() / 16.;
         let most = (window.viewport_size().height / one - BAR - 24.).max(200.);
-        let places = if docked() { What::Goes(0) } else { What::Downloads };
+        let places = if docked() || on_phone() { What::Goes(0) } else { What::Downloads };
         let ruled = [What::All, places, What::Titles];
         let ends = if self.exits(cx) { What::Exit } else { What::State };
         let rows: Vec<_> = self

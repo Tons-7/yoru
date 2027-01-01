@@ -166,7 +166,9 @@ func (d *DB) Migrate() error {
 		return failed(err)
 	}
 	if from == 0 {
-		_, err = migrator.Exec(`UPDATE setting SET value = 'true' WHERE key = 'playback.autoplay'`)
+		_, err = migrator.Exec(`
+			UPDATE setting SET value = CASE key WHEN 'display.theme' THEN 'moon' ELSE 'true' END
+			WHERE key IN ('playback.autoplay', 'display.theme')`)
 	}
 	return err
 }

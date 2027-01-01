@@ -1,5 +1,10 @@
+#[cfg_attr(any(feature = "cross", not(windows)), path = "../cross/smooth_brush.rs")]
+mod brush;
 #[cfg_attr(any(feature = "cross", not(windows)), path = "../cross/smooth_engine.rs")]
 mod engine;
+mod letters;
+#[cfg(test)]
+mod letters_cases;
 mod plan;
 #[cfg_attr(any(feature = "cross", not(windows)), path = "../cross/smooth_share.rs")]
 mod share;
@@ -16,11 +21,13 @@ use anyhow::{Context as _, Result, bail, ensure};
 
 use super::gpu::{Gpu, Target, View};
 use engine::{Engine, Library, Stream};
+use letters::{Letters, Put};
 use plan::{Can, Care, Change, Kind, Line, Pace, Part, Rest, Rhythm, Span, WINDOW, Window};
 use share::{Canvas, Fence, card, is_lost, memory};
 
+pub use brush::Brush;
 pub use engine::Files;
-pub use plan::{Due, Entry, Here, Rate, choices, chosen, hint};
+pub use plan::{Due, Entry, Rate, choices, chosen, hint};
 pub use share::Pen;
 
 const INPUTS: usize = 6;
@@ -61,11 +68,12 @@ pub struct Wish {
     pub speed: f64,
     pub screen: f64,
     pub sharper: bool,
+    pub letters: bool,
 }
 
 impl Default for Wish {
     fn default() -> Self {
-        Self { on: false, rate: Rate::Auto, held: false, speed: 1., screen: 0., sharper: false }
+        Self { on: false, rate: Rate::Auto, held: false, speed: 1., screen: 0., sharper: false, letters: false }
     }
 }
 
@@ -127,6 +135,7 @@ impl Status {
 #[derive(Clone)]
 pub struct Picture {
     canvas: Arc<Canvas>,
+    letters: Option<Arc<Put>>,
     pub size: Size,
     pub shape: f64,
 }
@@ -134,6 +143,16 @@ pub struct Picture {
 impl Picture {
     pub fn view(&self) -> &View {
         &self.canvas.view
+    }
+
+    pub fn finish(&self, gpu: &Gpu, brush: &mut Option<Brush>) -> Result<()> {
+        let Some(letters) = &self.letters else {
+            return Ok(());
+        };
+        if brush.is_none() {
+            *brush = Some(Brush::new(gpu)?);
+        }
+        brush.as_ref().map_or(Ok(()), |brush| letters.onto(gpu, brush, &self.canvas))
     }
 }
 
@@ -380,10 +399,22 @@ struct Key {
     size: Size,
     precise: bool,
     held: bool,
+    letters: bool,
+}
+
+impl Key {
+    fn places(self) -> usize {
+        INPUTS + usize::from(self.letters)
+    }
+
+    fn pictures(self) -> usize {
+        self.places() * (1 + usize::from(self.letters))
+    }
 }
 
 struct Pool {
     stream: Stream,
+    letters: Option<Letters>,
     key: Key,
     ins: Vec<Arc<Canvas>>,
     outs: Vec<Arc<Canvas>>,
@@ -391,7 +422,7 @@ struct Pool {
     free: Vec<usize>,
 }
 
-fn is_free(canvas: &Arc<Canvas>) -> bool {
+fn is_free<T>(canvas: &Arc<T>) -> bool {
     let free = Arc::strong_count(canvas) == 1;
     fence(Ordering::Acquire);
     free
@@ -400,8 +431,10 @@ fn is_free(canvas: &Arc<Canvas>) -> bool {
 impl Pool {
     fn open(gpu: &Gpu, engine: &Rc<Engine>, key: Key, outputs: usize) -> Result<Self> {
         let stream = Stream::open(engine, key.size, key.precise, key.held)?;
-        let mut pool = Self { stream, key, ins: vec![], outs: vec![], read: vec![0; INPUTS], free: vec![] };
-        for _ in 0..INPUTS {
+        let places = key.places();
+        let letters = key.letters.then(|| Letters::new(gpu, key.size, places)).transpose()?;
+        let mut pool = Self { stream, letters, key, ins: vec![], outs: vec![], read: vec![0; places], free: vec![] };
+        for _ in 0..places {
             let canvas = Canvas::new(gpu, key.size)?;
             ensure!(pool.stream.add_input(&canvas)? == pool.ins.len(), "a source picture got a wrong place");
             pool.ins.push(Arc::new(canvas));
@@ -419,6 +452,14 @@ impl Pool {
             self.outs.push(Arc::new(canvas));
         }
         Ok(())
+    }
+
+    fn is_free(&self, place: usize) -> bool {
+        is_free(&self.ins[place]) && self.letters.as_ref().is_none_or(|letters| letters.is_free(place))
+    }
+
+    fn own(&self, place: usize) -> Arc<Canvas> {
+        self.letters.as_ref().map_or_else(|| self.ins[place].clone(), |letters| letters.own(place))
     }
 
     fn unused(&self) -> Vec<usize> {
@@ -544,10 +585,10 @@ impl<D: Drawer> Session<D> {
         };
         self.rhythm.note(at, lasts);
         let source = self.rhythm.rate();
-        let (pace, held, faster) = {
+        let (pace, held, letters, faster) = {
             let mut state = self.core.lock();
             state.status.source = self.rhythm.known();
-            (state.pace(source), state.wish.held, state.wish.speed > 1.)
+            (state.pace(source), state.wish.held, state.wish.letters, state.wish.speed > 1.)
         };
         if !pace.adds() {
             return self.rest(if faster { TOO_FAST } else { NO_MORE });
@@ -555,11 +596,11 @@ impl<D: Drawer> Session<D> {
         let precise = plan::wants_precise(size) && precise_allowed();
         let same = self.pool.as_ref().is_some_and(|pool| {
             let stays_plain = precise && !pool.key.precise && !self.past.is_empty();
-            pool.key == Key { size, precise: precise && !stays_plain, held }
+            pool.key == Key { size, precise: precise && !stays_plain, held, letters }
         });
         if !same {
             drop(shot);
-            return self.refill(Key { size, precise, held }, source);
+            return self.refill(Key { size, precise, held, letters }, source);
         }
         self.show_pace(pace);
         let Some(slot) = self.empty_input()? else {
@@ -568,8 +609,15 @@ impl<D: Drawer> Session<D> {
         let Some(pool) = &self.pool else {
             return Ok(());
         };
-        let target = &pool.ins[slot].target;
-        let drawn = self.pen.draw(|gpu| self.drawer.draw(gpu, &shot, target, size));
+        let (into, before) = (&pool.ins[slot], self.past.back().map(|past| past.slot));
+        let drawn = self.pen.draw(|gpu| match &pool.letters {
+            None => self.drawer.draw(gpu, &shot, &into.target, size),
+            Some(letters) => {
+                let shape = self.drawer.draw(gpu, &shot, letters.target(slot), size)?;
+                letters.lift(gpu, before, slot, into)?;
+                Ok(shape)
+            }
+        });
         drop(shot);
         let shape = match drawn {
             Ok(shape) => shape,
@@ -600,7 +648,13 @@ impl<D: Drawer> Session<D> {
             return Ok(());
         };
         if let Some(pool) = &self.pool {
-            pool.ins[slot].copy_from(&self.gpu, &pool.ins[last.slot]);
+            match &pool.letters {
+                None => pool.ins[slot].copy_from(&self.gpu, &pool.ins[last.slot]),
+                Some(letters) => self.pen.draw(|gpu| {
+                    letters.repeat(gpu, last.slot, slot);
+                    letters.lift(gpu, Some(last.slot), slot, &pool.ins[slot])
+                })?,
+            }
         }
         if !self.settle()? {
             return Ok(());
@@ -628,7 +682,7 @@ impl<D: Drawer> Session<D> {
     }
 
     fn fits(&self, key: Key, outputs: usize) -> bool {
-        let needed = plan::card_room(key.size, INPUTS + outputs);
+        let needed = plan::card_room(key.size, key.pictures() + outputs);
         memory(&self.gpu).is_none_or(|(used, budget)| used.saturating_add(needed) <= budget)
     }
 
@@ -673,7 +727,7 @@ impl<D: Drawer> Session<D> {
         let slot = loop {
             let kept = |slot: usize| self.past.iter().any(|past| past.slot == slot);
             let busy: Vec<u32> =
-                (0..pool.ins.len()).filter(|at| kept(*at) || !is_free(&pool.ins[*at])).map(|at| at as u32).collect();
+                (0..pool.ins.len()).filter(|at| kept(*at) || !pool.is_free(*at)).map(|at| at as u32).collect();
             if busy.len() < pool.ins.len()
                 && let Some(slot) = pool.stream.next_input(&busy).filter(|slot| *slot < pool.ins.len())
             {
@@ -762,6 +816,8 @@ impl<D: Drawer> Session<D> {
             state.line.reach(span, moments.first().map(|(at, _)| *at));
         }
         let (shape, mut first) = (start.shape, true);
+        let letters = self.pool.as_ref().and_then(|pool| pool.letters.as_ref());
+        let still = letters.filter(|_| span.kind != Kind::Cut).map(|letters| letters.put(start.slot, end.slot));
         for (at, part) in moments {
             let share = match part {
                 Part::Own => 0.,
@@ -770,13 +826,14 @@ impl<D: Drawer> Session<D> {
             let made = if part != Part::Own || replaced { self.make(share)? } else { None };
             let (canvas, value) = match (made, &self.pool) {
                 (Some(made), _) => made,
-                (None, Some(pool)) if first => (pool.ins[start.slot].clone(), 0),
+                (None, Some(pool)) if first => (pool.own(start.slot), 0),
                 _ if self.core.goes_on(self.turn) => continue,
                 _ => return Ok(()),
             };
             first = false;
             let size = self.pool.as_ref().map(|pool| pool.key.size).unwrap_or_default();
-            let picture = Picture { canvas, size, shape };
+            let letters = still.as_ref().filter(|_| value > 0).map(|put| Arc::new(put.another()));
+            let picture = Picture { canvas, letters, size, shape };
             if !self.core.add(self.turn, Entry { at, value, made: value > 0, picture }) {
                 return Ok(());
             }

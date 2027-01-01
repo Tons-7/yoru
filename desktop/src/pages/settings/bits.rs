@@ -163,7 +163,7 @@ pub fn copy(id: impl Into<ElementId>, name: &'static str, words: String) -> Butt
     let place = SharedString::from(format!("copied-{id}"));
     button(id, name).icon("copy").on_click(move |_, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(words.clone()));
-        crate::state::undo::say("Copied", cx);
+        crate::state::undo::copied("Copied", cx);
         own::done(&place, cx);
     })
 }

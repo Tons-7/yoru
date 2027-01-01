@@ -14,7 +14,8 @@ use gpui::{
 };
 
 use super::fetching::{Ask, Disk, DownloadsNow, Moment, NewestNotes, Pool, Rank, Ticket, Traffic, fetch};
-use super::undo;
+use super::{pc, undo};
+use crate::rules::options::SIGNED_OUT_PAGE;
 use crate::server::live::{Live, News, Reach, Stale, Topic};
 use crate::server::{Answer, Client, Fault, Reply, Trouble, freshness, now_seconds};
 
@@ -205,7 +206,7 @@ fn hear(word: News, store: &Entity<Store>, cx: &mut App) {
         News::NoNotes(fault) => slot(NewestNotes, cx).update(cx, |slot, cx| slot.lose(fault, cx)),
         News::NoDownloads(fault) => slot(DownloadsNow, cx).update(cx, |slot, cx| slot.lose(fault, cx)),
         News::Reach(reach) => store.update(cx, |store, cx| {
-            store.reach = reach;
+            store.reach = in_plain_words(reach, pc::now().is_some());
             cx.emit(Word::Reach);
             cx.notify();
         }),
@@ -246,6 +247,15 @@ pub fn try_again(cx: &App) {
 
 fn cut_off(fault: &Fault) -> bool {
     fault.away() || matches!(fault.trouble, Trouble::NotPaired | Trouble::NotApproved)
+}
+
+fn in_plain_words(reach: Reach, on_a_pc: bool) -> Reach {
+    match reach {
+        Reach::Shut(fault) if on_a_pc && fault.trouble == Trouble::NotPaired => {
+            Reach::Shut(Fault { words: SIGNED_OUT_PAGE.into(), ..fault })
+        }
+        reach => reach,
+    }
 }
 
 pub fn alert_switched(cx: &App) {
@@ -686,6 +696,7 @@ impl<A: Ask> Slot<A> {
 
     fn again(&mut self, cx: &mut Context<Self>) {
         if here(cx).read(cx).reach != Reach::Fine {
+            crate::start::wake_phone(cx);
             return try_again(cx);
         }
         self.fault = None;
@@ -970,6 +981,21 @@ mod tests {
     use crate::state::fetching::ShowPage;
 
     struct Page(Vec<Watch<ShowPage>>);
+
+    #[test]
+    fn a_signed_out_phone_is_told_what_to_do() {
+        let shut = |status, body: &str| Reach::Shut(Fault::answered(status, body.as_bytes()));
+        let words = |reach| match reach {
+            Reach::Shut(fault) => fault.words,
+            _ => String::new(),
+        };
+        let signed_out = shut(401, r#"{"error":"invalid or missing token"}"#);
+        assert_eq!(words(in_plain_words(signed_out.clone(), true)), SIGNED_OUT_PAGE);
+        assert_eq!(in_plain_words(signed_out.clone(), false), signed_out);
+        let waits = shut(403, r#"{"error":"Waiting for the PC","approval":"pending"}"#);
+        assert_eq!(in_plain_words(waits.clone(), true), waits);
+        assert_eq!(in_plain_words(Reach::Away, true), Reach::Away);
+    }
 
     #[gpui_kit::test]
     fn slow_answers_do_not_hold_up_what_is_asked_next(cx: &mut TestAppContext) {

@@ -55,10 +55,10 @@ if (pip) {
 
   const before = await pip.evaluate(() => document.querySelector('video').currentTime)
   await pip.hover('video')
-  await pip.getByRole('button', { name: 'Forward 10 seconds' }).click()
+  await pip.getByRole('button', { name: 'Forward 5 seconds' }).click()
   await pip.waitForTimeout(800)
   const after = await pip.evaluate(() => document.querySelector('video').currentTime)
-  check(after - before > 5, 'its buttons work', `${before.toFixed(1)} → ${after.toFixed(1)}`)
+  check(after - before > 4, 'its buttons work', `${before.toFixed(1)} → ${after.toFixed(1)}`)
   await pip.screenshot({ path: `${SHOTS}/pip.png` })
 
   await pip.setViewportSize({ width: 640, height: 360 })

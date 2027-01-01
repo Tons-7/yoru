@@ -20,6 +20,7 @@ use crate::parts::card::Tone;
 use crate::parts::controls::{Choice, Pill, chip, field, filters, notice, page_tabs, pill, select};
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
+use crate::parts::settle::{arrives, folds, settle};
 use crate::parts::{Space, TARGET, icon, ring_inside};
 use crate::rules::search::{Chip, Filter, JAPANESE_ORDER, Query, SORTS, TOO_SHORT, link_in, sort_choices, too_short};
 use crate::state::{store, undo};
@@ -126,9 +127,8 @@ impl Browse {
         })
     }
 
-    pub(super) fn top_line(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn top_line(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let ink = look::of(cx).text;
-        let picking = self.luck.busy().cloned();
         let narrow = Space::of(window).narrow();
         let title = div()
             .id("page-title")
@@ -140,13 +140,12 @@ impl Browse {
             .when(!narrow, |title| {
                 title.h(u(TOP)).pr(u(8.)).flex().items_center().title_words().text_color(ink).child("Browse")
             });
-        let surprise = button("surprise", picking.clone().unwrap_or("Surprise me".into()))
+        let surprise = button("surprise", "Surprise me")
             .icon("shuffle")
-            .busy(picking.is_some())
-            .tip("A random anime that matches your filters")
+            .tip("Flip through random anime that match your filters")
             .on_click(cx.listener(|page, _, window, cx| page.surprise(window, cx)));
         let search = self.search(window, cx);
-        let under = self.under_field(cx);
+        let under = self.under_field(cx).into_iter().next();
         let aside = || div().tab_group().tab_index(1).flex_none().h(u(TOP)).flex().items_center();
         let end = if narrow { self.filters_button(true, cx).into_any_element() } else { surprise.into_any_element() };
         div()
@@ -164,19 +163,20 @@ impl Browse {
                     .max_w(u(FIELD))
                     .flex()
                     .flex_col()
-                    .gap(u(8.))
                     .child(search)
-                    .children(under),
+                    .child(folds("under-field", 8., under)),
             )
             .child(aside().ml_auto().child(end))
     }
 
-    fn search(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn search(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let page = cx.weak_entity();
         let words = field("browse-search", &self.words, "Search anime").search().tall().on_clear(move |window, cx| {
             page.update(cx, |page, cx| page.search_now(window, cx)).ok();
         });
-        let recent = self.recents_open(window, cx).then(|| self.recent(recent::list(cx), cx));
+        let open = self.recents_open(window, cx);
+        let part = arrives("recents", open, window, cx);
+        let recent = open.then(|| self.recent(recent::list(cx), part, cx));
         div()
             .id("search")
             .role(Role::Search)
@@ -296,11 +296,6 @@ impl Browse {
             let told = notice("link-failed", Tone::Bad, words).button(retry);
             told_all.push(told.into_any_element());
         }
-        if let Some(words) = self.luck.failed().cloned() {
-            let again = cx.listener(|page, _, window, cx| page.surprise(window, cx));
-            let told = notice("no-luck", Tone::Bad, words).button(button("luck-again", "Try again").on_click(again));
-            told_all.push(told.into_any_element());
-        }
         told_all
     }
 
@@ -321,7 +316,7 @@ impl Browse {
             })
     }
 
-    fn recent(&self, recent: Vec<String>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn recent(&self, recent: Vec<String>, part: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let look = look::of(cx).clone();
         let several = recent.len() > 1;
         let over = if look.plain || look.hover_row != look.float { look.hover_row } else { look.control };
@@ -400,7 +395,8 @@ impl Browse {
             .child(head)
             .children(rows);
         let grouped = div().tab_group().child(div().tab_group().child(panel));
-        deferred(div().absolute().left_0().top(u(UNDER_FIELD)).w_full().tab_group().child(grouped))
+        let top = UNDER_FIELD - 8. * (1. - part);
+        deferred(div().absolute().left_0().top(u(top)).w_full().opacity(part).tab_group().child(grouped))
     }
 
     fn after_forgetting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -499,20 +495,16 @@ impl Browse {
             }))
             .children((!narrow).then(|| self.filters_button(false, cx)))
             .child(sort)
-            .when(narrow, |tools| tools.child(div().flex_1()))
+            .when(narrow, |tools| {
+                let surprise = icon_button("surprise", "shuffle", "Surprise me")
+                    .usual()
+                    .on_click(cx.listener(|page, _, window, cx| page.surprise(window, cx)));
+                tools.child(div().flex_1()).child(surprise)
+            })
             .child(div().relative().flex_none().mr(u(-12.)).child(measured(&view_at)).child(
                 icon_button("view", "ellipsis", "View").opens(false).on_click(cx.listener(
                     move |page, _, window, cx| {
-                        let mut items = page.view_items(cx);
-                        if narrow {
-                            let own = cx.weak_entity();
-                            let pick = move |window: &mut Window, cx: &mut App| {
-                                own.update(cx, |page, cx| page.surprise(window, cx)).ok();
-                            };
-                            let note = "A random anime that matches your filters";
-                            items.insert(0, Item::run("Surprise me", pick).icon("shuffle").note(note));
-                        }
-                        layers::menu("View", items, At::UnderRight(view_at.get()), window, cx);
+                        layers::menu("View", page.view_items(cx), At::UnderRight(view_at.get()), window, cx);
                     },
                 )),
             ));
@@ -524,19 +516,21 @@ impl Browse {
             .py(u(4.))
             .flex()
             .flex_col()
-            .gap(u(8.))
             .map(|all| {
                 let quick = div().min_w_0().child(self.quick(cx));
                 if one_line {
                     let line = div().w_full().flex().items_center().gap(u(16.));
                     return all.child(line.child(quick.flex_1()).child(tools));
                 }
-                all.child(quick.w_full()).child(tools.w_full())
+                all.child(quick.w_full()).child(tools.w_full().pt(u(8.)))
             })
-            .when(!under.is_empty(), |all| {
-                let line = div().w_full().flex().flex_wrap().items_center().gap_x(u(8.));
-                all.child(line.children(under).children(clear))
-            })
+            .child(settle("chips", under.len() as u64, {
+                let line = (!under.is_empty()).then(|| {
+                    let line = div().w_full().pt(u(8.)).flex().flex_wrap().items_center().gap_x(u(8.));
+                    line.children(under).children(clear)
+                });
+                div().children(line)
+            }))
     }
 
     fn view_items(&self, cx: &App) -> Vec<Item> {

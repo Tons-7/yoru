@@ -49,6 +49,7 @@ pub struct Step {
     was: Moment,
     asked: bool,
     going: Option<Pick>,
+    given: String,
     audio: Option<Audio>,
     asking: Option<u64>,
     landing: Option<Instant>,
@@ -103,6 +104,7 @@ impl Step {
             was: Moment::default(),
             asked: false,
             going: None,
+            given: String::new(),
             audio: None,
             asking: None,
             landing: None,
@@ -137,7 +139,8 @@ impl Step {
 
     fn spot(&self, cx: &App) -> Spot {
         let session = self.session.read(cx);
-        let page = self.desk.read(cx).playing.pick();
+        let playing = &self.desk.read(cx).playing;
+        let (page, picked) = (playing.pick(), &playing.picked);
         let live = session.board().is_some_and(|board| board.status == Status::In);
         let room = session.room().map(|room| &room.state);
         Spot {
@@ -145,6 +148,7 @@ impl Step {
             in_room: live && room.is_some(),
             host: session.hosting(),
             can_pick: session.can_pick(),
+            picked_release: !picked.is_empty() && *picked != self.given,
             ..Spot::new(&page, room)
         }
     }
@@ -229,6 +233,7 @@ impl Step {
         let Some(pick) = go else { return };
         self.going = Some(pick.clone());
         let from = Some(self.session.read(cx).position());
+        self.given = spot.room_release.clone();
         self.order(Do::Open { pick, release: spot.room_release.clone(), from }, cx);
     }
 
@@ -309,6 +314,7 @@ impl Step {
         let from = Some(session.position());
         self.follower.invited();
         self.going = Some(pick.clone());
+        self.given = release.clone();
         self.order(Do::Open { pick, release, from }, cx);
     }
 
@@ -359,12 +365,23 @@ impl Step {
         let now = Instant::now();
         match did {
             Did::Played => self.told.playing = Some((true, now)),
-            Did::Paused => self.told.playing = Some((false, now)),
+            Did::Paused | Did::SteppedOut => self.told.playing = Some((false, now)),
             Did::Sought(to) => self.told.place = Some((to, now)),
+            Did::SteppedIn => {}
         }
-        let Some(side) = self.side(cx).filter(|_| self.together) else { return };
+        let side = self.side(cx).filter(|_| self.together);
         let mine = self.mine(cx);
         match did {
+            Did::SteppedOut => return self.step.steps_out(),
+            Did::SteppedIn => {
+                let all = self.step.steps_in(side.as_ref(), &mine);
+                return self.carry_out(all, cx);
+            }
+            _ => {}
+        }
+        let Some(side) = side else { return };
+        match did {
+            Did::SteppedOut | Did::SteppedIn => {}
             Did::Played => {
                 let then = self.step.played(&side, &mine);
                 self.carry_out(then, cx);

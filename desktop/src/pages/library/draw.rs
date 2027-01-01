@@ -9,8 +9,9 @@ use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::scroll::Scrollbar;
 
 use super::sift::{self, Line};
+use super::table::HEADER;
 use super::views::{self, HEAD, View};
-use super::{ACROSS, HEADING, Library, RIM, least_cover, line};
+use super::{ACROSS, DIM, HEADING, Library, RIM, least_cover, line};
 use crate::actions::{self, Thing};
 use crate::frame::CloseTop;
 use crate::look::{self, u};
@@ -20,6 +21,7 @@ use crate::parts::card::Tone;
 use crate::parts::controls::{notice, skeleton};
 use crate::parts::empty::{BROKEN, empty};
 use crate::parts::layers::At;
+use crate::parts::settle::{arrives, slot};
 use crate::parts::{BAR, Space};
 use crate::rules::library::{Step, Tracker, clear_filters, empty as nothing_words, search_whole_list};
 use crate::server::browse::Wanted;
@@ -30,6 +32,8 @@ use crate::state::places::{Browse, Place, Settings, Tab};
 use crate::state::store::Look;
 
 const ASIDE: f32 = 16.;
+const RISES: f32 = 12.;
+const SHIELD: f32 = 112.;
 
 impl Library {
     fn head(&self, bare: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -155,12 +159,18 @@ impl Library {
                 .into_any_element();
         }
         let waiting = skeleton("loading");
-        if self.grid {
+        let waiting = if self.grid {
             let lanes = space.columns(least_cover(&self.size, space.class), ACROSS);
-            waiting.covers(space.column(lanes, ACROSS), lanes * 4).into_any_element()
+            waiting.covers(space.column(lanes, ACROSS), lanes * 4)
         } else {
-            waiting.rows(56., (32., 48.), 20).into_any_element()
+            waiting.rows(56., (32., 48.), 20)
+        };
+        if !self.sectioned() {
+            let above = if self.grid { RIM } else { RIM + HEADER };
+            return div().pt(u(above)).child(waiting).into_any_element();
         }
+        let head = skeleton("loading-head").block(96., 16.);
+        div().child(div().h(u(HEADING)).flex().items_center().child(head)).child(waiting).into_any_element()
     }
 
     fn stuck(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -188,9 +198,9 @@ impl Library {
         )
     }
 
-    fn body(&self, space: Space, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.told.list.is_none() {
-            return div().flex_1().min_h_0().pt(u(8.)).child(self.waits(space, cx)).into_any_element();
+    fn body(&self, space: Space, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.told.list.is_none() || self.unsure() {
+            return div().flex_1().min_h_0().child(self.waits(space, cx)).into_any_element();
         }
         if self.roll.lines.is_empty() && !self.still_waits() {
             return div().flex_1().min_h_0().child(self.nothing(cx)).into_any_element();
@@ -201,7 +211,8 @@ impl Library {
         .track_scroll(&self.roll.scroll)
         .size_full();
         let header = (!self.grid).then(|| self.header(cx));
-        let old = self.still_waits();
+        let fresh = arrives("fresh", !self.still_waits(), window, cx);
+        let lit = (DIM + (1. - DIM) * fresh) * self.came();
         let whole = div()
             .id("library-list")
             .role(if self.grid { Role::List } else { Role::Table })
@@ -213,7 +224,7 @@ impl Library {
             .mr(u(-ASIDE))
             .overflow_hidden()
             .child(list)
-            .when(old, |all| all.opacity(0.5))
+            .when(lit < 1., |all| all.opacity(lit))
             .children(self.stuck(window, cx))
             .children(self.pull_box(cx))
             .child(self.roll.glide.wheel())
@@ -222,10 +233,15 @@ impl Library {
         div().flex_1().min_h_0().flex().flex_col().children(header).child(whole).into_any_element()
     }
 
-    fn bar(&self, space: Space, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.picked.on {
-            return None;
+    fn bar(&mut self, space: Space, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let on = self.picked.on;
+        let part = arrives("picking", on, window, cx);
+        if on {
+            self.bar = Some((self.picked_shows(), self.picked.hidden(&self.ids)));
+        } else if part == 0. {
+            self.bar = None;
         }
+        let (shows, hidden) = self.bar.clone()?;
         let page = cx.weak_entity();
         let run = |act: fn(&mut Self, &mut Context<Self>)| {
             let page = page.clone();
@@ -234,7 +250,7 @@ impl Library {
             }
         };
         let ran = page.clone();
-        let bar = actions::bar(Thing::Shows(self.picked_shows()), self.picked.hidden(&self.ids))
+        let bar = actions::bar(Thing::Shows(shows), hidden)
             .on_all(run(|page, cx| {
                 page.picked.all(&page.ids);
                 page.rebuild(cx);
@@ -251,10 +267,12 @@ impl Library {
             .absolute()
             .left(u(space.left()))
             .right(u(space.class.side()))
-            .bottom(u(4.))
+            .bottom(u(4. - RISES * (1. - part)))
+            .opacity(part)
             .flex()
             .justify_center()
-            .child(bar);
+            .child(bar)
+            .when(!on, |all| all.child(div().absolute().left_0().right_0().bottom_0().h(u(SHIELD)).occlude()));
         Some(made.into_any_element())
     }
 }
@@ -262,6 +280,9 @@ impl Library {
 impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.settle(window, cx);
+        if self.moving() {
+            window.request_animation_frame();
+        }
         self.end_sizing(cx);
         self.drift(window, cx);
         self.tell_scroll(cx);
@@ -273,7 +294,7 @@ impl Render for Library {
         let space = Space::of(window);
         let page = look::of(cx).page;
         let stale = self.stale_words(cx);
-        let bar = self.bar(space, cx);
+        let bar = self.bar(space, window, cx);
         let bare = self.told.list.is_some() && sift::bare(&self.counts, &self.place.shelf);
         let lines = (!bare).then(|| self.lines(space, cx));
         let body = self.body(space, window, cx);
@@ -301,7 +322,7 @@ impl Render for Library {
                     .flex_col()
                     .child(self.head(bare, window, cx))
                     .children(lines.map(|lines| div().flex_none().child(lines)))
-                    .children(stale.map(|stale| div().flex_none().pb(u(8.)).child(stale)))
+                    .child(div().flex_none().child(slot("stale", stale.map(|stale| div().pb(u(8.)).child(stale)))))
                     .child(body),
             )
             .children(bar)

@@ -7,7 +7,6 @@ use crate::server::episodes::Audio;
 use crate::server::library::Pick;
 use crate::server::room_board::{Line, LineKind, Pull, pull};
 use crate::server::rooms::{Act, Member, Presence, RoomState, Suggestion, Switch};
-use crate::server::stream::Stream;
 
 use super::watching::Sleep;
 
@@ -95,6 +94,7 @@ pub struct InStep {
     alone: bool,
     put_back: bool,
     failed: bool,
+    apart: bool,
 }
 
 impl InStep {
@@ -124,7 +124,22 @@ impl InStep {
         Do::Speed(1.)
     }
 
+    pub fn steps_out(&mut self) {
+        self.apart = true;
+    }
+
+    pub fn steps_in(&mut self, room: Option<&Side>, mine: &Mine) -> Vec<Do> {
+        let was_apart = std::mem::take(&mut self.apart);
+        match room.filter(|_| was_apart && mine.duration > 0.) {
+            Some(room) => self.room_changed(room, &Mine { paused: true, ..*mine }),
+            None => Vec::new(),
+        }
+    }
+
     pub fn room_changed(&mut self, room: &Side, mine: &Mine) -> Vec<Do> {
+        if self.apart {
+            return Vec::new();
+        }
         if mine.over(room) {
             let early = !mine.ended && mine.position < mine.duration - END_SLACK;
             let end = early.then_some(Do::Seek(mine.duration));
@@ -158,6 +173,7 @@ impl InStep {
     }
 
     pub fn played(&mut self, room: &Side, mine: &Mine) -> Option<Do> {
+        self.apart = false;
         if !room.playing {
             return Some(Do::Tell(Act::Play));
         }
@@ -166,7 +182,7 @@ impl InStep {
     }
 
     pub fn paused(&mut self, room: &Side, mine: &Mine) -> Option<Act> {
-        let own = room.playing && !mine.ended && !self.asleep(room);
+        let own = room.playing && !mine.ended && !self.apart && !self.asleep(room);
         own.then_some(Act::Pause(mine.position))
     }
 
@@ -204,10 +220,6 @@ impl InStep {
         self.failed = !arrived;
         first.then_some(NOT_REACHED)
     }
-}
-
-pub fn may_start(host: bool, room: Option<&Side>) -> bool {
-    host && !room.is_some_and(|room| !room.playing && room.position > 1.)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -347,25 +359,6 @@ impl Follower {
     }
 }
 
-pub fn file_of_yours(spot: &Spot, release: Option<&str>) -> bool {
-    spot.off() && spot.can_pick && release == Some("")
-}
-
-pub fn heard_audio(chosen: Audio, open: Option<&Stream>) -> Option<Audio> {
-    if matches!(chosen, Audio::Sub | Audio::Dub) {
-        return Some(chosen);
-    }
-    let stream = open?;
-    let track = usize::try_from(stream.audio_track).ok().and_then(|at| stream.audio.get(at));
-    let (language, title) = track.map_or(("", ""), |track| (track.language.as_str(), track.title.as_str()));
-    let english = ["en", "eng", "english"].iter().any(|name| language.eq_ignore_ascii_case(name));
-    let words = |title: &str| {
-        let mut words = title.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-        words.any(|word| word.eq_ignore_ascii_case("english") || word.eq_ignore_ascii_case("dub"))
-    };
-    Some(if english || language.is_empty() && words(title) { Audio::Dub } else { Audio::Sub })
-}
-
 pub fn audio_to_take(
     room: Option<Audio>,
     heard: Option<Audio>,
@@ -375,10 +368,6 @@ pub fn audio_to_take(
 ) -> Option<Audio> {
     let mine = heard.filter(|_| can_pick).unwrap_or(chosen);
     room.filter(|audio| *audio != mine || !can_pick && !settings_known)
-}
-
-pub fn drops_picked_release(can_pick: bool, was: Option<(&Pick, Audio)>, now: (&Pick, Audio)) -> bool {
-    !can_pick && was.is_some_and(|(at, audio)| at == now.0 && audio != now.1)
 }
 
 pub fn pick_audio(audio: Audio, in_room: bool, can_pick: bool) -> Result<Option<Act>, &'static str> {
@@ -668,6 +657,38 @@ mod tests {
         let host = Side { host: true, ..guest };
         assert_eq!(InStep::default().paused(&host, &mine(10.)), Some(Act::Pause(10.)));
         assert_eq!(step.paused(&host, &mine(10.)), None);
+    }
+
+    #[test]
+    fn a_phone_that_steps_out_pauses_alone_and_finds_the_room_again() {
+        let mut step = InStep::default();
+        let paused = Mine { paused: true, ..mine(10.) };
+        step.steps_out();
+        assert_eq!(step.paused(&side(true, 10.), &mine(10.)), None);
+        assert!(step.room_changed(&side(true, 40.), &paused).is_empty());
+        assert_eq!(step.steps_in(Some(&side(true, 40.)), &mine(10.)), [Do::Seek(40.), Do::Play]);
+        assert!(step.steps_in(Some(&side(true, 90.)), &paused).is_empty());
+        step.steps_out();
+        assert_eq!(step.steps_in(Some(&side(false, 40.)), &paused), [Do::Seek(40.), Do::Speed(1.)]);
+        step.steps_out();
+        assert!(step.steps_in(Some(&side(true, 40.)), &Mine::default()).is_empty());
+        assert_eq!(step.room_changed(&side(true, 10.), &paused), [Do::Play]);
+        step.steps_out();
+        assert_eq!(step.played(&side(true, 40.), &paused), Some(Do::Seek(40.)));
+        assert_eq!(step.paused(&side(true, 40.), &mine(40.)), Some(Act::Pause(40.)));
+    }
+
+    #[test]
+    fn an_invited_guest_keeps_a_release_picked_by_hand() {
+        let at = spot(pick(1, 1), pick(1, 1), false);
+        let at = Spot { room_release: "ab".into(), ..at };
+        let invited = |spot: &Spot| {
+            let mut follower = Follower::default();
+            follower.invited();
+            follower.look(spot).use_room_release
+        };
+        assert!(invited(&at));
+        assert!(!invited(&Spot { picked_release: true, ..at }));
     }
 
     #[test]

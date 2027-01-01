@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type ReactNode,
   type RefObject,
 } from 'react'
@@ -245,6 +246,8 @@ const SUB_SIZES = [
 ] as const
 const SIDEWAYS_KEY = 'yoru.sideways.hint'
 const RUN_MS = 700
+const ADDS_UP_MS = 1200
+const JUMP = 5
 const DELAY_STEP = 0.1
 const SUBTITLE_WAIT = 5000
 const OWN_TRACK = -1
@@ -998,6 +1001,7 @@ export function Player({
     smooth: smooth && {
       ...smooth,
       enabled: smooth.enabled && !elsewhere,
+      letters: !!stream && !subtitleTracks.length,
     },
   })
   const knownScreenHz = useKnownScreenHz()
@@ -1473,20 +1477,47 @@ export function Player({
     else video.pause()
   }, [video, castPlayPause])
 
+  const [flash, setFlash] = useState<{ back: boolean; total: number; press: number } | null>(null)
+  const moved = useRef(0)
+  const flashTimer = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(flashTimer.current), [])
+  const addUp = useCallback((delta: number, by: number) => {
+    moved.current += by
+    const total = Math.round(moved.current)
+    setFlash((last) => ({ back: total === 0 ? delta < 0 : total < 0, total, press: (last?.press ?? 0) + 1 }))
+    window.clearTimeout(flashTimer.current)
+    flashTimer.current = window.setTimeout(() => {
+      setFlash(null)
+      moved.current = 0
+    }, ADDS_UP_MS)
+  }, [])
+
   const seekBy = useCallback(
     (delta: number) => {
+      const within = (from: number, length: number) => Math.max(0, Math.min(length, from + delta))
       if (castingRef.current) {
         const r = remoteRef.current
-        castSeek(Math.max(0, Math.min(r.duration || Infinity, r.time + delta)))
+        const to = within(r.time, r.duration || Infinity)
+        castSeek(to)
+        addUp(delta, to - r.time)
         return true
       }
       const shown = stillRef.current
-      if (shown) return seekStill(Math.max(0, Math.min(shown.duration, shown.at + delta)))
+      if (shown) {
+        const to = within(shown.at, shown.duration)
+        if (!seekStill(to)) return false
+        addUp(delta, to - shown.at)
+        return true
+      }
       if (!video || !(video.duration > 0)) return false
-      jump(video, Math.max(0, Math.min(video.duration, video.currentTime + delta)))
+      const from = video.currentTime
+      const to = within(from, video.duration)
+      jump(video, to)
+      setTime(halfSecond(video))
+      addUp(delta, to - from)
       return true
     },
-    [video, castSeek, seekStill],
+    [video, castSeek, seekStill, addUp],
   )
   const seekToShare = useCallback(
     (share: number) => {
@@ -1517,8 +1548,8 @@ export function Player({
     const handlers: Array<[MediaSessionAction, MediaSessionActionHandler | null]> = [
       ['play', () => (castingRef.current ? remoteRef.current.paused && castPlayPause() : void video.play().catch(() => {}))],
       ['pause', () => (castingRef.current ? !remoteRef.current.paused && castPlayPause() : video.pause())],
-      ['seekbackward', (d) => seekBy(-(d.seekOffset ?? 10))],
-      ['seekforward', (d) => seekBy(d.seekOffset ?? 10)],
+      ['seekbackward', (d) => seekBy(-(d.seekOffset ?? JUMP))],
+      ['seekforward', (d) => seekBy(d.seekOffset ?? JUMP)],
       ['seekto', (d) => d.seekTime !== undefined && (castingRef.current ? castSeek(d.seekTime) : jump(video, d.seekTime))],
       ['nexttrack', hasNext ? () => onNextRef.current?.('media') : null],
       ['previoustrack', hasPrevious ? () => onPreviousRef.current?.() : null],
@@ -1632,10 +1663,7 @@ export function Player({
   }, [controlsVisible, video])
   const hiddenAtTouch = useRef(false)
   const touchBegan = useRef<EventTarget | null>(null)
-  const [flash, setFlash] = useState<{ dir: 'back' | 'forward'; total: number } | null>(null)
-  const run = useRef<{ dir: 'back' | 'forward'; total: number; at: number } | null>(null)
-  const flashTimer = useRef<number | undefined>(undefined)
-  useEffect(() => () => window.clearTimeout(flashTimer.current), [])
+  const run = useRef<{ dir: 'back' | 'forward'; at: number } | null>(null)
   const pendingTap = useRef<number | undefined>(undefined)
   useEffect(() => () => window.clearTimeout(pendingTap.current), [])
   const hideTimer = useRef<number | undefined>(undefined)
@@ -1661,18 +1689,7 @@ export function Player({
       const more = !!going && side && going.dir === dir && now - going.at < RUN_MS
       if (more || (now - prev.at < 300 && Math.abs(prev.x - x) < 0.2 && side)) {
         window.clearTimeout(pendingTap.current)
-        if (!seekBy(dir === 'back' ? -10 : 10)) {
-          lastTap.current = { at: 0, x }
-          return
-        }
-        const total = more ? going.total + 10 : 10
-        run.current = { dir, total, at: now }
-        setFlash({ dir, total })
-        window.clearTimeout(flashTimer.current)
-        flashTimer.current = window.setTimeout(() => {
-          setFlash(null)
-          run.current = null
-        }, RUN_MS)
+        if (seekBy(dir === 'back' ? -JUMP : JUMP)) run.current = { dir, at: now }
         lastTap.current = { at: 0, x }
         return
       }
@@ -2455,18 +2472,37 @@ export function Player({
         </div>
       )}
 
-      {flash && (
+      {flash && (touch || mini || casting || !barShown) && (
         <div
           aria-hidden
           className={cx(
-            'pointer-events-none absolute inset-y-0 z-10 grid w-[38%] place-items-center bg-white/10',
-            flash.dir === 'back' ? 'left-0 rounded-r-[50%]' : 'right-0 rounded-l-[50%]',
+            'pointer-events-none absolute inset-y-0 flex w-[38%] animate-[fade-in_140ms_ease-out] items-center text-white [filter:drop-shadow(0_0_1.5px_rgb(0_0_0/0.9))]',
+            casting ? 'z-30' : 'z-10',
+            !mini && 'max-sm:pb-12',
+            touch && 'bg-white/10',
+            flash.back ? 'left-0 rounded-r-[50%]' : 'right-0 justify-end rounded-l-[50%]',
           )}
         >
-          <span className="rounded-full bg-base-950/70 px-4 py-2 text-sm font-semibold text-white tabular-nums">
-            {flash.dir === 'back' ? '−' : '+'}
-            {flash.total} s
-          </span>
+          <div
+            className={cx(
+              'flex items-center gap-1.5 px-12 max-sm:w-19 max-sm:flex-col max-sm:gap-0 max-sm:px-0',
+              !flash.back && 'flex-row-reverse',
+            )}
+          >
+            <span
+              className="relative size-7 shrink-0"
+              style={{ '--shoot': flash.back ? '-22px' : '22px' } as CSSProperties}
+            >
+              <SeekArrow back={flash.back} />
+              <span key={flash.press} className="absolute inset-0 animate-[shoot_450ms_ease-out_both]">
+                <SeekArrow back={flash.back} />
+              </span>
+            </span>
+            <span className="text-[26px] leading-8 font-bold tabular-nums">
+              {flash.total > 0 ? '+' : flash.total < 0 ? '−' : ''}
+              {Math.abs(flash.total)}
+            </span>
+          </div>
         </div>
       )}
 
@@ -2542,6 +2578,7 @@ export function Player({
             skips={skips}
             streamId={stream?.id}
             video={video}
+            flash={touch ? null : flash}
             onSeek={(t) => video && !seekStill(t) && jump(video, t)}
             onDrag={holdForScrub}
           />
@@ -2553,10 +2590,10 @@ export function Player({
               <IconButton label={playing ? 'Pause' : 'Play'} hint={keyHint('play')} onClick={togglePlay}>
                 {playing ? <PauseIcon /> : <PlayIcon />}
               </IconButton>
-              <IconButton label="Back 10 seconds" hint={keyHint('back10')} onClick={() => seekBy(-10)}>
+              <IconButton label="Back 5 seconds" hint={keyHint('back5')} onClick={() => seekBy(-JUMP)}>
                 <SeekIcon back />
               </IconButton>
-              <IconButton label="Forward 10 seconds" hint={keyHint('forward10')} onClick={() => seekBy(10)}>
+              <IconButton label="Forward 5 seconds" hint={keyHint('forward5')} onClick={() => seekBy(JUMP)}>
                 <SeekIcon />
               </IconButton>
             </>
@@ -2746,13 +2783,13 @@ export function Player({
             controlsVisible ? 'opacity-100' : 'opacity-0',
           )}
         >
-          <RoundButton label="Back 10 seconds" onClick={() => seekBy(-10)} live={controlsVisible}>
+          <RoundButton label="Back 5 seconds" onClick={() => seekBy(-JUMP)} live={controlsVisible}>
             <SeekIcon back />
           </RoundButton>
           <RoundButton label={playing ? 'Pause' : 'Play'} onClick={togglePlay} live={controlsVisible} big>
             {playing ? <PauseIcon /> : <PlayIcon />}
           </RoundButton>
-          <RoundButton label="Forward 10 seconds" onClick={() => seekBy(10)} live={controlsVisible}>
+          <RoundButton label="Forward 5 seconds" onClick={() => seekBy(JUMP)} live={controlsVisible}>
             <SeekIcon />
           </RoundButton>
         </div>
@@ -2892,6 +2929,7 @@ function Scrubber({
   skips,
   streamId,
   video,
+  flash,
   onSeek,
   onDrag,
 }: {
@@ -2900,6 +2938,7 @@ function Scrubber({
   skips: SkipRange[]
   streamId?: string
   video: HTMLVideoElement | null
+  flash: { back: boolean; total: number; press: number } | null
   onSeek: (t: number) => void
   onDrag: (on: boolean) => void
 }) {
@@ -2997,6 +3036,30 @@ function Scrubber({
         style={{ left: `${percent}%` }}
       />
 
+      {flash && !dragging && (
+        <div
+          aria-hidden
+          className="pointer-events-none absolute top-1/2 h-[30px] w-20 -translate-x-1/2 -translate-y-1/2"
+          style={{ left: `clamp(40px, ${percent}%, 100% - 40px)` }}
+        >
+          <div className="size-full animate-[stretch_130ms_ease-out]">
+            <div
+              key={flash.press}
+              className={cx(
+                'flex size-full animate-[nudge_260ms_ease-out] items-center justify-center gap-0.5 rounded-full bg-white text-[15px] font-semibold text-black tabular-nums',
+                !flash.back && 'flex-row-reverse',
+              )}
+            >
+              <span className="[&_svg]:size-4">
+                <SeekArrow back={flash.back} />
+              </span>
+              {flash.total > 0 ? '+' : flash.total < 0 ? '−' : ''}
+              {Math.abs(flash.total)}
+            </div>
+          </div>
+        </div>
+      )}
+
       {at !== null && duration > 0 && (
         <ScrubPreview at={at} time={hoverTime} sheet={sheet} skips={skips} />
       )}
@@ -3064,7 +3127,7 @@ function ScrubPreview({
 
   return (
     <div
-      className="pointer-events-none absolute bottom-8 -translate-x-1/2"
+      className="pointer-events-none absolute bottom-10 -translate-x-1/2"
       style={{ left: `clamp(${(sheet?.width ?? 80) / 2}px, ${at * 100}%, calc(100% - ${(sheet?.width ?? 80) / 2}px))` }}
     >
       <div className="overflow-hidden rounded-md bg-base-950/90 shadow-lift ring-1 ring-white/15">
@@ -4527,10 +4590,10 @@ function useKeyboard({
           togglePlay()
           break
         case 'back5':
-          seekBy(-5)
+          seekBy(-JUMP)
           break
         case 'forward5':
-          seekBy(5)
+          seekBy(JUMP)
           break
         case 'back10':
           seekBy(-10)
@@ -4712,6 +4775,14 @@ function ChevronDownIcon() {
   )
 }
 
+function SeekArrow({ back }: { back: boolean }) {
+  return (
+    <svg viewBox="0 0 24 24" className="size-7" aria-hidden>
+      <path d={back ? 'm15 18-6-6 6-6' : 'm9 18 6-6-6-6'} {...stroke} strokeWidth={2.4} />
+    </svg>
+  )
+}
+
 function MoreIcon() {
   return (
     <svg viewBox="0 0 24 24" className="size-5" aria-hidden>
@@ -4746,7 +4817,7 @@ function SeekIcon({ back }: { back?: boolean }) {
         <path d="M4 7v5h5" {...stroke} strokeWidth={1.5} />
       </g>
       <text x="12" y="12.5" textAnchor="middle" dominantBaseline="central" fontSize="7.5" fontWeight="700" fill="currentColor">
-        10
+        5
       </text>
     </svg>
   )

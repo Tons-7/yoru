@@ -1,9 +1,9 @@
 use gpui::{Context, Entity, Task};
 
-use super::desk::{Desk, Words};
+use super::desk::{Desk, Playing, Words};
 use super::work::ask;
 use crate::state::store::Change;
-use crate::state::undo;
+use crate::state::{saved, undo};
 
 const KEPT_FAILED: &str = "The file shows now, but Yoru couldn't keep it for next time";
 const FORGOTTEN: &str = "This episode won't load that file again";
@@ -19,6 +19,10 @@ pub struct Keeper {
 
 fn comes_back(picked: Option<((i64, i64), Words)>, episode: (i64, i64)) -> bool {
     picked.is_none_or(|(at, words)| at != episode || words == Words::Own)
+}
+
+fn shows_in(playing: &Playing) -> String {
+    if playing.saved { format!("saved {} {}", playing.show, playing.episode) } else { playing.stream.clone() }
 }
 
 impl Keeper {
@@ -47,15 +51,24 @@ impl Keeper {
             (self.file, self.kept) = (None, false);
             self.reading = match now {
                 (0, _) => Task::ready(()),
-                (show, episode) => ask(
-                    cx,
-                    move |yoru| yoru.own_subtitle(show, episode),
-                    |keeper, got, cx| {
-                        if let Some(kept) = got.ok().flatten() {
-                            keeper.found(kept.name, kept.ass, cx);
-                        }
-                    },
-                ),
+                (show, episode) => {
+                    let (here, alone) = (saved::own_subtitle(now, cx), saved::cut_off(cx));
+                    ask(
+                        cx,
+                        move |yoru| match here {
+                            Some(here) if alone => Ok(here()),
+                            here => yoru.own_subtitle(show, episode).or_else(|fault| match here {
+                                Some(here) if fault.passes() => Ok(here()),
+                                _ => Err(fault),
+                            }),
+                        },
+                        |keeper, got, cx| {
+                            if let Some(kept) = got.ok().flatten() {
+                                keeper.found(kept.name, kept.ass, cx);
+                            }
+                        },
+                    )
+                }
             };
             cx.notify();
         }
@@ -70,13 +83,13 @@ impl Keeper {
 
     fn show_again(&mut self, cx: &mut Context<Self>) {
         let desk = self.desk.read(cx);
-        let stream = &desk.playing.stream;
-        if !desk.tracks.ready || desk.cannot.files.is_some() || stream.is_empty() || self.shown_in == *stream {
+        let stream = shows_in(&desk.playing);
+        if !desk.tracks.ready || desk.cannot.files.is_some() || stream.is_empty() || self.shown_in == stream {
             return;
         }
         let Some((name, ass)) = self.file.clone() else { return };
         let wanted = comes_back(desk.picked, self.episode);
-        self.shown_in = stream.clone();
+        self.shown_in = stream;
         if wanted {
             self.desk.update(cx, |desk, cx| desk.show_script(Words::Own, name, ass, cx));
         }
@@ -84,7 +97,7 @@ impl Keeper {
 
     pub fn take(&mut self, name: String, ass: String, cx: &mut Context<Self>) {
         self.reading = Task::ready(());
-        self.shown_in = self.desk.read(cx).playing.stream.clone();
+        self.shown_in = shows_in(&self.desk.read(cx).playing);
         (self.file, self.kept) = (Some((name.clone(), ass.clone())), false);
         self.desk.update(cx, |desk, cx| desk.show_script(Words::Own, name.clone(), ass.clone(), cx));
         let (at, keeper) = (self.episode, cx.weak_entity());
@@ -124,6 +137,14 @@ impl Keeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_copy_shows_the_kept_file_without_a_stream() {
+        let playing =
+            |saved, stream: &str| Playing { show: 7, episode: 3, saved, stream: stream.into(), ..Playing::default() };
+        assert_eq!(shows_in(&playing(true, "")), "saved 7 3");
+        assert_eq!(shows_in(&playing(false, "7-3")) + &shows_in(&playing(false, "")), "7-3");
+    }
 
     #[test]
     fn a_kept_file_comes_back_unless_something_else_was_picked() {

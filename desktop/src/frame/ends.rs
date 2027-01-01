@@ -8,11 +8,12 @@ use super::Frame;
 use crate::look::{self, Class, u};
 use crate::parts::button::icon_button;
 use crate::parts::glide::Glide;
-use crate::parts::{DOCK_ROOM, Space, below, docked, toast};
+use crate::parts::{DOCK_ROOM, Space, below, docked, on_phone, toast};
 use crate::player::device;
 
 const EDGE: f32 = 24.;
 const CORNER: f32 = 16.;
+const FAR: f32 = 4.;
 const COMES: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +39,10 @@ fn place(rolls: &[Roll]) -> Option<Place> {
         top: rolls.iter().all(|roll| roll.seen < EDGE),
         bottom: rolls.iter().all(|roll| roll.seen > roll.room - EDGE),
     })
+}
+
+fn far(rolls: &[Roll]) -> bool {
+    rolls.iter().any(|roll| roll.window > 0. && roll.seen > roll.window * FAR)
 }
 
 fn measured(glide: &Glide) -> Roll {
@@ -68,7 +73,7 @@ impl Frame {
             return None;
         }
         let rolls: Vec<Roll> = self.page()?.rolls(cx).iter().map(measured).collect();
-        let place = place(&rolls)?;
+        let place = place(&rolls).filter(|_| !on_phone() || far(&rolls))?;
         let look = look::of(cx).clone();
         let small = Space::of(window).class == Class::S;
         let bar = if docked() { DOCK_ROOM } else { 0. };
@@ -101,8 +106,16 @@ impl Frame {
             .border_color(look.line)
             .shadow(look.floating())
             .child(button("to-top", "chevron-up", "Scroll to top", false, place.top, cx))
-            .child(div().w(u(20.)).h(gpui::px(1.)).bg(look.line))
-            .child(button("to-bottom", "chevron-down", "Scroll to bottom", true, place.bottom, cx))
+            .when(!on_phone(), |all| {
+                all.child(div().w(u(20.)).h(gpui::px(1.)).bg(look.line)).child(button(
+                    "to-bottom",
+                    "chevron-down",
+                    "Scroll to bottom",
+                    true,
+                    place.bottom,
+                    cx,
+                ))
+            })
             .test_support();
         let still = cx.reduce_motion();
         let buttons = if still {
@@ -133,6 +146,7 @@ mod tests {
         assert_eq!(place(&[roll(8990., 9000.)]), Some(Place { top: false, bottom: true }));
         assert_eq!(place(&[roll(400., 600.)]), Some(Place { top: false, bottom: false }));
         assert_eq!(place(&[]), None);
+        assert!(!far(&[roll(3900., 9000.)]) && far(&[roll(4100., 9000.)]));
     }
 
     #[test]

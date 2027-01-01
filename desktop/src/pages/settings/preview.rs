@@ -8,8 +8,10 @@ use super::bits::{answer, ear, gone, item, small, stack, told};
 use super::facts::Ground;
 use super::own;
 use crate::actions::{Choose, Show, choose_release};
+use crate::look::u;
 use crate::parts::button::button;
 use crate::parts::card::Tone;
+use crate::parts::settle::{Beneath as _, under};
 use crate::rules::activity::size;
 use crate::server::downloads::{TakeRelease, Taken};
 use crate::server::library::Pick;
@@ -143,11 +145,12 @@ impl Render for Trial {
             })
             .collect();
         let changed = "The rules changed since this preview. Preview again to see what they do.";
+        let above = if old || nothing { 8. } else { 0. };
         stack()
             .when(old, |all| all.child(told("preview-old", Tone::Wait, changed, cx)))
             .when(nothing, |all| all.child(small("No show has auto-download on.", cx)))
-            .children(answer(ID, cx))
-            .child(div().w_full().children(made))
+            .beneath(under("answer", above, answer(ID, cx)))
+            .when(!made.is_empty(), |all| all.child(div().w_full().pt(u(above)).children(made)))
     }
 }
 

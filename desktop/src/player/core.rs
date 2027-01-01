@@ -19,18 +19,19 @@ use super::panels::desk::QUALITY;
 use super::wires::OWN_FILE;
 use crate::nav;
 use crate::rules::activity::{self, SpeedUnit};
-use crate::rules::options::{self, AwayCard, AwayWords, Net, Sitting, Streaming};
+use crate::rules::options::{self, AwayCard, AwayWords, Crossed, Net, Sitting, Streaming};
 use crate::rules::skipping::{self, Choice, Skipper};
 use crate::rules::watching::{
     self, Ahead, Around, By, Ended, Habits, Progress, Refused, Sleep, Unattended, has_arrived, loaded_again,
 };
 use crate::server::episodes::{Audio, Skip, Skips};
 use crate::server::live::{Stale, Topic};
+use crate::server::relay;
 use crate::server::settings::Prefs;
 use crate::server::stream::{Health, Loaded, Stream};
 use crate::server::watch::{Arrived, Media, Opened};
 use crate::server::watching::{LookedAgain, Outside, Session, Stage as Finding};
-use crate::server::{Client, Fault, Trouble};
+use crate::server::{Client, Fault, Reply, Trouble};
 use crate::state::fetching::{AccessNow, AfterEpisode, EpisodeList, PrefsOf, SeasonsOf, ShowPage, SkipTimes};
 use crate::state::places::Watch as Place;
 use crate::state::saved::{self, Held};
@@ -57,8 +58,11 @@ const NEVER: i64 = i64::MAX;
 const LAST_ERRANDS: Duration = Duration::from_secs(20);
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 const ON_MOBILE: &str = "yoru.mobileData";
+const ON_MOBILE_NOW: &str = "Now on mobile data";
+const AWAY_NOW: &str = "Now away from home";
 const TITLES_SOON: i64 = 10_000;
 const TITLES_GROW: i64 = 30_000;
+const TITLES_LATE: &str = "Couldn't load the subtitles. Still trying.";
 const LEAST_LEFT: f64 = 120.;
 const USUAL_MINUTES: i64 = 24;
 const SWITCHING: &str = "Switching quality";
@@ -90,6 +94,8 @@ pub enum Said {
     Notice(SharedString),
     Sought(f64),
     Paused,
+    SteppedOut,
+    SteppedIn,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,6 +139,8 @@ struct Quality {
     word: String,
     sitting: Option<Sitting>,
     asking: Option<(AwayCard, f64, bool)>,
+    stopped: bool,
+    told: bool,
     line: Line,
     lowered: Option<&'static str>,
     lowerings: u32,
@@ -192,6 +200,7 @@ struct Run {
     slept: bool,
     settled: bool,
     titles_picked: bool,
+    titles_told: bool,
     start_at: f64,
     from: Option<f64>,
     downloading: bool,
@@ -286,6 +295,16 @@ fn languages_wanted(chosen: Option<Vec<String>>) -> Vec<String> {
     chosen.filter(|chosen| !chosen.is_empty()).unwrap_or_else(|| vec!["en".to_string()])
 }
 
+pub fn titles_from(prefs: Option<&Prefs>) -> (Vec<String>, WithDub) {
+    let languages = languages_wanted(prefs.map(|prefs| prefs.list("subtitle.languages")));
+    let with_dub = match prefs.map(|prefs| prefs.word("subtitle.with_dub")) {
+        Some("off") => WithDub::Off,
+        Some("same") => WithDub::Same,
+        _ => WithDub::Signs,
+    };
+    (languages, with_dub)
+}
+
 impl Run {
     fn new(place: Option<&Place>, now: i64) -> Self {
         let (show, episode) = place.map_or((0, 0), |place| (place.show, place.episode));
@@ -326,6 +345,7 @@ impl Run {
             slept: false,
             settled: false,
             titles_picked: false,
+            titles_told: false,
             start_at: 0.,
             from: None,
             downloading: false,
@@ -533,14 +553,7 @@ impl Core {
     }
 
     fn titles_wanted(&self, cx: &App) -> (Vec<String>, WithDub) {
-        let prefs = self.prefs(cx);
-        let languages = languages_wanted(prefs.as_ref().map(|prefs| prefs.list("subtitle.languages")));
-        let with_dub = match prefs.as_ref().map(|prefs| prefs.word("subtitle.with_dub")) {
-            Some("off") => WithDub::Off,
-            Some("same") => WithDub::Same,
-            _ => WithDub::Signs,
-        };
-        (languages, with_dub)
+        titles_from(self.prefs(cx).as_deref())
     }
 
     pub fn made(&self) -> Option<&Stream> {
@@ -613,14 +626,17 @@ impl Core {
         let (Some(made), Some(track)) = (self.run.made.clone(), self.run.titles) else { return };
         let served = made.subtitles.iter().find(|served| !served.pictures && served.index == i64::from(track));
         let Some(url) = served.map(|served| served.url.clone()) else { return };
+        if let Some(held) = self.run.held.clone() {
+            return self.read_held_titles(&held, track, url, cx);
+        }
         let at = if self.run.settled { self.status.seconds } else { self.starts_at() };
         let whole = made.complete || self.run.health.as_ref().is_some_and(|health| health.complete);
         let fonts = self.quality.fonts.clone().unwrap_or_default();
         let read = move |yoru: &Client| {
             let script = converted::script(yoru, &url, at)?;
-            Some(converted::with_fonts(script, &fonts))
+            Ok(script.map(|script| converted::with_fonts(script, &fonts)))
         };
-        self.poll(read, move |core, script, _| core.heard_titles(track, script, whole), cx);
+        self.poll(read, move |core, script, cx| core.heard_titles(track, script, whole, cx), cx);
         if self.quality.fonts.is_some() || std::mem::replace(&mut self.run.fonts_asked, true) {
             return;
         }
@@ -631,13 +647,18 @@ impl Core {
                 core.load_titles(cx);
             }
         };
-        self.poll(move |yoru| converted::fonts(yoru, &id, &gone), then, cx);
+        self.poll(move |yoru| converted::fonts(yoru, &id, &gone, &|| ()), then, cx);
     }
 
-    fn heard_titles(&mut self, track: i32, script: Option<Script>, whole: bool) {
+    fn heard_titles(&mut self, track: i32, told: Reply<Option<Script>>, whole: bool, cx: &mut Context<Self>) {
         if self.run.titles != Some(track) {
             return;
         }
+        let refused = told.as_ref().is_err_and(|fault| !fault.away());
+        if refused && !std::mem::replace(&mut self.run.titles_told, true) {
+            cx.emit(Said::Notice(TITLES_LATE.into()));
+        }
+        let script = told.ok().flatten();
         self.run.due.titles = match (&script, whole) {
             (None, _) => clock() + TITLES_SOON,
             (Some(_), false) => clock() + TITLES_GROW,
@@ -684,7 +705,87 @@ impl Core {
 
     pub fn sit(&mut self, sitting: Sitting, cx: &mut Context<Self>) {
         (self.quality.sitting, self.quality.asking) = (Some(sitting), None);
+        if std::mem::take(&mut self.quality.stopped) {
+            if self.room.on {
+                cx.emit(Said::SteppedIn);
+            } else {
+                self.set_playing(true, cx);
+            }
+        }
         cx.notify();
+    }
+
+    pub fn waits_for_wifi(&self) -> bool {
+        self.quality.stopped
+    }
+
+    pub fn not_now(&mut self, cx: &mut Context<Self>) -> bool {
+        let leaves = self.asks() && !self.quality.stopped;
+        if self.quality.stopped {
+            self.quality.asking = None;
+            cx.notify();
+        }
+        leaves
+    }
+
+    fn ask_on_wifi(&mut self) {
+        if self.quality.asking.is_none() {
+            let size = self.session().map_or(0., |session| session.size as f64);
+            self.quality.asking = Some((AwayCard::WifiOnly, size, false));
+        }
+    }
+
+    fn watch_network(&mut self, status: &Status, cx: &mut Context<Self>) {
+        if self.run.step == Step::Settings && self.asks() && self.streaming(cx).card.is_none() {
+            self.quality.asking = None;
+            return cx.notify();
+        }
+        let here = self.yoru.is_here();
+        let whole = here && self.run.loaded.as_ref().is_some_and(|loaded| loaded.complete);
+        let over = status.ended || self.run.ended.is_some();
+        if self.run.step != Step::Ready || self.place().is_none() || self.run.held.is_some() || whole || over {
+            return;
+        }
+        let net = Net { alone: here, away: self.away(cx), mobile: shell::on_mobile() };
+        match options::crossed(&self.streaming(cx), net, self.quality.stopped, self.quality.told) {
+            Crossed::Nothing => {}
+            Crossed::Back => {
+                self.quality.told = false;
+                undo::withdraw(ON_MOBILE, cx);
+                if std::mem::take(&mut self.quality.stopped) {
+                    self.quality.asking = None;
+                    cx.emit(Said::SteppedIn);
+                }
+                cx.notify();
+            }
+            Crossed::Stops => {
+                let played = self.plays();
+                self.quality.stopped = true;
+                if played {
+                    self.set_playing(false, cx);
+                }
+                if self.room.on {
+                    cx.emit(Said::SteppedOut);
+                }
+                if played || self.room.on {
+                    self.ask_on_wifi();
+                }
+                cx.notify();
+            }
+            Crossed::Goes { smaller } => {
+                self.quality.told = true;
+                let now = if net.mobile == Some(true) { ON_MOBILE_NOW } else { AWAY_NOW };
+                if smaller {
+                    let core = cx.weak_entity();
+                    let sit = move |cx: &mut App| {
+                        core.update(cx, |core, cx| core.sit(Sitting::Saver, cx)).ok();
+                    };
+                    undo::suggest_for(ON_MOBILE, now, "Data saver", sit, cx);
+                } else {
+                    cx.emit(Said::Notice(now.into()));
+                }
+            }
+        }
     }
 
     fn keep_original(&mut self, cx: &mut Context<Self>) {
@@ -692,13 +793,17 @@ impl Core {
         cx.notify();
     }
 
-    fn open_here_again(&mut self, cx: &mut Context<Self>) {
+    pub fn plays_saved(&self) -> bool {
+        self.run.held.is_some()
+    }
+
+    pub fn open_here_again(&mut self, cx: &mut Context<Self>) {
         let playing = self.moving();
         self.restart(None, move |run| run.still = !playing, playing, cx);
     }
 
     fn measures(&self, status: &Status) -> (i64, f64, bool) {
-        if let Some(made) = self.made() {
+        if let Some(made) = self.made().filter(|_| !self.plays_saved()) {
             let heard = usize::try_from(made.audio_track).ok().and_then(|at| made.audio.get(at));
             let height = made.video.as_ref().map_or(0, |video| video.height);
             return (height, made.duration, heard.is_some_and(|sound| sound.codec == "flac"));
@@ -723,7 +828,8 @@ impl Core {
 
     fn watch_line(&mut self, status: &Status, now: i64, cx: &mut Context<Self>) {
         let live = matches!(self.run.step, Step::Loading | Step::Ready) && self.run.ended.is_none() && !status.ended;
-        if self.yoru.is_here() || self.place().is_none() || self.run.held.is_some() || !live {
+        let waits = self.quality.stopped || self.run.opened.is_none();
+        if self.yoru.is_here() || self.place().is_none() || self.run.held.is_some() || !live || waits {
             return;
         }
         let word = device::of(cx).word(QUALITY);
@@ -746,6 +852,17 @@ impl Core {
         }
     }
 
+    fn video_rate(&self, length: f64) -> f64 {
+        let asked = self.run.asked.as_deref().filter(|_| self.run.made.is_some());
+        asked.map_or(self.bitrate(length), options::step_rate)
+    }
+
+    pub fn network(&self, length: f64) -> Option<f64> {
+        let far = !self.yoru.is_here() && self.run.held.is_none();
+        let rate = Some(self.video_rate(length)).filter(|rate| far && *rate > 0.)?;
+        self.quality.line.pace().filter(|pace| *pace > 0.).map(|pace| pace * rate / 1e6)
+    }
+
     fn lower(&mut self, status: &Status, cx: &mut Context<Self>) {
         let auto = matches!(self.quality.word.as_str(), "" | "auto");
         let refused = self.run.asked.is_some() && self.run.made.is_none();
@@ -755,7 +872,7 @@ impl Core {
         let (height, length, lossless) = self.measures(status);
         let bitrate = if lossless { 0. } else { self.bitrate(length) };
         let asked = self.run.asked.as_deref();
-        let now = asked.filter(|_| self.run.made.is_some()).map_or(self.bitrate(length), options::step_rate);
+        let now = self.video_rate(length);
         let line = self.quality.line.pace().filter(|_| now > 0.).map(|pace| pace * now);
         let Some(step) = options::lower_step(asked, height, bitrate, line) else { return };
         let shown = status.tracks.iter().find(|track| Some(track.index) == status.titles);
@@ -847,7 +964,9 @@ impl Core {
             _ => Voice::Either,
         };
         self.drop_screen(cx);
-        let headers = if self.run.made.is_some() { link::signed(self.yoru.place()) } else { String::new() };
+        let signs = self.run.made.is_some() && !self.plays_saved();
+        let headers = if signs { link::signed(self.yoru.place()) } else { String::new() };
+        let (url, headers) = relay::through(&self.yoru, url, headers);
         self.from = Some(Source {
             url,
             headers,
@@ -942,7 +1061,8 @@ impl Core {
 
     fn find(&mut self, cx: &mut Context<Self>) {
         let Some(place) = self.place().cloned() else { return };
-        let held = if saved::cut_off(cx) { self.find_held(cx) } else { None };
+        let alone = saved::cut_off(cx);
+        let held = if alone || self.takes_saved() { self.find_held(cx) } else { None };
         let Some(prefs) = self.prefs(cx).or_else(|| held.as_ref().map(|held| held.prefs.clone())) else { return };
         let access = self.follow.as_ref().and_then(|follow| follow.access.as_ref());
         let asks = self.asks() || access.is_some_and(|access| matches!(access.look(cx), Look::Loading));
@@ -956,7 +1076,10 @@ impl Core {
         self.run.wants_play = opens && !waits && !self.room.follows();
         self.run.slept = opens && waits;
         if let Some(held) = held {
-            return self.play_held(held, cx);
+            if alone || self.run.from.is_some() {
+                return self.play_held(held, cx);
+            }
+            return self.play_held_from_newest(held, cx);
         }
         self.run.step = Step::Finding;
         self.run.outside = self.run.asks_outside
@@ -978,7 +1101,7 @@ impl Core {
         let (voice, track) = (self.chosen_audio(cx), self.quality.sound.map(|(at, _)| at));
         let way = Way {
             smaller: self.run.asked.clone().map(|step| Smaller { step, voice, track, at }),
-            asks: streaming.card.is_some() && !self.run.settled,
+            asks: streaming.card.is_some() && !self.run.settled && !self.quality.told,
             alone: self.yoru.is_here(),
             show: place.show,
             episode: place.episode,
@@ -1041,6 +1164,7 @@ impl Core {
             Opening::Original(opened) => (opened, None),
             Opening::Converted(opened, made) => (opened, Some(made)),
             Opening::Asks => {
+                self.quality.stopped = false;
                 self.quality.asking = self.streaming(cx).card.map(|card| (card, session.size as f64, false));
                 (self.run.step, self.run.arrival) = (Step::Settings, "");
                 cx.notify();
@@ -1094,6 +1218,7 @@ impl Core {
         self.yoru_gone = false;
         self.run.due.reopen = NEVER;
         if !fresh {
+            let (url, _) = relay::through(&self.yoru, url, String::new());
             if let Some((screen, _)) = &self.screen {
                 screen.renew(url.clone());
             }
@@ -1149,9 +1274,10 @@ impl Core {
     }
 
     pub fn film(&self) -> Option<preview::Episode> {
-        let opened = self.run.opened.as_ref().filter(|_| self.run.made.is_none())?;
+        let opened = self.run.opened.as_ref().filter(|_| self.run.made.is_none() || self.plays_saved())?;
         let path = (opened.complete && !opened.path.is_empty()).then(|| opened.path.clone().into());
-        Some(preview::Episode { url: opened.url.clone(), headers: String::new(), path, room: PREVIEW_ROOM })
+        let (url, headers) = relay::through(&self.yoru, opened.url.clone(), String::new());
+        Some(preview::Episode { url, headers, path, room: PREVIEW_ROOM })
     }
 
     pub fn parts(&self) -> &preview::Arrived {
@@ -1355,7 +1481,7 @@ impl Core {
         let around = Around { sleep: Sleep::Off, ..self.around(true, false, cx) };
         let ready = |ahead: &Ahead| {
             let card = ahead.card(watching::Spoilers::default(), &around, false);
-            ahead.goal().is_some() && card.is_some_and(|card| card.play && card.notes.is_empty())
+            ahead.goal().is_some() && card.is_some_and(|card| card.play.is_some() && card.notes.is_empty())
         };
         self.with_ahead(cx, ready).unwrap_or(false)
     }
@@ -1532,7 +1658,12 @@ impl Core {
 
     fn report(&self, at: crate::server::watching::At, last: bool, cx: &mut App) {
         if self.run.held.is_some() {
-            return saved::watched(&at, last, cx);
+            if saved::finishes(&at, last, cx)
+                && let Some(next) = self.with_ahead(cx, |ahead| ahead.to_save()).flatten()
+            {
+                saved::save_after((at.anime_id, at.episode), next, cx);
+            }
+            return;
         }
         if saved::moved_online(&at, cx)
             && let Some(next) = self.with_ahead(cx, |ahead| ahead.to_save()).flatten()
@@ -1640,6 +1771,7 @@ impl Core {
             self.finished(now, cx);
         }
         self.count(window_open, small, now, cx);
+        self.watch_network(&status, cx);
         self.watch_line(&status, now, cx);
         self.settle_votes(false);
         let still = self.still(&status, now, cx);
@@ -1838,8 +1970,7 @@ impl Core {
             let then = move |core: &mut Self, told: Result<Outside, Fault>, cx: &mut Context<Self>| {
                 core.run.due.again = clock() + OUTSIDE_EVERY;
                 let Ok(told) = told else { return };
-                let moved = told.running && told.anime_id != 0 && (told.anime_id, told.episode) != (show, episode);
-                if moved {
+                if facts::outside_moved(&told, show, episode) {
                     let to = Place::new(told.anime_id, told.episode);
                     core.go(to, false, cx);
                     core.run.arrival = "moved";
@@ -1865,6 +1996,10 @@ impl Core {
     }
 
     pub fn set_playing(&mut self, playing: bool, cx: &mut Context<Self>) {
+        if playing && self.quality.stopped {
+            self.ask_on_wifi();
+            return cx.notify();
+        }
         if playing {
             cx.default_global::<Evening>().sleep.woken();
             self.run.slept = false;

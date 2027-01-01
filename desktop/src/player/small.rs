@@ -77,7 +77,7 @@ struct Glide {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
-    Next { counts: bool, plays: bool },
+    Next { counts: bool, yes: Option<&'static str> },
     Asked,
     Over,
 }
@@ -85,9 +85,9 @@ pub enum End {
 impl End {
     pub fn yes(self) -> Option<&'static str> {
         match self {
-            End::Next { plays: true, .. } => Some("Play now"),
+            End::Next { yes, .. } => yes,
             End::Asked => Some("Keep watching"),
-            End::Next { .. } | End::Over => None,
+            End::Over => None,
         }
     }
 
@@ -200,7 +200,7 @@ impl Player {
             }
             let card = ahead.card(Spoilers::default(), &around, guest)?;
             let title = if next.is_empty() { format!("Next: {}", card.title) } else { next };
-            let kind = End::Next { counts: left.is_some(), plays: card.play };
+            let kind = End::Next { counts: left.is_some(), yes: card.play };
             Some(EndWords { title, line: small_line(&card, left, &show), kind })
         })
         .flatten()
@@ -649,9 +649,10 @@ mod tests {
 
     #[test]
     fn every_end_has_its_own_answers() {
-        let next = |counts, plays| End::Next { counts, plays };
-        assert_eq!((next(true, true).yes(), next(true, true).no()), (Some("Play now"), "Cancel"));
-        assert_eq!((next(false, false).yes(), next(false, false).no()), (None, "Dismiss"));
+        let next = |counts, yes| End::Next { counts, yes };
+        let plays = next(true, Some("Play now"));
+        assert_eq!((plays.yes(), plays.no()), (Some("Play now"), "Cancel"));
+        assert_eq!((next(false, None).yes(), next(false, None).no()), (None, "Dismiss"));
         assert_eq!((End::Asked.yes(), End::Asked.no()), (Some("Keep watching"), "Stop here"));
         assert_eq!((End::Over.yes(), End::Over.no()), (None, "Dismiss"));
     }

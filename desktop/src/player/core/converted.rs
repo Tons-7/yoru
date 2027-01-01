@@ -2,18 +2,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{App, Context, FocusHandle, Focusable, WeakEntity, Window, div};
+use gpui::{App, Context, FocusHandle, Focusable, Subscription, WeakEntity, Window, div};
 
-use super::Core;
+use super::{Core, ON_MOBILE};
 use crate::look::{self, Words as _, u};
 use crate::nav;
 use crate::parts::button::button;
+use crate::parts::controls::switch;
 use crate::parts::layers;
+use crate::player::device;
 use crate::player::panels::Track as Named;
 use crate::player::wires::{language, track_name};
-use crate::rules::options::{AwayWords, Sitting};
-use crate::server::Client;
+use crate::rules::options::{AwayWords, Sitting, kept_answer};
 use crate::server::stream::{Plan, Stream, Subtitle};
+use crate::server::{Client, Reply};
 use crate::video::files::{self, Script};
 use crate::video::{AnyTrack, WithDub};
 
@@ -34,6 +36,7 @@ const LEAST_MEASURED: usize = 100_000;
 const FONT_TURNS: usize = 40;
 const MOST_FONTS: usize = 40 << 20;
 const FONT_LINE: usize = 80;
+const REMEMBER: &str = "Remember on this device";
 const EVENTS: &[u8] = b"[Events]";
 const PICTURES: [&str; 4] = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
 const SIGNS: [&str; 5] = ["sign", "signs", "song", "songs", "forced"];
@@ -229,9 +232,9 @@ pub fn method(plan: &Plan, step: &str) -> String {
     }
 }
 
-pub fn script(yoru: &Client, url: &str, at: f64) -> Option<Script> {
-    let text = yoru.within(120).text(&format!("{url}?at={}", at.max(0.) as i64)).ok()?;
-    files::read("These subtitles", text.as_bytes()).ok()
+pub fn script(yoru: &Client, url: &str, at: f64) -> Reply<Option<Script>> {
+    let text = yoru.within(120).text(&format!("{url}?at={}", at.max(0.) as i64))?;
+    Ok(files::read("These subtitles", text.as_bytes()).ok())
 }
 
 fn encode(name: &str, bytes: &[u8], out: &mut Vec<u8>) {
@@ -253,8 +256,9 @@ fn encode(name: &str, bytes: &[u8], out: &mut Vec<u8>) {
     out.push(b'\n');
 }
 
-pub fn fonts(yoru: &Client, id: &str, gone: &AtomicBool) -> Option<Vec<u8>> {
+pub fn fonts(yoru: &Client, id: &str, gone: &AtomicBool, beat: &dyn Fn()) -> Option<Vec<u8>> {
     for _ in 0..FONT_TURNS {
+        beat();
         if gone.load(Ordering::Acquire) {
             return None;
         }
@@ -265,6 +269,7 @@ pub fn fonts(yoru: &Client, id: &str, gone: &AtomicBool) -> Option<Vec<u8>> {
         }
         let mut all = Vec::new();
         for font in told.fonts {
+            beat();
             if gone.load(Ordering::Acquire) {
                 return None;
             }
@@ -290,6 +295,8 @@ pub struct Asks {
     words: AwayWords,
     core: WeakEntity<Core>,
     focus: FocusHandle,
+    keeps: bool,
+    _settled: Option<Subscription>,
 }
 
 impl Focusable for Asks {
@@ -301,12 +308,30 @@ impl Focusable for Asks {
 impl Render for Asks {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
+        let keeps = self.keeps;
+        let asks = cx.weak_entity();
+        let remember = move |on: bool, _: &mut Window, cx: &mut App| {
+            asks.update(cx, |asks, cx| {
+                asks.keeps = on;
+                cx.notify();
+            })
+            .ok();
+        };
+        let remembers = self.words.remembers.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(u(12.))
+                .child(div().label_words().text_color(look.text).child(REMEMBER))
+                .child(switch("away-remember", REMEMBER, keeps).on_change(remember))
+        });
         let buttons = self.words.buttons.iter().enumerate().map(|(at, (words, sitting))| {
             let (core, sitting) = (self.core.clone(), *sitting);
             let made = button(("away", at), *words).tall();
             let made = if at == 0 { made.main().focus(&self.focus) } else { made };
             made.on_click(move |_, window, cx| {
-                answer(&core, sitting, cx);
+                answer(&core, sitting, keeps, cx);
                 layers::close(window, cx);
             })
         });
@@ -315,22 +340,34 @@ impl Render for Asks {
             .flex_col()
             .gap(u(20.))
             .child(div().body_words().text_color(look.body).child(self.words.text.clone()))
+            .children(remembers)
             .child(div().flex().flex_wrap().gap(u(8.)).children(buttons))
     }
 }
 
-fn answer(core: &WeakEntity<Core>, sitting: Option<Sitting>, cx: &mut App) {
+fn answer(core: &WeakEntity<Core>, sitting: Option<Sitting>, keeps: bool, cx: &mut App) {
     if let Some(sitting) = sitting {
+        if keeps {
+            device::keep(ON_MOBILE, kept_answer(sitting), cx);
+        }
         core.update(cx, |core, cx| core.sit(sitting, cx)).ok();
     }
 }
 
 pub fn ask(words: AwayWords, core: WeakEntity<Core>, window: &mut Window, cx: &mut App) {
     let title = words.title;
-    let asked = cx.new(|cx| Asks { words, core: core.clone(), focus: cx.focus_handle() });
-    let id = layers::dialog(title, asked, 480., window, cx);
+    let asked = cx.new(|cx| Asks { words, core: core.clone(), focus: cx.focus_handle(), keeps: false, _settled: None });
+    let id = layers::dialog(title, asked.clone(), 480., window, cx);
+    if let Some(core) = core.upgrade() {
+        let settled = window.observe(&core, cx, move |core, window, cx| {
+            if !core.read(cx).asks() {
+                layers::close_one(id, window, cx);
+            }
+        });
+        asked.update(cx, |asked, _| asked._settled = Some(settled));
+    }
     let closed = move |window: &mut Window, cx: &mut App| {
-        if core.read_with(cx, |core, _| core.asks()).unwrap_or(false) {
+        if core.update(cx, Core::not_now).unwrap_or(false) {
             nav::stop(window, cx);
         }
     };

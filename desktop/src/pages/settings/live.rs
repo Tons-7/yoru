@@ -7,6 +7,7 @@ use gpui_kit::component::Theme;
 
 use super::own::{self, Own};
 use super::table::own_row;
+use crate::alerts;
 use crate::parts::button::{Button, button};
 use crate::parts::{dock, docked, on_phone};
 
@@ -24,6 +25,9 @@ pub fn test_alert_with(run: impl Fn(&mut App) -> Result<(), SharedString> + 'sta
 }
 
 pub fn test_button(cx: &App) -> Button {
+    if let Some(settings) = alerts::settings_button().filter(|_| alerts::blocked(cx)) {
+        return settings;
+    }
     let test = cx.try_global::<Testing>().map(|testing| testing.0.clone());
     let off = test.is_none().then(|| SharedString::from("Alerts can't show from this app yet"));
     button("send-a-test", "Send a test").off(off).on_click(move |_, _, cx| {
@@ -115,8 +119,10 @@ impl Live {
             set_reduce_motion_preference(wish(&motion), cx);
             self.motion = motion;
         }
-        let moved = docked() != at_the_bottom(cx);
-        dock(at_the_bottom(cx));
+        let moved = !on_phone() && docked() != at_the_bottom(cx);
+        if moved {
+            dock(at_the_bottom(cx));
+        }
         if self.size != size || moved {
             self.size = size;
             fit_all(cx);

@@ -22,6 +22,7 @@ use crate::parts::card::CORNER;
 use crate::parts::controls::skeleton;
 use crate::parts::flight::landing;
 use crate::parts::layers::At;
+use crate::parts::settle::{arrives, widens};
 use crate::parts::stage::{Art, Kind, Scene, chip};
 use crate::parts::{BAR, Space, tip};
 use crate::rules::show::{
@@ -150,12 +151,17 @@ impl Top {
             .flex()
             .items_center()
             .gap(u(8.))
-            .children(trailer.map(|trailer| div().flex_none().child(trailer)))
             .when(under, |all| all.w_full())
-            .child(if under { held(&self.list_at, status.wide()).flex_1() } else { held(&self.list_at, status) })
+            .child(if under {
+                held(&self.list_at, status.wide()).flex_1()
+            } else {
+                held(&self.list_at, widens("list-wide", list_label(show.status), status))
+            })
             .when(class > Class::S, |all| {
+                let rate = widens("score-wide", &score.to_string(), rate);
                 all.child(held(&self.score_at, rate)).when(gets, |all| all.child(self.download.clone()))
             })
+            .children(trailer.map(|trailer| div().flex_none().child(trailer)))
             .child(held(&self.more_at, more))
     }
 
@@ -464,10 +470,13 @@ impl Render for Top {
         let words = self.words(plan, fold, window, cx);
         let trailer = self.trailer(cx).filter(|_| space.class > Class::S);
         let (on_art, beside) = if has_art { (trailer, None) } else { (None, trailer) };
+        let lit = arrives("trailer-here", on_art.is_some(), window, cx);
         let on_art = on_art.map(|trailer| {
-            div().absolute().top(u(BAR + 12.)).right(u(space.class.side())).child(trailer.on_picture().pill())
+            let place = div().absolute().top(u(BAR + 12.)).right(u(space.class.side()));
+            place.opacity(lit).child(trailer.on_picture().pill())
         });
-        let rest = page.as_ref().map(|page| self.buttons(page, beside, space, cx));
+        let come = arrives("buttons-here", page.is_some(), window, cx);
+        let rest = page.as_ref().map(|page| self.buttons(page, beside, space, cx).opacity(come));
         let buttons = div()
             .absolute()
             .left(u(plan.buttons_left))

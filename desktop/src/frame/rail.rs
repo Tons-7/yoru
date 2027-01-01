@@ -6,7 +6,7 @@ use super::Frame;
 use crate::look::{self, Look, Words, u};
 use crate::nav;
 use crate::parts::motion::Spot;
-use crate::parts::{BAR, RAIL, docked, icon, on_phone, ring_inside};
+use crate::parts::{BAR, RAIL, TARGET, docked, icon, on_phone, ring_inside};
 use crate::state::places::Section;
 
 const SHADE: f32 = 116.;
@@ -48,19 +48,23 @@ impl Frame {
             .aria_label(name)
             .aria_selected(open)
             .tab_index(0)
-            .map(|item| if on_phone() { item.flex_1().min_w_0() } else { item.w(u(72.)) })
-            .h(u(if docked() { 52. } else { 60. }))
+            .map(|item| match (on_phone(), docked()) {
+                (true, true) => item.flex_1().min_w_0(),
+                (true, false) => item.w(u(72.)).flex_shrink(1.).min_h(u(TARGET)),
+                _ => item.w(u(72.)),
+            })
+            .h(u(if docked() || on_phone() { 52. } else { 60. }))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(u(if docked() { 2. } else { 4. }))
+            .gap(u(if docked() || on_phone() { 2. } else { 4. }))
             .rounded(u(round()))
             .cursor_pointer()
             .when(!open && !plain, |item| item.hover(|item| item.bg(over)).active(|item| item.bg(press)))
             .focus_visible(|item| item.shadow(ring_inside(look)))
             .child(icon(face).size(u(22.)).text_color(ink))
-            .child(div().tiny_words().text_color(words).child(name))
+            .child(div().tiny_words().whitespace_nowrap().text_color(words).child(name))
     }
 
     pub fn rail_item(
@@ -70,7 +74,7 @@ impl Frame {
         spot: &Spot,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let open = self.shown.as_ref().is_some_and(|(_, place)| place.section() == Some(section));
+        let open = nav::yoru(cx).read(cx).tabs(self.id).open().section() == Some(section);
         let press_on = cx.listener(move |frame: &mut Self, event: &ClickEvent, window, cx| {
             let how = nav::how(event, cx);
             frame.go(section, how, window, cx);
@@ -125,17 +129,18 @@ impl Frame {
                 div()
                     .relative()
                     .size_full()
-                    .pt(u(BAR + 8.))
+                    .pt(u(BAR + if on_phone() { 2. } else { 8. }))
                     .pb(u(8.))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(u(4.))
+                    .gap(u(if on_phone() { 2. } else { 4. }))
                     .child(mark)
                     .children(items)
                     .children(self.room_item(stage, cx))
-                    .child(div().flex_1())
-                    .child(self.rail_item(Section::Settings, stage, &spot, cx)),
+                    .when(!on_phone(), |rail| {
+                        rail.child(div().flex_1()).child(self.rail_item(Section::Settings, stage, &spot, cx))
+                    }),
             )
     }
 }

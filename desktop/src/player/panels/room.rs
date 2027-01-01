@@ -245,6 +245,10 @@ impl Session {
         self.board().filter(|_| !self.seeing).map_or(0, |board| board.unread(self.seen))
     }
 
+    pub fn seeing(&self) -> bool {
+        self.seeing
+    }
+
     pub fn set_seeing(&mut self, seeing: bool, cx: &mut Context<Self>) {
         if self.seeing == seeing {
             return;
@@ -346,9 +350,10 @@ impl Session {
         let undo = emoji.clone();
         self.act_then(
             Act::Reaction { message, emoji },
-            move |session, arrived, _| {
+            move |session, arrived, cx| {
                 if let Some(here) = session.here.as_mut().filter(|_| !arrived) {
                     here.board.set_react(message, &undo, !on);
+                    cx.notify();
                 }
             },
             cx,

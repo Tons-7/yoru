@@ -659,7 +659,7 @@ const tapAt = async (fx) => {
 await tapAt(0.85)
 await sleep(80)
 await tapAt(0.85)
-check(await until(() => pv.evaluate((v) => v.currentTime >= 39 && v.currentTime <= 42)), 'double tap on the right seeks forward ten seconds', String(await pv.evaluate((v) => v.currentTime)))
+check(await until(() => pv.evaluate((v) => v.currentTime >= 34 && v.currentTime <= 37)), 'double tap on the right seeks forward five seconds', String(await pv.evaluate((v) => v.currentTime)))
 await pv.evaluate((v) => {
   v.pause()
   v.currentTime = 40
@@ -668,12 +668,12 @@ await sleep(400)
 await tapAt(0.15)
 await sleep(80)
 await tapAt(0.15)
-check(await until(() => pv.evaluate((v) => v.currentTime >= 29 && v.currentTime <= 31.5)), 'double tap on the left seeks back ten seconds', String(await pv.evaluate((v) => v.currentTime)))
+check(await until(() => pv.evaluate((v) => v.currentTime >= 34 && v.currentTime <= 36.5)), 'double tap on the left seeks back five seconds', String(await pv.evaluate((v) => v.currentTime)))
 await pv.evaluate((v) => v.pause())
 await sleep(400)
 const middleButton = phonePage.getByRole('region', { name: 'Video player' }).getByRole('button', { name: /^(Play|Pause)$/ }).first()
 const buttonsShown = () => phonePage.evaluate(() => {
-  const back = document.querySelector('[role="region"] button[aria-label="Back 10 seconds"][class*="size-14"]')
+  const back = document.querySelector('[role="region"] button[aria-label="Back 5 seconds"][class*="size-14"]')
   return !!back && Number(getComputedStyle(back.parentElement).opacity) > 0.9
 })
 const tapPicture = () => phonePage.touchscreen.tap(pbox.x + pbox.width / 2, pbox.y + 12)

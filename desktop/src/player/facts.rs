@@ -13,7 +13,7 @@ use crate::server::library::{After, Pick};
 use crate::server::settings::Prefs;
 use crate::server::shows::{Franchise, Page};
 use crate::server::watch::{self, Chapter, Media};
-use crate::server::watching::Session;
+use crate::server::watching::{Outside, Session};
 use crate::state::places::Watch as Place;
 use crate::video::preview::Arrived;
 use crate::video::{self as file, FileFacts};
@@ -177,6 +177,22 @@ fn line(shown: i64, name: Option<&str>, film: bool, total: i64) -> String {
     }
 }
 
+pub fn outside_moved(told: &Outside, show: i64, episode: i64) -> bool {
+    let goes_on = told.running || told.next;
+    goes_on && told.shown && told.anime_id != 0 && (told.anime_id, told.episode) != (show, episode)
+}
+
+pub fn outside_line(told: &Outside, facts: &Facts) -> String {
+    let here = told.anime_id == 0 || (told.anime_id, told.episode) == (facts.show, facts.episode);
+    let title = if told.anime_id == 0 || told.anime_id == facts.show { &*facts.title } else { told.title.as_str() };
+    let episode = match here {
+        true if facts.film => String::new(),
+        true => format!("Episode {}", facts.shown),
+        false => format!("Episode {}", told.episode),
+    };
+    [episode.as_str(), title].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
 pub fn group(release: &str) -> Option<&str> {
     release.strip_prefix('[')?.split_once(']').map(|(group, _)| group).filter(|group| !group.is_empty())
 }
@@ -218,6 +234,29 @@ mod tests {
     fn skipping_on_after_the_end_changes_nothing() {
         assert!(stays_over(40., 40.) && stays_over(39.2, 40.));
         assert!(!stays_over(35., 40.) && !stays_over(0., 40.) && !stays_over(5., 0.));
+    }
+
+    #[test]
+    fn another_player_is_followed_once_the_next_episode_shows() {
+        let told = |episode, running, next, shown| Outside {
+            anime_id: 7,
+            episode,
+            title: "Show".into(),
+            running,
+            next,
+            shown,
+            ..Outside::default()
+        };
+        assert!(!outside_moved(&told(4, true, false, true), 7, 4));
+        assert!(!outside_moved(&told(5, true, false, false), 7, 4));
+        assert!(outside_moved(&told(5, true, false, true), 7, 4));
+        assert!(!outside_moved(&told(5, false, false, true), 7, 4));
+        let facts = Facts { title: "Show".into(), show: 7, episode: 4, shown: 4, ..Facts::default() };
+        assert_eq!(outside_line(&Outside::default(), &facts), "Episode 4 · Show");
+        assert_eq!(outside_line(&told(5, true, false, false), &facts), "Episode 5 · Show");
+        let other = Outside { anime_id: 9, episode: 1, title: "Other".into(), ..Outside::default() };
+        assert_eq!(outside_line(&other, &facts), "Episode 1 · Other");
+        assert_eq!(outside_line(&told(4, true, false, true), &Facts { film: true, ..facts }), "Show");
     }
 
     #[test]

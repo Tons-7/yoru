@@ -32,12 +32,13 @@ func (f *Finder) remember(key foundKey, results []score.Result) {
 		f.found = map[foundKey]foundMemo{}
 	}
 	maps.DeleteFunc(f.found, func(_ foundKey, m foundMemo) bool { return now.Sub(m.at) > foundKept })
-	f.found[key] = foundMemo{results: results, at: now}
-	if len(f.found) > foundMost {
+	delete(f.found, key)
+	if len(f.found) >= foundMost {
 		delete(f.found, slices.MinFunc(slices.Collect(maps.Keys(f.found)), func(a, b foundKey) int {
 			return f.found[a].at.Compare(f.found[b].at)
 		}))
 	}
+	f.found[key] = foundMemo{results: results, at: now}
 }
 
 func (f *Finder) noteNone(animeID, episode int, none bool) {

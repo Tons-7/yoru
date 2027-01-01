@@ -9,6 +9,7 @@ use crate::actions::Action;
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::button::{Button, button};
+use crate::parts::settle::widens;
 use crate::parts::{Space, icon, ring};
 use crate::state::places::Watch;
 
@@ -154,25 +155,32 @@ impl Render for PlayButton {
         let space = Space::of(window);
         let slim = space.content < SLIM;
         self.least = if plan::under(space) { space.content } else { LEAST };
-        let line = div().flex().flex_none().items_center().gap(u(8.));
+        let line = |words: &str, own: AnyElement| {
+            div().flex().flex_none().items_center().child(widens("play-wide", words, own))
+        };
         match main {
             Main::Unsure => {
-                line.child(self.wide(button("play", "Play").main().icon("play").off(SharedString::from(NOT_CERTAIN))))
+                let play = button("play", "Play").main().icon("play").off(SharedString::from(NOT_CERTAIN));
+                line("Play", self.wide(play).into_any_element())
             }
             Main::Play(play) => {
                 let bar = play.done.filter(|done| *done > 0.).map(|done| place(done, cx));
-                line.child(self.playing(&play, slim).children(bar))
+                line(&play.label, self.playing(&play, slim).children(bar).into_any_element())
             }
-            Main::Next(play, _) => line.child(self.playing(&play, slim)),
+            Main::Next(play, _) => line(&play.label, self.playing(&play, slim).into_any_element()),
             Main::Again(again) => {
                 let busy = self.whole.read(cx).starting();
-                line.child(self.wide(start(&self.whole, again.label, "rotate-ccw").busy(busy)))
+                let again_button = start(&self.whole, again.label, "rotate-ccw").busy(busy);
+                line(again.label, self.wide(again_button).into_any_element())
             }
-            Main::Wait { label, unseen: true, .. } => line.child(self.wide(alert(&self.whole, cx).tip(label))),
+            Main::Wait { label, unseen: true, .. } => {
+                line("Alert", self.wide(alert(&self.whole, cx).tip(label)).into_any_element())
+            }
             Main::Wait { label, note, .. } => {
                 let ring = ring(look::of(cx));
                 let spoken = if note.is_empty() { label.clone() } else { format!("{label}. {CAUGHT_UP}") };
-                line.child(
+                line(
+                    &spoken.clone(),
                     div()
                         .id("waiting")
                         .role(Role::Status)
@@ -185,7 +193,8 @@ impl Render for PlayButton {
                         .items_center()
                         .rounded(u(10.))
                         .focus_visible(move |it| it.shadow(ring))
-                        .child(waiting(&label, note, cx)),
+                        .child(waiting(&label, note, cx))
+                        .into_any_element(),
                 )
             }
         }

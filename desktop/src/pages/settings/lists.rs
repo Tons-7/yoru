@@ -12,6 +12,7 @@ use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::button::button;
 use crate::parts::controls::{field, switch, toggle_pill};
+use crate::parts::settle::settle;
 use crate::parts::{layers, ring};
 use crate::rules::options::{self, Amount};
 use crate::server::live::Stale;
@@ -299,7 +300,8 @@ impl Render for Hidden {
             })
             .collect();
         let words = if self.all { "Show fewer".to_string() } else { format!("Show all {}", shows.len()) };
-        stack().gap(u(0.)).children(rows).when(shows.len() > FIRST, |all| {
+        let rows = stack().gap(u(0.)).children(rows);
+        stack().gap(u(0.)).child(settle("hidden-rows", self.all, rows)).when(shows.len() > FIRST, |all| {
             all.child(div().flex().child(button("hidden-all", words).plain().opens(self.all).on_click(cx.listener(
                 |hidden, _, _, cx| {
                     hidden.all = !hidden.all;

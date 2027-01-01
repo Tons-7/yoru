@@ -7,6 +7,7 @@ use gpui_kit::base::v_virtual_list;
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::scroll::Scrollbar;
 
+use super::board::GROUP;
 use super::menus::{self, PARALLEL, paces};
 use super::row::{Carried, lane_id};
 use super::{Downloads, ROOM, ROOM_WIDE, acts, free, unit};
@@ -20,6 +21,7 @@ use crate::parts::card::Tone;
 use crate::parts::controls::{Choice, Notice as Told, field, notice, segments, select, skeleton};
 use crate::parts::empty::{BROKEN, empty};
 use crate::parts::layers::At;
+use crate::parts::settle::{arrives, slot};
 use crate::parts::{BAR, Space};
 use crate::rules::activity::downloads_line;
 use crate::rules::downloads::{Moment, Notice, NoticeKind, Sort, USE_MOBILE, View, empty_hint, pause_all_hint};
@@ -27,10 +29,13 @@ use crate::state::places::{Place, Schedule, Settings, When};
 use crate::state::store::{Look, Why};
 
 const HEAD: f32 = 56.;
+const MIDDLE_HEAD: f32 = 72.;
 const TALL_HEAD: f32 = 80.;
 const EDGE: f32 = 72.;
 const DRIFT: f32 = 24.;
 const ASIDE: f32 = 16.;
+const RISES: f32 = 12.;
+const SHIELD: f32 = 112.;
 const MORE: &str = "page-more";
 
 impl Downloads {
@@ -110,7 +115,11 @@ impl Downloads {
             )),
         );
         div()
-            .h(u(if space.narrow() { TALL_HEAD } else { HEAD }))
+            .h(u(match (space.narrow(), roomy) {
+                (true, _) => TALL_HEAD,
+                (_, true) => HEAD,
+                _ => MIDDLE_HEAD,
+            }))
             .flex_none()
             .flex()
             .items_center()
@@ -290,14 +299,18 @@ impl Downloads {
         }
     }
 
-    fn picking_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if !self.picked.on {
-            return None;
+    fn picking_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let on = self.picked.on;
+        let part = arrives("picking", on, window, cx);
+        if on {
+            self.bar = Some((self.picked_rows(), self.picked.hidden(&self.pickable())));
+        } else if part == 0. {
+            self.bar = None;
         }
-        let hidden = self.picked.hidden(&self.pickable());
+        let (rows, hidden) = self.bar.clone()?;
         let page = cx.weak_entity();
         let (all, clear, done, ran) = (page.clone(), page.clone(), page.clone(), page);
-        let bar = actions::bar(Thing::Downloads(self.picked_rows()), hidden)
+        let bar = actions::bar(Thing::Downloads(rows), hidden)
             .on_all(move |_, cx| {
                 all.update(cx, |page, cx| {
                     let shown = page.pickable();
@@ -326,10 +339,12 @@ impl Downloads {
                 .absolute()
                 .left(u(space.left()))
                 .right(u(space.class.side()))
-                .bottom(u(4.))
+                .bottom(u(4. - RISES * (1. - part)))
+                .opacity(part)
                 .flex()
                 .justify_center()
-                .child(bar),
+                .child(bar)
+                .when(!on, |all| all.child(div().absolute().left_0().right_0().bottom_0().h(u(SHIELD)).occlude())),
         )
     }
 
@@ -374,7 +389,7 @@ impl Downloads {
             let away = matches!(look, Look::Away);
             if !self.failed && !away && !matches!(look, Look::Failed(_)) {
                 let rows = skeleton("loading").rows(88., (124., 70.), 8).cards(0.);
-                return middle(div().pt(u(16.)).w(u(self.list_width(0))).child(rows).into_any_element());
+                return middle(div().pt(u(GROUP)).w(u(self.list_width(0))).child(rows).into_any_element());
             }
             let line = if away { "Yoru isn't answering." } else { "Something went wrong while loading." };
             let again = cx.listener(|page, _, _, cx| page.try_again(cx));
@@ -427,6 +442,9 @@ impl Downloads {
 impl Render for Downloads {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.settle(window, cx);
+        if self.columns.iter().any(|column| column.moves.running()) {
+            window.request_animation_frame();
+        }
         if std::mem::take(&mut self.free_up) {
             window.defer(cx, free::open);
         }
@@ -472,13 +490,9 @@ impl Render for Downloads {
                     .child(
                         div()
                             .flex_none()
-                            .flex()
-                            .flex_col()
-                            .gap(u(8.))
-                            .pb(u(if told.is_some() || stale.is_some() || search.is_some() { 8. } else { 0. }))
-                            .children(told)
-                            .children(stale)
-                            .children(search),
+                            .child(slot("told", told.map(|told| div().pb(u(8.)).child(told))))
+                            .child(slot("stale", stale.map(|stale| div().pb(u(8.)).child(stale))))
+                            .child(slot("search", search.map(|search| div().pb(u(8.)).child(search)))),
                     )
                     .child(self.inside(cx)),
             )

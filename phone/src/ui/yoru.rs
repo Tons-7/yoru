@@ -40,9 +40,13 @@ impl Inside {
             },
             again: crate::again,
             alerts: crate::alerts,
+            alerts_blocked: crate::alerts_blocked,
+            alert_settings: crate::alert_settings,
             alert: crate::alert,
             unalert: crate::unalert,
             push: crate::push,
+            hand_over: crate::hand_over,
+            serve: crate::serve_again,
         });
         if !phone::uses_pc() {
             crate::push("");
@@ -69,6 +73,10 @@ impl Inside {
 
     pub fn left(&self, cx: &mut App) {
         phone::left(cx);
+    }
+
+    pub fn returned(&self, cx: &mut App) {
+        phone::returned(cx);
     }
 
     pub fn run(&self, on: bool) {
@@ -111,7 +119,9 @@ impl Inside {
     }
 
     pub fn back(&self, cx: &mut App) -> bool {
-        self.window.get().is_some_and(|window| window.update(cx, |_, window, cx| phone::back(window, cx)).unwrap_or(false))
+        self.window
+            .get()
+            .is_some_and(|window| window.update(cx, |_, window, cx| phone::back(window, cx)).unwrap_or(false))
     }
 
     pub fn elsewhere(&self, cx: &mut App) -> bool {
@@ -122,9 +132,15 @@ impl Inside {
         elsewhere
     }
 
-    pub fn served(&self, started: Result<String, String>, cx: &mut App) {
-        let base = server::whereabouts().map(|(base, _)| base).unwrap_or_default();
-        phone::hold_key(&base, started.as_deref().unwrap_or_default());
-        phone::served(started.map(drop), cx);
+    pub fn served(&self, started: Result<(), String>, cx: &mut App) {
+        phone::served(started, cx);
+    }
+
+    pub fn stopped(&self, cx: &mut App) {
+        phone::stopped(cx);
+    }
+
+    pub fn network_changed(&self, cx: &mut App) {
+        phone::network_changed(cx);
     }
 }

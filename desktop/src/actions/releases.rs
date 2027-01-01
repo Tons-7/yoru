@@ -20,6 +20,7 @@ use crate::look::{self, Look, Words, u};
 use crate::nav;
 use crate::parts::button::{button, spinner};
 use crate::parts::controls::{field, notice, skeleton};
+use crate::parts::settle::folds;
 use crate::parts::{card, icon, layers};
 use crate::rules::storage::{
     ReleaseRow, Tone, found_words, nothing_words, pick_only_closes, picker_heading, read_search, release_row,
@@ -434,7 +435,7 @@ impl Picker {
                 .small_words()
                 .text_color(look.muted)
                 .children(turning)
-                .child(words)
+                .child(div().flex_1().min_w_0().child(words))
                 .test_support(),
         )
     }
@@ -682,7 +683,6 @@ impl Render for Picker {
             .h(tall)
             .flex()
             .flex_col()
-            .gap(u(8.))
             .on_key_down(cx.listener(Self::press))
             .capture_action(cx.listener(|picker, _: &MoveDown, window, cx| {
                 picker.step(true, window, cx);
@@ -693,9 +693,18 @@ impl Render for Picker {
                 cx.stop_propagation();
             }))
             .child(self.head(&look, cx))
-            .children(self.state_line(&look))
-            .child(div().flex_1().min_h_0().mx(u(-RING)).px(u(RING)).overflow_hidden().child(self.body(&look, cx)))
-            .children(self.too_large(&look, cx))
+            .child(folds("state-slot", 8., self.state_line(&look)).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .mt(u(8.))
+                    .mx(u(-RING))
+                    .px(u(RING))
+                    .overflow_hidden()
+                    .child(self.body(&look, cx)),
+            )
+            .child(folds("large-slot", 8., self.too_large(&look, cx)).flex_none())
     }
 }
 

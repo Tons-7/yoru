@@ -14,6 +14,7 @@ use crate::parts::card::Tone;
 use crate::parts::controls::{notice, skeleton};
 use crate::parts::empty::{BROKEN, empty};
 use crate::parts::glide::Glide;
+use crate::parts::settle::{slot, takes_over};
 use crate::parts::{BAR, Space, TARGET, below, ring, ring_inside};
 use crate::rules::schedule::{Bar, month_bars, months_line, ranked, season_name, stats_empty, stats_tiles};
 use crate::server::browse::Wanted;
@@ -91,6 +92,22 @@ fn heading(id: &'static str, words: &'static str, look: &Look) -> impl IntoEleme
     all.strong_words().text_color(look.text).child(words)
 }
 
+fn waiting(space: Space) -> AnyElement {
+    let two = matches!(space.class, Class::S | Class::M);
+    let (across, lists) = if two { (2, 1) } else { (4, 3) };
+    let chart = if space.class >= Class::L { 304. } else { 224. };
+    let tile = |at: usize| skeleton(("stats-tile", at)).block(None, 112.);
+    let list = |at: usize| skeleton(("stats-list", at)).block(None, 320.);
+    div()
+        .flex()
+        .flex_col()
+        .gap(u(16.))
+        .child(div().grid().grid_cols(across).gap(u(16.)).children((0..4).map(tile)))
+        .child(skeleton("stats-bars").block(None, chart))
+        .child(div().grid().grid_cols(lists).gap(u(16.)).children((0..3).map(list)))
+        .into_any_element()
+}
+
 fn tiles(stats: &Stats, space: Space, look: &Look) -> AnyElement {
     let two = matches!(space.class, Class::S | Class::M);
     let tile = |(name, value): (&'static str, String)| {
@@ -152,6 +169,7 @@ impl Statistics {
             .id("months-line")
             .role(Role::Status)
             .aria_label(SharedString::from(line.clone()))
+            .max_w_full()
             .small_words()
             .text_color(look.muted)
             .child(line)
@@ -398,21 +416,19 @@ impl Render for Statistics {
                 .button(button("stats-again", "Try again").main().on_click(again()))
                 .into_any_element()
         };
+        let lit = takes_over("stats-here", stats.is_some(), window, cx);
         let body = match (&got, &stats) {
             (_, Some(stats)) if stats_empty(stats) => empty("chart-column", EMPTY.0).line(EMPTY.1).into_any_element(),
             (_, Some(stats)) => self.body(stats, space, &look, window, cx),
             (Got::Failed(fault), _) => failed(fault.words.clone().into()),
             (Got::Away, _) => failed("Yoru isn't answering.".into()),
-            _ => div()
-                .flex()
-                .flex_col()
-                .gap(u(16.))
-                .child(skeleton("stats-tiles").block(space.content, 112.))
-                .child(skeleton("stats-bars").block(space.content, 220.))
-                .child(skeleton("stats-lists").block(space.content, 320.))
-                .into_any_element(),
+            _ => waiting(space),
         };
-        let stale = matches!(got, Got::Old(_, Why::Failed(_)));
+        let old = matches!(got, Got::Old(_, Why::Failed(_))).then(|| {
+            let old = notice("stats-old", Tone::Wait, REFRESH_FAILED)
+                .button(button("stats-again", "Try again").on_click(again()));
+            div().pt(u(16.)).child(old)
+        });
         let title = div()
             .id("page-title")
             .role(Role::Heading)
@@ -425,15 +441,9 @@ impl Render for Statistics {
             .w_full()
             .flex()
             .flex_col()
-            .gap(u(16.))
             .child(div().min_h(u(56.)).flex().items_center().child(title))
-            .when(stale, |all| {
-                all.child(
-                    notice("stats-old", Tone::Wait, REFRESH_FAILED)
-                        .button(button("stats-again", "Try again").on_click(again())),
-                )
-            })
-            .child(body);
+            .child(slot("old", old))
+            .child(div().pt(u(16.)).opacity(lit).child(body));
         let content = div()
             .w_full()
             .pt(u(BAR + 8.))

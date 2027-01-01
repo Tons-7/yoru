@@ -8,7 +8,7 @@ use crate::server::watch::{Media, Opened};
 use crate::server::watching::{Play, Session};
 use crate::server::{Client, Fault, Place, Trouble, owner};
 
-const CAPS: &str = "h264-10,h264-444,hevc,hevc-10,av1,av1-10";
+pub const CAPS: &str = "h264-10,h264-444,hevc,hevc-10,av1,av1-10";
 const BEAT: u64 = 30;
 const NO_CONVERTER: u16 = 503;
 
@@ -55,6 +55,11 @@ pub fn signed(place: &Place) -> String {
     token.into_iter().chain(device).chain(owner).collect()
 }
 
+pub fn plain_sound() -> Sound {
+    let off = || "off".to_string();
+    Sound { voice: off(), boost: off(), ..Sound::default() }
+}
+
 fn converted(
     yoru: &Client,
     way: &Way,
@@ -62,7 +67,6 @@ fn converted(
     source: &str,
     gone: &AtomicBool,
 ) -> Result<Option<Stream>, Fail> {
-    let off = || "off".to_string();
     let open = Open {
         anime_id: way.show,
         episode: way.episode,
@@ -70,7 +74,7 @@ fn converted(
         audio: Some(smaller.voice),
         caps: CAPS.into(),
         quality: smaller.step.clone(),
-        sound: Some(Sound { voice: off(), boost: off(), ..Sound::default() }),
+        sound: Some(plain_sound()),
         track: smaller.track,
         at: smaller.at.max(0.) as i64,
         ..Open::default()

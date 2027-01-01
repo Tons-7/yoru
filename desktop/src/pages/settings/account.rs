@@ -20,6 +20,7 @@ use crate::parts::controls::{field, segments};
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::ring;
+use crate::parts::settle::{Beneath as _, folds, under};
 use crate::server::live::Stale;
 use crate::server::settings::{Account, Favourites, NameFrom, SyncMode, Synced, Tracker};
 use crate::state::fetching::AccountList;
@@ -207,7 +208,7 @@ impl Render for NameCards {
                     .child(site("name-mal", "My MyAnimeList name", "MyAnimeList", mal, NameFrom::MyAnimeList))
                     .child(mine),
             )
-            .children(answer(NAME, cx))
+            .beneath(under("answer", 8., answer(NAME, cx)))
     }
 }
 
@@ -577,7 +578,13 @@ impl Render for Trackers {
             Open::Code => Some(self.paste(busy, cx).into_any_element()),
             Open::Nothing => None,
         };
-        stack().gap(u(12.)).children(buttons).children(below).children(answer(self.id, cx))
+        let first = if buttons.is_some() { 12. } else { 0. };
+        let second = if buttons.is_some() || below.is_some() { 12. } else { 0. };
+        stack().gap(u(0.)).children(buttons).child(folds("below", first, below)).child(under(
+            "answer",
+            second,
+            answer(self.id, cx),
+        ))
     }
 }
 
@@ -653,7 +660,7 @@ impl Render for Import {
                     ),
             )
             .child(small(help, cx))
-            .children(answer(IMPORT, cx))
+            .beneath(under("answer", 8., answer(IMPORT, cx)))
     }
 }
 

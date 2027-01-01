@@ -27,9 +27,8 @@ impl Inside {
             window_background: WindowBackgroundAppearance::Transparent,
             ..WindowOptions::default()
         };
-        let opened = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| Controls::new(pane.words(), pane.solid(), window, cx))
-        });
+        let opened = cx
+            .open_window(options, move |window, cx| cx.new(|cx| Controls::new(pane.words(), pane.solid(), window, cx)));
         let window = self.window.clone();
         cx.spawn(async move |_| {
             let handle = opened.await?;
@@ -38,11 +37,7 @@ impl Inside {
         })
     }
 
-    fn with<R: Default>(
-        &self,
-        cx: &mut App,
-        work: impl FnOnce(&mut Controls, &mut gpui::Context<Controls>) -> R,
-    ) -> R {
+    fn with<R: Default>(&self, cx: &mut App, work: impl FnOnce(&mut Controls, &mut gpui::Context<Controls>) -> R) -> R {
         let Some(window) = self.window.get() else { return R::default() };
         window.update(cx, |controls, _, cx| work(controls, cx)).unwrap_or_default()
     }
@@ -66,6 +61,8 @@ impl Inside {
         }
     }
 
+    pub fn returned(&self, _: &mut App) {}
+
     pub fn run(&self, on: bool) {
         film::play(on);
     }
@@ -86,5 +83,7 @@ impl Inside {
         false
     }
 
-    pub fn served(&self, _: Result<String, String>, _: &mut App) {}
+    pub fn served(&self, _: Result<(), String>, _: &mut App) {}
+
+    pub fn stopped(&self, _: &mut App) {}
 }
