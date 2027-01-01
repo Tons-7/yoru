@@ -430,7 +430,7 @@ export function useAnime4K({
   tier: UpscaleTier
   source?: string
   onSlow?: () => void
-  smooth?: { enabled: boolean; held: boolean; rate: SmoothRate; onSlow?: () => void }
+  smooth?: { enabled: boolean; held: boolean; letters?: boolean; rate: SmoothRate; onSlow?: () => void }
 }): { upscale: UpscaleState; smooth: SmoothState } {
   const mode = tier === 'light' ? 'A' : chosen
   const slow = useEffectEvent(() => onSlow?.())
@@ -438,6 +438,7 @@ export function useAnime4K({
   const upscaleSteps = useEffectEvent(() => !!onSlow)
   const smoothing = !!smooth?.enabled
   const held = smoothing && smooth?.held
+  const letters = smoothing && !!smooth?.letters
   const pace: SmoothRate = smoothing ? (smooth?.rate ?? 'auto') : 'auto'
   const startingPace = useEffectEvent(() => pace)
   const live = useRef<{ setRate: (rate: SmoothRate) => void } | null>(null)
@@ -486,7 +487,7 @@ export function useAnime4K({
     return true
   }
 
-  const run = [video, canvas, place, enabled, mode, tier, generation, source, smoothing, held, retry]
+  const run = [video, canvas, place, enabled, mode, tier, generation, source, smoothing, held, letters, retry]
   type Ended = 'on' | 'failed'
   type SmoothEnded = Ended | 'missing'
   const [outcome, setOutcome] = useState<{ run: unknown[]; upscale: Ended; smooth: SmoothEnded }>()
@@ -497,7 +498,7 @@ export function useAnime4K({
     let cancelled = false
     const gone = new AbortController()
     let stop: (() => void) | undefined
-    const run = [video, canvas, place, enabled, mode, tier, generation, source, smoothing, held, retry]
+    const run = [video, canvas, place, enabled, mode, tier, generation, source, smoothing, held, letters, retry]
     const settle = (upscale: Ended, smooth: SmoothEnded) => setOutcome({ run, upscale, smooth })
     let smoothEnded: SmoothEnded = 'on'
 
@@ -558,6 +559,7 @@ export function useAnime4K({
             video,
             canvas,
             held,
+            letters,
             rate: startingPace(),
             build,
             signal: gone.signal,
@@ -620,7 +622,7 @@ export function useAnime4K({
       live.current = null
       setOutcome(undefined)
     }
-  }, [video, canvas, place, enabled, mode, tier, generation, source, smoothing, held, retry])
+  }, [video, canvas, place, enabled, mode, tier, generation, source, smoothing, held, letters, retry])
 
   const missing = smoothing && outcome?.smooth === 'missing'
   useEffect(() => {

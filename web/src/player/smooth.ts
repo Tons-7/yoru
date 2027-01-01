@@ -4,6 +4,7 @@ import type { FhEngine, FhModel, FhPacer, FhStream } from './flyhigh_web'
 import { api, fetchAuthed } from '../lib/api'
 import { readKey, writeKey } from '../lib/storage'
 import { audioDelayed, delayAudio, followOutput } from './audioDelay'
+import { keepLetters } from './letters'
 import { nearestVideoRate } from './rates'
 
 type Lib = typeof import('./flyhigh_web')
@@ -499,6 +500,7 @@ export async function presentSmooth({
   video,
   canvas,
   held,
+  letters,
   rate,
   build,
   signal,
@@ -508,6 +510,7 @@ export async function presentSmooth({
   video: HTMLVideoElement
   canvas: HTMLCanvasElement
   held: boolean
+  letters: boolean
   rate: SmoothRate
   build?: (device: GPUDevice, input: GPUTexture, shared: boolean) => Anime4KPipeline[]
   signal: AbortSignal
@@ -545,7 +548,7 @@ export async function presentSmooth({
 
   try {
     return await start({
-      lib, engine, model, device, context, video, canvas, held, rate, build, signal, onSlow, run, undo, release, letDelayGo,
+      lib, engine, model, device, context, video, canvas, held, letters, rate, build, signal, onSlow, run, undo, release, letDelayGo,
     })
   } catch (err) {
     run.stopped = true
@@ -564,6 +567,7 @@ async function start({
   video,
   canvas,
   held,
+  letters,
   rate,
   build,
   signal,
@@ -581,6 +585,7 @@ async function start({
   video: HTMLVideoElement
   canvas: HTMLCanvasElement
   held: boolean
+  letters: boolean
   rate: SmoothRate
   build?: (device: GPUDevice, input: GPUTexture, shared: boolean) => Anime4KPipeline[]
   signal: AbortSignal
@@ -644,6 +649,11 @@ async function start({
     context.unconfigure()
   })
 
+  const keeping = recording(device)
+  undo.push(keeping.release)
+  const keeper = letters ? keepLetters(keeping.device, size, format) : undefined
+  canvas.dataset.letters = keeper ? '1' : '0'
+
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
   const blitModule = device.createShaderModule({ code: BLIT })
   const pipelineFor = (module: GPUShaderModule, target: GPUTextureFormat) => blitPipeline(device, module, target)
@@ -683,17 +693,29 @@ async function start({
   let copyWorks = true
   const copyVideo = upscaleInput && videoCopier(device, video, upscaleInput)
   const write = (slot: number) => {
+    draft(slot, keeper ? keeper.own(slot).createView() : slotView(slot))
+    if (!keeper) return
+    const encoder = device.createCommandEncoder()
+    keeper.lift(encoder, written, slot, slotView(slot))
+    device.queue.submit([encoder.finish()])
+  }
+  const draft = (slot: number, into: GPUTextureView) => {
     if (copyVideo && upscaled) {
       if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) copyVideo()
       const encoder = device.createCommandEncoder()
       for (const p of pipelines) p.pass(encoder)
-      draw(encoder, toSlot, upscaled, slotView(slot))
+      draw(encoder, toSlot, upscaled, into)
       device.queue.submit([encoder.finish()])
       return
     }
     if (copyWorks) {
       try {
-        stream.pushVideo(slot, video)
+        if (keeper) {
+          const whole = [size.width, size.height]
+          device.queue.copyExternalImageToTexture({ source: video }, { texture: keeper.own(slot) }, whole)
+        } else {
+          stream.pushVideo(slot, video)
+        }
         return
       } catch (err) {
         if (!(err instanceof TypeError)) throw err
@@ -709,10 +731,11 @@ async function start({
       ],
     })
     const encoder = device.createCommandEncoder()
-    draw(encoder, fromVideo, group, slotView(slot))
+    draw(encoder, fromVideo, group, into)
     device.queue.submit([encoder.finish()])
   }
 
+  const outBetween = new Map<number, Request>()
   const shownGroups = new Map<string, GPUBindGroup>()
   let lastShown: Frame | undefined
   setCanvasRedraw(canvas, () => {
@@ -725,11 +748,15 @@ async function start({
     const key = `${source ? 'i' : 'o'}${slot}`
     let group = shownGroups.get(key)
     if (!group) {
-      group = groupFor(toScreen, (source ? stream.inputTexture(slot) : stream.outputTexture(slot)) as GPUTexture)
+      const own = source ? (keeper?.own(slot) ?? stream.inputTexture(slot)) : stream.outputTexture(slot)
+      group = groupFor(toScreen, own as GPUTexture)
       shownGroups.set(key, group)
     }
     const encoder = device.createCommandEncoder()
-    draw(encoder, toScreen, group, context.getCurrentTexture().createView())
+    const screen = context.getCurrentTexture().createView()
+    draw(encoder, toScreen, group, screen)
+    const between = source ? undefined : outBetween.get(slot)
+    if (keeper && between) keeper.put(encoder, between.previous, between.current, screen)
     device.queue.submit([encoder.finish()])
   }
 
@@ -841,6 +868,7 @@ async function start({
         continue
       }
       pacer.generated(now, r.id, out)
+      outBetween.set(out, r)
       const a = pts.get(r.previous)
       const b = pts.get(r.current)
       if (a !== undefined && b !== undefined) outPts.set(out, a + (b - a) * r.t)
@@ -1065,6 +1093,7 @@ async function start({
     delete canvas.dataset.shown
     delete canvas.dataset.target
     delete canvas.dataset.precise
+    delete canvas.dataset.letters
   })
   const quiet = (now: number, busy: boolean) => {
     const playing = !video.paused && video.readyState > HTMLMediaElement.HAVE_CURRENT_DATA
@@ -1175,6 +1204,7 @@ async function start({
     recent.length = 0
     pts.clear()
     outPts.clear()
+    outBetween.clear()
     outputFreeAt.fill(0)
     offsets.length = 0
     lastCounts = null

@@ -998,6 +998,7 @@ export function Player({
     smooth: smooth && {
       ...smooth,
       enabled: smooth.enabled && !elsewhere,
+      letters: !!stream && !subtitleTracks.length,
     },
   })
   const knownScreenHz = useKnownScreenHz()
