@@ -55,6 +55,8 @@ func (s *Store) downloadEpisodeKeys(ctx context.Context) (map[int]map[string]boo
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT anime_id, ep_key FROM torrent_file WHERE selected = 1 AND anime_id IS NOT NULL AND ep_key IS NOT NULL
 		UNION
+		SELECT anime_id, ep_key FROM file_episode
+		UNION
 		SELECT anime_id, ep_key FROM download_queue
 		UNION
 		SELECT anime_id, CAST(episode AS TEXT) FROM release_wait`)

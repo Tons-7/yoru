@@ -144,6 +144,9 @@ func (s *Store) recordTorrent(ctx context.Context, t TorrentRecord, allowed []st
 		nullableInt(t.AnimeID), nullable(t.EpKey), boolInt(!t.Aside), boolInt(t.Picked)); err != nil {
 		return err
 	}
+	if err := noteBeside(ctx, tx, t.InfoHash, t.FileIndex, t.AnimeID, t.EpKey); err != nil {
+		return err
+	}
 
 	if !t.Aside {
 		if _, err := tx.ExecContext(ctx, `
@@ -164,13 +167,15 @@ func (s *Store) recordTorrent(ctx context.Context, t TorrentRecord, allowed []st
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO cache_entry (info_hash, file_index, bytes_on_disk, pinned, last_played_at, kept, added_at, rewatch)
 		VALUES (?1,?2,0,0,?3,?4,?3,
-		    EXISTS (SELECT 1 FROM list_entry WHERE anime_id = ?5 AND CAST(?6 AS INTEGER) BETWEEN 1 AND progress)
-		    AND NOT EXISTS (SELECT 1 FROM playback WHERE anime_id = ?5 AND ep_key = ?6 AND watched = 1))
+		    EXISTS (SELECT 1 FROM episode_file f JOIN list_entry l ON l.anime_id = f.anime_id
+		            WHERE f.info_hash = ?1 AND f.file_index = ?2 AND CAST(f.ep_key AS INTEGER) BETWEEN 1 AND l.progress
+		              AND NOT EXISTS (SELECT 1 FROM playback p
+		                              WHERE p.anime_id = f.anime_id AND p.ep_key = f.ep_key AND p.watched = 1)))
 		ON CONFLICT(info_hash, file_index) DO UPDATE SET
 		    last_played_at=excluded.last_played_at, kept=max(cache_entry.kept, excluded.kept),
-		    added_at=CASE WHEN ?7 THEN cache_entry.added_at ELSE excluded.added_at END,
-		    rewatch=CASE WHEN ?7 THEN cache_entry.rewatch ELSE excluded.rewatch END`,
-		t.InfoHash, t.FileIndex, now, kept, nullableInt(t.AnimeID), nullable(t.EpKey), sameEpisode); err != nil {
+		    added_at=CASE WHEN ?5 THEN cache_entry.added_at ELSE excluded.added_at END,
+		    rewatch=CASE WHEN ?5 THEN cache_entry.rewatch ELSE excluded.rewatch END`,
+		t.InfoHash, t.FileIndex, now, kept, sameEpisode); err != nil {
 		return err
 	}
 	if t.Aside {
@@ -181,7 +186,7 @@ func (s *Store) recordTorrent(ctx context.Context, t TorrentRecord, allowed []st
 		UPDATE cache_entry SET kept = 1
 		WHERE info_hash = ? AND file_index = ? AND EXISTS (
 		    SELECT 1 FROM cache_entry c
-		    JOIN torrent_file f ON f.info_hash = c.info_hash AND f.file_index = c.file_index
+		    JOIN episode_file f ON f.info_hash = c.info_hash AND f.file_index = c.file_index
 		    WHERE f.anime_id = ? AND f.ep_key = ? AND c.kept = 1
 		      AND NOT (c.info_hash = ? AND c.file_index = ?))`,
 		t.InfoHash, t.FileIndex, nullableInt(t.AnimeID), nullable(t.EpKey),
@@ -206,7 +211,7 @@ func (s *Store) episodeTorrent(ctx context.Context, animeID int, epKey, which st
 		SELECT f.info_hash, coalesce(t.engine_id, 0), coalesce(t.name, ''), t.title,
 		       coalesce(f.size_bytes, 0), f.file_index, coalesce(f.path, ''),
 		       coalesce(t.manual, 0)
-		FROM torrent_file f
+		FROM episode_file f
 		JOIN torrent t ON t.info_hash = f.info_hash
 		WHERE f.anime_id = ? AND f.ep_key = ? AND `+which+`
 		ORDER BY t.engine_id IS NULL, t.added_at DESC
@@ -225,7 +230,7 @@ func (s *Store) episodeTorrent(ctx context.Context, animeID int, epKey, which st
 func (s *Store) StartedTorrents(ctx context.Context) (map[string]bool, error) {
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT DISTINCT lower(f.info_hash)
-		FROM torrent_file f
+		FROM episode_file f
 		JOIN playback p ON p.anime_id = f.anime_id AND p.ep_key = f.ep_key
 		WHERE f.selected = 1 AND p.position_s > 0`)
 	if err != nil {
@@ -336,6 +341,14 @@ type Download struct {
 
 func (s *Store) DownloadStatus(ctx context.Context) ([]Download, error) {
 	mode := s.TitleMode(ctx, 0)
+	beside, err := s.alsoInFiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	also := map[string][]string{}
+	for file, keys := range beside {
+		also[file.InfoHash] = append(also[file.InfoHash], keys...)
+	}
 
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT t.info_hash, t.name, coalesce(t.state, ''),
@@ -349,7 +362,7 @@ func (s *Store) DownloadStatus(ctx context.Context) ([]Download, error) {
 		FROM torrent t
 		JOIN (
 		    SELECT info_hash, file_index, anime_id, ep_key, size_bytes FROM torrent_file f
-		    WHERE f.selected = 1 OR `+backAgain+`
+		    WHERE f.selected = 1 OR `+backAgain+` OR `+heldForAnother+`
 		    ORDER BY info_hash, ep_key IS NULL, CAST(ep_key AS INTEGER), file_index
 		) f ON f.info_hash = t.info_hash
 		LEFT JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index = f.file_index
@@ -380,6 +393,9 @@ func (s *Store) DownloadStatus(ctx context.Context) ([]Download, error) {
 		d.Episodes = []string{}
 		if episodes != "" {
 			d.Episodes = strings.Split(episodes, ",")
+		}
+		if more := also[d.InfoHash]; len(more) > 0 {
+			d.Episodes = inOrder(append(d.Episodes, more...))
 		}
 		d.Episode = strings.Join(d.Episodes, ", ")
 		if romaji != nil {
@@ -541,10 +557,22 @@ func (s *Store) SavePlaybackFinished(ctx context.Context, p PlaybackState) (bool
 		reached = p.Position >= ending
 	}
 	var watchedAt int64
+	furthest := p.EpKey
 	if reached && played >= duration*playedShare {
 		watched, watchedAt = true, at.Unix()
 		if err := leaveUpNext(ctx, tx, p.AnimeID, p.EpKey); err != nil {
 			return false, false, err
+		}
+		together, err := inVideo(ctx, tx, p.AnimeID, p.EpKey, duration)
+		if err != nil {
+			return false, false, err
+		}
+		if len(together) > 0 {
+			furthest = together[len(together)-1]
+			beside := slices.DeleteFunc(together, func(key string) bool { return key == p.EpKey })
+			if err := finishBeside(ctx, tx, p, beside, watchedAt); err != nil {
+				return false, false, err
+			}
 		}
 	}
 
@@ -557,7 +585,7 @@ func (s *Store) SavePlaybackFinished(ctx context.Context, p PlaybackState) (bool
 
 	finished := boolInt(watched && !(existed && flag == 1))
 	if watchedAt > 0 && flag == 1 && !reachedBefore {
-		behind, err := listBehind(ctx, tx, p.AnimeID, p.EpKey)
+		behind, err := listBehind(ctx, tx, p.AnimeID, furthest)
 		if err != nil {
 			return false, false, err
 		}
@@ -686,7 +714,7 @@ func (s *Store) playable(ctx context.Context, animeID int, epKey string, finishe
 		SELECT f.info_hash, coalesce(t.engine_id, 0), coalesce(t.name, ''), t.title,
 		       coalesce(f.size_bytes, 0), f.file_index, coalesce(f.path, ''),
 		       coalesce(t.manual, 0), f.picked, `+backAgain+`
-		FROM torrent_file f
+		FROM episode_file f
 		JOIN torrent t ON t.info_hash = f.info_hash
 		LEFT JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index = f.file_index
 		WHERE f.anime_id = ? AND f.ep_key = ?

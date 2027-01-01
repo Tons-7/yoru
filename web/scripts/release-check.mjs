@@ -36,6 +36,7 @@ const CHECKS = [
   ['downloads-fresh-check.mjs'],
   ['downloads-groups-check.mjs'],
   ['downloads-pack-check.mjs'],
+  ['one-video-check.mjs'],
   ['downloads-order-check.mjs'],
   ['downloads-look-check.mjs'],
   ['downloads-pace-check.mjs'],

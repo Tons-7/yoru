@@ -297,7 +297,8 @@ SELECT e.anime_id, e.ep_key, e.number, e.absolute,
        coalesce(p.watched, 0) OR e.number <= coalesce(l.progress, 0),
        coalesce(p.position_s, 0), coalesce(p.duration_s, 0),
        EXISTS (SELECT 1 FROM torrent_file tf
-               WHERE tf.anime_id = e.anime_id AND tf.ep_key = e.ep_key AND tf.selected = 1),
+               WHERE tf.anime_id = e.anime_id AND tf.ep_key = e.ep_key AND tf.selected = 1)
+       OR EXISTS (SELECT 1 FROM file_episode fe WHERE fe.anime_id = e.anime_id AND fe.ep_key = e.ep_key),
        coalesce(p.done_s, 0), sc.score, sc.forum_url
 FROM episode e
 LEFT JOIN anime a          ON a.id = e.anime_id
@@ -694,7 +695,8 @@ func (s *Store) playbackByEpisode(ctx context.Context, animeID int) (map[string]
 
 func (s *Store) cachedEpisodes(ctx context.Context, animeID int) (map[string]struct{}, error) {
 	rows, err := s.r.QueryContext(ctx,
-		`SELECT ep_key FROM torrent_file WHERE anime_id = ? AND selected = 1`, animeID)
+		`SELECT ep_key FROM torrent_file WHERE anime_id = ?1 AND selected = 1
+		 UNION SELECT ep_key FROM file_episode WHERE anime_id = ?1`, animeID)
 	if err != nil {
 		return nil, err
 	}

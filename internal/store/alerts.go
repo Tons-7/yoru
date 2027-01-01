@@ -144,6 +144,9 @@ func (s *Store) ReadyEpisodes(ctx context.Context, ids []int) (map[[2]int]bool, 
 		SELECT anime_id, CAST(ep_key AS INTEGER) FROM torrent_file
 		WHERE anime_id IN (SELECT id FROM ids) AND selected = 1 AND ep_key <> '' AND ep_key NOT GLOB '*[^0-9]*'
 		UNION
+		SELECT anime_id, CAST(ep_key AS INTEGER) FROM file_episode
+		WHERE anime_id IN (SELECT id FROM ids) AND ep_key NOT GLOB '*[^0-9]*'
+		UNION
 		SELECT anime_id, episode FROM local_file
 		WHERE anime_id IN (SELECT id FROM ids) AND missing = 0 AND episode > 0`, string(list))
 	if err != nil {

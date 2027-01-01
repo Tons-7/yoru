@@ -647,6 +647,11 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	if err := st.UnpinAll(ctx); err != nil {
 		log.Warn("clear stale cache pins", "err", err)
 	}
+	if noted, err := st.NoteSharedFiles(ctx); err != nil {
+		log.Warn("find the files that hold several episodes", "err", err)
+	} else if noted > 0 {
+		log.Info("episodes that share a file with another one", "count", noted)
+	}
 	downloader.Quiet(ctx)
 
 	watcher.WithDownloader(downloader)

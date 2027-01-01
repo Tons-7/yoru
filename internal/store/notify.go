@@ -311,7 +311,7 @@ func (s *Store) Notified(ctx context.Context, kind string, animeID int) bool {
 func (s *Store) HeldEpisode(ctx context.Context, animeID, episode int) bool {
 	var one int
 	return s.r.QueryRowContext(ctx, `
-		SELECT 1 FROM torrent_file f LEFT JOIN torrent t ON t.info_hash = f.info_hash
+		SELECT 1 FROM episode_file f LEFT JOIN torrent t ON t.info_hash = f.info_hash
 		WHERE f.anime_id = ? AND f.ep_key = ? AND f.selected = 1 AND t.readied_at IS NULL AND f.readied_at IS NULL
 		UNION ALL
 		SELECT 1 FROM local_file WHERE anime_id = ? AND episode = ? AND missing = 0

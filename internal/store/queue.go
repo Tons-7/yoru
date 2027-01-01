@@ -64,7 +64,7 @@ func (s *Store) EnqueueRelease(ctx context.Context, animeID, season, episode int
 func (s *Store) DropArrivedFailures(ctx context.Context) error {
 	_, err := s.w.ExecContext(ctx, `
 		DELETE FROM download_queue WHERE state = 'failed' AND EXISTS (
-		    SELECT 1 FROM torrent_file f
+		    SELECT 1 FROM episode_file f
 		    JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index = f.file_index
 		    WHERE f.anime_id = download_queue.anime_id AND f.ep_key = download_queue.ep_key
 		      AND f.selected = 1 AND c.complete = 1
@@ -99,7 +99,7 @@ func (s *Store) Enqueue(ctx context.Context, animeID, season int, episodes []int
 	defer stmt.Close()
 	there, err := tx.PrepareContext(ctx, `
 		SELECT EXISTS (SELECT 1 FROM download_queue WHERE anime_id = ?1 AND ep_key = ?2 AND state NOT IN ('failed','done'))
-		    OR EXISTS (SELECT 1 FROM torrent_file f
+		    OR EXISTS (SELECT 1 FROM episode_file f
 		               JOIN cache_entry c ON c.info_hash = f.info_hash AND c.file_index IN (f.file_index, ?3)
 		               WHERE f.anime_id = ?1 AND f.ep_key = ?2 AND f.selected = 1 AND c.complete = 1)
 		    OR EXISTS (SELECT 1 FROM local_file WHERE anime_id = ?1 AND episode = CAST(?2 AS INTEGER) AND missing = 0)`)

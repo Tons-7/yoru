@@ -332,11 +332,22 @@ func fuzzyDate(s string) *anilist.FuzzyDate {
 }
 
 func (s *Sync) Watched(ctx context.Context, animeID, episode int) error {
-	changed, err := s.store.MarkWatched(ctx, animeID, episode)
-	if err != nil || !changed {
-		return err
+	seen, err := s.store.SeenInVideo(ctx, animeID, episode)
+	if err != nil {
+		s.log.Warn("episodes in the same video", "anime", animeID, "episode", episode, "err", err)
 	}
-	s.log.Info("episode watched", "anime", animeID, "episode", episode)
+	changed := false
+	for _, number := range seen {
+		moved, err := s.store.MarkWatched(ctx, animeID, number)
+		if err != nil {
+			return err
+		}
+		changed = changed || moved
+	}
+	if !changed {
+		return nil
+	}
+	s.log.Info("episode watched", "anime", animeID, "episodes", seen)
 
 	s.sending.Go(func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)

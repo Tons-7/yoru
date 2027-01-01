@@ -524,7 +524,10 @@ type sample struct {
 	bytes int64
 }
 
-var sampleGap = 30 * time.Second
+var (
+	sampleGap = 30 * time.Second
+	settleFor = 30 * time.Second
+)
 
 type Pace struct {
 	MinRate  float64
@@ -532,7 +535,15 @@ type Pace struct {
 	FewPeers int
 	File     int
 	FileSize int64
+	Silent   time.Duration
+	Idle     *Idle
 	Each     func(Stats)
+}
+
+type Idle struct {
+	Bytes int64
+	Quiet time.Duration
+	Told  bool
 }
 
 func (p Pace) waitsBehind(s Stats) bool {
@@ -554,7 +565,14 @@ func (c *Client) Await(ctx context.Context, id int, stall time.Duration) error {
 func (c *Client) AwaitPaced(ctx context.Context, id int, stall time.Duration, pace Pace) error {
 	var best, arrived int64
 	lastFile, lastFetched := int64(-1), int64(-1)
-	var quiet time.Duration
+	idle := pace.Idle
+	if idle == nil {
+		idle = &Idle{}
+	}
+	best = idle.Bytes
+	quiet, waited := idle.Quiet, time.Duration(0)
+	settled := func() bool { return waited >= min(settleFor, stall) }
+	defer func() { idle.Bytes, idle.Quiet = best, quiet }()
 	var samples []sample
 	var percent float64
 
@@ -564,8 +582,8 @@ func (c *Client) AwaitPaced(ctx context.Context, id int, stall time.Duration, pa
 			if ctx.Err() != nil || !transient(err) {
 				return err
 			}
-			quiet += AwaitPoll
-			if quiet >= stall {
+			quiet, waited = quiet+AwaitPoll, waited+AwaitPoll
+			if quiet >= stall && settled() {
 				return &StallError{Percent: percent, Quiet: quiet, Cause: err.Error()}
 			}
 			select {
@@ -603,11 +621,16 @@ func (c *Client) AwaitPaced(ctx context.Context, id int, stall time.Duration, pa
 		lastFile, lastFetched = progress, fetched
 		arrived += step
 		if progress > best || step > 0 {
-			best, quiet = max(best, progress), 0
+			best, quiet, idle.Told = max(best, progress), 0, false
 		} else {
-			quiet += AwaitPoll
-			if quiet >= stall {
+			quiet, waited = quiet+AwaitPoll, waited+AwaitPoll
+			if quiet >= stall && settled() {
 				return &StallError{Percent: percent, Quiet: quiet, Cause: stats.Warning}
+			}
+			if pace.Silent > 0 && quiet >= pace.Silent && settled() && !idle.Told && !stats.Checking() &&
+				(pace.FewPeers <= 0 || stats.Peers() < pace.FewPeers) {
+				idle.Told = true
+				return &SlowError{ID: id, Percent: percent, Bytes: progress, Quiet: quiet}
 			}
 		}
 		if pace.MinRate > 0 && pace.Window > 0 {

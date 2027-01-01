@@ -34,7 +34,7 @@ func (s *Store) UpNext(ctx context.Context) ([]UpNextItem, error) {
 		SELECT u.anime_id, u.episode, a.title_romaji, a.title_english, a.cover_url,
 		       coalesce(nullif(ep.title_en, ''), ep.title_ja, ''), coalesce(ep.runtime, a.duration, 0),
 		       coalesce(pb.position_s, 0), coalesce(pb.duration_s, 0),
-		       EXISTS (SELECT 1 FROM torrent_file tf
+		       EXISTS (SELECT 1 FROM episode_file tf
 		               JOIN cache_entry c ON c.info_hash = tf.info_hash AND c.file_index = tf.file_index
 		               WHERE tf.anime_id = u.anime_id AND tf.ep_key = cast(u.episode AS TEXT) AND c.complete = 1)
 		       OR EXISTS (SELECT 1 FROM local_file lf
@@ -214,9 +214,13 @@ func (s *Store) UpNextAfter(ctx context.Context, animeID, episode int) ([]UpNext
 	if err != nil {
 		return nil, err
 	}
+	together, err := inVideo(ctx, s.r, animeID, strconv.Itoa(episode), 0)
+	if err != nil {
+		return nil, err
+	}
 	out := items[:0]
 	for _, it := range items {
-		if it.AnimeID == animeID && it.Episode == episode || s.watched != nil && s.watched(it.AnimeID, it.Episode) {
+		if it.AnimeID == animeID && (it.Episode == episode || slices.Contains(together, strconv.Itoa(it.Episode))) || s.watched != nil && s.watched(it.AnimeID, it.Episode) {
 			continue
 		}
 		if aired, err := s.onceAired(ctx, it.AnimeID, it.Episode); err != nil {
@@ -242,6 +246,9 @@ func (s *Store) PlayOrder(ctx context.Context, animeID, episode, n int) (picks [
 	for len(picks) < n {
 		if len(picks) > 0 {
 			last = picks[len(picks)-1]
+		}
+		if last, err = s.lastInVideo(ctx, last); err != nil {
+			return nil, 0, err
 		}
 		next, err := s.NextEpisode(ctx, last.AnimeID, last.Episode)
 		if err != nil {

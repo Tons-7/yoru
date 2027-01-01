@@ -353,8 +353,9 @@ func (s *Server) setFilePaused(w http.ResponseWriter, r *http.Request, paused bo
 		if _, err := s.store.SetReleaseQueuedPaused(ctx, hash, index, true); err != nil {
 			s.log.Warn("keep a paused episode in line", "err", err)
 		}
-		if animeID, ep, ok := s.store.FileEpisode(ctx, hash, index); ok {
-			s.downloader.StopEpisode(animeID, ep)
+		episodes, _ := s.store.ReleaseEpisodes(ctx, hash, index)
+		for _, e := range episodes {
+			s.downloader.StopEpisode(e.AnimeID, e.EpKey)
 		}
 		send(w, http.StatusOK, map[string]any{"infoHash": hash, "fileIndex": index, "paused": true})
 		return
@@ -414,7 +415,7 @@ func (s *Server) holdRest(ctx context.Context, hash string, index int) {
 	}
 	for _, p := range parts[hash] {
 		starting := slices.ContainsFunc(queue, func(q store.QueuedDownload) bool {
-			return q.State == "active" && q.AnimeID == p.AnimeID && q.EpKey == p.EpKey
+			return q.State == "active" && p.Holds(q.AnimeID, q.EpKey)
 		})
 		if p.FileIndex < 0 || p.FileIndex == index || p.Complete || p.Pinned || starting {
 			continue
