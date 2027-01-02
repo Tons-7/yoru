@@ -7,7 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/Microsoft/go-winio v0.6.4
-	github.com/RoaringBitmap/roaring/v2 v2.33.3
+	github.com/RoaringBitmap/roaring/v2 v2.34.0
 	github.com/anacrolix/btree v0.2.0
 	github.com/anacrolix/chansync v0.8.0
 	github.com/anacrolix/generics v0.3.0
@@ -28,7 +28,7 @@ require (
 	github.com/go-quicktest/qt v1.102.0
 	github.com/google/btree v1.1.3
 	github.com/google/go-cmp v0.7.0
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.21.0
 	github.com/libdns/duckdns v0.3.0
 	github.com/multiformats/go-multihash v0.3.0
 	github.com/pressly/goose/v3 v3.30.2
