@@ -15,7 +15,7 @@ use crate::state::fetching::PrefsOf;
 use crate::state::store::{Look, Watch, watch};
 
 const ABOUT: &str = "Turn rows on or off, and move them.";
-const FOOT: &str = "Off hides a row on every device. Order and folds count only for this app.";
+const FOOT: &str = "Off hides a row on every device. Order and folds count in all your Yoru apps, not in browsers.";
 
 pub struct EditSheet {
     prefs: Watch<PrefsOf>,

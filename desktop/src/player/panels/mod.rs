@@ -4,9 +4,10 @@ mod about;
 mod bits;
 pub mod chat;
 mod compose;
-mod copy_out;
+pub mod copy_out;
 pub mod desk;
 mod dock;
+mod emoji;
 mod faces;
 mod info;
 mod keeper;
@@ -31,17 +32,18 @@ mod work;
 use gpui::prelude::*;
 use gpui::{
     Anchor, AnyView, App, Context, Entity, FocusHandle, Focusable, Global, KeyBinding, Pixels, Point, Role,
-    SharedString, Window, actions, canvas, deferred, div, point, px,
+    SharedString, Window, actions, deferred, div, point, px,
 };
 use gpui_kit::TestSupportExt as _;
 
 pub use desk::{Cannot, Desk, Did, Do, Facts, Moment, Playing, Track, Tracks, Words};
+pub use tune::{Getting, getting};
 
 use crate::look::{self, u};
 use crate::nav;
 use crate::parts::caption::{moves_window, window_buttons};
 use crate::parts::grow::{self, Face, Place};
-use crate::parts::{BAR, Space, layers, motion};
+use crate::parts::{BAR, Space, layers, motion, on_phone};
 use crate::rules::keys::{Action, Keymap};
 use crate::server::rooms::RoomLink;
 use crate::state::tabs::Shape;
@@ -55,12 +57,17 @@ const GAP: f32 = 16.;
 const TALLEST: f32 = 0.84;
 const UNDER_BUTTONS: f32 = 56.;
 const BESIDE_FROM: f32 = 1100.;
+const PHONE_BESIDE_FROM: f32 = 600.;
+const PHONE_SHARE: f32 = 0.45;
+const PHONE_LEAST: f32 = 324.;
+const LOW: f32 = 480.;
+const VERY_LOW: f32 = 300.;
+const LEAST_LEFT: f32 = 360.;
 const LAYER: usize = 10;
 const SLIDE: std::time::Duration = std::time::Duration::from_millis(240);
 const STILL: f32 = 0.002;
 const GONE: f32 = 0.02;
-const SAY_TALL: f32 = 68.;
-const OVER_SAY: f32 = 12.;
+const UNDER_TITLE: f32 = 72.;
 
 actions!(panels, [ClosePanel]);
 
@@ -105,7 +112,6 @@ pub struct Panels {
     dock: Entity<Dock>,
     say: Option<Entity<Say>>,
     say_leaves: Option<Entity<Say>>,
-    say_tall: f32,
     keeper: Entity<keeper::Keeper>,
     over: Entity<Over>,
     below: f32,
@@ -147,7 +153,6 @@ impl Panels {
             dock,
             say: None,
             say_leaves: None,
-            say_tall: SAY_TALL,
             keeper,
             over,
             below: 0.,
@@ -212,6 +217,13 @@ impl Panels {
         if self.under.is_none() && room_beside(window) { dock_width(window) * self.slid } else { 0. }
     }
 
+    pub fn over_picture(&self, window: &Window) -> f32 {
+        if self.under.is_some() || room_beside(window) || window_width(window) - dock_width(window) < LEAST_LEFT {
+            return 0.;
+        }
+        dock_width(window) * self.slid
+    }
+
     pub fn slide(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (f32, bool) {
         let docked = self.docked(cx);
         let slid = motion::slid("dock-slid", docked, SLIDE, window, cx);
@@ -230,6 +242,7 @@ impl Panels {
             self.dock.update(cx, |dock, cx| dock.stay(under.is_some(), window, cx));
         }
         self.under = under;
+        self.dock.update(cx, |dock, cx| dock.starts_at(under.unwrap_or(0.), cx));
         cx.notify();
     }
 
@@ -240,12 +253,21 @@ impl Panels {
         }
     }
 
+    pub fn last_message(&self, cx: &mut Context<Self>) -> Entity<Over> {
+        self.over.update(cx, |over, cx| {
+            over.quiet(false, cx);
+            over.fit(0.9, 1, cx);
+        });
+        self.over.clone()
+    }
+
     pub fn alone(&self) -> bool {
         self.alone
     }
 
     pub fn set_alone(&mut self, alone: bool, cx: &mut Context<Self>) {
         self.alone = alone;
+        self.dock.update(cx, |dock, cx| dock.put_away(alone, cx));
         cx.notify();
     }
 
@@ -319,8 +341,11 @@ impl Panels {
     }
 
     pub fn toggle_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.alone = false;
-        self.dock.update(cx, |dock, cx| dock.toggle(window, cx));
+        let back = self.alone && self.dock.read(cx).open() && !self.dock.read(cx).chatting();
+        self.set_alone(false, cx);
+        if !back {
+            self.dock.update(cx, |dock, cx| dock.toggle(window, cx));
+        }
     }
 
     fn stop_saying(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -329,11 +354,6 @@ impl Panels {
         self.say_leaves = (!window.last_input_was_keyboard()).then_some(say);
         cx.notify();
         true
-    }
-
-    fn set_say_tall(&mut self, tall: f32, cx: &mut Context<Self>) {
-        self.say_tall = tall;
-        cx.notify();
     }
 
     fn start_saying(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -351,7 +371,7 @@ impl Panels {
 
     pub fn watch_together(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.read(cx).seated() {
-            self.alone = false;
+            self.set_alone(false, cx);
             self.dock.update(cx, |dock, cx| dock.show_chat(window, cx));
             return;
         }
@@ -385,8 +405,12 @@ impl Panels {
             Action::Info => self.toggle(Which::Info, window, cx),
             Action::Say if self.in_room(cx) => self.start_saying(window, cx),
             Action::Chat if self.in_room(cx) => {
-                self.alone = false;
-                self.dock.update(cx, |dock, cx| dock.toggle_chat(window, cx));
+                let back = self.alone;
+                self.set_alone(false, cx);
+                self.dock.update(cx, |dock, cx| match back {
+                    true => dock.show_chat(window, cx),
+                    false => dock.toggle_chat(window, cx),
+                });
             }
             Action::MarkStart => return marks::start(&self.desk, cx).map_or(Answer::Done, said),
             Action::MarkEnd => return marks::end(&self.desk, cx).map_or(Answer::Done, said),
@@ -448,20 +472,40 @@ impl Panels {
 }
 
 pub fn dock_width(window: &Window) -> f32 {
-    if Space::of(window).class == look::Class::XL { 480. } else { 400. }
+    let wide = window_width(window);
+    match on_phone() && beside_fits(wide, true) {
+        true => (wide * PHONE_SHARE).clamp(PHONE_LEAST, 400.),
+        false if Space::of(window).class == look::Class::XL => 480.,
+        false => 400.,
+    }
 }
 
 fn window_width(window: &Window) -> f32 {
     f32::from(window.viewport_size().width) * 16. / f32::from(window.rem_size())
 }
 
-fn room_beside(window: &Window) -> bool {
-    window_width(window) >= BESIDE_FROM
+fn window_height(window: &Window) -> f32 {
+    f32::from(window.viewport_size().height) * 16. / f32::from(window.rem_size())
 }
 
-fn over_lift(below: f32, say: f32, come: f32) -> f32 {
-    let (rest, above) = (GAP + below, GAP + say + OVER_SAY);
-    rest + (above - rest) * come
+fn beside_fits(wide: f32, phone: bool) -> bool {
+    wide >= if phone { PHONE_BESIDE_FROM } else { BESIDE_FROM }
+}
+
+fn room_beside(window: &Window) -> bool {
+    beside_fits(window_width(window), on_phone())
+}
+
+fn cramped(tall: f32, writes: bool) -> (bool, bool) {
+    (writes || tall < LOW, writes || tall < VERY_LOW)
+}
+
+fn messages_at(wide: f32, phone: bool, upright: bool) -> (f32, usize, f32) {
+    match (upright, phone) {
+        (true, _) => (1., 2, UNDER_BUTTONS),
+        (_, true) => (1.15, over::ALL, UNDER_TITLE),
+        _ => (super::bars::Room { wide, tall: 0. }.scale() * over::BIG, over::ALL, UNDER_TITLE),
+    }
 }
 
 pub fn keymap(cx: &App) -> Keymap {
@@ -493,7 +537,7 @@ impl Render for Panels {
         let above = self.under.unwrap_or(UNDER_BUTTONS);
         let taken = window.rem_size() * ((GAP + self.below + above) / 16.);
         let tall = (height * if self.under.is_some() { 1. } else { TALLEST }).min(height - taken);
-        let widest = window.viewport_size().width - px(2. * GAP);
+        let widest = window.viewport_size().width - window.rem_size() * (beside / 16.) - px(2. * GAP);
         let two = window_width(window) - beside >= 1000.;
         let by_key = window.last_input_was_keyboard();
         let mut part = |which: Which, stays: bool, by_key: bool, cx: &mut Context<Self>| {
@@ -576,7 +620,7 @@ impl Render for Panels {
                 .text_color(look.text)
                 .flex()
                 .flex_col()
-                .when(!window.is_fullscreen(), |all| {
+                .when(!window.is_fullscreen() && !on_phone(), |all| {
                     let buttons = window_buttons(look.body, look.control, |_, _| {}, window, cx);
                     let drag = moves_window(div().id("dock-drag").h_full().flex_1());
                     let buttons = div().absolute().top_0().right(u(aside)).child(buttons);
@@ -609,32 +653,22 @@ impl Render for Panels {
             _ => come,
         };
         let say = self.say.clone().or(self.say_leaves.clone()).map(|say| {
-            let panels = cx.entity().downgrade();
-            let known = self.say_tall;
-            let tall = canvas(
-                move |bounds, window, _| {
-                    let tall = f32::from(bounds.size.height) * 16. / f32::from(window.rem_size());
-                    if (tall - known).abs() > 0.5 {
-                        window.on_next_frame(move |_, cx| {
-                            panels.update(cx, |panels, cx| panels.set_say_tall(tall, cx)).ok();
-                        });
-                    }
-                },
-                |_, _, _, _| {},
-            );
             let spot = div().absolute().left(u(GAP)).right(u(GAP + beside)).bottom(u(GAP - 12. * (1. - come)));
             let seen = if says { come } else { (come * 2. - 1.).max(0.) };
             spot.flex()
                 .justify_center()
                 .opacity(seen)
-                .child(tall.absolute().inset_0())
                 .child(say)
                 .when(!says, |spot| spot.child(div().absolute().inset_0().occlude()))
         });
-        let lift = over_lift(self.below, self.say_tall, come);
-        let quiet = self.under.is_some() || docked && self.dock.read(cx).chatting();
-        self.over.update(cx, |over, cx| over.quiet(quiet, cx));
-        let over = div().absolute().left(u(GAP)).bottom(u(lift)).child(self.over.clone());
+        let quiet = (self.under.is_some() || docked) && self.dock.read(cx).chatting();
+        let (size, most, from_top) = messages_at(window_width(window) - beside, on_phone(), self.under.is_some());
+        self.over.update(cx, |over, cx| {
+            over.quiet(quiet, cx);
+            over.fit(size, most, cx);
+        });
+        let place = div().absolute().top(u(from_top)).left(u(GAP)).right(u(GAP + beside)).flex().justify_end();
+        let over = place.child(self.over.clone());
         div()
             .key_context("Panels")
             .absolute()
@@ -657,10 +691,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn messages_over_the_video_rise_above_the_say_box() {
-        assert_eq!(over_lift(80., 68., 0.), GAP + 80.);
-        assert_eq!(over_lift(80., 68., 1.), GAP + 68. + OVER_SAY);
-        assert_eq!(over_lift(0., 120., 1.), GAP + 120. + OVER_SAY);
+    fn messages_over_the_video_grow_with_the_picture() {
+        assert_eq!(messages_at(1707., false, false), (over::BIG, over::ALL, UNDER_TITLE));
+        assert_eq!(messages_at(2560., false, false).0, 1.25 * over::BIG);
+        assert_eq!(messages_at(393., true, true), (1., 2, UNDER_BUTTONS));
+        assert_eq!(messages_at(805., true, false).1, over::ALL);
+    }
+
+    #[test]
+    fn a_short_panel_gives_its_room_to_the_messages() {
+        assert_eq!((cramped(900., false), cramped(900., true)), ((false, false), (true, true)));
+        assert_eq!((cramped(400., false), cramped(280., false)), ((true, false), (true, true)));
     }
 
     #[test]

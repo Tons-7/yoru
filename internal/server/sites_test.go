@@ -103,6 +103,22 @@ func TestReleaseSitesSavedInTheApp(t *testing.T) {
 	}
 }
 
+func TestASiteAddressNeedsNoHTTPS(t *testing.T) {
+	for typed, want := range map[string]string{
+		" nyaa.example/ ":        "https://nyaa.example",
+		"nyaa.example/feed":      "https://nyaa.example/feed",
+		"localhost:8080":         "https://localhost:8080",
+		"http://192.168.1.5:80/": "http://192.168.1.5:80",
+		"https://nyaa.example":   "https://nyaa.example",
+		"nyaa":                   "nyaa",
+		"":                       "",
+	} {
+		if got := siteAddress(typed); got != want {
+			t.Errorf("%q became %q, want %q", typed, got, want)
+		}
+	}
+}
+
 func TestReleaseSiteTest(t *testing.T) {
 	h := newHarness(t, config.Config{}, nil)
 	answering := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, siteFeed) }))
@@ -130,7 +146,7 @@ func TestReleaseSiteTest(t *testing.T) {
 		}
 	}
 	if res, body := sendJSON(t, h, "POST", "/api/sites/test", indexer.Site{Type: "nyaa", URL: "nyaa"}); res.StatusCode != 400 ||
-		!strings.Contains(body["error"].(string), "Type the full address, starting with https://") {
+		!strings.Contains(body["error"].(string), "Type the site's address") {
 		t.Errorf("half an address: HTTP %d %v", res.StatusCode, body)
 	}
 }

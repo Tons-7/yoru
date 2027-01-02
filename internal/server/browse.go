@@ -303,6 +303,10 @@ func (s *Server) decorateOnly(r *http.Request, media []anilist.Media) []discover
 	if err != nil {
 		s.log.Warn("follows", "err", err)
 	}
+	liked, err := s.store.Favourites(r.Context())
+	if err != nil {
+		s.log.Warn("favourites", "err", err)
+	}
 
 	keys := s.keyArts(r.Context(), media)
 	items := make([]discoverItem, 0, len(media))
@@ -344,6 +348,10 @@ func (s *Server) decorateOnly(r *http.Request, media []anilist.Media) []discover
 		if m.Status != nil && *m.Status == "NOT_YET_RELEASED" && alerts != nil {
 			on := alerts[m.ID]
 			it.AlertOn = &on
+		}
+		if liked != nil {
+			on := liked[m.ID]
+			it.Favourite = &on
 		}
 		if m.NextAiring != nil {
 			it.NextEpisode, it.NextAiringAt = m.NextAiring.Episode, int64(m.NextAiring.AiringAt)

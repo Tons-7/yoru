@@ -39,6 +39,7 @@ shapes! {
         secret_required: bool,
         own_keys: bool,
         token_url: String,
+        straight: bool,
         score_format: String,
     }
 
@@ -137,6 +138,10 @@ impl Client {
 
     pub fn sign_in_with_code(&self, token: &str) -> Reply<Connected> {
         self.within(60).post("/api/auth/token", json!({ "token": token }))
+    }
+
+    pub fn forget_sign_in(&self) -> Reply<()> {
+        self.poke::<Done>("/api/auth/cancel").map(|_| ())
     }
 
     pub fn sign_out(&self, tracker: Tracker) -> Reply<Connected> {

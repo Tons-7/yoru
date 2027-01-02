@@ -74,6 +74,7 @@ shapes! {
         progress: i64,
         list_status: Option<ListStatus>,
         alert_on: Option<bool>,
+        favourite: Option<bool>,
         mal_id: Option<i64>,
         next_episode: i64,
         next_airing_at: i64,

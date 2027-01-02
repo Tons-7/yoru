@@ -14,6 +14,7 @@ use super::views::{self, HEAD, View};
 use super::{ACROSS, DIM, HEADING, Library, RIM, line};
 use crate::actions::{self, Thing};
 use crate::frame::CloseTop;
+use crate::frame::glow::glow;
 use crate::look::{self, u};
 use crate::nav;
 use crate::parts::button::{button, icon_button};
@@ -21,7 +22,7 @@ use crate::parts::card::Tone;
 use crate::parts::controls::{notice, skeleton};
 use crate::parts::empty::{BROKEN, empty};
 use crate::parts::layers::At;
-use crate::parts::settle::{arrives, slot};
+use crate::parts::settle::{arrives, settle, slot};
 use crate::parts::{BAR, Space};
 use crate::rules::library::{Step, Tracker, clear_filters, empty as nothing_words, search_whole_list};
 use crate::server::browse::Wanted;
@@ -31,7 +32,6 @@ use crate::server::shows::ListStatus;
 use crate::state::places::{Browse, Place, Settings, Tab};
 use crate::state::store::Look;
 
-const ASIDE: f32 = 16.;
 const RISES: f32 = 12.;
 const SHIELD: f32 = 112.;
 
@@ -72,6 +72,11 @@ impl Library {
                 "Couldn't refresh your list. This is how it was the last time."
             };
             return Some(notice("not-refreshed", Tone::Wait, words).button(again(cx)).into_any_element());
+        }
+        let missing = |look: Look<_>| matches!(look, Look::Failed(_) | Look::Away);
+        if self.told.list.is_some() && self.extras.as_ref().is_some_and(|extras| missing(extras.look(cx))) {
+            let words = "Some columns and filters couldn't be loaded, so they look empty.";
+            return Some(notice("not-all", Tone::Wait, words).button(again(cx)).into_any_element());
         }
         let lost = matches!(self.order.look(cx), Look::Failed(_) | Look::Away);
         (lost && self.told.list.is_some() && sift::server_sifts(&self.place.shelf)).then(|| {
@@ -175,7 +180,7 @@ impl Library {
 
     fn stuck(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let seen = self.roll.scrolled();
-        if !self.sectioned() || seen <= 0. {
+        if !self.sectioned() || seen <= 0. || self.tuck.on && Space::of(window).flat() {
             return None;
         }
         let at = self.roll.at(seen)?;
@@ -183,7 +188,7 @@ impl Library {
         let Line::Head { status, count, folded } = *self.roll.lines.get(head)? else { return None };
         let next = sift::next_head(&self.roll.lines, at).map(|next| self.roll.top(next) - seen - HEADING);
         let push = next.unwrap_or(0.).min(0.);
-        let page = look::of(cx).page;
+        let (page, light) = (look::of(cx).page, glow(look::of(cx), 1.));
         Some(
             div()
                 .absolute()
@@ -193,7 +198,8 @@ impl Library {
                 .pl(u(RIM))
                 .bg(page)
                 .block_mouse_except_scroll()
-                .child(self.heading(status, count, folded, true, window, cx))
+                .child(light)
+                .child(div().relative().child(self.heading(status, count, folded, true, window, cx)))
                 .into_any_element(),
         )
     }
@@ -221,7 +227,7 @@ impl Library {
             .flex_1()
             .min_h_0()
             .ml(u(-RIM))
-            .mr(u(-ASIDE))
+            .mr(u(-space.class.side()))
             .overflow_hidden()
             .child(list)
             .when(lit < 1., |all| all.opacity(lit))
@@ -285,25 +291,25 @@ impl Render for Library {
         }
         self.end_sizing(cx);
         self.drift(window, cx);
-        self.tell_scroll(cx);
+        self.tell_scroll(window, cx);
         views::land(&self.focus, window, cx);
         self.by_keys = self.focus.is_focused(window) && window.last_input_was_keyboard();
         if self.at.is_none() && self.by_keys {
             self.at = self.first_stop();
         }
         let space = Space::of(window);
-        let page = look::of(cx).page;
         let stale = self.stale_words(cx);
         let bar = self.bar(space, window, cx);
         let bare = self.told.list.is_some() && sift::bare(&self.counts, &self.place.shelf);
         let lines = (!bare).then(|| self.lines(space, cx));
         let body = self.body(space, window, cx);
+        let folded = self.tuck.on && space.flat();
+        let head = (!folded).then(|| self.head(bare, window, cx));
         let own = cx.entity();
         div()
             .id("library-page")
             .absolute()
             .inset_0()
-            .bg(page)
             .track_focus(&self.focus)
             .on_action(cx.listener(|page, _: &CloseTop, window, cx| page.escape(window, cx)))
             .on_key_down(cx.listener(Self::key))
@@ -320,8 +326,14 @@ impl Render for Library {
                     .pr(u(space.class.side()))
                     .flex()
                     .flex_col()
-                    .child(self.head(bare, window, cx))
-                    .children(lines.map(|lines| div().flex_none().child(lines)))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .child(self.roll.glide.wheel())
+                            .child(settle("head", folded, div().children(head)))
+                            .children(lines),
+                    )
                     .child(div().flex_none().child(slot("stale", stale.map(|stale| div().pb(u(8.)).child(stale)))))
                     .child(body),
             )

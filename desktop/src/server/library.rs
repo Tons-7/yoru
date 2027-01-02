@@ -163,7 +163,7 @@ shapes! {
         outranked: bool,
     }
 
-    MatchBefore { id: i64, anime_id: i64, episode: i64 }
+    MatchBefore { id: i64, anime_id: i64, episode: i64, confidence: f64 }
 
     Folder { folder: String, files: i64, first: i64, last: i64, left: i64, before: Vec<MatchBefore> }
 
@@ -360,6 +360,13 @@ impl Client {
 
     pub fn assign_local(&self, file: i64, id: i64, episode: i64) -> Reply<()> {
         let body = json!({ "id": file, "animeId": id, "episode": episode });
+        self.post::<super::shows::Done>("/api/local/assign", body).map(|_| ())
+    }
+
+    pub fn put_back_local(&self, was: &MatchBefore) -> Reply<()> {
+        let body = json!({
+            "id": was.id, "animeId": was.anime_id, "episode": was.episode, "confidence": was.confidence,
+        });
         self.post::<super::shows::Done>("/api/local/assign", body).map(|_| ())
     }
 

@@ -9,6 +9,7 @@ use gpui_kit::TestSupportExt as _;
 
 use super::{exit, news};
 use crate::actions;
+use crate::here::alone;
 use crate::images::picture;
 use crate::look::{self, Look, Words, u};
 use crate::nav;
@@ -105,9 +106,7 @@ fn person(accounts: Option<&[Account]>, failed: bool, profile: Option<&Profile>)
 
 fn fresh(since: Option<&Since>, prefs: Option<&Prefs>, access: Option<&Access>) -> bool {
     let Some((since, prefs)) = since.zip(prefs) else { return false };
-    let from = options::news_since(&since.updated_from, prefs.word("settings.new_seen"));
-    let facts = Facts { prefs: Some(prefs), access, ..Facts::default() };
-    from.is_some_and(|from| !options::news(from, &facts).is_empty())
+    options::has_unseen(since, &Facts { prefs: Some(prefs), access, ..Facts::default() })
 }
 
 fn state_words(version: &str, update: Option<&Update>) -> (String, bool) {
@@ -292,7 +291,7 @@ impl You {
     fn order(&self, cx: &App) -> Vec<Vec<What>> {
         let news = news::any(self.update.data(cx).as_deref());
         let mut rows = rows(docked() || on_phone(), on_phone(), news, self.exits(cx) && !on_phone());
-        rows.retain(|row| !on_phone() || row != &[What::Keys]);
+        rows.retain(|row| (!on_phone() || row != &[What::Keys]) && (!alone() || row != &[What::Goes(2)]));
         rows
     }
 
@@ -383,7 +382,7 @@ impl You {
             .rounded(u(8.))
             .cursor_pointer()
             .hover(move |row| row.bg(over))
-            .when(lit, |row| row.shadow(ring).bg(over))
+            .when(lit, |row| row.aria_active_descendant().shadow(ring).bg(over))
             .on_click(move |event, window, cx| {
                 cx.stop_propagation();
                 match &place {
@@ -525,11 +524,15 @@ impl You {
         let view = cx.entity();
         let lit = self.at == Some(What::Titles) && self.focus.is_focused(window) && window.last_input_was_keyboard();
         let ring = ring_inside(look);
+        let now = if self.romaji(cx) { "Romaji" } else { "English" };
         div()
+            .id("you-titles-row")
+            .role(Role::MenuItem)
+            .aria_label(format!("Show names in, {now}"))
             .px(u(8.))
             .py(u(4.))
             .rounded(u(8.))
-            .when(lit, |row| row.shadow(ring))
+            .when(lit, |row| row.aria_active_descendant().shadow(ring))
             .flex()
             .items_center()
             .gap(u(8.))
@@ -577,7 +580,8 @@ impl You {
                 let update = self.update.data(cx);
                 let version = update.as_ref().map(|update| update.current.clone()).filter(|now| !now.is_empty());
                 let version = version.or_else(|| self.since.data(cx).map(|since| since.current.clone()));
-                let (words, wants) = state_words(&version.unwrap_or_default(), update.as_deref());
+                let own = update.as_deref().filter(|_| self.host(cx));
+                let (words, wants) = state_words(&version.unwrap_or_default(), own);
                 self.pressable(what, "you-state", words.clone(), look, window, cx)
                     .min_h(u(TARGET))
                     .px(u(8.))

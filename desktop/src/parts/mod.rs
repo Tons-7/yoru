@@ -15,6 +15,7 @@ pub mod moves;
 pub mod rows;
 pub mod settle;
 pub mod shelf;
+pub mod sight;
 pub mod stage;
 pub mod toast;
 pub mod touch;
@@ -32,6 +33,7 @@ pub const RAIL: f32 = 80.;
 pub const BAR: f32 = 48.;
 pub const TARGET: f32 = 44.;
 pub const NARROW: f32 = 600.;
+pub const EDGE: f32 = 24.;
 pub const DOCK: f32 = 64.;
 pub const DOCK_WIDE: f32 = 540.;
 pub const DOCK_UNDER: f32 = 14.;
@@ -39,6 +41,11 @@ pub const DOCK_ROOM: f32 = DOCK + DOCK_UNDER + 10.;
 
 static DOCKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD: AtomicBool = AtomicBool::new(false);
+static FLAT: AtomicBool = AtomicBool::new(false);
+
+fn is_flat(height: f32) -> bool {
+    if keyboard_open() { FLAT.load(Ordering::Relaxed) } else { height < LOW }
+}
 
 pub fn keyboard_open() -> bool {
     KEYBOARD.load(Ordering::Relaxed)
@@ -64,6 +71,7 @@ pub fn turn_phone(window: &Window) {
     if on_phone() && !keyboard_open() {
         let size = window.viewport_size();
         let tall = f32::from(size.height) * 16. / f32::from(window.rem_size());
+        FLAT.store(tall < LOW, Ordering::Relaxed);
         dock(tall >= LOW || size.width <= size.height);
     }
 }
@@ -135,6 +143,7 @@ pub fn keep_below(room: f32, cx: &mut App) {
 }
 
 const LOW: f32 = 500.;
+const FOLDS_UNDER: f32 = 800.;
 const SMALLEST_COVER: f32 = 120.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -154,12 +163,20 @@ impl Space {
 
     pub fn new(width: f32, height: f32) -> Self {
         let page = (width - rail()).max(0.);
-        let class = if on_phone() && height < LOW { Class::S } else { Class::of(page) };
+        let class = if on_phone() && is_flat(height) { Class::S } else { Class::of(page) };
         Self { class, page, content: (page - 2. * class.side()).max(0.), height }
     }
 
     pub fn narrow(self) -> bool {
         self.page < NARROW
+    }
+
+    pub fn flat(self) -> bool {
+        on_phone() && is_flat(self.height)
+    }
+
+    pub fn low(self) -> bool {
+        on_phone() || self.height < FOLDS_UNDER
     }
 
     pub fn left(self) -> f32 {

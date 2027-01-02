@@ -438,6 +438,13 @@ pub fn info_card(thing: &Thing, at: Option<At>, window: &mut Window, cx: &mut Ap
     rest.update(cx, |rest, cx| rest.open(true, window, cx));
 }
 
+#[cfg(target_os = "android")]
+pub fn closed_info(window: &mut Window, cx: &mut App) -> bool {
+    let open = open_one(cx).is_some_and(|rest| rest.read(cx).shown());
+    close_info(window, cx);
+    open
+}
+
 pub fn close_info(_: &mut Window, cx: &mut App) {
     cx.default_global::<Infos>().following = false;
     if let Some(open) = open_one(cx) {

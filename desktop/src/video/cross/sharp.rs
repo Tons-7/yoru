@@ -278,7 +278,7 @@ impl Clocks {
     }
 
     fn collect(&self, gpu: &Gpu, times: &mut Times) {
-        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        let _ = gpu.poll(wgpu::PollType::Poll);
         for clock in self.all.iter().filter(|clock| clock.state.load(Ordering::Acquire) == READY) {
             times_in(clock, gpu.queue.get_timestamp_period() as f64).into_iter().for_each(|time| times.add(time));
             clock.buffer.unmap();

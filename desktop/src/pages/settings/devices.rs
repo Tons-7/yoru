@@ -1,23 +1,29 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{App, Bounds, Context, Entity, Pixels, Role, SharedString, Subscription, Window};
+use gpui::{
+    AnyWindowHandle, App, Bounds, Context, Entity, Pixels, Role, SharedString, Subscription, WeakEntity, Window,
+};
 use gpui::{canvas, div, fill, point, px, size};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 
-use super::act;
 use super::bits::{Below, answer, copy, ear, gone, input, item, line, small, stack, told, typed, write};
 use super::facts::{Entry, Ground};
 use super::follow::Follow;
 use super::own;
 use super::qr::{self, Code};
+use super::{act, carry};
 use crate::look::{self, Words, u};
 use crate::parts::button::button;
 use crate::parts::card::Tone;
 use crate::parts::controls::{field, setting_row};
+use crate::parts::layers::{self, Question};
 use crate::parts::settle::{Beneath as _, settle, under};
-use crate::server::devices::{Access, Approval, DeviceStatus, Firewall, Https, HttpsState, PeersFirewall, Rotated};
+use crate::server::carry::Way;
+use crate::server::devices::{
+    Access, Approval, DeviceStatus, Firewall, Https, HttpsState, Paired, PeersFirewall, Rotated,
+};
 use crate::state::fetching::{AccessNow, DeviceList, FirewallNow, HttpsNow, PeersFirewallNow};
 use crate::state::store::{self, Look};
 
@@ -143,18 +149,60 @@ impl Pair {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let code = typed(&self.code, cx);
-        if !whole_code(&code) || own::busy(PAIR, cx) {
-            return;
+        if whole_code(&code) && !own::busy(PAIR, cx) {
+            pair_with(code, false, cx.weak_entity(), window.window_handle(), cx);
         }
-        let (view, handle) = (cx.weak_entity(), window.window_handle());
-        let took = move |name: &String, cx: &mut App| {
-            own::tell(PAIR, format!("Paired {name}."), cx);
-            let view = view.clone();
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |pair, cx| write(&pair.code, "", window, cx));
-            });
-        };
-        act::ask_yoru(PAIR, move |yoru| yoru.pair_device(&code), took, cx);
+    }
+}
+
+fn pair_with(code: String, confirm: bool, view: WeakEntity<Pair>, handle: AnyWindowHandle, cx: &mut App) {
+    let sent = code.clone();
+    let took = move |got: &Paired, cx: &mut App| {
+        let (got, view, code) = (got.clone(), view.clone(), code.clone());
+        let _ = handle.update(cx, |_, window, cx| {
+            if let Some(question) = copies(&got) {
+                let run = move |window: &mut Window, cx: &mut App| {
+                    pair_with(code.clone(), true, view.clone(), window.window_handle(), cx);
+                };
+                return layers::ask(question, run, window, cx);
+            }
+            match got.carry {
+                Way::Give => own::done(PAIR, cx),
+                _ => own::tell(PAIR, paired_words(&got), cx),
+            }
+            let _ = view.update(cx, |pair, cx| write(&pair.code, "", window, cx));
+            if got.carry == Way::Give {
+                carry::receive(window, cx);
+            }
+        });
+    };
+    act::ask_yoru(PAIR, move |yoru| yoru.pair_device(&sent, confirm), took, cx);
+}
+
+fn copies(got: &Paired) -> Option<Question> {
+    let device = carry::device(&got.paired);
+    let (title, words, yes) = match got.carry {
+        _ if got.allowed => return None,
+        Way::Take => (
+            format!("Copy this Yoru's setup to {device}?"),
+            "It gets your release sites, AniList sign-in, settings and list. Only do this for your own device.",
+            "Copy",
+        ),
+        Way::Give => (
+            format!("Take the setup from {device}?"),
+            "You pick what to copy when it arrives. Nothing changes before that.",
+            "Continue",
+        ),
+        Way::Other => return None,
+    };
+    Some(Question { title: title.into(), words: words.into(), yes: yes.into(), no: "Cancel".into(), red: false })
+}
+
+fn paired_words(got: &Paired) -> String {
+    let device = carry::device(&got.paired);
+    match got.carry {
+        Way::Take => format!("Allowed. Pick what to copy on {device}."),
+        Way::Give | Way::Other => format!("Paired {}.", got.paired),
     }
 }
 
@@ -548,8 +596,11 @@ pub fn known(entry: &Entry, ground: &Entity<Ground>, cx: &App) -> impl IntoEleme
                         };
                         let (title, words) = if pending {
                             ("Decline this device?", format!("{asked} doesn't get in."))
-                        } else {
+                        } else if asks {
                             ("Remove this device?", format!("{asked} has to ask again to get in."))
+                        } else {
+                            let words = "can still get in with the link. To shut it out, sign out all devices.";
+                            ("Remove this device?", format!("{asked} {words}"))
                         };
                         act::sure(title, words, said, run, window, cx);
                     },
@@ -588,6 +639,17 @@ mod tests {
     fn a_code_is_whole_with_or_without_its_dash() {
         assert!(whole_code("K7Q-2MX") && whole_code("k7q2mx") && whole_code("K7Q 2MX"));
         assert!(!whole_code("K7Q-2M") && !whole_code(""));
+    }
+
+    #[test]
+    fn a_copied_setup_is_asked_about_before_it_leaves_or_lands() {
+        let got = |carry, allowed| Paired { paired: "Yoru app on Android".into(), carry, allowed };
+        let title = |got: &Paired| copies(got).map(|question| question.title.to_string());
+        assert_eq!(title(&got(Way::Take, false)).unwrap(), "Copy this Yoru's setup to the Android device?");
+        assert_eq!(title(&got(Way::Give, false)).unwrap(), "Take the setup from the Android device?");
+        assert!(copies(&got(Way::Take, true)).is_none() && copies(&got(Way::Other, false)).is_none());
+        assert_eq!(paired_words(&got(Way::Take, true)), "Allowed. Pick what to copy on the Android device.");
+        assert_eq!(paired_words(&got(Way::Other, false)), "Paired Yoru app on Android.");
     }
 
     #[test]

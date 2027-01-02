@@ -80,7 +80,7 @@ export async function testPush(): Promise<void> {
 export type Refusal = 'insecure' | 'closed' | 'denied'
 
 export const REFUSAL: Record<Refusal, string> = {
-  insecure: "This browser only allows alerts on Yoru's secure (https) address. It's set up on the computer Yoru runs on, in Settings › Devices.",
+  insecure: "This browser only allows alerts on Yoru's secure (https) address. It's set up on the computer Yoru runs on, in Settings › Phones and TVs.",
   closed: "The browser's question was closed. Try again and choose Allow.",
   denied: '',
 }

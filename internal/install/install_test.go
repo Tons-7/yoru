@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -298,6 +299,9 @@ func TestForeignFilesKeepTheAppOutOnLinux(t *testing.T) {
 	if err := Install(pack, filepath.Join(dir, "yoru"), "2"); err != nil {
 		t.Fatal(err)
 	}
+	if why := LeftOut(filepath.Join(dir, "yoru")); !strings.Contains(why, "lib") {
+		t.Errorf("the reason is %q", why)
+	}
 	Cleanup(filepath.Join(dir, "yoru"))
 	same(t, "after", dir, files{"yoru": "y2", "lib/mine.so": "mine"})
 }
@@ -318,10 +322,78 @@ func TestAVersionThatDoesNotStartTouchesNothing(t *testing.T) {
 		here := files{c.exe: "y1", "config.toml": "mine"}
 		put(t, dir, here)
 		pack := c.pack(t, files{c.in + filepath.Base(c.exe): "broken", c.in + c.app: "app 2"})
-		if err := Install(pack, filepath.Join(dir, filepath.FromSlash(c.exe)), "2"); err == nil {
-			t.Errorf("%s: installed", system)
+		err := Install(pack, filepath.Join(dir, filepath.FromSlash(c.exe)), "2")
+		if _, refused := errors.AsType[Refused](err); !refused {
+			t.Errorf("%s: a server that doesn't start gives %v", system, err)
 		}
 		same(t, system, dir, here)
+	}
+}
+
+func TestAnAppThatDoesNotRunTouchesNothing(t *testing.T) {
+	on(t, "windows")
+	was := appVersion
+	dir := t.TempDir()
+	exe := filepath.Join(dir, yoruFile)
+	here := files{yoruFile: "y1"}
+	put(t, dir, here)
+	pack := zipped(t, files{yoruFile: "y2", appFile: "app 2"})
+	for why, c := range map[string]struct {
+		err     error
+		refused bool
+	}{
+		"missing parts": {errors.New("exit status 1"), true},
+		"no answer":     {errNoAnswer, false},
+		"not allowed":   {os.ErrPermission, false},
+	} {
+		appVersion = func(string) (string, error) { return "", c.err }
+		err := Install(pack, exe, "2")
+		if _, refused := errors.AsType[Refused](err); err == nil || refused != c.refused {
+			t.Errorf("%s: %v, refused %v", why, err, refused)
+		}
+		same(t, why, dir, here)
+	}
+	appVersion = was
+	held := errors.New("held")
+	if err := InstallWhen(pack, exe, "2", func() error { return held }); !errors.Is(err, held) {
+		t.Errorf("told %v", err)
+	}
+	same(t, "the old one could not be put back first", dir, here)
+}
+
+func TestTheFirstStartIsWaitedFor(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(firstStartMark()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("YORU_TEST_GIVES_WAY") != "" {
+		os.Exit(InUse)
+	}
+	app := func(env ...string) *exec.Cmd {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestTheFirstStartIsWaitedFor$")
+		if env == nil {
+			cmd.Args[1] = "-test.run=^$"
+		}
+		cmd.Env = append(os.Environ(), env...)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return cmd
+	}
+	if err := AwaitFirstStart("2"); err != nil || !FirstStartWaits() {
+		t.Fatal("the mark is missing", err)
+	}
+	ended := app()
+	if served, gone := Served(ended, time.Minute); served || !gone || GaveWay(ended) {
+		t.Error("a program that ended early counts as served", served, gone)
+	}
+	second := app("YORU_TEST_GIVES_WAY=1")
+	if _, gone := Served(second, time.Minute); !gone || !GaveWay(second) {
+		t.Error("a second Yoru that left for the first looks broken", second.ProcessState)
+	}
+	FirstStartDone()
+	if served, gone := Served(app(), time.Minute); !served || gone {
+		t.Error("a program that served does not count", served, gone)
 	}
 }
 

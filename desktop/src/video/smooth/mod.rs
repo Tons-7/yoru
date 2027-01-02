@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 
+use super::film::Bright;
 use super::gpu::{Gpu, Target, View};
 use engine::{Engine, Library, Stream};
 use letters::{Letters, Put};
@@ -39,6 +40,7 @@ const NAP: Duration = Duration::from_millis(20);
 const LONGEST_CLOSE: Duration = Duration::from_millis(400);
 const BREATH: Duration = Duration::from_secs(1);
 const PAUSED: f64 = 0.25;
+const LONGEST_CRAWL: f64 = 3.;
 const CALM: f64 = 1.;
 const NO_MORE: &str = "this screen can't show more frames than the episode has";
 const TOO_FAST: &str = "not needed at this speed on this screen";
@@ -57,7 +59,9 @@ pub trait Drawer: 'static {
 
     fn size(&self, shot: &Self::Shot) -> Result<Size, String>;
 
-    fn draw(&mut self, gpu: &Gpu, shot: &Self::Shot, target: &Target, size: Size) -> Result<f64>;
+    fn is_hdr(&self, shot: &Self::Shot) -> bool;
+
+    fn draw(&mut self, gpu: &Gpu, shot: &Self::Shot, target: &Target, bright: Option<Bright>) -> Result<f64>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,11 +73,21 @@ pub struct Wish {
     pub screen: f64,
     pub sharper: bool,
     pub letters: bool,
+    pub bright: Option<Bright>,
 }
 
 impl Default for Wish {
     fn default() -> Self {
-        Self { on: false, rate: Rate::Auto, held: false, speed: 1., screen: 0., sharper: false, letters: false }
+        Self {
+            on: false,
+            rate: Rate::Auto,
+            held: false,
+            speed: 1.,
+            screen: 0.,
+            sharper: false,
+            letters: false,
+            bright: None,
+        }
     }
 }
 
@@ -96,6 +110,7 @@ pub struct Status {
     pub shown: u32,
     pub source: Option<f64>,
     pub precise: bool,
+    pub deep: bool,
     pub held: bool,
     pub card: String,
     pub library: String,
@@ -116,6 +131,9 @@ impl Status {
             Stage::Slow => concat!("Off for this episode, ", here!(), " fell behind").into(),
             Stage::On => {
                 let mut parts = vec!["On".to_string(), format!("{:.0} fps", self.fps)];
+                if self.deep {
+                    parts.push("HDR".into());
+                }
                 if self.precise {
                     parts.push("precise".into());
                 }
@@ -136,11 +154,38 @@ impl Status {
 pub struct Picture {
     canvas: Arc<Canvas>,
     letters: Option<Arc<Put>>,
+    light: Light,
     pub size: Size,
     pub shape: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Light {
+    Plain,
+    Hdr(Option<Bright>),
+}
+
+impl Light {
+    fn fits(self, film_is_hdr: bool, screen: Option<Bright>) -> bool {
+        match self {
+            Self::Plain => true,
+            Self::Hdr(bright) => film_is_hdr && bright == screen,
+        }
+    }
+
+    fn bright(self) -> Option<Bright> {
+        match self {
+            Self::Plain => None,
+            Self::Hdr(bright) => bright,
+        }
+    }
+}
+
 impl Picture {
+    pub fn fits(&self, film_is_hdr: bool, screen: Option<Bright>) -> bool {
+        self.light.fits(film_is_hdr, screen)
+    }
+
     pub fn view(&self) -> &View {
         &self.canvas.view
     }
@@ -223,6 +268,10 @@ impl<S> State<S> {
             self.status = Status::default();
         } else if !before.on {
             self.status.stage = Stage::Starting;
+        } else if self.status.stage == Stage::Slow && (wish.rate, wish.held) != (before.rate, before.held) {
+            (self.halted, self.leave) = (false, true);
+            self.care = Care::default();
+            self.status.stage = Stage::Starting;
         }
     }
 
@@ -251,7 +300,7 @@ impl<S> State<S> {
         self.shut();
         self.halted = true;
         self.line.clear();
-        self.status.stage = stage;
+        (self.status.stage, self.status.shown) = (stage, 0);
     }
 
     fn put(&mut self, given: Given<S>) {
@@ -273,12 +322,17 @@ impl<S> State<S> {
         moment.running && moment.turn == self.turn && self.wanted()
     }
 
-    fn see(&mut self, shown: bool, made: bool, plain: bool, passed: plan::Passed) {
+    fn crawls(&self, went_on: f64) -> bool {
+        let step = self.watch.last.map_or(0., |last| last.elapsed().as_secs_f64());
+        (PAUSED..LONGEST_CRAWL).contains(&step) && (step * 0.5..step * 1.5).contains(&went_on)
+    }
+
+    fn see(&mut self, shown: bool, made: bool, plain: bool, crawls: bool, passed: plan::Passed) {
         let now = Instant::now();
         self.status.late += passed.late as u64;
         self.status.skipped += passed.skipped as u64;
         let step = self.watch.last.replace(now).map_or(0., |last| now.duration_since(last).as_secs_f64());
-        if step > PAUSED {
+        if step > PAUSED && !crawls {
             self.watch.settle(now);
             (self.watch.shown, self.watch.counted) = (0, now);
         }
@@ -297,7 +351,8 @@ impl<S> State<S> {
         window.asked += step;
         window.made += made as u32;
         window.late += passed.late;
-        if plain {
+        window.skipped += passed.skipped;
+        if plain || crawls {
             window.bare += step;
         }
         if now.duration_since(self.watch.began).as_secs_f64() >= WINDOW {
@@ -400,6 +455,7 @@ struct Key {
     precise: bool,
     held: bool,
     letters: bool,
+    deep: bool,
 }
 
 impl Key {
@@ -430,12 +486,12 @@ fn is_free<T>(canvas: &Arc<T>) -> bool {
 
 impl Pool {
     fn open(gpu: &Gpu, engine: &Rc<Engine>, key: Key, outputs: usize) -> Result<Self> {
-        let stream = Stream::open(engine, key.size, key.precise, key.held)?;
+        let stream = Stream::open(engine, key.size, key.precise, key.held, key.deep)?;
         let places = key.places();
-        let letters = key.letters.then(|| Letters::new(gpu, key.size, places)).transpose()?;
+        let letters = key.letters.then(|| Letters::new(gpu, key.size, places, key.deep)).transpose()?;
         let mut pool = Self { stream, letters, key, ins: vec![], outs: vec![], read: vec![0; places], free: vec![] };
         for _ in 0..places {
-            let canvas = Canvas::new(gpu, key.size)?;
+            let canvas = Canvas::new(gpu, key.size, key.deep)?;
             ensure!(pool.stream.add_input(&canvas)? == pool.ins.len(), "a source picture got a wrong place");
             pool.ins.push(Arc::new(canvas));
         }
@@ -446,7 +502,7 @@ impl Pool {
 
     fn grow(&mut self, gpu: &Gpu, outputs: usize) -> Result<()> {
         while self.outs.len() < outputs {
-            let canvas = Canvas::new(gpu, self.key.size)?;
+            let canvas = Canvas::new(gpu, self.key.size, self.key.deep)?;
             ensure!(self.stream.add_output(&canvas)? == self.outs.len(), "a made picture got a wrong place");
             self.free.push(self.outs.len());
             self.outs.push(Arc::new(canvas));
@@ -474,6 +530,7 @@ struct Past {
     lasts: f64,
     kind: Kind,
     shape: f64,
+    light: Light,
 }
 
 struct Session<D: Drawer> {
@@ -585,22 +642,25 @@ impl<D: Drawer> Session<D> {
         };
         self.rhythm.note(at, lasts);
         let source = self.rhythm.rate();
-        let (pace, held, letters, faster) = {
+        let (pace, held, letters, faster, bright) = {
             let mut state = self.core.lock();
             state.status.source = self.rhythm.known();
-            (state.pace(source), state.wish.held, state.wish.letters, state.wish.speed > 1.)
+            let wish = state.wish;
+            (state.pace(source), wish.held, wish.letters, wish.speed > 1., wish.bright)
         };
+        let light = if self.drawer.is_hdr(&shot) { Light::Hdr(bright) } else { Light::Plain };
+        let deep = light.bright().is_some();
         if !pace.adds() {
             return self.rest(if faster { TOO_FAST } else { NO_MORE });
         }
         let precise = plan::wants_precise(size) && precise_allowed();
         let same = self.pool.as_ref().is_some_and(|pool| {
             let stays_plain = precise && !pool.key.precise && !self.past.is_empty();
-            pool.key == Key { size, precise: precise && !stays_plain, held, letters }
+            pool.key == Key { size, precise: precise && !stays_plain, held, letters, deep }
         });
         if !same {
             drop(shot);
-            return self.refill(Key { size, precise, held, letters }, source);
+            return self.refill(Key { size, precise, held, letters, deep }, source);
         }
         self.show_pace(pace);
         let Some(slot) = self.empty_input()? else {
@@ -611,9 +671,9 @@ impl<D: Drawer> Session<D> {
         };
         let (into, before) = (&pool.ins[slot], self.past.back().map(|past| past.slot));
         let drawn = self.pen.draw(|gpu| match &pool.letters {
-            None => self.drawer.draw(gpu, &shot, &into.target, size),
+            None => self.drawer.draw(gpu, &shot, &into.target, light.bright()),
             Some(letters) => {
-                let shape = self.drawer.draw(gpu, &shot, letters.target(slot), size)?;
+                let shape = self.drawer.draw(gpu, &shot, letters.target(slot), light.bright())?;
                 letters.lift(gpu, before, slot, into)?;
                 Ok(shape)
             }
@@ -637,7 +697,7 @@ impl<D: Drawer> Session<D> {
             (Some(past), Some(pool)) => pool.stream.compare(past.slot, slot)?,
             _ => Kind::Moving,
         };
-        self.advance(Past { slot, at, lasts, kind, shape }, pace, source)
+        self.advance(Past { slot, at, lasts, kind, shape, light }, pace, source)
     }
 
     fn end(&mut self) -> Result<()> {
@@ -667,13 +727,13 @@ impl<D: Drawer> Session<D> {
     }
 
     fn show_pace(&self, pace: Pace) {
-        let precise = self.pool.as_ref().is_some_and(|pool| pool.key.precise);
+        let (precise, deep) = self.pool.as_ref().map_or((false, false), |pool| (pool.key.precise, pool.key.deep));
         let mut state = self.core.lock();
         if !state.wanted() {
             return;
         }
         state.status.fps = pace.fps();
-        state.status.precise = precise;
+        (state.status.precise, state.status.deep) = (precise, deep);
         state.status.held = state.wish.held;
         if state.status.stage != Stage::On {
             state.status.stage = Stage::On;
@@ -682,7 +742,7 @@ impl<D: Drawer> Session<D> {
     }
 
     fn fits(&self, key: Key, outputs: usize) -> bool {
-        let needed = plan::card_room(key.size, key.pictures() + outputs);
+        let needed = plan::card_room(key.size, key.pictures() + outputs, key.deep);
         memory(&self.gpu).is_none_or(|(used, budget)| used.saturating_add(needed) <= budget)
     }
 
@@ -833,7 +893,7 @@ impl<D: Drawer> Session<D> {
             first = false;
             let size = self.pool.as_ref().map(|pool| pool.key.size).unwrap_or_default();
             let letters = still.as_ref().filter(|_| value > 0).map(|put| Arc::new(put.another()));
-            let picture = Picture { canvas, letters, size, shape };
+            let picture = Picture { canvas, letters, light: start.light, size, shape };
             if !self.core.add(self.turn, Entry { at, value, made: value > 0, picture }) {
                 return Ok(());
             }
@@ -1033,10 +1093,11 @@ impl<S: Send + 'static> Smooth<S> {
         let reached = done.as_ref().map_or(0, |done| done.reached());
         let speed = state.wish.speed;
         let (due, passed) = state.line.take(now, speed, reached);
-        let jumped = (now - std::mem::replace(&mut state.asked, now)).abs() > PAUSED * speed;
-        let passed = if jumped { plan::Passed::default() } else { passed };
+        let went_on = (now - std::mem::replace(&mut state.asked, now)) / speed;
+        let crawls = state.crawls(went_on);
+        let passed = if went_on.abs() > PAUSED && !crawls { plan::Passed::default() } else { passed };
         let made = matches!(&due, Due::Show(entry) if entry.made);
-        state.see(matches!(due, Due::Show(_)), made, matches!(due, Due::Plain), passed);
+        state.see(matches!(due, Due::Show(_)), made, matches!(due, Due::Plain), crawls, passed);
         drop(state);
         self.core.change.notify_all();
         if let (Due::Show(entry), Some(done)) = (&due, &done)
@@ -1055,6 +1116,10 @@ impl<S: Send + 'static> Smooth<S> {
 
     pub fn status(&self) -> Status {
         self.core.lock().status.clone()
+    }
+
+    pub fn unseen(&self) {
+        self.core.lock().watch.settle(Instant::now());
     }
 
     pub fn close(&mut self) {
@@ -1137,6 +1202,15 @@ impl<S, P> Shown<S, P> {
 
     pub fn made(&self) -> Option<&P> {
         self.made.as_ref().map(|made| &made.2)
+    }
+
+    pub fn source(&self) -> Option<&S> {
+        self.source.as_ref().map(|source| &source.2)
+    }
+
+    pub fn give_up_made(&mut self) -> Next<S> {
+        self.made = None;
+        self.source.take().map_or(Next::Same, |(_, _, shot)| Next::Load(shot))
     }
 }
 
@@ -1294,9 +1368,21 @@ mod tests {
         let mut state = state();
         let long_ago = Instant::now() - Duration::from_secs(30);
         (state.watch.began, state.watch.last, state.watch.calm) = (long_ago, Some(long_ago), long_ago);
-        state.see(false, false, true, plan::Passed::default());
+        state.see(false, false, true, false, plan::Passed::default());
         assert_eq!(state.watch.window, Window::default());
         assert!(state.watch.calm > Instant::now());
+    }
+
+    #[test]
+    fn a_picture_that_crawls_is_slowness() {
+        let mut state = state();
+        let ago = |seconds: f64| Instant::now() - Duration::from_secs_f64(seconds);
+        (state.watch.began, state.watch.last, state.watch.calm) = (ago(1.), Some(ago(0.5)), ago(9.));
+        assert!(state.crawls(0.5) && !state.crawls(0.) && !state.crawls(90.));
+        state.see(true, true, false, true, plan::Passed::default());
+        assert!(state.watch.window.bare > 0.4);
+        state.watch.last = Some(ago(30.));
+        assert!(!state.crawls(30.));
     }
 
     fn shows(at: f64) -> Due<u32> {
@@ -1333,6 +1419,20 @@ mod tests {
         assert_eq!(shown.made(), Some(&7));
         assert_eq!(shown.choose(moment(1.03, true), None, Due::Plain), Next::Same);
         assert_eq!(shown.choose(moment(1.04, false), Some((1.04, 2)), Due::Plain), Next::Load(2));
+        assert_eq!(shown.made(), None);
+    }
+
+    #[test]
+    fn an_hdr_picture_made_for_another_screen_gives_way_to_the_frame() {
+        let (dim, strong) = (Bright { white: 200., peak: 400. }, Bright { white: 200., peak: 1000. });
+        assert!(Light::Plain.fits(false, None) && Light::Plain.fits(true, Some(dim)));
+        assert!(Light::Hdr(None).fits(true, None) && Light::Hdr(Some(dim)).fits(true, Some(dim)));
+        assert!(!Light::Hdr(Some(dim)).fits(true, None) && !Light::Hdr(None).fits(true, Some(dim)));
+        assert!(!Light::Hdr(Some(dim)).fits(true, Some(strong)) && !Light::Hdr(None).fits(false, None));
+        let mut shown = Shown::<u32, u32>::default();
+        shown.choose(moment(1., true), Some((1., 1)), shows(1.));
+        assert_eq!((shown.source(), shown.made()), (Some(&1), Some(&7)));
+        assert_eq!((shown.give_up_made(), shown.give_up_made()), (Next::Load(1), Next::Same));
         assert_eq!(shown.made(), None);
     }
 

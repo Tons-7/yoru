@@ -317,6 +317,21 @@ pub fn episode_bytes(downloads: &[Download], anime_id: i64) -> f64 {
     if sizes.is_empty() { USUAL_BYTES } else { sizes.iter().sum::<f64>() / sizes.len() as f64 }
 }
 
+fn needs_words(count: usize, bytes: i64, room: Option<(i64, &str)>) -> String {
+    let these = if count == 1 { "It needs".into() } else { format!("These {count} need") };
+    let room = room.map(|(free, drive)| {
+        let drive = if drive.is_empty() { "the drive" } else { drive };
+        format!(", and {drive} has {} free", size(free))
+    });
+    format!("{these} about {}{}.", size(bytes), room.unwrap_or_default())
+}
+
+pub fn wont_fit(count: usize, episode_bytes: f64, drive: &Cache) -> Option<String> {
+    let bytes = (count as f64 * episode_bytes).round() as i64;
+    let free = drive.free_bytes.filter(|free| bytes > *free)?;
+    Some(needs_words(count, bytes, Some((free, crate::here::drive(&drive.drive)))))
+}
+
 impl Get {
     pub fn of(supply: Supply, no_filler: bool, now: i64) -> Self {
         let Supply { episodes, unreleased, failed, stock, episode_bytes, drive } = supply;
@@ -426,7 +441,7 @@ impl Get {
         Some(match self.left {
             Left::Queued | Left::ToGet | Left::OnlyFiller => return None,
             Left::Unfinished => "The download isn't finished yet",
-            Left::Nothing if alone() => "The film is on this phone",
+            Left::Nothing if alone() => "The film is on this device",
             Left::Nothing => "The film is on the PC",
             Left::Failed => "Couldn't load the film.",
             Left::NotOut | Left::NoList => "The film isn't out yet.",
@@ -467,14 +482,9 @@ impl Get {
 
     pub fn ask(&self) -> Ask {
         let count = self.numbers.len();
-        let these = if count == 1 { "It needs".into() } else { format!("These {count} need") };
-        let room = self.room.as_ref().map(|(free, drive)| {
-            let drive = if drive.is_empty() { "the drive" } else { drive };
-            format!(", and {drive} has {} free", size(*free))
-        });
         let yes = if self.too_big { "Download anyway".into() } else { format!("Download {count}") };
-        let note = format!("{these} about {}{}.", size(self.bytes), room.unwrap_or_default());
-        Ask { question: String::new(), yes, note }
+        let room = self.room.as_ref().map(|(free, drive)| (*free, drive.as_str()));
+        Ask { question: String::new(), yes, note: needs_words(count, self.bytes, room) }
     }
 
     pub fn stop(&self) -> Ask {
@@ -620,6 +630,8 @@ mod tests {
         assert!(get.too_big && get.press(false) == Press::AskFirst);
         assert_eq!(get.ask().yes, "Download anyway");
         assert!(get.ask().note.contains("and D: has"));
+        assert_eq!(wont_fit(2, 1e9, &drive), Some(get.ask().note));
+        assert_eq!((wont_fit(1, 1000., &drive), wont_fit(9, USUAL_BYTES, &Cache::default())), (None, None));
     }
 
     #[test]

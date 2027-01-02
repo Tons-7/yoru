@@ -5,11 +5,7 @@ use anyhow::Result;
 use gpui::{AnyWindowHandle, App, Task, Window};
 use yoru_desktop::phone::{self, Press};
 
-use super::window::Pane;
 use crate::server;
-
-pub const OWN_FONTS: bool = true;
-pub const ASSETS: phone::Assets = phone::Assets;
 
 #[derive(Default)]
 pub struct Inside {
@@ -42,14 +38,22 @@ impl Inside {
             alerts: crate::alerts,
             alerts_blocked: crate::alerts_blocked,
             alert_settings: crate::alert_settings,
+            app_settings: crate::app_settings,
             alert: crate::alert,
             unalert: crate::unalert,
             push: crate::push,
             hand_over: crate::hand_over,
+            save: crate::save_file,
             serve: crate::serve_again,
         });
         if !phone::uses_pc() {
             crate::push("");
+        }
+    }
+
+    pub fn restored(&self, cx: &mut App) {
+        if self.window.get().is_none() && self.main.get() != 0 {
+            self.main.set(phone::restore(cx));
         }
     }
 
@@ -65,6 +69,12 @@ impl Inside {
         if let Some(window) = self.window.get() {
             let _ = window.update(cx, |_, window, cx| work(window, cx));
         }
+    }
+
+    pub fn secret(&self, cx: &mut App) -> bool {
+        self.window
+            .get()
+            .is_some_and(|window| window.update(cx, |_, window, cx| phone::secret(window, cx)).unwrap_or(false))
     }
 
     pub fn small(&self, small: bool, cx: &mut App) {
@@ -91,7 +101,7 @@ impl Inside {
         phone::keyboard(open, cx);
     }
 
-    pub fn open(&self, _: Rc<Pane>, cx: &mut App) -> Task<Result<AnyWindowHandle>> {
+    pub fn open(&self, cx: &mut App) -> Task<Result<AnyWindowHandle>> {
         let (opened, window, waits) = (phone::open(self.main.get(), cx), self.window.clone(), self.waits.clone());
         cx.spawn(async move |cx| {
             let handle = opened.await?;
@@ -103,11 +113,7 @@ impl Inside {
         })
     }
 
-    pub fn look(&self, _: &mut App) {}
-
-    pub fn rest(&self, _: &mut App) {}
-
-    pub fn press(&self, key: i32, _: &mut App) {
+    pub fn press(&self, key: i32) {
         let press = match key {
             crate::BACK => Press::Back,
             crate::FORWARD => Press::Forward,

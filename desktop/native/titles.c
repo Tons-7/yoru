@@ -26,6 +26,8 @@ struct yt_titles {
     size_t taken;
     int faces;
     int apart;
+    int *lifts;
+    int lift_count;
 };
 
 static _Thread_local yt_titles *busy;
@@ -126,6 +128,7 @@ void yt_free(yt_titles *titles) {
     if (titles->renderer) ass_renderer_done(titles->renderer);
     if (titles->library) ass_library_done(titles->library);
     busy = NULL;
+    free(titles->lifts);
     free(titles);
 }
 
@@ -159,7 +162,19 @@ int yt_start(yt_titles *titles, const uint8_t *header, int32_t size, int fonts, 
     titles->track = track;
     titles->next = NULL;
     titles->apart = 1;
+    free(titles->lifts);
+    titles->lifts = calloc(track->n_styles > 0 ? track->n_styles : 1, sizeof(int));
+    titles->lift_count = titles->lifts ? track->n_styles : 0;
     return 1;
+}
+
+static void lift(yt_titles *titles, int style, int by) {
+    if (style >= titles->lift_count || !by) return;
+    titles->lifts[style] += by;
+    for (int at = 0; at < titles->track->n_events; at++) {
+        ASS_Event *event = titles->track->events + at;
+        if (event->Style == style && event->MarginV > 0) event->MarginV += by;
+    }
 }
 
 int32_t yt_lines(const yt_titles *titles) {
@@ -172,7 +187,14 @@ int32_t yt_colors(const yt_titles *titles) {
 
 void yt_line(yt_titles *titles, const uint8_t *text, int32_t size, int64_t start, int64_t lasts) {
     busy = titles;
-    if (titles->track && size > 0) ass_process_chunk(titles->track, (const char *)text, size, start, lasts);
+    if (!titles->track || size <= 0) return;
+    int before = titles->track->n_events;
+    ass_process_chunk(titles->track, (const char *)text, size, start, lasts);
+    for (int at = before; at < titles->track->n_events; at++) {
+        ASS_Event *event = titles->track->events + at;
+        int known = event->Style >= 0 && event->Style < titles->lift_count;
+        if (known && event->MarginV > 0) event->MarginV += titles->lifts[event->Style];
+    }
 }
 
 void yt_room(yt_titles *titles, int32_t width, int32_t height, int32_t from_width, int32_t from_height) {
@@ -228,6 +250,7 @@ void yt_restyle(yt_titles *titles, int32_t index, const yt_style *look) {
     style->OutlineColour = look->outline_color;
     style->BackColour = look->back_color;
     style->BorderStyle = look->border;
+    lift(titles, index, look->margin_v - style->MarginV);
     style->MarginV = look->margin_v;
     int fits = look->alignment >= 1 && look->alignment <= 9;
     if (fits && look->alignment != to_numpad(style->Alignment)) style->Alignment = from_numpad(look->alignment);

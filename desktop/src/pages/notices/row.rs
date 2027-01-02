@@ -17,6 +17,7 @@ use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::{TARGET, icon, ring_inside, tip};
 use crate::rules::alerts::Row;
+use crate::rules::keys::as_labelled_here;
 use crate::rules::schedule::Clock;
 use crate::server::schedule::{Notice, Which};
 use crate::state::fetching::AlertShows;
@@ -233,7 +234,7 @@ pub fn tool(
         .test_support()
 }
 
-pub fn draw(row: &Shown, at: bool, more: bool, cx: &App) -> AnyElement {
+pub fn draw(row: &Shown, at: bool, more: bool, tight: bool, cx: &App) -> AnyElement {
     let look = look::of(cx);
     let new = row.new();
     let (over, ring) = (look.hover_row, ring_inside(look));
@@ -267,7 +268,9 @@ pub fn draw(row: &Shown, at: bool, more: bool, cx: &App) -> AnyElement {
                     })),
             )
         })
-        .child(tool("remove", "x", "Remove notification", look, move |_, _, cx| send::remove(&gone, cx)));
+        .when(!(more && tight), |all| {
+            all.child(tool("remove", "x", "Remove notification", look, move |_, _, cx| send::remove(&gone, cx)))
+        });
     div()
         .id(("note", row.id.unsigned_abs() as usize))
         .role(Role::ListItem)
@@ -282,7 +285,7 @@ pub fn draw(row: &Shown, at: bool, more: bool, cx: &App) -> AnyElement {
         .cursor_pointer()
         .when(new && !look.plain, |all| all.bg(look.air_mark.opacity(0.07)))
         .hover(move |all| all.bg(over))
-        .when(at, |all| all.shadow(ring))
+        .when(at, |all| all.aria_active_descendant().shadow(ring))
         .on_click(move |event, window, cx| {
             let how = nav::how(event, cx);
             open.open(how, window, cx);
@@ -324,7 +327,7 @@ pub fn key(row: &Shown, press: &Keystroke, at: At, window: &mut Window, cx: &mut
         return true;
     }
     let held = &press.modifiers;
-    match press.key.as_str() {
+    match as_labelled_here(&press.key) {
         "enter" if held.control || held.platform => row.open(How::Behind, window, cx),
         "enter" if !held.modified() => row.open(How::Here, window, cx),
         "delete" if !held.modified() => send::remove(row, cx),

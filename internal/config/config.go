@@ -237,6 +237,7 @@ func (c Config) TLSFiles() (cert, key string) {
 func (c Config) DataDir() string      { return c.dataDir }
 func (c Config) DatabasePath() string { return filepath.Join(c.dataDir, Name+".db") }
 func (c Config) LockPath() string     { return filepath.Join(c.dataDir, Name+".lock") }
+func (c Config) RunningPath() string  { return filepath.Join(c.dataDir, Name+".running") }
 func (c Config) ProfileDir() string   { return filepath.Join(c.dataDir, "window") }
 func (c Config) Path(name string) string {
 	return filepath.Join(c.BinDir, name)
@@ -454,7 +455,7 @@ const template = `# AniList connects in one step from the setup guide or Setting
 # Your own AniList app is optional: its redirect URL is http://localhost:4321/callback
 
 # Use 0.0.0.0:4321 to reach Yoru from a phone or TV on the same network.
-# Turning off Allow other devices in Settings -> Devices wins over this.
+# Turning off Allow other devices in Settings -> Phones and TVs wins over this.
 # Off the host machine a token is required; GET /api/access prints the URL and
 # /api/access/qr.svg renders it as a QR code.
 addr = "127.0.0.1:4321"
@@ -489,8 +490,8 @@ client_secret = ""
 client_id = ""
 client_secret = ""
 
-# Torrent search sites. Easier in Settings > Downloads > Release sites: no
-# restart, and a list saved there replaces these blocks. Here, one block each:
+# Torrent search sites. Easier under Release sites in Settings: no restart,
+# and a list saved there replaces these blocks. Here, one block each:
 # type "nyaa" or "tokyotosho"; adult = true is searched only for adult titles.
 # The first listed wins ties. Restart after editing.
 #

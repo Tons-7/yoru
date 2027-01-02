@@ -121,6 +121,29 @@ func TestArtFallsBackAndRemembersFailures(t *testing.T) {
 	}
 }
 
+func TestArtIsSoonTriedAgainWhenNobodyAnswered(t *testing.T) {
+	status := 0
+	was := artClient.Transport
+	artClient.Transport = answerer(func(r *http.Request) (*http.Response, error) {
+		if status == 0 {
+			return nil, errors.New("no internet")
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	})
+	t.Cleanup(func() { artClient.Transport = was })
+	h := artHarness(t)
+	for code, most := range map[int]time.Duration{0: artUnanswered, http.StatusNotFound: artRefused} {
+		status = code
+		source := store.ArtSource{URL: fmt.Sprintf("https://s4.anilist.co/%d.jpg", code), Kind: store.ArtBanner}
+		if _, err := h.server.artFile(source, 320); err == nil {
+			t.Fatal("a picture from nowhere")
+		}
+		if left := time.Until(h.server.arts.paused[source.URL]); left > most || left < most/2 {
+			t.Errorf("status %d: tried again in %v, want %v", code, left, most)
+		}
+	}
+}
+
 func TestArtSendsThePromisedPicture(t *testing.T) {
 	pictureSite(t)
 	h := artHarness(t)
@@ -237,86 +260,6 @@ func TestUnmarkingSeveralCanBeUndone(t *testing.T) {
 	}
 }
 
-func TestManyShowsAtOnce(t *testing.T) {
-	h := madeUpServer(t)
-	ctx := context.Background()
-	many := func(body map[string]any) (int, map[string]any) {
-		res, out := h.postJSON(t, "/api/library/many", body)
-		return res.StatusCode, out
-	}
-	status := func(id int) string { e, _ := h.store.ListEntry(ctx, id); return e.Status }
-
-	code, out := many(map[string]any{"animeIds": []int{101, 102, 104, 101}, "action": "status", "value": "PAUSED"})
-	failed, _ := out["failed"].([]any)
-	if code != 200 || out["changed"] != 3.0 || len(failed) != 0 {
-		t.Fatalf("%d %v", code, out)
-	}
-	if status(101) != "PAUSED" || status(102) != "PAUSED" || status(104) != "PAUSED" {
-		t.Fatal("not every show was changed")
-	}
-	if on, _ := h.store.FollowOf(ctx, 101); on.On {
-		t.Error("a paused show still sends alerts")
-	}
-	if err := h.store.SetListStatus(ctx, 102, "DROPPED", -1); err != nil {
-		t.Fatal(err)
-	}
-	code, out = many(map[string]any{"undo": out["undo"]})
-	failed, _ = out["failed"].([]any)
-	if code != 200 || out["changed"] != 2.0 || len(failed) != 1 || out["undo"] != nil {
-		t.Fatalf("undo: %d %v", code, out)
-	}
-	if status(101) != "CURRENT" || status(102) != "DROPPED" || status(104) != "" {
-		t.Errorf("after undo: %q %q %q", status(101), status(102), status(104))
-	}
-	if on, _ := h.store.FollowOf(ctx, 101); !on.On {
-		t.Error("the alert didn't come back")
-	}
-
-	_, out = many(map[string]any{"animeIds": []int{101, 102}, "action": "favourite", "value": "true"})
-	many(map[string]any{"undo": out["undo"]})
-	one, _ := h.store.Bookmark(ctx, 101)
-	two, _ := h.store.Bookmark(ctx, 102)
-	if one.Favourite || !two.Favourite {
-		t.Errorf("favourites after undo: %v %v", one.Favourite, two.Favourite)
-	}
-
-	queued := func() int { items, _ := h.store.UpNext(ctx); return len(items) }
-	was := queued()
-	if err := h.store.SetListStatus(ctx, 102, "COMPLETED", -1); err != nil {
-		t.Fatal(err)
-	}
-	_, out = many(map[string]any{"animeIds": []int{101, 102, 103}, "action": "upNext"})
-	failed, _ = out["failed"].([]any)
-	if len(failed) != 1 || failed[0].(map[string]any)["title"] != "English 102" {
-		t.Errorf("failed = %v", failed)
-	}
-	if queued() != was+1 || out["changed"] != 2.0 {
-		t.Errorf("up next has %d, had %d: %v", queued(), was, out)
-	}
-	many(map[string]any{"undo": out["undo"]})
-	if queued() != was {
-		t.Errorf("up next has %d after undo, had %d", queued(), was)
-	}
-
-	_, out = many(map[string]any{"animeIds": []int{101}, "action": "remove"})
-	if status(101) != "" || out["changed"] != 1.0 || out["undo"] != nil {
-		t.Errorf("remove: %v", out)
-	}
-	tooMany := make([]int, 51)
-	for i := range tooMany {
-		tooMany[i] = i + 1
-	}
-	for _, bad := range []map[string]any{{}, {"animeIds": []int{1}, "action": "x"}, {"animeIds": []int{1}, "action": "status", "value": "x"},
-		{"animeIds": []int{0}, "action": "upNext"}, {"animeIds": []int{1}, "action": "favourite"}, {"animeIds": tooMany, "action": "remove"}} {
-		if code, _ := many(bad); code != 400 {
-			t.Errorf("%v: %d", bad, code)
-		}
-	}
-	if code, _ := many(map[string]any{"undo": "gone"}); code != http.StatusGone {
-		t.Errorf("unknown undo: %d", code)
-	}
-}
-
 func TestUndoListStaysSmall(t *testing.T) {
 	var u undoList
 	first := u.keep(undoStep{})
@@ -345,6 +288,7 @@ func TestChangesAnswerWhenSomethingChanged(t *testing.T) {
 		"list":      func() error { return h.store.SetScore(ctx, 101, 55) },
 		"upNext":    func() error { return h.store.ClearUpNext(ctx) },
 		"settings":  func() error { return h.store.SetSetting(ctx, "home.order", `["season"]`) },
+		"accounts":  func() error { return h.store.SetSetting(ctx, "anilist.user_name", "someone else") },
 		"downloads": func() error { return h.store.EnqueueRelease(ctx, 102, 1, 5, "dd", "x") },
 		"devices":   func() error { return h.store.RequestAccess(ctx, "phone", "Phone", "10.0.0.2") },
 	} {
@@ -401,21 +345,9 @@ func TestChangesSayWhenYoruCloses(t *testing.T) {
 	}
 }
 
-func TestStatesLibraryAndHomeAnswers(t *testing.T) {
+func TestLibraryAndHomeAnswers(t *testing.T) {
 	h := madeUpServer(t)
-	_, body := h.do(t, "GET", "/api/episodes/states?of=101:5,101:6,101:7,101:9,102:3")
-	states := body["states"].(map[string]any)
-	for ref, want := range map[string]string{"101:5": "pc", "101:6": "start", "101:7": "found", "101:9": "none", "102:3": "pc"} {
-		if states[ref] != want {
-			t.Errorf("%s is %v, want %s", ref, states[ref], want)
-		}
-	}
-	for _, bad := range []string{"", "x", "1", "1:0", strings.Repeat("1:1,", 301)} {
-		if res, _ := h.do(t, "GET", "/api/episodes/states?of="+bad); res.StatusCode != 400 {
-			t.Errorf("%.10q: %d", bad, res.StatusCode)
-		}
-	}
-	_, body = h.do(t, "GET", "/api/library/all")
+	_, body := h.do(t, "GET", "/api/library/all")
 	if body["total"] != 4.0 {
 		t.Errorf("%v shows, want three on the list and one favourite", body["total"])
 	}

@@ -12,7 +12,7 @@ use gpui::{
 };
 use gpui_kit::TestSupportExt as _;
 
-use self::rows::{named, saving_row};
+pub use self::rows::{named, saving_row};
 use super::Downloads;
 use crate::actions::Picked;
 use crate::frame::CloseTop;
@@ -28,7 +28,7 @@ use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::{BAR, NARROW, Space, below, on_phone};
 use crate::rules::activity::size;
-use crate::rules::downloads::{Row, SavedHere, Sort, Weight, sort_shelf, to_save};
+use crate::rules::downloads::{Row, Sort, Weight, sort_shelf, to_save};
 use crate::state::fetching::ContinueWatching;
 use crate::state::places::Place;
 use crate::state::saved::{self, Group, Key, Saved};
@@ -38,13 +38,21 @@ use crate::system::shell;
 
 const WIDE: f32 = 860.;
 const SORT: &str = "yoru.saved.sort";
-const KEEP_OPEN: &str = "Keep Yoru open while it saves. It carries on where it stopped.";
-const NO_NETWORK_KIND: &str = "This phone doesn't say which network it's on";
+const KEEP_OPEN: &str = if cfg!(target_os = "android") {
+    "You can leave Yoru while it saves. It carries on where it stopped."
+} else {
+    "Keep Yoru open while it saves. It carries on where it stopped."
+};
+const NO_NETWORK_KIND: &str = "This device doesn't say which network it's on";
 
 #[derive(Default)]
 struct Unfolded(BTreeSet<i64>);
 
 impl Global for Unfolded {}
+
+const SIDE: &str = "side";
+const HERE: &str = "here";
+const THERE: &str = "there";
 
 pub struct Side {
     view: Entity<Device>,
@@ -273,7 +281,7 @@ impl Device {
         if !self.saved.read(cx).loaded() {
             return div().into_any_element();
         }
-        let under = if self.picked.on { pick::ROOM } else { 24. } + below(cx);
+        let under = if self.picked.on { pick::ROOM } else { 24. + below(cx) };
         let inside = div().flex().flex_col().w_full().max_w(u(WIDE)).pb(u(under)).children(self.inside(window, cx));
         div()
             .id("device-list")
@@ -298,10 +306,10 @@ impl Render for Device {
 
 impl Downloads {
     pub(super) fn on_this_device(&self, cx: &App) -> bool {
-        let some = |saved: &SavedHere| !saved.saved.is_empty();
+        let some = self.saved.as_ref().is_some_and(|saved| !saved.saved.is_empty());
         self.side.is_some()
-            && (!alone() || self.saved.as_ref().is_some_and(some))
-            && self.wanted.unwrap_or_else(|| saved::cut_off(cx) && self.saved.as_ref().is_some_and(some))
+            && (!alone() || some)
+            && self.wanted.unwrap_or_else(|| some && (!alone() || saved::cut_off(cx)))
     }
 
     pub(super) fn saved_changed(&mut self, cx: &mut Context<Self>) {
@@ -318,6 +326,8 @@ impl Downloads {
             let rows = to_save(rows, scene).into_iter();
             rows.map(|row| (row.anime_id, row.episodes.iter().filter_map(number).collect())).collect()
         });
+        let here = self.on_this_device(cx);
+        self.wanted.get_or_insert(here);
         for (show, numbers) in left.into_iter().filter(|(show, _)| *show != 0) {
             saved::save(show, title, &numbers, cx);
         }
@@ -335,11 +345,24 @@ impl Downloads {
 
     pub(super) fn turn_to(&mut self, here: bool, cx: &mut Context<Self>) {
         self.wanted = Some(here);
+        self.spot.keep(SIDE, if here { HERE } else { THERE }, cx);
         if self.picked.on {
             self.stop_picking(cx);
         }
         self.stop_picking_here(cx);
         cx.notify();
+    }
+
+    pub(super) fn forget_side(&self, cx: &mut Context<Self>) {
+        self.spot.keep(SIDE, "", cx);
+    }
+
+    pub(super) fn side_kept(&self, cx: &mut Context<Self>) -> Option<bool> {
+        match self.spot.note(SIDE, cx).as_str() {
+            HERE => Some(true),
+            THERE => Some(false),
+            _ => None,
+        }
     }
 
     pub(super) fn sides(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -359,7 +382,7 @@ impl Downloads {
 
     pub(super) fn device_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let space = Space::of(window);
-        let (page, text) = (look::of(cx).page, look::of(cx).text);
+        let text = look::of(cx).text;
         let title = div()
             .id("page-title")
             .role(Role::Heading)
@@ -369,6 +392,7 @@ impl Downloads {
             .text_color(text)
             .child("Downloads");
         let list = self.side.as_ref().map(|side| side.view.clone());
+        let sides = self.sides(cx);
         let inside = div()
             .size_full()
             .pt(u(BAR + 8.))
@@ -376,14 +400,19 @@ impl Downloads {
             .pr(u(space.class.side()))
             .flex()
             .flex_col()
-            .child(div().h(u(56.)).flex_none().flex().items_center().child(title))
-            .children(self.sides(cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .children(list.as_ref().map(|list| list.read(cx).glide.wheel_of(Some(list.entity_id()))))
+                    .child(div().h(u(56.)).flex().items_center().child(title))
+                    .children(sides),
+            )
             .child(div().flex_1().min_h_0().w_full().children(list));
         div()
             .id("downloads-page")
             .absolute()
             .inset_0()
-            .bg(page)
             .track_focus(&self.focus)
             .on_action(cx.listener(|page, _: &CloseTop, _, cx| {
                 if !page.stop_picking_here(cx) {

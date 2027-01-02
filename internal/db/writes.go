@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql/driver"
 	"sync"
 
 	"modernc.org/sqlite"
@@ -32,19 +33,24 @@ func (w *writes) tell() {
 
 func (d *DB) NextWrite() <-chan struct{} { return d.writes.wait() }
 
-func (d *DB) tellWrites() error {
-	conn, err := d.W.Conn(context.Background())
+type telling struct {
+	driver driver.Driver
+	dsn    string
+	writes *writes
+}
+
+func (t telling) Driver() driver.Driver { return t.driver }
+
+func (t telling) Connect(context.Context) (driver.Conn, error) {
+	conn, err := t.driver.Open(t.dsn)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer conn.Close()
-	return conn.Raw(func(c any) error {
-		if hooks, ok := c.(sqlite.HookRegisterer); ok {
-			hooks.RegisterCommitHook(func() int32 {
-				d.writes.tell()
-				return 0
-			})
-		}
-		return nil
-	})
+	if hooks, ok := conn.(sqlite.HookRegisterer); ok {
+		hooks.RegisterCommitHook(func() int32 {
+			t.writes.tell()
+			return 0
+		})
+	}
+	return conn, nil
 }

@@ -76,7 +76,7 @@ func (s *Server) setJimakuKey(w http.ResponseWriter, r *http.Request) {
 func (s *Server) jimakuListFor(ctx context.Context, animeID, episode int) ([]jimaku.File, error) {
 	key, _ := s.store.Setting(ctx, jimakuKey)
 	if key == "" {
-		return nil, errors.New("Add a Jimaku API key under Settings › Language and display first")
+		return nil, errors.New("Add a Jimaku API key in Settings first")
 	}
 	if animeID <= 0 {
 		return []jimaku.File{}, nil

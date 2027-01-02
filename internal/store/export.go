@@ -33,7 +33,7 @@ SELECT a.id, a.mal_id, a.title_romaji, coalesce(a.title_english, ''),
 FROM anime a
 LEFT JOIN list_entry e ON e.anime_id = a.id
 LEFT JOIN user_anime u ON u.anime_id = a.id
-WHERE e.anime_id IS NOT NULL OR u.favourite = 1
+WHERE e.anime_id IS NOT NULL OR u.favourite = 1 OR coalesce(u.note, '') <> ''
 ORDER BY a.title_romaji`
 
 func (s *Store) ExportLibrary(ctx context.Context) ([]ExportEntry, error) {

@@ -6,7 +6,7 @@ use gpui::{
 use gpui_kit::TestSupportExt as _;
 
 use super::card::{go, ink, shared};
-use super::lines::{ROW, What};
+use super::lines::{ROW, What, worth_opening};
 use super::{Schedule, View};
 use crate::actions::{self, Action, Episode, Show, Thing, about};
 use crate::images::picture;
@@ -17,7 +17,7 @@ use crate::parts::layers::{self, At};
 use crate::parts::shelf::heading;
 use crate::parts::{NARROW, Space, icon, ring_inside};
 use crate::rules::schedule::{
-    ALERTS_SHOWN, Clock, Control, coming, control, day_date, day_eps, day_name, day_tab, row_facts, same,
+    Clock, Control, coming, control, day_date, day_eps, day_name, day_short, day_tab, row_facts, same,
 };
 use crate::server::schedule::{Aired, Day};
 use crate::state::places::{Place, Watch};
@@ -105,6 +105,7 @@ impl Schedule {
             .map(|(at, day)| {
                 let told = day_tab(day, today.as_deref());
                 let chosen = at == shown;
+                let quiet = self.quiet(day);
                 let ring = ring_inside(&look);
                 let (over, solid) = (look.control, look.plain && chosen);
                 let ink = match (solid, chosen) {
@@ -126,7 +127,8 @@ impl Schedule {
                     .flex_col()
                     .justify_center()
                     .rounded(u(12.))
-                    .cursor_pointer()
+                    .when(quiet, |tab| tab.opacity(0.45).aria_disabled(true))
+                    .when(!quiet, |tab| tab.cursor_pointer())
                     .bg(match (solid, chosen) {
                         (true, _) => look.accent,
                         (_, true) => look.tint_strong,
@@ -134,12 +136,12 @@ impl Schedule {
                     })
                     .when(day.today && !chosen, |tab| tab.border_1().border_color(look.accent_text))
                     .when(look.outline > 0., |tab| tab.border_1().border_color(look.line))
-                    .when(!chosen, |tab| tab.hover(move |tab| tab.bg(over)))
+                    .when(!chosen && !quiet, |tab| tab.hover(move |tab| tab.bg(over)))
                     .when(chosen && focused, |tab| tab.aria_active_descendant().shadow(ring))
                     .on_click(cx.listener(move |page, _, window, cx| page.pick_day(at, window, cx)))
                     .child(div().label_words().font_weight(FontWeight::SEMIBOLD).truncate().text_color(ink).child(
                         SharedString::from(match slim && !narrow {
-                            true => day_name(day, today.as_deref(), true),
+                            true => day_short(day, today.as_deref()),
                             false => told.name,
                         }),
                     ))
@@ -231,7 +233,13 @@ impl Schedule {
             What::Nothing if self.view.mine => {
                 let all = cx.listener(|page, _, _, cx| page.only_mine(false, cx));
                 let more = button(("every", line.day), "Show every show").plain().on_click(all);
-                said("Nothing from your list this day.".into(), Some(more))
+                let none = days.iter().all(|day| day.today || !worth_opening(day));
+                let words = match (none, day.today) {
+                    (true, _) => "Nothing from your list this week.",
+                    (_, true) => "Nothing from your list today.",
+                    _ => "Nothing from your list this day.",
+                };
+                said(words.into(), none.then_some(more))
             }
             What::Nothing => said("Nothing airing this day.".into(), None),
             What::Fold { count, open } => {
@@ -353,7 +361,10 @@ impl Schedule {
                     .child(
                         div()
                             .label_words()
-                            .truncate()
+                            .map(|name| match width < NARROW {
+                                true => name.line_clamp(2).text_ellipsis(),
+                                false => name.truncate(),
+                            })
                             .text_color(if aired && !next { look.body } else { look.text })
                             .child(SharedString::from(item.title.clone())),
                     )
@@ -378,10 +389,9 @@ pub fn alerted(days: &[Day], clock: &Clock) -> usize {
 pub fn your_alerts(days: &[Day], view: &View, cx: &App) -> AnyElement {
     let look = look::of(cx).clone();
     let all = coming(days, None, &view.clock).alerted;
-    let nothing = match (view.alerts_off, all.is_empty(), view.mine) {
-        (true, ..) => Some(ALERTS_OFF),
-        (_, true, true) => Some("None from your list this week."),
-        (_, true, false) => Some("None this week. Tap Alert on a show to hear when new episodes are out."),
+    let nothing = match (view.alerts_off, all.is_empty()) {
+        (true, _) => Some(ALERTS_OFF),
+        (_, true) => Some("None this week. Press Alert on a show to hear when new episodes are out."),
         _ => None,
     };
     let row = |(at, item): (usize, &Aired)| {
@@ -427,8 +437,8 @@ pub fn your_alerts(days: &[Day], view: &View, cx: &App) -> AnyElement {
             .test_support()
             .into_any_element()
     };
-    let shown = if nothing.is_some() { 0 } else { ALERTS_SHOWN };
-    let rows: Vec<AnyElement> = all.into_iter().take(shown).enumerate().map(row).collect();
+    let all = if nothing.is_some() { Vec::new() } else { all };
+    let rows: Vec<AnyElement> = all.into_iter().enumerate().map(row).collect();
     div()
         .w(relative(1.))
         .flex()
@@ -440,7 +450,7 @@ pub fn your_alerts(days: &[Day], view: &View, cx: &App) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().strong_words().text_color(look.text).child("Your alerts"))
+                .child(div().strong_words().text_color(look.text).child("Your alerts this week"))
                 .child(div().flex_none().mr(u(-INSET)).child(
                     button("manage-alerts", "Manage").plain().name("Manage alerts").on_click(|_, window, cx| {
                         layers::close_all(window, cx);
@@ -474,7 +484,7 @@ impl Focusable for AlertsPanel {
 impl Render for AlertsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.page.read(cx).view.clone();
-        let week = view.coming.week.clone();
+        let week = view.coming.whole.clone();
         let days = week.as_ref().map_or(&[][..], |week| &week.days);
         div().id("alerts-panel").track_focus(&self.focus).p(u(8.)).child(your_alerts(days, &view, cx))
     }

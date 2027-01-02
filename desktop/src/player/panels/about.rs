@@ -681,7 +681,10 @@ impl About {
 fn big_words(row: &pc::Row, budget: i64) -> String {
     let what = if row.file.is_some() { "episode" } else { "release" };
     let (whole, budget) = (size(row.total_bytes), size(budget));
-    format!("This {what} is {whole}, bigger than the {budget} cache. It goes once you finish it, unless you keep it.")
+    format!(
+        "This {what} is {whole}, bigger than the {budget} of room for watched episodes. It goes once you finish it, \
+         unless you keep it."
+    )
 }
 
 fn full_words(full: &crate::server::downloads::Full, host: bool) -> String {

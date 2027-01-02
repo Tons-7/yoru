@@ -177,6 +177,7 @@ pub struct Shared {
     pub volume: AtomicU32,
     pub lost: AtomicBool,
     pub absent: AtomicBool,
+    pub resting: AtomicBool,
 }
 
 impl Shared {
@@ -187,6 +188,7 @@ impl Shared {
             volume: AtomicU32::new(1f32.to_bits()),
             lost: AtomicBool::new(false),
             absent: AtomicBool::new(false),
+            resting: AtomicBool::new(false),
         }
     }
 
@@ -209,7 +211,7 @@ impl Shared {
 }
 
 pub struct Speaker {
-    _stream: cpal::Stream,
+    stream: cpal::Stream,
     pub rate: u32,
 }
 
@@ -294,7 +296,15 @@ impl Speaker {
         };
         shared.restart(rate);
         stream.play()?;
-        Ok(Self { _stream: stream, rate })
+        Ok(Self { stream, rate })
+    }
+
+    pub fn rest(&self) -> bool {
+        self.stream.pause().is_ok()
+    }
+
+    pub fn wake(&self) -> Result<()> {
+        Ok(self.stream.play()?)
     }
 }
 

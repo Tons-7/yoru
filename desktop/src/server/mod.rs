@@ -51,6 +51,7 @@ macro_rules! words {
 }
 
 pub mod browse;
+pub mod carry;
 pub mod devices;
 pub mod downloads;
 pub mod episodes;
@@ -96,6 +97,7 @@ pub type Reply<T> = Result<T, Fault>;
 const HERE: &str = "http://127.0.0.1:4321";
 const LARGEST_ANSWER: u64 = 64 << 20;
 const USUAL_WAIT: Duration = Duration::from_secs(60);
+const LONGEST_QUIET: Duration = Duration::from_secs(120);
 const WORTH_ANOTHER_TRY: Duration = Duration::from_secs(5);
 const CONNECT_WAIT: Duration = Duration::from_secs(8);
 const FOLLOWS: u32 = 5;
@@ -143,6 +145,7 @@ pub struct Client {
     place: Arc<Place>,
     agent: ureq::Agent,
     wait: Option<Duration>,
+    quiet: Option<Duration>,
     tries: usize,
     catalogue: Arc<Catalogue>,
 }
@@ -311,6 +314,12 @@ fn system_name() -> &'static str {
     }
 }
 
+pub(crate) fn trusts() -> ureq::tls::TlsConfig {
+    let roots =
+        if cfg!(target_os = "android") { ureq::tls::RootCerts::WebPki } else { ureq::tls::RootCerts::PlatformVerifier };
+    ureq::tls::TlsConfig::builder().root_certs(roots).build()
+}
+
 pub(crate) fn settings_for(base: &str) -> ureq::config::Config {
     let proxy = if at_home(base) { None } else { ureq::Proxy::try_from_env() };
     let (packing, follows) = if this_computer(base) { ("identity", 0) } else { ("gzip", FOLLOWS) };
@@ -322,6 +331,7 @@ pub(crate) fn settings_for(base: &str) -> ureq::config::Config {
         .accept("application/json")
         .accept_encoding(packing)
         .proxy(proxy)
+        .tls_config(trusts())
         .build()
 }
 
@@ -335,7 +345,8 @@ impl Client {
     pub fn new(place: Place) -> Self {
         let agent = settings_for(&place.base).new_agent();
         let catalogue = Arc::default();
-        Self { place: Arc::new(place), agent, wait: Some(USUAL_WAIT), tries: AGAIN_AFTER.len(), catalogue }
+        let (wait, tries) = (Some(USUAL_WAIT), AGAIN_AFTER.len());
+        Self { place: Arc::new(place), agent, wait, quiet: None, tries, catalogue }
     }
 
     pub fn base(&self) -> &str {
@@ -356,6 +367,14 @@ impl Client {
 
     pub fn patient(&self) -> Self {
         Self { wait: None, ..self.clone() }
+    }
+
+    pub(crate) fn quiet_for(&self, longest: Duration) -> Self {
+        Self { quiet: Some(longest), ..self.clone() }
+    }
+
+    fn saving(&self) -> Self {
+        Self { wait: None, quiet: self.quiet.or(Some(LONGEST_QUIET)), ..self.clone() }
     }
 
     pub fn once(&self) -> Self {
@@ -446,7 +465,8 @@ impl Client {
 
     fn run<B: ureq::AsSendBody>(&self, request: Result<Request<B>, ureq::http::Error>) -> Reply<Response<ureq::Body>> {
         let request = request.map_err(|err| Fault::unreachable(&err.to_string()))?;
-        let request = self.agent.configure_request(request).timeout_global(self.wait).build();
+        let request = self.agent.configure_request(request);
+        let request = request.timeout_global(self.wait).timeout_per_read(self.quiet).build();
         self.agent.run(request).map_err(|err| Fault::unreachable(&err.to_string()))
     }
 
@@ -521,24 +541,27 @@ impl Client {
         Ok(String::from_utf8_lossy(&self.raw(path)?.bytes).into_owned())
     }
 
-    pub fn save(&self, path: &str, to: &Path, mut arrived: impl FnMut(u64) -> bool) -> Reply<u64> {
-        let answer = self.patient().send(Method::GET, path, Load::Nothing)?;
+    pub fn save(&self, path: &str, to: &Path, arrived: impl FnMut(u64) -> bool) -> Reply<u64> {
+        self.save_by(path, &to.with_added_extension("part"), to, arrived)
+    }
+
+    pub fn save_by(&self, path: &str, part: &Path, to: &Path, mut arrived: impl FnMut(u64) -> bool) -> Reply<u64> {
+        let answer = self.saving().send(Method::GET, path, Load::Nothing)?;
         let (parts, body) = answer.into_parts();
         if !parts.status.is_success() {
             return Err(Fault::answered(parts.status.as_u16(), &whole(body)?));
         }
-        let part = to.with_added_extension("part");
-        let wrote = pour(&mut body.into_reader(), &part, 0, &mut arrived);
-        let kept = wrote.and_then(|bytes| renamed(&part, to, bytes));
+        let wrote = pour(&mut body.into_reader(), part, 0, &mut arrived);
+        let kept = wrote.and_then(|bytes| renamed(part, to, bytes));
         if kept.is_err() {
-            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(part);
         }
         kept
     }
 
     pub fn save_on(&self, path: &str, part: &Path, to: &Path, mut arrived: impl FnMut(u64) -> bool) -> Reply<u64> {
         let had = std::fs::metadata(part).map_or(0, |file| file.len());
-        let yoru = self.patient();
+        let yoru = self.saving();
         let mut answer = yoru.send(Method::GET, path, if had > 0 { Load::Rest(had) } else { Load::Nothing })?;
         if had > 0 && answer.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             if ranged(answer.headers()).1 == Some(had) {

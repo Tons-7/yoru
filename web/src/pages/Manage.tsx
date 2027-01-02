@@ -583,7 +583,7 @@ function OfflineDownloads() {
           </p>
           {!reach.back && reach.state === 'away' && (
             <p className="max-w-sm text-[13px] text-balance text-base-400">
-              If Yoru's address changed, scan the code again under Settings › Devices on the PC.
+              If Yoru's address changed, scan the code again under Settings › Phones and TVs on the PC.
             </p>
           )}
           {action}

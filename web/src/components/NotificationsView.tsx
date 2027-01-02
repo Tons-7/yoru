@@ -343,8 +343,8 @@ function DeviceStatus() {
           secure
             ? 'This browser only allows alerts on the https address.'
             : host
-              ? 'This browser only allows alerts on an https address. Turn it on in Settings › Devices.'
-              : "This browser only allows alerts on an https address. It's set up on the PC Yoru runs on, in Settings › Devices."
+              ? 'This browser only allows alerts on an https address. Turn it on in Settings › Phones and TVs.'
+              : "This browser only allows alerts on an https address. It's set up on the PC Yoru runs on, in Settings › Phones and TVs."
         }
         action={
           secure ? (
@@ -367,7 +367,7 @@ function DeviceStatus() {
       word={word}
       hint={
         insecure
-          ? "With Yoru closed, alerts need its secure (https) address. It's set up on the PC Yoru runs on, in Settings › Devices."
+          ? "With Yoru closed, alerts need its secure (https) address. It's set up on the PC Yoru runs on, in Settings › Phones and TVs."
           : unfinished
             ? "Alerts with Yoru closed aren't set up yet. Tap Turn on to try again."
             : hint.replace('{device}', device)

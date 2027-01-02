@@ -15,7 +15,7 @@ use super::{Browse, HIDE, recent};
 use crate::actions::clock;
 use crate::look::{self, Words, u};
 use crate::pages::settings::own;
-use crate::parts::button::{button, icon_button};
+use crate::parts::button::{Button, button, icon_button};
 use crate::parts::card::Tone;
 use crate::parts::controls::{Choice, Pill, chip, field, filters, notice, page_tabs, pill, select};
 use crate::parts::layers::{self, At};
@@ -140,10 +140,7 @@ impl Browse {
             .when(!narrow, |title| {
                 title.h(u(TOP)).pr(u(8.)).flex().items_center().title_words().text_color(ink).child("Browse")
             });
-        let surprise = button("surprise", "Surprise me")
-            .icon("shuffle")
-            .tip("Flip through random anime that match your filters")
-            .on_click(cx.listener(|page, _, window, cx| page.surprise(window, cx)));
+        let surprise = self.surprise_button(cx);
         let search = self.search(window, cx);
         let under = self.under_field(cx).into_iter().next();
         let aside = || div().tab_group().tab_index(1).flex_none().h(u(TOP)).flex().items_center();
@@ -442,6 +439,13 @@ impl Browse {
         LINE.into_iter().fold(all, |all, filter| all.part(self.pill_of(filter, &page, cx)))
     }
 
+    pub(super) fn surprise_button(&self, cx: &mut Context<Self>) -> Button {
+        button("surprise", "Surprise me")
+            .icon("shuffle")
+            .tip("Flip through random anime that match your filters")
+            .on_click(cx.listener(|page, _, window, cx| page.surprise(window, cx)))
+    }
+
     pub(super) fn count(&self, view: &View, cx: &App) -> Option<AnyElement> {
         if super::feed::searching(self.query_now()) {
             return None;
@@ -495,12 +499,7 @@ impl Browse {
             }))
             .children((!narrow).then(|| self.filters_button(false, cx)))
             .child(sort)
-            .when(narrow, |tools| {
-                let surprise = icon_button("surprise", "shuffle", "Surprise me")
-                    .usual()
-                    .on_click(cx.listener(|page, _, window, cx| page.surprise(window, cx)));
-                tools.child(div().flex_1()).child(surprise)
-            })
+            .when(narrow, |tools| tools.child(div().flex_1()))
             .child(div().relative().flex_none().mr(u(-12.)).child(measured(&view_at)).child(
                 icon_button("view", "ellipsis", "View").opens(false).on_click(cx.listener(
                     move |page, _, window, cx| {

@@ -366,6 +366,21 @@ fn stopping_a_saved_file_leaves_nothing() {
 }
 
 #[test]
+fn a_file_that_goes_quiet_ends_and_keeps_what_it_has() {
+    let fake = Fake::start(|_, _, line| {
+        let _ = line.write_all(b"HTTP/1.1 200 X\r\nContent-Length: 600000\r\n\r\nfirst");
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let to = std::env::temp_dir().join(format!("yoru-quiet-{}.bin", new_device()));
+    let part = to.with_added_extension("part");
+    let client = fake.client().quiet_for(Duration::from_millis(200));
+    assert_eq!(client.save_on("/x", &part, &to, |_| true).unwrap_err().trouble, Trouble::Cut);
+    assert_eq!(std::fs::read(&part).unwrap(), b"first");
+    assert_eq!(client.save("/x", &to, |_| true).unwrap_err().trouble, Trouble::Cut);
+    assert!(!part.exists() && !to.exists());
+}
+
+#[test]
 fn a_half_saved_file_goes_on_where_it_stopped() {
     let whole: String = (0..600_000).map(|at| char::from(b'a' + (at / 1000 % 26) as u8)).collect();
     let text = whole.clone();

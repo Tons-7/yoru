@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,9 @@ type fakeDLNA struct {
 	card   string
 	did    []string
 	volume string
+
+	lengthless bool
+	slow       time.Duration
 }
 
 func newFakeDLNA(t *testing.T) *fakeDLNA {
@@ -70,11 +74,20 @@ func (f *fakeDLNA) answer(w http.ResponseWriter, r *http.Request) {
 	case "GetTransportInfo":
 		out = "<CurrentTransportState>" + f.state + "</CurrentTransportState>"
 	case "GetPositionInfo":
-		out = fmt.Sprintf("<TrackDuration>0:23:20</TrackDuration><TrackURI>%s</TrackURI><RelTime>%s</RelTime>", escaped(f.uri), clock(float64(f.at)))
+		long := "0:23:20"
+		if f.lengthless {
+			long = "NOT_IMPLEMENTED"
+		}
+		out = fmt.Sprintf("<TrackDuration>%s</TrackDuration><TrackURI>%s</TrackURI><RelTime>%s</RelTime>", long, escaped(f.uri), clock(float64(f.at)))
 	case "GetVolume":
 		out = "<CurrentVolume>" + f.volume + "</CurrentVolume>"
 	case "SetVolume":
 		f.volume = values["DesiredVolume"]
+	}
+	if slow := f.slow; action == "Play" && slow > 0 {
+		f.mu.Unlock()
+		time.Sleep(slow)
+		f.mu.Lock()
 	}
 	fmt.Fprintf(w, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:%sResponse>%s</u:%sResponse></s:Body></s:Envelope>`,
 		action, out, action)
@@ -135,6 +148,32 @@ func TestADLNATelevisionStoppedByItsRemoteIsLeft(t *testing.T) {
 	until(t, "left", func() bool { return remote.State().Phase == Left })
 }
 
+func TestADLNATelevisionThatTellsNoLengthGetsYorus(t *testing.T) {
+	faster(t, &looksAt, 10*time.Millisecond)
+	f := newFakeDLNA(t)
+	f.lengthless = true
+	long := file
+	long.Length = 1400
+	remote := Play(f.found(t), []Item{long}, nil)
+	until(t, "playing with a length", func() bool { now := remote.State(); return now.Phase == Playing && now.Length == 1400 })
+	if !strings.Contains(f.card, `duration="00:23:20.000"`) {
+		t.Errorf("sent %s", f.card)
+	}
+	f.set("PLAYING", 1398)
+	until(t, "near the end", func() bool { return remote.State().At >= 1398 })
+	f.set("STOPPED", 0)
+	until(t, "the end", func() bool { return remote.State().Phase == Ended })
+}
+
+func TestADLNATelevisionSlowToAnswerStillPlays(t *testing.T) {
+	faster(t, &looksAt, 10*time.Millisecond)
+	faster(t, &opensFile, 50*time.Millisecond)
+	f := newFakeDLNA(t)
+	f.slow = 200 * time.Millisecond
+	remote := Play(f.found(t), []Item{file}, nil)
+	until(t, "playing", func() bool { return remote.State().Phase == Playing })
+}
+
 func TestADLNATelevisionThatGoesOffIsGone(t *testing.T) {
 	faster(t, &looksAt, 10*time.Millisecond)
 	f := newFakeDLNA(t)
@@ -186,13 +225,20 @@ func TestReadingChromecastAnswers(t *testing.T) {
 }
 
 func TestATelevisionIsListedOnce(t *testing.T) {
-	got := tidy([]Device{
+	all := []Device{
 		{ID: "dlna-a", Name: "TV", Kind: DLNA, Address: "192.168.1.20:7000"},
 		{ID: "cast-b", Name: "tv", Kind: Cast, Address: "192.168.1.20:8009"},
 		{ID: "dlna-c", Name: "Attic", Kind: DLNA, Address: "192.168.1.30:80"},
-	})
-	if len(got) != 2 || got[0].ID != "dlna-c" || got[1].ID != "cast-b" {
-		t.Errorf("list = %+v", got)
+		{ID: "cast-d", Name: "Den", Kind: Cast, Address: "192.168.1.40:8009"},
+	}
+	for castWorks, want := range map[bool][]string{true: {"dlna-c", "cast-d", "cast-b"}, false: {"dlna-c", "cast-d", "dlna-a"}} {
+		var got []string
+		for _, device := range tidy(slices.Clone(all), castWorks) {
+			got = append(got, device.ID)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("with cast working %v: %v, want %v", castWorks, got, want)
+		}
 	}
 }
 

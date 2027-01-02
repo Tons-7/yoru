@@ -22,6 +22,7 @@ const UNEVEN: f64 = 0.3;
 
 pub const WINDOW: f64 = 2.;
 const LATE_SHARE: f64 = 0.1;
+const SKIPPED_SHARE: f64 = 0.25;
 const LEAST_MADE: u32 = 20;
 const MOST_LOST: u32 = 2;
 const BARE_SHARE: f64 = 0.25;
@@ -117,10 +118,11 @@ pub fn room_for(pace: Pace, source: f64, retimed: bool) -> usize {
     each * SPANS_AHEAD + 1
 }
 
-pub fn card_room(size: (u32, u32), pictures: usize) -> u64 {
+pub fn card_room(size: (u32, u32), pictures: usize, deep: bool) -> u64 {
     let pixels = size.0 as f64 * size.1 as f64;
     let own = 110. + 200. * (pixels / PLAIN_LINES);
-    (own * 1048576. + pixels * 4. * pictures as f64) as u64
+    let (each, views) = if deep { (8., 12. * super::INPUTS as f64) } else { (4., 0.) };
+    (own * 1048576. + pixels * (views + each * pictures as f64)) as u64
 }
 
 pub fn wants_precise(size: (u32, u32)) -> bool {
@@ -335,13 +337,16 @@ pub struct Window {
     pub made: u32,
     pub late: u32,
     pub lost: u32,
+    pub skipped: u32,
 }
 
 impl Window {
     pub fn is_slow(&self) -> bool {
         let owed = self.made + self.late;
         let late = owed >= LEAST_MADE && self.late as f64 > owed as f64 * LATE_SHARE;
-        late || self.lost >= MOST_LOST || self.bare > self.asked * BARE_SHARE
+        let ready = self.made + self.skipped;
+        let skipped = ready >= LEAST_MADE && self.skipped as f64 > ready as f64 * SKIPPED_SHARE;
+        late || skipped || self.lost >= MOST_LOST || self.bare > self.asked * BARE_SHARE
     }
 }
 
@@ -796,17 +801,18 @@ mod tests {
     }
 
     fn slow() -> Window {
-        Window { asked: 2., bare: 0., made: 100, late: 50, lost: 0 }
+        Window { asked: 2., bare: 0., made: 100, late: 50, lost: 0, skipped: 0 }
     }
 
     fn clean() -> Window {
-        Window { asked: 2., bare: 0.1, made: 190, late: 4, lost: 1 }
+        Window { asked: 2., bare: 0.1, made: 190, late: 4, lost: 1, skipped: 20 }
     }
 
     #[test]
     fn a_window_is_slow_for_each_reason_alone() {
         assert!(slow().is_slow() && !clean().is_slow());
         assert!(Window { lost: 2, ..clean() }.is_slow());
+        assert!(Window { made: 110, skipped: 130, ..clean() }.is_slow());
         assert!(Window { bare: 0.6, ..clean() }.is_slow());
         assert!(!Window { asked: 2., made: 5, late: 5, ..Window::default() }.is_slow());
         assert!(!Window::default().is_slow());
@@ -868,7 +874,7 @@ mod tests {
 
     #[test]
     fn the_memory_guess_lies_above_what_was_measured() {
-        let mb = |size, pictures| card_room(size, pictures) / 1048576;
+        let mb = |size, pictures| card_room(size, pictures, false) / 1048576;
         assert!((458..560).contains(&mb((1920, 1080), 19)), "{}", mb((1920, 1080), 19));
         assert!((221..320).contains(&mb((1280, 720), 19)), "{}", mb((1280, 720), 19));
         assert!(mb((3840, 2160), 19) > 1400);

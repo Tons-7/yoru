@@ -1,16 +1,19 @@
 use gpui::{App, Bounds, ClipboardItem, Context, Pixels, Point, SharedString, Window};
 
 use super::board::Body;
+use super::face::Press;
+use super::keys::with_plan;
 use super::row::show_of;
 use super::{Downloads, SORT, acts, clock, unit};
 use crate::actions::{self, Action, Thing};
+use crate::here::{files_go, the_pc};
 use crate::nav;
 use crate::pages::settings::own;
 use crate::parts::Space;
 use crate::parts::layers::{self, At, Question};
 use crate::parts::menu::Item;
 use crate::rules::downloads::{PACES, Row, Sections, Sort, all_stopped, episodes_in, pick_bar, report, size_in};
-use crate::server::downloads::Queue;
+use crate::server::downloads::{Later, Queue};
 use crate::server::settings::Prefs;
 use crate::state::places::{Place, Settings, Tab};
 use crate::state::undo;
@@ -39,15 +42,37 @@ pub fn paces(now: i64) -> Vec<(i64, SharedString)> {
 }
 
 fn ask_to_remove(rows: Vec<Row>, hidden: usize, window: &mut Window, cx: &mut App) {
-    let (title, yes) = pick_bar(episodes_in(&rows), hidden, size_in(&rows), "the PC", true);
+    let (title, yes) = pick_bar(episodes_in(&rows), hidden, size_in(&rows), the_pc(), true);
     let question = Question {
         title: title.into(),
-        words: "The files are deleted from the drive.".into(),
+        words: format!("{}.", files_go()).into(),
         yes: yes.into(),
         no: "Cancel".into(),
         red: true,
     };
     layers::ask(question, move |_, cx| actions::remove_downloads(&rows, cx), window, cx);
+}
+
+fn plan_items(later: &Later, at: At, cx: &mut Context<Downloads>) -> Vec<Item> {
+    let page = cx.weak_entity();
+    let show = later.anime_id;
+    let act = |words: &'static str, press: Press| {
+        let (later, page) = (later.clone(), page.clone());
+        Item::run(words, move |window, cx| {
+            with_plan(press, &later, at, window, cx);
+            page.update(cx, |page, cx| page.rebuild(cx)).ok();
+        })
+    };
+    vec![
+        act("Start now", Press::StartPlan).icon("download"),
+        act("Change day and time", Press::ChangePlan).icon("calendar-clock").keys("Enter"),
+        Item::run("Go to show", move |window, cx| {
+            nav::open(Place::Show(show), window, cx);
+        })
+        .icon("arrow-right"),
+        Item::line(),
+        act("Don't download", Press::DropPlan).icon("x").keys("Delete"),
+    ]
 }
 
 fn page_items(
@@ -97,6 +122,10 @@ impl Downloads {
             };
             actions::menu_with(&Thing::Downloads(rows), at, true, own, window, cx);
             return;
+        }
+        if let Body::Later(later) = &line.body {
+            layers::menu(later.title.clone(), plan_items(later, at, cx), at, window, cx);
+            return cx.notify();
         }
         let Some(thing) = self.thing_at(key, cx) else { return };
         if let Body::Pack(pack) = &line.body {

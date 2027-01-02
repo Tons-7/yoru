@@ -4,18 +4,22 @@ use std::sync::OnceLock;
 use gpui::{App, BoxShadow, FontFallbacks, FontWeight, Global, Hsla, Rems, Rgba, Styled, hsla, point, px, rems, rgb};
 use gpui_kit::component::{Theme as Kit, ThemeConfig, ThemeMode};
 
-use crate::rules::theme::{Colour, FILLER, LINE, Palette, RECAP, Theme};
+use crate::rules::theme::{Colour, FILLER, LINE, Palette, RECAP, Theme, Wallpaper};
 
 pub const TEXT: &str = "Inter";
 pub const TITLE: &str = "Outfit Thin";
 pub const TEXT_MORE: [&str; 2] = ["InterLatinExt", "InterCyrillic"];
 pub const TITLE_MORE: [&str; 3] = ["OutfitLatinExt", "InterLatinExt", "InterCyrillic"];
+const JAPANESE: &str = "Noto Sans CJK JP";
 
 fn more_letters(title: bool) -> FontFallbacks {
     static MORE: [OnceLock<FontFallbacks>; 2] = [OnceLock::new(), OnceLock::new()];
     let names: &[&str] = if title { &TITLE_MORE } else { &TEXT_MORE };
     MORE[usize::from(title)]
-        .get_or_init(|| FontFallbacks::from_fonts(names.iter().map(|name| name.to_string()).collect()))
+        .get_or_init(|| {
+            let japanese = cfg!(target_os = "linux").then_some(JAPANESE);
+            FontFallbacks::from_fonts(names.iter().copied().chain(japanese).map(String::from).collect())
+        })
         .clone()
 }
 
@@ -30,6 +34,7 @@ pub struct Taste {
     pub pure_black: bool,
     pub strong: bool,
     pub system: Option<System>,
+    pub wallpaper: Option<Wallpaper>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,7 +116,10 @@ impl Look {
     }
 
     fn ours(taste: Taste) -> Self {
-        let palette = Palette::of(taste.theme, taste.accent, taste.pure_black, taste.strong);
+        let palette = match taste.wallpaper.filter(|_| taste.theme == Theme::Wallpaper) {
+            Some(wallpaper) => Palette::matched(&wallpaper, taste.pure_black, taste.strong),
+            None => Palette::of(taste.theme, taste.accent, taste.pure_black, taste.strong),
+        };
         let accent = Hsla::from(palette.accent_500);
         Self {
             page: palette.base_950.into(),
@@ -198,10 +206,6 @@ impl Look {
             outline: 1.,
             plain: true,
         }
-    }
-
-    pub fn shade(&self, strength: f32) -> Hsla {
-        self.page.opacity(if self.plain { 0. } else { strength })
     }
 
     pub fn floating(&self) -> Vec<BoxShadow> {
@@ -436,13 +440,15 @@ mod tests {
     use crate::rules::theme::contrast;
 
     fn tastes() -> impl Iterator<Item = Taste> {
-        Theme::ALL.into_iter().flat_map(|theme| {
+        let wallpaper = [0xe4f7d8, 0xcdeeb8, 0xb1d29d, 0x96b784, 0x4a683b, 0x335025, 0x2f312c];
+        Theme::ALL.into_iter().chain([Theme::Wallpaper]).flat_map(move |theme| {
             [(false, false), (true, false), (false, true), (true, true)].map(|(pure_black, strong)| Taste {
                 theme,
                 accent: Some(Colour::rgb(0x0090ff)),
                 pure_black,
                 strong,
                 system: None,
+                wallpaper: Some(Wallpaper::of(wallpaper)),
             })
         })
     }
@@ -524,7 +530,6 @@ mod tests {
         let look = Look::new(Taste { system: Some(system), ..Taste::default() });
         assert!(look.plain && look.floating().is_empty());
         assert_eq!(look.muted, Hsla::from(system.window_text));
-        assert_eq!(look.shade(0.8).a, 0.);
     }
 
     #[test]

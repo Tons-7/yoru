@@ -5,6 +5,7 @@ pub mod afloat;
 pub mod airplay;
 #[cfg(target_os = "linux")]
 mod bus;
+pub mod disk;
 pub mod identity;
 pub mod link;
 pub mod motion;
@@ -13,6 +14,8 @@ pub mod playing;
 pub mod server;
 pub mod shell;
 pub mod single;
+#[cfg(target_os = "linux")]
+pub mod surface;
 pub mod web;
 
 use std::sync::{Arc, Mutex};

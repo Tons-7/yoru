@@ -1,6 +1,7 @@
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, Subscription, Window, div};
 
+use super::pick::ask_to_remove;
 use crate::look::{self, Words, u};
 use crate::parts::button::button;
 use crate::parts::layers;
@@ -85,9 +86,14 @@ impl Render for FreeUp {
                         .child(div().strong_words().text_color(look.text).truncate().child(row.title))
                         .child(div().small_words().text_color(look.muted).child(row.details)),
                 )
-                .child(
-                    button(("free-here", at), "Remove").name(name).on_click(move |_, _, cx| saved::remove(&keys, cx)),
-                )
+                .child(button(("free-here", at), "Remove").name(name).on_click(move |_, window, cx| {
+                    let keys = keys.clone();
+                    if keys.len() > 1 {
+                        ask_to_remove(keys.len(), move |cx| saved::remove(&keys, cx), window, cx);
+                    } else {
+                        saved::remove(&keys, cx);
+                    }
+                }))
         });
         div()
             .id("free-up-device")

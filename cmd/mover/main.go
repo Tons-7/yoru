@@ -9,43 +9,221 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"yoru/internal/config"
 	"yoru/internal/install"
 	"yoru/internal/proc"
+	"yoru/internal/shortcut"
 )
 
 var version = "dev"
+
+var letGo = func() {}
+
+const firstStart = 3 * time.Minute
+
+const noHandover = "--from-app"
+
+func watched(args []string) []string { return append([]string{noHandover}, install.Carried(args)...) }
 
 //go:embed all:payload
 var payload embed.FS
 
 func main() {
-	install.WaitFor(os.Args[1:], time.Minute)
 	exe, err := os.Executable()
 	if err == nil {
-		err = move(exe, os.Args[1:])
+		err = alone(exe, os.Args[1:])
 	}
 	if err != nil {
 		note(err)
-		if config.Env("NO_WINDOW") == "" {
-			proc.Alert("Yoru could not update", "Yoru "+version+" can't be put in place here. Download it from Yoru's page on GitHub and replace this one. "+
-				"Your history and settings stay.\n\n"+err.Error())
-		}
+		tell(proc.Alert, "Yoru could not update", "Yoru "+version+" can't be put in place here. Download it from Yoru's page on GitHub and replace this one. "+
+			"Your history and settings stay.\n\n"+err.Error())
 		os.Exit(1)
 	}
 }
 
-func move(exe string, args []string) error {
+func tell(show func(title, text string), title, text string) {
+	if config.Env("NO_WINDOW") == "" {
+		show(title, text)
+	}
+}
+
+func alone(exe string, args []string) error {
 	home, _ := os.UserHomeDir()
 	target := install.Target(exe, home)
-	if target != exe && install.Version(target) >= version {
-		return start(target, args)
+	if target != exe && install.Version(target) >= version && !install.FirstStartWaits() {
+		os.Remove(exe + ".old")
+		if err := shortcut.Moved(exe, target); err != nil {
+			note(err)
+		}
+		return install.Start(target, install.Carried(args))
 	}
-	if install.FailedBefore(exe, version) {
-		return errors.New("It was tried before and didn't start.")
+	dir := config.DefaultDataDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
 	}
+	lock := filepath.Join(dir, "moving.lock")
+	unlock, err := proc.Lock(lock)
+	if errors.Is(err, proc.ErrHeld) {
+		tell(proc.Tell, "Yoru is updating", "It opens by itself in a moment.")
+		return nil
+	}
+	if err == nil {
+		letGo = sync.OnceFunc(func() {
+			unlock()
+			os.Remove(lock)
+		})
+		defer letGo()
+	}
+	install.WaitFor(args, time.Minute)
+	if target != exe {
+		return moveInto(exe, target, home, args)
+	}
+	return move(exe, args)
+}
+
+func move(exe string, args []string) error {
+	back := false
+	putBack := func() (err error) {
+		if !back {
+			back, err = install.PutBack(exe)
+		}
+		return err
+	}
+	if err := unpack(exe, putBack); err != nil {
+		if perr := putBack(); perr != nil || !back {
+			return errors.Join(err, perr)
+		}
+		return stepBack(exe, args, err)
+	}
+	if !back {
+		if err := install.SetMoverAside(exe); err != nil {
+			note(err)
+		}
+	}
+	err := install.Start(exe, install.ArgsAfter(os.Getpid(), args))
+	if err == nil || !back {
+		return err
+	}
+	if rerr := install.Rollback(exe); rerr != nil {
+		return errors.Join(err, rerr)
+	}
+	return stepBack(exe, args, install.Refused{Err: err})
+}
+
+func stepBack(exe string, args []string, why error) error {
+	note(why)
+	_, refused := errors.AsType[install.Refused](why)
+	if refused {
+		install.RememberFailed(exe, version)
+	}
+	if err := install.Start(exe, install.Carried(args)); err != nil {
+		return err
+	}
+	letGo()
+	if refused {
+		return nil
+	}
+	next := "You can update again later."
+	if install.System == "darwin" && errors.Is(why, os.ErrPermission) {
+		next = "Yoru may not change the folder it is in. Install the new version with the line for Mac on Yoru's page on GitHub. Your history and settings stay."
+	}
+	tell(proc.Alert, "The update didn't finish", "Yoru "+version+" couldn't be put in place this time, so the version you had is back. "+
+		next+"\n\n"+why.Error())
+	return nil
+}
+
+func moveInto(exe, target, home string, args []string) error {
+	undo := func() {}
+	starting := install.Version(target) >= version && install.FirstStartWaits()
+	if starting {
+		undo = func() {
+			if err := takeBack(target, "", false, false); err != nil {
+				note(err)
+			}
+		}
+	}
+	if install.Version(target) < version {
+		if err := unpack(target, nil); err != nil {
+			return returnTo(exe, args, err)
+		}
+		settings := filepath.Join(home, "Library", "Application Support", "Yoru")
+		_, missing := os.Stat(filepath.Join(settings, "config.toml"))
+		carried := config.Carry(filepath.Dir(exe), settings)
+		if carried != nil {
+			note(carried)
+		}
+		undo = func() {
+			if err := takeBack(target, settings, missing == nil, carried == nil); err != nil {
+				note(err)
+			}
+		}
+	}
+	if err := install.AwaitFirstStart(version); err != nil {
+		note(err)
+	}
+	if err := install.NoteMoved(filepath.Dir(exe)); err != nil {
+		note(err)
+	}
+	os.Setenv(install.Quiet, "1")
+	app, err := install.Launch(target, watched(args))
+	os.Unsetenv(install.Quiet)
+	if err == nil {
+		served, gone := install.Served(app, firstStart)
+		if !served && !gone {
+			return nil
+		}
+		if gone && starting && install.GaveWay(app) {
+			letGo()
+			tell(proc.Tell, "Yoru is still starting", "The first start after an update can take a few minutes. It opens by itself.")
+			return nil
+		}
+		if gone {
+			err = errors.New("the new version stopped before it was ready")
+		}
+	}
+	if err != nil {
+		install.FirstStartDone()
+		install.ForgetMoved()
+		undo()
+		return returnTo(exe, args, install.Refused{Err: err})
+	}
+	os.Remove(exe + ".old")
+	if err := shortcut.Moved(exe, target); err != nil {
+		note(err)
+	}
+	return nil
+}
+
+func takeBack(target, settings string, hadSettings, carried bool) error {
+	var err error
+	if install.HasPrevious(target) {
+		err = install.Rollback(target)
+	} else {
+		install.Discard(target)
+	}
+	if !carried {
+		return err
+	}
+	file := filepath.Join(settings, "config.toml")
+	if hadSettings {
+		return errors.Join(err, os.Rename(file+".before", file))
+	}
+	return errors.Join(err, os.Remove(file))
+}
+
+func returnTo(exe string, args []string, why error) error {
+	back, err := install.PutBack(exe)
+	if err != nil || !back {
+		return errors.Join(why, err)
+	}
+	install.DropMover(exe)
+	return stepBack(exe, args, why)
+}
+
+func unpack(target string, ready func() error) error {
 	if err := os.MkdirAll(install.Root(target), 0o755); err != nil {
 		return err
 	}
@@ -54,40 +232,7 @@ func move(exe string, args []string) error {
 		return err
 	}
 	defer os.Remove(archive)
-	back, err := install.PutBack(exe)
-	if err != nil {
-		return err
-	}
-	if err := install.Install(archive, target, version); err != nil {
-		if !back {
-			return err
-		}
-		note(err)
-		install.RememberFailed(exe, version)
-		return install.Start(exe, install.Carried(args))
-	}
-	if target != exe {
-		if err := config.Carry(filepath.Dir(exe), filepath.Join(home, "Library", "Application Support", "Yoru")); err != nil {
-			note(err)
-		}
-		if err := install.TakeThePlace(exe); err != nil {
-			note(err)
-		}
-	}
-	err = start(target, args)
-	if err == nil || target != exe || !back {
-		return err
-	}
-	note(err)
-	if err := install.Rollback(exe); err != nil {
-		return err
-	}
-	install.RememberFailed(exe, version)
-	return install.Start(exe, install.Carried(args))
-}
-
-func start(exe string, args []string) error {
-	return install.Start(exe, install.ArgsAfter(os.Getpid(), args))
+	return install.InstallWhen(archive, target, version, ready)
 }
 
 func takeOut(dir string) (string, error) {
@@ -97,7 +242,7 @@ func takeOut(dir string) (string, error) {
 		return "", fmt.Errorf("the new version is missing in this file: %w", err)
 	}
 	defer src.Close()
-	path := filepath.Join(dir, ".yoru-package-"+name)
+	path := filepath.Join(dir, install.PackagePrefix+name)
 	out, err := os.Create(path)
 	if err != nil {
 		return "", err

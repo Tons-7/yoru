@@ -32,6 +32,15 @@ const PATCH: f64 = 0.5;
 const QUIET: f64 = 5.;
 const REFILL: f64 = 3.;
 const LATE: f64 = 0.25;
+const FAR_BEHIND: f64 = 1.5;
+const THREADED: f64 = 1.;
+const SPELL: Duration = Duration::from_secs(10);
+const SPELLS: u32 = 2;
+const TOO_HEAVY: &str = concat!(
+    "This video is too heavy for ",
+    here!(),
+    ", so some pictures are left out. A smaller quality plays better."
+);
 const EARLY: f64 = 0.005;
 const OVERDUE: f64 = 0.002;
 const HAIR: f64 = 0.002;
@@ -48,10 +57,18 @@ const FIRST_REST: Duration = Duration::from_millis(250);
 const LONGEST_REST: Duration = Duration::from_secs(5);
 const LOOK_UP: Duration = Duration::from_millis(250);
 const SPEAKER_AGAIN: Duration = Duration::from_secs(2);
+const SPEAKER_RESTS: Duration = Duration::from_secs(4);
+const NO_SPEAKER: &str = if cfg!(target_os = "linux") {
+    "No sound: the sound output can't be opened. Installing pipewire-alsa may help."
+} else {
+    "No sound: the sound output can't be opened. Yoru keeps trying."
+};
+const NO_VOICE: &str = "No sound: this release's sound can't be played here. Another release may work.";
 const BACK_TIME: Duration = Duration::from_secs(2);
 const BACK_IDLE: Duration = Duration::from_secs(3);
 const HARD_TRIES: u32 = 2;
 const SOFT_TRIES: u32 = 3;
+const RENEW_TRIES: u32 = 8;
 const PLAIN_RATE: u32 = 48000;
 const MOST_EARLIER: usize = 64;
 const PICTURES: [&str; 4] = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
@@ -128,12 +145,20 @@ enum Job {
 }
 
 enum Taken {
-    Packet(Option<Packet>),
+    Packet(f64, Option<Packet>),
     Turn(u64, f64),
     Voice(i32),
     Tune(Settings),
     Silence,
     Repair,
+    Rest(bool),
+}
+
+#[derive(Clone, Copy)]
+struct Ear {
+    track: i32,
+    tune: Settings,
+    rests: Option<bool>,
 }
 
 struct Lane {
@@ -184,6 +209,7 @@ struct State {
     dry: bool,
     shown_until: f64,
     playing: bool,
+    still: Option<Instant>,
     stage: Stage,
     trouble: Option<String>,
     hurry: bool,
@@ -195,6 +221,7 @@ struct State {
     tune: Settings,
     ended: bool,
     quit: bool,
+    cut: bool,
     dropped: u64,
 }
 
@@ -206,8 +233,10 @@ pub struct Status {
     pub read_to: f64,
     pub playing: bool,
     pub waiting: bool,
+    pub ready: bool,
     pub trouble: Option<String>,
     pub ended: bool,
+    pub cut: bool,
     pub dropped: u64,
     pub tracks: Vec<Track>,
     pub picked: (Option<i32>, Option<i32>),
@@ -232,6 +261,26 @@ struct Helper {
     failed: u32,
 }
 
+#[derive(Default)]
+struct Pace {
+    hurries: bool,
+    since: Option<Instant>,
+    spells: u32,
+    told: bool,
+}
+
+impl Pace {
+    fn follow(&mut self, late: f64, now: Instant) {
+        if late > LATE {
+            self.spells += u32::from(!self.hurries);
+            (self.hurries, self.since) = (true, Some(now));
+        } else if self.since.is_some_and(|since| now.saturating_duration_since(since) > SPELL) {
+            (self.hurries, self.since) = (false, None);
+        }
+        self.told |= self.spells >= SPELLS || late > FAR_BEHIND;
+    }
+}
+
 struct Plan {
     always: Vec<i32>,
     drawn: Vec<i32>,
@@ -246,8 +295,10 @@ struct Reader<'a> {
     place: Option<f64>,
     indexed: bool,
     reached: HashMap<i32, f64>,
+    heard_to: f64,
     behind: HashMap<i32, f64>,
     tries: u32,
+    hard: u32,
 }
 
 struct Heard {
@@ -269,6 +320,7 @@ struct Desk {
     splice: bool,
     rate: u32,
     tried: Instant,
+    rests: bool,
 }
 
 pub struct Flow {
@@ -295,6 +347,10 @@ fn add_run(runs: &mut Vec<(f64, f64)>, (mut from, mut to): (f64, f64)) {
 }
 
 impl Desk {
+    fn ear(&self) -> Ear {
+        Ear { track: self.track, tune: self.tune, rests: self.speaker.as_ref().map(|_| self.rests) }
+    }
+
     fn begin(&mut self, turn: u64, origin: f64) {
         self.mixer.clear();
         self.voice.clear();
@@ -343,6 +399,7 @@ impl State {
         self.decoded = target;
         self.shown_until = target;
         self.ended = false;
+        self.cut = false;
         self.all_read = false;
         self.shots.clear();
         self.before = None;
@@ -359,6 +416,20 @@ impl State {
             lane.read_to = UNKNOWN;
             lane.done = false;
         }
+    }
+
+    fn plays(&mut self, playing: bool) {
+        self.playing = playing;
+        self.still = if playing { None } else { self.still.or_else(|| Some(Instant::now())) };
+    }
+
+    fn rests_in(&self) -> Option<Duration> {
+        self.still.map(|still| SPEAKER_RESTS.saturating_sub(still.elapsed()))
+    }
+
+    fn rest_due(&self, rests: Option<bool>) -> Option<bool> {
+        let rest = self.rests_in().is_some_and(|left| left.is_zero());
+        rests.filter(|rests| *rests != rest).map(|_| rest)
     }
 
     fn within(&self, seconds: f64) -> f64 {
@@ -558,9 +629,25 @@ impl State {
     }
 
     fn starved(&self, now: f64, ahead: f64) -> bool {
-        let video = self.video.active && !self.video.done && self.shots.is_empty() && now > self.shown_until + LATE;
+        let empty = self.shots.is_empty() && self.video.packets.is_empty();
+        let video = self.video.active && !self.video.done && empty && now > self.shown_until + LATE;
         let sound = self.sound.active && !self.sound.done && ahead <= 0.;
         (video && !self.pictureless(now)) || sound
+    }
+
+    fn late(&self, at: f64, now: f64) -> Option<f64> {
+        let known = at != UNKNOWN && !self.fresh;
+        known.then(|| (now - self.decoded).min(now - at + THREADED))
+    }
+
+    fn skip_to_key(&mut self, now: f64) -> bool {
+        let is_key =
+            |(at, packet): &(f64, Option<Packet>)| *at <= now + THREADED && packet.as_ref().is_some_and(Packet::is_key);
+        let Some(key) = self.video.packets.iter().rposition(is_key) else { return false };
+        let gone: usize = self.video.packets.drain(..key).filter_map(|(_, packet)| packet).map(|old| old.size()).sum();
+        self.weight = self.weight.saturating_sub(gone);
+        self.dropped += key as u64 + 1;
+        true
     }
 
     fn over(&self, now: f64, ahead: f64) -> bool {
@@ -595,7 +682,7 @@ impl Core {
         state.stage == Stage::Opening || state.awaiting() || (state.playing && !self.sound.clock.running())
     }
 
-    fn take(&self, kind: Kind, turn: u64, voice: Option<(i32, Settings)>) -> Option<Taken> {
+    fn take(&self, kind: Kind, turn: u64, ear: Option<Ear>) -> Option<Taken> {
         let mut state = self.lock();
         loop {
             if state.quit {
@@ -604,10 +691,15 @@ impl Core {
             if state.turn != turn {
                 return Some(Taken::Turn(state.turn, state.origin));
             }
-            if let Some((track, tune)) = voice {
+            let mut rests_in = None;
+            if let Some(Ear { track, tune, rests }) = ear {
                 if self.sound.lost.load(Ordering::Acquire) {
                     return Some(Taken::Repair);
                 }
+                if let Some(rest) = state.rest_due(rests) {
+                    return Some(Taken::Rest(rest));
+                }
+                rests_in = state.rests_in().filter(|_| rests == Some(false));
                 if let Some(picked) = state.picked.1.filter(|picked| *picked != track) {
                     return Some(Taken::Voice(picked));
                 }
@@ -615,17 +707,20 @@ impl Core {
                     return Some(Taken::Tune(state.tune));
                 }
             }
-            if let Some((_, packet)) = state.lane(kind).packets.pop_front() {
+            if let Some((at, packet)) = state.lane(kind).packets.pop_front() {
                 if let Some(packet) = &packet {
                     state.weight = state.weight.saturating_sub(packet.size());
                 }
                 self.change.notify_all();
-                return Some(Taken::Packet(packet));
+                return Some(Taken::Packet(at, packet));
             }
             if kind == Kind::Sound && state.soundless(self.sound.ring.lock().expect("sound").end()) {
                 return Some(Taken::Silence);
             }
-            state = self.wait(state);
+            state = match rests_in {
+                Some(left) => self.nap(state, left),
+                None => self.wait(state),
+            };
         }
     }
 
@@ -764,6 +859,18 @@ impl Core {
             }
             let lost = self.sound.lost.load(Ordering::Acquire);
             if !desk.splice && !lost && self.ahead() > SOUND_AHEAD {
+                if let Some(rest) = state.rest_due(desk.ear().rests) {
+                    drop(state);
+                    if let Err(error) = self.rest_speaker(desk, rest) {
+                        eprintln!("opening the sound output again: {error:#}");
+                        return false;
+                    }
+                    if desk.made.is_empty() {
+                        return true;
+                    }
+                    state = self.lock();
+                    continue;
+                }
                 state = self.nap(state, NAP);
                 continue;
             }
@@ -852,12 +959,42 @@ impl Core {
         }
     }
 
+    fn keep_up(&self, pace: &mut Pace, decoder: &mut Decoder, at: f64) -> bool {
+        let mut state = self.lock();
+        let now = self.sound.clock.now();
+        let Some(late) = state.late(at, now).filter(|_| self.sound.clock.running()) else { return false };
+        let (was, told) = (pace.hurries, pace.told);
+        pace.follow(late, Instant::now());
+        if pace.told != told {
+            state.notice = Some(TOO_HEAVY.into());
+        }
+        let skipped = late > FAR_BEHIND && state.skip_to_key(now);
+        drop(state);
+        if was != pace.hurries {
+            decoder.hurry(pace.hurries);
+        }
+        if skipped {
+            self.change.notify_all();
+        }
+        skipped
+    }
+
     fn video(&self, mut decoder: Decoder, device: Device) {
         let mut helper = Helper { device, softener: None, on: false, failed: 0 };
         let (mut turn, mut next) = (0, 0.);
+        let mut pace = Pace::default();
         while let Some(taken) = self.take(Kind::Video, turn, None) {
             let packet = match taken {
-                Taken::Packet(packet) => packet,
+                Taken::Packet(at, packet) => {
+                    if packet.is_some() && self.keep_up(&mut pace, &mut decoder, at) {
+                        decoder.flush();
+                        if let Some(softener) = &mut helper.softener {
+                            softener.clear();
+                        }
+                        continue;
+                    }
+                    packet
+                }
                 Taken::Turn(now, origin) => {
                     decoder.flush();
                     if let Some(softener) = &mut helper.softener {
@@ -891,16 +1028,21 @@ impl Core {
     }
 
     fn desk(&self, rate: u32, track: i32) -> Result<Desk> {
+        self.sound.lost.store(false, Ordering::Release);
         let speaker = Speaker::open(&self.sound);
         if let Err(error) = &speaker
             && !self.sound.absent.load(Ordering::Acquire)
         {
             eprintln!("playing without sound: {error:#}");
+            self.lock().notice = Some(NO_SPEAKER.into());
         }
         let speaker = speaker.ok();
         let rate = speaker.as_ref().map_or(rate, |speaker| speaker.rate);
         self.sound.absent.store(speaker.is_none(), Ordering::Release);
-        self.sound.lost.store(false, Ordering::Release);
+        self.sound.resting.store(false, Ordering::Release);
+        if speaker.is_none() {
+            self.sound.lost.store(false, Ordering::Release);
+        }
         let tune = self.lock().tune;
         let mut voice = Voice::new(rate);
         voice.set(tune);
@@ -917,7 +1059,23 @@ impl Core {
             splice: false,
             rate,
             tried: Instant::now(),
+            rests: false,
         })
+    }
+
+    fn rest_speaker(&self, desk: &mut Desk, rest: bool) -> Result<()> {
+        let Some(speaker) = &desk.speaker else { return Ok(()) };
+        desk.rests = rest;
+        if rest {
+            self.sound.resting.store(speaker.rest(), Ordering::Release);
+            return Ok(());
+        }
+        if let Err(error) = speaker.wake() {
+            eprintln!("opening the sound output again: {error:#}");
+            return self.reopen(desk);
+        }
+        self.sound.resting.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn reopen(&self, desk: &mut Desk) -> Result<()> {
@@ -930,7 +1088,7 @@ impl Core {
     fn hear(&self, mut voices: Vec<(i32, Decoder)>, voice: i32) -> Result<()> {
         let mut desk = self.desk(PLAIN_RATE, voice)?;
         let mut over = false;
-        while let Some(taken) = self.take(Kind::Sound, desk.turn, Some((desk.track, desk.tune))) {
+        while let Some(taken) = self.take(Kind::Sound, desk.turn, Some(desk.ear())) {
             if desk.speaker.is_none() && desk.tried.elapsed() > SPEAKER_AGAIN {
                 self.reopen(&mut desk)?;
             }
@@ -941,7 +1099,7 @@ impl Core {
                 bail!("no such sound track");
             };
             let packet = match taken {
-                Taken::Packet(packet) => packet,
+                Taken::Packet(_, packet) => packet,
                 Taken::Turn(turn, origin) => {
                     decoder.flush();
                     desk.begin(turn, origin);
@@ -965,6 +1123,10 @@ impl Core {
                 }
                 Taken::Repair => {
                     self.reopen(&mut desk)?;
+                    continue;
+                }
+                Taken::Rest(rest) => {
+                    self.rest_speaker(&mut desk, rest)?;
                     continue;
                 }
             };
@@ -1006,7 +1168,8 @@ impl Core {
                 return;
             }
             let Some(target) = state.script.look_back.take() else { continue };
-            let (from, floor) = (state.script.known_from(target), (target - LOOK_BACK).max(0.));
+            let late = state.script.setting.delay.max(0.);
+            let (from, floor) = (state.script.known_from(target), (target - late - LOOK_BACK).max(0.));
             if from <= floor {
                 continue;
             }
@@ -1074,7 +1237,7 @@ impl Core {
         Media::open(&link.0, &link.1, self.stop.clone())
     }
 
-    fn rest(&self, error: &Error, tries: u32) -> Result<()> {
+    fn rest(&self, error: &Error, tries: u32, hard: u32) -> Result<()> {
         let mut state = self.lock();
         let web = state.link.0.starts_with("http");
         let (words, limit) = explain(&format!("{error:#}"), web, state.stage == Stage::Opening);
@@ -1082,7 +1245,7 @@ impl Core {
         state.trouble = Some(words.to_string());
         state.hurry = false;
         while !state.quit && !state.hurry {
-            if tries > limit && self.stuck(&state) {
+            if hard > limit && self.stuck(&state) {
                 bail!(words);
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -1112,6 +1275,7 @@ impl Core {
             }
         }
         let heard: Vec<i32> = voices.iter().map(|(track, _)| *track).collect();
+        let mute = heard.is_empty() && of(Kind::Sound).next().is_some();
         let (first_sound, first_titles) = {
             let mut state = self.lock();
             (state.first_sound.take(), state.first_titles.take())
@@ -1142,18 +1306,19 @@ impl Core {
             plan.always.extend(draft.wants(None).iter().filter(|(_, always)| *always).map(|(track, _)| *track));
         }
         {
+            let facts = media.facts(&tracks);
             let mut state = self.lock();
             state.video.active = video.is_some();
             state.sound.active = sound.is_some();
             state.voices = heard;
             state.picked = (video, sound);
-            state.length = media.length();
-            state.facts = Some(media.facts(&tracks));
+            state.length = facts.length;
+            state.facts = Some(facts);
             if draft.is_some() {
                 state.script.active = true;
                 state.script.changed = true;
                 state.script.setting.picked = titles;
-                state.notice = notice;
+                state.notice = mute.then(|| NO_VOICE.to_string()).or(notice);
                 state.script.setting.storage = tracks
                     .iter()
                     .find(|track| Some(track.index) == video)
@@ -1170,7 +1335,11 @@ impl Core {
                 Box::new(move |core| {
                     if let Err(error) = core.hear(voices, sound) {
                         eprintln!("playing without sound: {error:#}");
-                        core.lock().go_silent();
+                        core.sound.resting.store(false, Ordering::Release);
+                        let mut state = core.lock();
+                        state.go_silent();
+                        state.notice = Some(NO_VOICE.into());
+                        drop(state);
                         core.change.notify_all();
                     }
                 }),
@@ -1213,7 +1382,7 @@ impl Core {
                 Err(_) if self.lock().quit => return Ok(()),
                 Err(error) => {
                     tries += 1;
-                    self.rest(&error, tries)?;
+                    self.rest(&error, tries, tries)?;
                 }
             }
         };
@@ -1246,13 +1415,15 @@ impl<'a> Reader<'a> {
             place: None,
             indexed: false,
             reached: HashMap::new(),
+            heard_to: UNKNOWN,
             behind: HashMap::new(),
             tries: 0,
+            hard: 0,
         }
     }
 
     fn run(mut self) -> Result<()> {
-        let mut ended = false;
+        let (mut ended, mut cut) = (false, false);
         loop {
             let mut state = self.core.lock();
             while !state.quit && state.seek.is_none() && (ended || state.full()) {
@@ -1263,10 +1434,12 @@ impl<'a> Reader<'a> {
             }
             if let Some(target) = state.seek.take() {
                 self.core.stop.store(0, Ordering::Release);
-                (self.target, self.place, self.tries) = (target, Some(target), 0);
+                (self.target, self.place) = (target, Some(target));
+                (self.tries, self.hard) = (0, 0);
                 self.reached.clear();
+                self.heard_to = UNKNOWN;
                 self.behind.clear();
-                ended = false;
+                (ended, cut) = (false, false);
             }
             let (turn, length) = (state.turn, state.length);
             drop(state);
@@ -1281,7 +1454,8 @@ impl<'a> Reader<'a> {
                 Ok(Read::Packet(packet, track)) => self.give(packet, track, turn),
                 Ok(Read::Interrupted) => {}
                 Ok(Read::End) if self.ends_early(length) => {
-                    ended = self.mend(&anyhow!(ENDS_EARLY)).is_err();
+                    cut = self.mend(&anyhow!(ENDS_EARLY)).is_err();
+                    ended = cut;
                 }
                 Ok(Read::End) => ended = true,
                 Err(error) => self.mend(&error)?,
@@ -1290,6 +1464,7 @@ impl<'a> Reader<'a> {
                 let mut state = self.core.lock();
                 state.trouble = None;
                 if state.turn == turn {
+                    state.cut = cut;
                     state.receive_end();
                     self.core.change.notify_all();
                 }
@@ -1349,7 +1524,8 @@ impl<'a> Reader<'a> {
             self.behind.remove(&track);
         }
         self.reached.insert(track, at);
-        self.tries = 0;
+        self.heard_to = self.media.as_ref().map_or(at, |media| media.end_of(&packet)).max(self.heard_to);
+        (self.tries, self.hard) = (0, 0);
         let mut state = self.core.lock();
         if state.turn == turn {
             state.trouble = None;
@@ -1363,7 +1539,7 @@ impl<'a> Reader<'a> {
     }
 
     fn ends_early(&self, length: f64) -> bool {
-        let far = if self.reached.is_empty() { self.target } else { self.far() };
+        let far = if self.reached.is_empty() { self.target } else { self.far().max(self.heard_to) };
         far != UNKNOWN && far < length - SHORT_BY
     }
 
@@ -1383,7 +1559,10 @@ impl<'a> Reader<'a> {
                 self.behind = self.reached.clone();
             }
         }
-        self.core.rest(error, self.tries)
+        let web = self.core.lock().link.0.starts_with("http");
+        let heals = explain(&format!("{error:#}"), web, false).1 == u32::MAX;
+        self.hard = if heals { 0 } else { self.hard + 1 };
+        self.core.rest(error, self.tries, self.hard)
     }
 }
 
@@ -1403,10 +1582,11 @@ impl Core {
 fn explain(error: &str, web: bool, opening: bool) -> (&'static str, u32) {
     let says = |parts: &[&str]| parts.iter().any(|part| error.contains(part));
     let soft = if web && !opening { u32::MAX } else { SOFT_TRIES };
+    let refused = if web && !opening { RENEW_TRIES } else { HARD_TRIES };
     if says(&["returned 404", "No such file"]) {
-        ("The video isn't there anymore.", HARD_TRIES)
+        ("The video isn't there anymore.", refused)
     } else if says(&["returned 401", "returned 403", "Permission denied"]) {
-        ("Opening this video isn't allowed.", HARD_TRIES)
+        ("Opening this video isn't allowed.", refused)
     } else if says(&["Invalid data"]) {
         ("This file is damaged or isn't a video.", HARD_TRIES)
     } else if says(&[CHANGED]) {
@@ -1414,7 +1594,7 @@ fn explain(error: &str, web: bool, opening: bool) -> (&'static str, u32) {
     } else if says(&[ENDS_EARLY]) {
         ("The rest of the video isn't here yet.", HARD_TRIES)
     } else if says(&["returned 4XX"]) {
-        (UNREADABLE, HARD_TRIES)
+        (UNREADABLE, refused)
     } else if says(&["Server returned"]) {
         ("The server can't send the video right now.", soft)
     } else if web {
@@ -1461,6 +1641,7 @@ impl Flow {
     pub fn tick(&self) -> Tick {
         let core = &self.core;
         let clock = &core.sound.clock;
+        clock.beat();
         let mut state = core.lock();
         let patient = state.awaiting() && state.asked.is_some_and(|asked| asked.elapsed() < PATIENCE);
         if let Some(wish) = state.wish.filter(|_| !patient) {
@@ -1477,7 +1658,7 @@ impl Flow {
         if !state.playing {
             clock.run(false);
         } else if !clock.running() {
-            if state.can_start(clock.now(), ahead) {
+            if state.can_start(clock.now(), ahead) && !core.sound.resting.load(Ordering::Acquire) {
                 state.dry = false;
                 clock.run(true);
             }
@@ -1496,7 +1677,8 @@ impl Flow {
             }
         } else if !state.ended && state.playing && state.over(now, ahead) {
             state.ended = true;
-            state.playing = false;
+            state.plays(false);
+            core.change.notify_all();
             clock.run(false);
         }
         let moment = Moment { turn: state.turn, now, running: clock.running() };
@@ -1548,6 +1730,10 @@ impl Flow {
         }
     }
 
+    pub fn fonts_came(&self) {
+        self.adjust(|setting| setting.fonts += 1);
+    }
+
     fn is_drawn(&self, track: Option<i32>) -> bool {
         let state = self.core.lock();
         state.tracks.iter().any(|other| Some(other.index) == track && PICTURES.contains(&other.codec.as_str()))
@@ -1578,6 +1764,11 @@ impl Flow {
         let next = state.shots.front()?;
         let left = (next.look.at - EARLY - self.core.sound.clock.now()) / state.tune.speed;
         Some(Duration::from_secs_f64(left.clamp(0., 1.)))
+    }
+
+    pub fn rests(&self) -> bool {
+        let state = self.core.lock();
+        !state.playing && state.stage == Stage::Ready && !state.awaiting() && state.wish.is_none()
     }
 
     pub fn tune(&self) -> Settings {
@@ -1618,9 +1809,11 @@ impl Flow {
             length: state.length,
             read_to: read_to.max(0.),
             playing: state.playing,
-            waiting: state.playing && !running,
+            waiting: state.playing && !running && !self.core.sound.resting.load(Ordering::Acquire),
+            ready: running || state.ended || state.can_start(seconds, self.core.ahead()),
             trouble: state.trouble.clone().filter(|_| self.core.stuck(&state)),
             ended: state.ended,
+            cut: state.cut,
             dropped: state.dropped,
             tracks: state.tracks.clone(),
             picked: state.picked,
@@ -1646,10 +1839,11 @@ impl Flow {
         if playing && state.ended {
             self.core.go(&mut state, 0.);
         }
-        state.playing = playing;
+        state.plays(playing);
         if !playing {
             self.core.sound.clock.run(false);
         }
+        self.core.change.notify_all();
     }
 
     pub fn seek(&self, seconds: f64) {
@@ -1754,6 +1948,26 @@ mod tests {
         state.sound.read_to = 21.;
         state.all_read = true;
         assert!(state.can_start(20., 0.5));
+    }
+
+    #[test]
+    fn the_sound_output_rests_after_a_long_pause_and_wakes_with_play() {
+        let Some(long_ago) = Instant::now().checked_sub(SPEAKER_RESTS) else { return };
+        let mut state = State { stage: Stage::Ready, ..State::default() };
+        state.plays(false);
+        assert_eq!(state.rest_due(Some(false)), None);
+        state.still = Some(long_ago);
+        assert_eq!(state.rest_due(Some(false)), Some(true));
+        assert_eq!(state.rest_due(Some(true)), None);
+        assert_eq!(state.rest_due(None), None);
+
+        state.begin(40.);
+        assert_eq!(state.rest_due(Some(true)), None);
+        state.plays(false);
+        assert_eq!(state.rest_due(Some(false)), Some(true));
+        state.plays(true);
+        assert_eq!(state.rest_due(Some(true)), Some(false));
+        assert_eq!(state.rest_due(Some(false)), None);
     }
 
     #[test]
@@ -1896,9 +2110,39 @@ mod tests {
         assert_eq!(explain("Error number -138 occurred", true, true).1, HARD_TRIES);
         assert_eq!(explain("Server returned 5XX Server Error reply", true, true).1, SOFT_TRIES);
         assert_eq!(explain("Server returned 5XX Server Error reply", true, false).1, u32::MAX);
-        assert_eq!(explain("Server returned 404 Not Found", true, false).1, HARD_TRIES);
+        assert_eq!(explain("Server returned 404 Not Found", true, true).1, HARD_TRIES);
+        assert_eq!(explain("Server returned 404 Not Found", true, false).1, RENEW_TRIES);
         assert_eq!(explain("I/O error", false, false), (UNREADABLE, SOFT_TRIES));
         let refused = "Server returned 4XX Client Error, but not one of 40{0,1,3,4}";
-        assert_eq!(explain(refused, true, false), (UNREADABLE, HARD_TRIES));
+        assert_eq!(explain(refused, true, false), (UNREADABLE, RENEW_TRIES));
+    }
+
+    #[test]
+    fn a_slow_decoder_leaves_pictures_out_and_keeps_the_sound() {
+        let mut state = State { stage: Stage::Ready, shown_until: 10., decoded: 10., ..State::default() };
+        state.video.active = true;
+        assert!(state.starved(10.5, 0.5));
+        state.video.packets.push_back((10.1, None));
+        assert!(!state.starved(10.5, 0.5));
+        assert_eq!(state.late(10.1, 10.5), Some(0.5));
+        assert!(state.late(40., 30.).is_some_and(|late| late < 0.));
+        state.fresh = true;
+        assert_eq!(state.late(10.1, 10.5), None);
+    }
+
+    #[test]
+    fn it_hurries_while_late_and_says_so_the_second_time() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut pace = Pace::default();
+        pace.follow(0.1, start);
+        assert!(!pace.hurries);
+        pace.follow(0.3, after(1));
+        pace.follow(-0.1, after(5));
+        assert!(pace.hurries && !pace.told);
+        pace.follow(-0.1, after(12));
+        assert!(!pace.hurries);
+        pace.follow(0.3, after(20));
+        assert!(pace.hurries && pace.told);
     }
 }

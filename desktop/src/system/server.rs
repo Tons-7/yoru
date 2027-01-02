@@ -1,15 +1,18 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{News, Post, post};
+use crate::rules::options::newer;
 
 const PORT: u16 = 4321;
 const PROGRAM: &str = if cfg!(windows) { "yoru.exe" } else { "yoru" };
 const IN_THE_TRAY: &str = "--tray";
+const RUNNING: &str = "yoru.running";
 const LARGEST_ANSWER: u64 = 64 << 10;
 
 #[derive(Clone, Copy)]
@@ -19,6 +22,7 @@ pub(crate) struct Pace {
     pub later: Duration,
     pub comes_back: Duration,
     pub steady: Duration,
+    pub starts: Duration,
 }
 
 const PACE: Pace = Pace {
@@ -27,6 +31,7 @@ const PACE: Pace = Pace {
     later: Duration::from_secs(3),
     comes_back: Duration::from_secs(90),
     steady: Duration::from_secs(60),
+    starts: Duration::from_secs(180),
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,24 +49,35 @@ pub enum Why {
     NotStarted(String),
     Stopped(i32),
     NotBack,
+    NotReady,
+    OneAddress,
 }
 
-#[derive(Clone, Debug)]
+pub type Run = (u32, u64);
+
+#[derive(Clone, Debug, Default)]
 pub struct Home {
     base: String,
     program: Option<PathBuf>,
+    only_at: Option<String>,
+    mark: Option<PathBuf>,
 }
 
 enum Order {
     Start,
+    Replace,
     Ended { run: u32, code: Option<i32> },
     Leave,
 }
 
 pub struct Server {
     base: String,
+    has_own: bool,
     orders: Sender<Order>,
     state: Arc<Mutex<State>>,
+    replaces: Arc<AtomicBool>,
+    #[cfg(unix)]
+    mark: Option<PathBuf>,
 }
 
 impl Home {
@@ -74,18 +90,52 @@ impl Home {
     }
 
     pub fn at(base: &str) -> Self {
-        Self { base: base.trim_end_matches('/').into(), program: None }
+        Self { base: base.trim_end_matches('/').into(), ..Self::default() }
     }
 
     pub fn beside(folder: &Path, root: Option<PathBuf>) -> Self {
         let root = root.filter(|root| !root.as_os_str().is_empty()).unwrap_or_else(|| folder.into());
         let program = Some(folder.join(PROGRAM)).filter(|program| program.is_file());
-        Self { base: base_of(&told(&settings_in(&root), "addr")), program }
+        let settings = settings_in(&root);
+        let address = told(&settings, "addr");
+        let data = data_in(&root, &settings, own_home().as_deref(), usual_data());
+        let mark = data.filter(|_| cfg!(unix)).map(|data| data.join(RUNNING));
+        Self { base: base_of(&address), program, only_at: one_address(&address), mark }
     }
 
     pub fn base(&self) -> &str {
         &self.base
     }
+
+    #[cfg(windows)]
+    pub fn run(&self) -> Option<Run> {
+        let id = listener::on(place_here(&self.base)?)?;
+        Some((id, begun_at(id)?))
+    }
+
+    #[cfg(not(windows))]
+    pub fn run(&self) -> Option<Run> {
+        let mark = self.mark.as_deref()?;
+        let id = marked(mark).filter(|id| runs(*id))?;
+        let written = std::fs::metadata(mark).ok()?.modified().ok()?;
+        let since = written.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((id as u32, since.as_micros() as u64))
+    }
+}
+
+#[cfg(windows)]
+fn begun_at(id: u32) -> Option<u64> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows::Win32::Foundation::{FILETIME, HANDLE};
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) }.ok()?;
+    let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+    let [mut begun, mut ended, mut inside, mut own] = [FILETIME::default(); 4];
+    let handle = HANDLE(process.as_raw_handle());
+    unsafe { GetProcessTimes(handle, &mut begun, &mut ended, &mut inside, &mut own) }.ok()?;
+    Some(u64::from(begun.dwHighDateTime) << 32 | u64::from(begun.dwLowDateTime))
 }
 
 fn in_the_bundle(folder: &Path, home: Option<PathBuf>) -> Option<PathBuf> {
@@ -111,27 +161,38 @@ fn settings_in(root: &Path) -> String {
 pub fn parts_folders() -> Vec<PathBuf> {
     let folder = app_folder();
     let root = own_root(&folder).unwrap_or(folder);
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
-    let data = std::env::var_os("LOCALAPPDATA")
+    parts_in(&root, &settings_in(&root), own_home().as_deref(), usual_data())
+}
+
+fn own_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
+}
+
+fn usual_data() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
         .filter(|data| !data.is_empty())
         .map(|data| Path::new(&data).join("yoru"))
-        .or_else(|| Some(home.as_ref()?.join(".yoru")));
-    parts_in(&root, &settings_in(&root), home.as_deref(), data)
+        .or_else(|| Some(own_home()?.join(".yoru")))
+}
+
+fn named(key: &str, root: &Path, settings: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let text = told(settings, key);
+    let from_home = text.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']));
+    match (from_home, home) {
+        (Some(rest), Some(home)) => Some(home.join(rest.trim_start_matches(['/', '\\']))),
+        _ => Some(text).filter(|text| !text.is_empty()).map(|text| root.join(text)),
+    }
+}
+
+fn data_in(root: &Path, settings: &str, home: Option<&Path>, data: Option<PathBuf>) -> Option<PathBuf> {
+    named("data_dir", root, settings, home).or(data)
 }
 
 fn parts_in(root: &Path, settings: &str, home: Option<&Path>, data: Option<PathBuf>) -> Vec<PathBuf> {
-    let named = |key: &str| {
-        let text = told(settings, key);
-        let from_home = text.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']));
-        match (from_home, home) {
-            (Some(rest), Some(home)) => Some(home.join(rest.trim_start_matches(['/', '\\']))),
-            _ => Some(text).filter(|text| !text.is_empty()).map(|text| root.join(text)),
-        }
-    };
-    if let Some(own) = named("bin_dir") {
+    if let Some(own) = named("bin_dir", root, settings, home) {
         return vec![own];
     }
-    let data = named("data_dir").or(data).map(|data| data.join("bin"));
+    let data = data_in(root, settings, home, data).map(|data| data.join("bin"));
     [Some(root.join("bin")), data].into_iter().flatten().collect()
 }
 
@@ -159,6 +220,28 @@ fn base_of(address: &str) -> String {
     let port: u16 = port.parse().unwrap_or(PORT);
     let host = if host == "[::1]" { host } else { "127.0.0.1" };
     format!("http://{host}:{port}")
+}
+
+fn one_address(address: &str) -> Option<String> {
+    let (host, port) = address.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let everywhere = ["", "localhost", "127.0.0.1", "[::1]", "0.0.0.0", "[::]"];
+    (!everywhere.contains(&host)).then(|| format!("http://{host}:{port}"))
+}
+
+fn marked(mark: &Path) -> Option<i32> {
+    std::fs::read_to_string(mark).ok()?.trim().parse().ok().filter(|id| *id > 1)
+}
+
+#[cfg(unix)]
+fn runs(id: i32) -> bool {
+    let asked = unsafe { libc::kill(id, 0) };
+    asked == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn runs(_: i32) -> bool {
+    true
 }
 
 fn place_here(base: &str) -> Option<SocketAddr> {
@@ -196,7 +279,12 @@ impl Server {
         let (post, news) = post();
         let state = Arc::new(Mutex::new(State::Looking));
         let base = home.base.clone();
+        let has_own = home.program.is_some();
+        let replaces = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        let mark = home.mark.clone();
         let keeper = Keeper {
+            replaces: replaces.clone(),
             home,
             pace,
             agent: asker(pace.answer),
@@ -207,7 +295,16 @@ impl Server {
             child: None,
         };
         std::thread::Builder::new().name("server-watch".into()).spawn(move || keeper.keep(&queue))?;
-        Ok((Self { base, orders, state }, news))
+        let server = Self {
+            base,
+            has_own,
+            orders,
+            state,
+            replaces,
+            #[cfg(unix)]
+            mark,
+        };
+        Ok((server, news))
     }
 
     pub fn base(&self) -> &str {
@@ -220,6 +317,31 @@ impl Server {
 
     pub fn start(&self) {
         let _ = self.orders.send(Order::Start);
+    }
+
+    pub fn older(&self, own: &str) -> Option<String> {
+        match self.state() {
+            State::Here { version, .. } if self.has_own && newer(own, &version) => Some(version),
+            _ => None,
+        }
+    }
+
+    pub fn replace(&self) {
+        self.replaces.store(true, Ordering::Release);
+        let _ = self.orders.send(Order::Replace);
+    }
+
+    pub fn replaces(&self) -> bool {
+        self.replaces.load(Ordering::Acquire)
+    }
+
+    pub fn end_out_of_reach(&self) {
+        #[cfg(unix)]
+        if self.state() == State::Missing(Why::OneAddress)
+            && let Some(id) = self.mark.as_deref().and_then(marked).filter(|id| runs(*id))
+        {
+            unsafe { libc::kill(id, libc::SIGTERM) };
+        }
     }
 }
 
@@ -236,6 +358,7 @@ struct Keeper {
     orders: Sender<Order>,
     state: Arc<Mutex<State>>,
     post: Post<State>,
+    replaces: Arc<AtomicBool>,
     run: u32,
     child: Option<Child>,
 }
@@ -255,16 +378,45 @@ impl Keeper {
         };
         loop {
             next = match next {
-                Next::Start => self.start(queue),
+                Next::Start => {
+                    let next = self.start(queue);
+                    self.replaces.store(false, Ordering::Release);
+                    next
+                }
                 Next::Follow(version) => self.follow(version, queue),
-                Next::Wait(state) => self.wait(state, queue),
+                Next::Wait(state) => {
+                    self.replaces.store(false, Ordering::Release);
+                    self.wait(state, queue)
+                }
                 Next::Leave => return,
             };
         }
     }
 
     fn version(&self) -> Option<String> {
+        #[cfg(windows)]
+        if place_here(&self.home.base).is_some_and(|place| listener::on(place).is_none()) {
+            return None;
+        }
         version_at(&self.agent, &self.home.base)
+    }
+
+    fn send_away(&self, version: &str) -> bool {
+        if self.home.program.is_none() {
+            return false;
+        }
+        let asked = self.agent.post(format!("{}/api/app/exit", self.home.base)).send_empty();
+        if !asked.is_ok_and(|answer| answer.status().is_success()) {
+            return false;
+        }
+        let since = Instant::now();
+        while since.elapsed() < self.pace.comes_back {
+            std::thread::sleep(self.pace.soon);
+            if self.version().is_none_or(|now| now != version) {
+                return true;
+            }
+        }
+        false
     }
 
     fn tell(&self, state: State) {
@@ -277,23 +429,50 @@ impl Keeper {
         self.post.send(state);
     }
 
+    fn answers_only_elsewhere(&self) -> bool {
+        let Some(place) = &self.home.only_at else { return false };
+        self.agent.get(format!("{place}/api/health")).call().is_ok() && self.version().is_none()
+    }
+
+    fn running(&self) -> Option<i32> {
+        marked(self.home.mark.as_deref()?).filter(|id| runs(*id))
+    }
+
+    fn crashed(&self, running: Option<i32>) -> bool {
+        let mark = self.home.mark.as_deref().filter(|_| self.home.program.is_some());
+        running.is_some_and(|id| mark.and_then(marked) == Some(id) && !runs(id))
+    }
+
     fn start(&mut self, queue: &Receiver<Order>) -> Next {
         let Some(program) = &self.home.program else {
             return Next::Wait(State::Missing(Why::NoProgram));
         };
-        let mut child = match launch(program) {
+        if self.answers_only_elsewhere() {
+            return Next::Wait(State::Missing(Why::OneAddress));
+        }
+        let before = self.child.take().and_then(|mut child| ended(&mut child).is_none().then_some(child));
+        let mut child = match before.map_or_else(|| launch(program), Ok) {
             Ok(child) => child,
             Err(err) => return Next::Wait(State::Missing(Why::NotStarted(err.to_string()))),
         };
         self.tell(State::Starting);
+        let since = Instant::now();
         loop {
             let ended = ended(&mut child);
             if let Some(version) = self.version() {
                 self.child = Some(child).filter(|_| ended.is_none());
                 return Next::Follow(version);
             }
+            if self.answers_only_elsewhere() {
+                self.child = Some(child).filter(|_| ended.is_none());
+                return Next::Wait(State::Missing(Why::OneAddress));
+            }
             if let Some(code) = ended {
                 return Next::Wait(State::Missing(Why::Stopped(code)));
+            }
+            if since.elapsed() >= self.pace.starts {
+                self.child = Some(child);
+                return Next::Wait(State::Missing(Why::NotReady));
             }
             if let Ok(Order::Leave) | Err(RecvTimeoutError::Disconnected) = queue.recv_timeout(self.pace.soon) {
                 return Next::Leave;
@@ -309,7 +488,7 @@ impl Keeper {
         let watched =
             place_here(&self.home.base).is_some_and(|place| watch_end(place, child, run, self.orders.clone()));
         self.tell(State::Here { version: version.clone(), run });
-        let mut misses = 0;
+        let (mut misses, mut running) = (0, self.running());
         loop {
             let order = if watched {
                 queue.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -332,10 +511,20 @@ impl Keeper {
                         _ => Next::Wait(State::Away),
                     };
                 }
+                Ok(Order::Replace) => {
+                    if self.send_away(&version) {
+                        return Next::Start;
+                    }
+                    self.replaces.store(false, Ordering::Release);
+                }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => match self.version() {
-                    Some(now) if now == version => misses = 0,
+                    Some(now) if now == version => (misses, running) = (0, self.running()),
                     Some(now) => return Next::Follow(now),
+                    None if misses > 0 && self.crashed(running) => {
+                        let steady = since.elapsed() >= self.pace.steady;
+                        return if steady { Next::Start } else { Next::Wait(State::Missing(Why::Stopped(-1))) };
+                    }
                     None if misses > 0 => return Next::Wait(State::Away),
                     None => misses += 1,
                 },
@@ -350,7 +539,7 @@ impl Keeper {
             match queue.recv_timeout(self.pace.soon) {
                 Ok(Order::Leave) | Err(RecvTimeoutError::Disconnected) => return Next::Leave,
                 Ok(Order::Start) => break,
-                Ok(Order::Ended { .. }) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(Order::Ended { .. } | Order::Replace) | Err(RecvTimeoutError::Timeout) => {}
             }
             if let Some(version) = self.version() {
                 return Next::Follow(version);
@@ -374,7 +563,7 @@ impl Keeper {
                     None => return Next::Start,
                 },
                 Ok(Order::Leave) | Err(RecvTimeoutError::Disconnected) => return Next::Leave,
-                Ok(Order::Ended { .. }) => {}
+                Ok(Order::Ended { .. } | Order::Replace) => {}
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(version) = self.version() {
                         return Next::Follow(version);
@@ -552,6 +741,18 @@ mod listener {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn a_server_is_known_by_its_process_and_when_it_began() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let home = Home::at(&format!("http://{}", listener.local_addr().unwrap()));
+        let run = home.run().unwrap();
+        assert!(run.0 == std::process::id() && run.1 > 0);
+        assert_eq!(home.run(), Some(run));
+        drop(listener);
+        assert_eq!(home.run(), None);
+    }
+
     #[test]
     fn the_address_is_read_as_the_server_reads_it() {
         for (settings, base) in [
@@ -616,7 +817,8 @@ mod tests {
         let base = format!("http://{}", free.local_addr().unwrap());
         drop(free);
         let short = Duration::from_millis(20);
-        let pace = Pace { answer: short, soon: short, later: short * 3, comes_back: short, steady: short };
+        let pace =
+            Pace { answer: short, soon: short, later: short * 3, comes_back: short, steady: short, starts: short };
         let (orders, queue) = channel();
         let (post, _news) = post();
         let keeper = Keeper {
@@ -626,6 +828,7 @@ mod tests {
             orders: orders.clone(),
             state: Arc::new(Mutex::new(State::Looking)),
             post,
+            replaces: Arc::default(),
             run: 1,
             child: None,
         };
@@ -633,6 +836,165 @@ mod tests {
         assert_eq!(*keeper.state.lock().unwrap(), State::Away);
         orders.send(Order::Leave).unwrap();
         assert!(matches!(keeper.give_a_moment(&queue), Next::Leave));
+    }
+
+    fn answering(version: &'static str) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", door.local_addr().unwrap());
+        let serving = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for visitor in door.incoming() {
+                let mut visitor = visitor.unwrap();
+                let mut lines = BufReader::new(visitor.try_clone().unwrap()).lines().map_while(Result::ok);
+                let first = lines.next().unwrap_or_default();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                let body = format!("{{\"version\":\"{version}\"}}");
+                let length = body.len();
+                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
+                let _ = write!(visitor, "{head} {length}\r\n\r\n{body}");
+                let leaves = first.starts_with("POST /api/app/exit");
+                asked.push(first);
+                if leaves {
+                    break;
+                }
+            }
+            asked
+        });
+        (base, serving)
+    }
+
+    #[test]
+    fn an_older_yoru_is_asked_to_leave_only_when_this_one_can_take_over() {
+        let (base, serving) = answering("2027.01.01");
+        let second = Duration::from_secs(1);
+        let pace = Pace { answer: second, soon: second / 50, later: second, comes_back: second * 5, ..PACE };
+        let (orders, _queue) = channel();
+        let (post, _news) = post();
+        let state = Arc::new(Mutex::new(State::Looking));
+        let mut keeper = Keeper {
+            home: Home::at(&base),
+            pace,
+            agent: asker(pace.answer),
+            orders: orders.clone(),
+            state: state.clone(),
+            post,
+            replaces: Arc::default(),
+            run: 1,
+            child: None,
+        };
+        let version = keeper.version().unwrap();
+        keeper.tell(State::Here { version: version.clone(), run: 1 });
+        let mut server = Server {
+            base,
+            has_own: false,
+            orders,
+            state,
+            replaces: Arc::default(),
+            #[cfg(unix)]
+            mark: None,
+        };
+        assert_eq!((server.older("2027.01.02"), keeper.send_away(&version)), (None, false));
+        (server.has_own, keeper.home.program) = (true, Some("yoru".into()));
+        assert_eq!(server.older("2027.01.02"), Some(version.clone()));
+        assert_eq!((server.older("2027.01.01"), server.older("2026.12.31")), (None, None));
+        assert!(keeper.send_away(&version));
+        assert!(serving.join().unwrap().last().unwrap().starts_with("POST /api/app/exit"));
+    }
+
+    fn free_base() -> String {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", free.local_addr().unwrap())
+    }
+
+    fn keeper_of(home: Home, starts: Duration) -> Keeper {
+        let second = Duration::from_secs(1);
+        let pace = Pace { answer: second, soon: second / 50, later: second / 10, starts, ..PACE };
+        let state = Arc::new(Mutex::new(State::Looking));
+        let replaces = Arc::default();
+        let (agent, orders, post) = (asker(second), channel().0, post().0);
+        Keeper { home, pace, agent, orders, state, post, replaces, run: 1, child: None }
+    }
+
+    #[test]
+    fn an_address_that_leaves_this_computer_out_is_known() {
+        for (address, place) in [
+            ("192.168.1.5:4321", Some("http://192.168.1.5:4321")),
+            ("127.0.0.2:4400", Some("http://127.0.0.2:4400")),
+            ("[fd00::5]:4400", Some("http://[fd00::5]:4400")),
+            ("living-room:4400", Some("http://living-room:4400")),
+            ("127.0.0.1:4321", None),
+            ("localhost:4321", None),
+            ("0.0.0.0:4321", None),
+            ("[::]:4321", None),
+            ("[::1]:4321", None),
+            (":4321", None),
+            ("nonsense", None),
+            ("", None),
+        ] {
+            assert_eq!(one_address(address).as_deref(), place, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_server_on_another_address_ends_the_waiting_with_a_reason() {
+        let (elsewhere, _serving) = answering("2027.01.01");
+        let home = Home { base: free_base(), program: Some("nowhere/yoru".into()), ..Home::default() };
+        let (_orders, queue) = channel();
+        let mut keeper = keeper_of(Home { only_at: Some(elsewhere.clone()), ..home.clone() }, PACE.starts);
+        assert!(matches!(keeper.start(&queue), Next::Wait(State::Missing(Why::OneAddress))));
+        let mut keeper = keeper_of(Home { base: elsewhere.clone(), only_at: Some(elsewhere), ..home }, PACE.starts);
+        assert!(!keeper.answers_only_elsewhere());
+        assert!(matches!(keeper.start(&queue), Next::Wait(State::Missing(Why::NotStarted(_)))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_server_that_left_its_mark_behind_has_crashed() {
+        let mark = std::env::temp_dir().join(format!("yoru-mark-{}", std::process::id()));
+        let home = Home { base: free_base(), program: Some("yoru".into()), mark: Some(mark.clone()), only_at: None };
+        let mut keeper = keeper_of(home, PACE.starts);
+        assert_eq!(keeper.running(), None);
+        let mut server = Command::new("sleep").arg("30").spawn().unwrap();
+        let id = server.id() as i32;
+        std::fs::write(&mark, format!("{id}\n")).unwrap();
+        assert_eq!(keeper.running(), Some(id));
+        assert!(!keeper.crashed(Some(id)));
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert_eq!(keeper.running(), None);
+        assert!(keeper.crashed(Some(id)) && !keeper.crashed(None) && !keeper.crashed(Some(id + 1)));
+        keeper.home.program = None;
+        assert!(!keeper.crashed(Some(id)));
+        keeper.home.program = Some("yoru".into());
+        std::fs::remove_file(&mark).unwrap();
+        assert!(!keeper.crashed(Some(id)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_start_is_told_and_waited_for_without_a_second_one() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = std::env::temp_dir().join(format!("yoru-slow-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join(PROGRAM);
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = Home { base: free_base(), program: Some(program), ..Home::default() };
+        let mut keeper = keeper_of(home, Duration::from_millis(100));
+        let (_orders, queue) = channel();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            assert!(matches!(keeper.start(&queue), Next::Wait(State::Missing(Why::NotReady))));
+            ids.push(keeper.child.as_ref().unwrap().id());
+        }
+        assert_eq!(ids[0], ids[1]);
+        let mut child = keeper.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

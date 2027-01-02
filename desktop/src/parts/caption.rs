@@ -29,8 +29,16 @@ pub fn show_lights(there: bool, window: &Window) {
     window.set_native_titlebar_visibility(there);
 }
 
+#[cfg(target_os = "macos")]
+pub fn move_lights(scale: f32, window: &Window) {
+    window.set_traffic_light_position(lights_at(scale));
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn show_lights(_: bool, _: &Window) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn move_lights(_: f32, _: &Window) {}
 
 fn draws_buttons(window: &Window) -> bool {
     if cfg!(target_os = "macos") || on_phone() {

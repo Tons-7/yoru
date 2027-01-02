@@ -214,7 +214,19 @@ pub(super) fn measured(spot: &Spot, child: impl IntoElement) -> AnyElement {
 
 impl RenderOnce for Bar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        toast::raise(HEIGHT + 28., cx);
+        let tall = window.use_keyed_state("bar-tall", cx, |_, _| Rc::new(Cell::new(HEIGHT))).read(cx).clone();
+        toast::raise(tall.get() + 28., cx);
+        let view = window.current_view();
+        let measure = canvas(
+            move |bounds, window, _| {
+                let now = f32::from(bounds.size.height) * 16. / f32::from(window.rem_size());
+                if (now - tall.get()).abs() > 1. {
+                    tall.set(now);
+                    window.on_next_frame(move |_, cx| cx.notify(view));
+                }
+            },
+            |_, (), _, _| {},
+        );
         let look = look::of(cx).clone();
         let space = Space::of(window);
         let small = matches!(space.class, Class::S | Class::M);
@@ -293,6 +305,7 @@ impl RenderOnce for Bar {
                 .border_color(look.line)
                 .shadow(look.lifted())
                 .text_color(look.text)
+                .child(measure.absolute().inset_0())
                 .child(
                     div()
                         .id("selected")

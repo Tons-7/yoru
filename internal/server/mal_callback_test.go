@@ -12,6 +12,37 @@ import (
 	"yoru/internal/mal"
 )
 
+func TestMALSaysWhetherItRefusedOrWasAway(t *testing.T) {
+	status, body := 0, ""
+	malSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(malSrv.Close)
+	h := newHarness(t, config.Config{Addr: "127.0.0.1:4321"}, nil, func(d *Deps) {
+		d.MAL = mal.New(d.Log, mal.WithAPI(malSrv.URL), mal.WithOAuthBase(malSrv.URL),
+			mal.WithCredentials("id", ""), mal.WithoutRateLimit())
+	})
+	tried := func() string {
+		h.store.SetSettings(t.Context(), map[string]string{"mal.state": "s", "mal.verifier.token": "v"})
+		res, _ := h.do(t, "GET", "/mal/callback?state=s&code=c")
+		return res.Header.Get("Location")
+	}
+	const failed = "/settings?tab=Accounts&failed=mal&why="
+	status, body = http.StatusBadRequest, `{"error":"invalid_grant"}`
+	if to := tried(); to != failed+"refused" {
+		t.Errorf("a refused code went to %q", to)
+	}
+	status, body = http.StatusServiceUnavailable, "down"
+	if to := tried(); to != failed+"away" {
+		t.Errorf("with MyAnimeList down it went to %q", to)
+	}
+	malSrv.Close()
+	if to := tried(); to != failed+"away" {
+		t.Errorf("with MyAnimeList gone it went to %q", to)
+	}
+}
+
 func TestMALCallbackChecksTheStateOnce(t *testing.T) {
 	var exchanges atomic.Int32
 	malSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

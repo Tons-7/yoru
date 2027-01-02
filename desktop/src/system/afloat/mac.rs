@@ -59,6 +59,13 @@ pub fn put(window: isize, spot: Spot) {
     window.setFrame_display(NSRect::new(corner, size), true);
 }
 
+pub fn stay(window: isize) {
+    let found = MainThreadMarker::new().and_then(|main| frame(main, window));
+    if let Some((window, _, _)) = found {
+        window.setHidesOnDeactivate(false);
+    }
+}
+
 pub fn pointer() -> Option<(f32, f32)> {
     let ceiling = ceiling(MainThreadMarker::new()?)?;
     let at = NSEvent::mouseLocation();

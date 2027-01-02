@@ -478,8 +478,7 @@ impl Sheet {
             .help(own.download_words())
             .off(own.never_downloads().then(SharedString::default))
             .switch(own.downloads(), move |on, _, cx| {
-                let value = if on { "true" } else { "false" };
-                view.update(cx, |sheet, cx| sheet.set("autodownload.enabled", value, cx));
+                view.update(cx, |sheet, cx| send::switch_downloads(sheet.show.id, on, cx));
             });
         if !own.downloads() {
             return row;

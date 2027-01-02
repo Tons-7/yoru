@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -33,6 +34,45 @@ func (s *Server) refreshPinned() {
 			s.log.Warn("update a pinned tool", "name", name, "to", pinnedTools[name], "err", err)
 		}
 	}
+}
+
+func (s *Server) getAppParts(ctx context.Context) {
+	if s.deps == nil || s.cfg.BinDir == "" || !deps.AppParts() || !s.desktop.Here() {
+		return
+	}
+	for _, name := range s.missingParts(ctx) {
+		if err := s.deps.Install(name); err != nil {
+			s.log.Warn("get a part of Yoru's player", "name", name, "err", err)
+		}
+	}
+}
+
+func (s *Server) missingParts(ctx context.Context) (names []string) {
+	versions := s.installedVersions()
+	wanted := map[string]func() bool{
+		"player": func() bool { return s.isSetUp(ctx) },
+		"motion": func() bool {
+			prefs, err := s.store.Prefs(ctx, 0)
+			return versions["flyhigh"] != "" || err == nil && prefs.Bool("playback.smooth")
+		},
+	}
+	for _, part := range s.appParts(versions) {
+		if versions[part.Name] == "" && !part.Present && wanted[part.Name]() {
+			names = append(names, part.Name)
+		}
+	}
+	return names
+}
+
+func (s *Server) isSetUp(ctx context.Context) bool {
+	if sites, _, _ := LoadSites(ctx, s.store, s.cfg); len(sites) > 0 {
+		return true
+	}
+	if s.scanner == nil {
+		return false
+	}
+	roots, err := s.scanner.Roots(ctx)
+	return err == nil && len(roots) > 0
 }
 
 func offPin(installed map[string]string) (names []string) {

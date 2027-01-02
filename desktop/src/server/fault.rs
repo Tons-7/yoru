@@ -134,6 +134,10 @@ impl Fault {
     pub fn away(&self) -> bool {
         self.trouble == Trouble::Unreachable
     }
+
+    pub fn nobody_there(&self) -> bool {
+        self.away() || self.status > 500 && self.details.error.is_empty()
+    }
 }
 
 fn told_in(body: &[u8]) -> Details {

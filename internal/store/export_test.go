@@ -37,13 +37,16 @@ func TestExportCoversWatchedAndFavourited(t *testing.T) {
 	if err := st.SetBookmark(ctx, 200, Bookmark{Favourite: true, Note: "start it"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.SetBookmark(ctx, 400, Bookmark{Note: "ask a friend"}); err != nil {
+		t.Fatal(err)
+	}
 
 	got, err := st.ExportLibrary(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 {
-		t.Fatalf("exported %d entries, want the watched one and the favourite: %+v", len(got), got)
+	if len(got) != 3 {
+		t.Fatalf("exported %d entries, want the watched one, the favourite and the note: %+v", len(got), got)
 	}
 
 	byID := map[int]ExportEntry{}

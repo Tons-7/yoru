@@ -112,4 +112,16 @@ func TestAtSignInFollowsTheStartupList(t *testing.T) {
 	if did, err := FollowMove(other); did || err != nil {
 		t.Errorf("another copy took over an entry that still works: %v %v", did, err)
 	}
+	if err := Moved(other, moved); err != nil {
+		t.Fatal(err)
+	}
+	if on, _ := AtSignIn(exe); !on {
+		t.Error("the move of another copy changed this one's entry")
+	}
+	if err := Moved(exe, other); err != nil {
+		t.Fatal(err)
+	}
+	if on, _ := AtSignIn(other); !on {
+		t.Error("the entry still names the place before the move")
+	}
 }

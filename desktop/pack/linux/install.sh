@@ -13,6 +13,12 @@ fail() {
     exit 1
 }
 
+older=""
+if [ "$#" -gt 0 ]; then
+    older="$(cd "$1" 2>/dev/null && pwd -P)" || fail "there is no folder $1."
+    [ -f "$older/config.toml" ] || [ -x "$older/yoru" ] || fail "no older Yoru in $older."
+fi
+
 [ "$(id -u)" != 0 ] || fail "run this as yourself, without sudo. It only changes your own home folder."
 [ -n "${HOME:-}" ] || fail "your home folder is not known."
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -35,16 +41,26 @@ if [ -n "$missing" ]; then
     fail "install them with your system's package manager, then run this again. README.txt has their names."
 fi
 if printf '%s\n' "$told" | grep -q "GLIBC_.*not found"; then
-    fail "this system is too old for this copy. README.txt says what it needs."
+    fail "this system is too old for the app. README.txt says what it needs. You can still run ./yoru from this folder, which opens in your browser."
 fi
 
-running=""
 for link in /proc/[0-9]*/exe; do
-    case "$(readlink "$link" 2>/dev/null || true)" in
-    "$to/yoru" | "$to/yoru-desktop") running=yes ;;
+    program="$(readlink "$link" 2>/dev/null || true)"
+    program="${program% (deleted)}"
+    folder="${program%/*}"
+    case "$program" in
+    "$to/yoru" | "$to/yoru-desktop" | "$from/yoru" | "$from/yoru-desktop")
+        fail "it is still running. Choose Exit Yoru, then run this again."
+        ;;
+    */yoru)
+        fail "an older Yoru is still running. Choose Exit Yoru in it, then run: ./install.sh \"$folder\""
+        ;;
     esac
 done
-[ -z "$running" ] || fail "it is still running. Choose Exit Yoru, then run this again."
+
+if [ -z "$older" ] && [ ! -f "$to/config.toml" ] && [ -f "$from/config.toml" ]; then
+    older="$from"
+fi
 
 mkdir -p "$to"
 rm -rf "$to/lib.new"
@@ -58,6 +74,13 @@ cp -R "$from/licenses" "$to/licenses"
 for file in yoru yoru-desktop uninstall.sh README.txt; do
     mv -f "$to/$file.new" "$to/$file"
 done
+
+if [ -n "$older" ] && [ "$older" != "$to" ]; then
+    "$to/yoru" --carry "$older" "$to" || fail "the settings in $older/config.toml couldn't be read. Correct that file, then run this again."
+    echo "Your settings came along. Downloaded episodes stay where they are, so keep $older."
+elif [ ! -f "$to/config.toml" ] && [ -d "$HOME/.yoru" ]; then
+    echo "Was an older Yoru in another folder? Keep its settings and downloads with: ./install.sh /that/folder"
+fi
 
 for size in 192 512; do
     icons="$data/icons/hicolor/${size}x$size/apps"

@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -181,9 +183,15 @@ fn back_from(week: &Week, back: i64) -> Week {
     let mut week = week.clone();
     if back > 0 {
         week.days += back;
-        week.start = now_seconds() - back * DAY;
+        week.start = days_ago(&TimeZone::system(), now_seconds(), back);
     }
     week
+}
+
+fn days_ago(zone: &TimeZone, now: i64, days: i64) -> i64 {
+    let there = zone.to_datetime(Timestamp::from_second(now).unwrap_or(Timestamp::UNIX_EPOCH));
+    let then = there.checked_sub(days.days()).ok().and_then(|then| zone.to_timestamp(then).ok());
+    then.map_or(now - days * DAY, |then| then.as_second())
 }
 
 fn lately(hours: i64, minutes_east: i64) -> Week {
@@ -433,7 +441,7 @@ asks! {
         every!(freshness::ACCOUNTS);
     };
 
-    MyProfile => Profile, None, |ask, yoru| plain(yoru.profile()), {
+    MyProfile => Profile, Some(Topic::Accounts), |ask, yoru| plain(yoru.profile()), {
         fresh!(10 * MINUTE);
 
         fn kept(&self) -> Option<Kept<Profile>> {
@@ -911,10 +919,20 @@ mod tests {
             std::fs::write(&file, bad).unwrap();
             assert!(disk.read(&kept).is_none(), "{bad}");
         }
-        let old = Leaf { form: FORM, place: "http://here".into(), at: now_seconds() - OLDEST_LEAF, told: Value::Null };
+        let told = serde_json::json!({ "total": 4 });
+        let old = Leaf { form: FORM, place: "http://here".into(), at: now_seconds() - OLDEST_LEAF, told };
         std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
         assert!(disk.read(&kept).is_none());
         assert!(disk.file("../../up/Next one").ends_with("upnextone.json"));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_week_back_is_counted_in_days_when_the_clocks_change() {
+        let zone = TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        let just_after_midnight = zone.to_timestamp(jiff::civil::date(2027, 3, 29).at(0, 30, 0, 0)).unwrap();
+        let then = days_ago(&zone, just_after_midnight.as_second(), 1);
+        let then = zone.to_datetime(Timestamp::from_second(then).unwrap());
+        assert_eq!(then, jiff::civil::date(2027, 3, 28).at(0, 30, 0, 0));
     }
 }

@@ -1,8 +1,7 @@
-use std::sync::OnceLock;
-
 use gpui::prelude::*;
 use gpui::{App, FocusHandle, Global, Role, SharedString, Window, div};
 
+use crate::here::alone;
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::pages::settings::own;
@@ -10,7 +9,6 @@ use crate::parts::Space;
 use crate::parts::controls::segments;
 use crate::rules::schedule::Clock;
 use crate::state::places::{Library, Place};
-use crate::system::motion;
 
 pub const HEAD: f32 = 56.;
 const KEPT: &str = "yoru.library.view";
@@ -54,7 +52,10 @@ impl View {
 
 pub fn last_used(cx: &mut App) -> Place {
     own::install(cx);
-    View::read(&own::get(KEPT, cx)).place()
+    match View::read(&own::get(KEPT, cx)) {
+        View::Local if alone() => Place::Library(Library::default()),
+        view => view.place(),
+    }
 }
 
 pub fn used(view: View, cx: &mut App) {
@@ -86,13 +87,9 @@ pub fn land(focus: &FocusHandle, window: &mut Window, cx: &mut App) {
 }
 
 pub fn switcher(now: View) -> impl IntoElement {
-    div().flex_1().min_w_0().flex().child(
-        segments("library-view", "Library", now)
-            .part(View::Mine, "My list")
-            .part(View::History, "History")
-            .part(View::Local, "Local files")
-            .on_change(|view, window, cx| go(view, window, cx)),
-    )
+    let views = segments("library-view", "Library", now).part(View::Mine, "My list").part(View::History, "History");
+    let views = if alone() && now != View::Local { views } else { views.part(View::Local, "Local files") };
+    div().flex_1().min_w_0().flex().child(views.on_change(|view, window, cx| go(view, window, cx)))
 }
 
 pub fn title(spoken: &'static str, window: &Window, cx: &App) -> impl IntoElement + use<> {
@@ -113,9 +110,7 @@ pub fn note(words: impl Into<SharedString>, cx: &App) -> gpui::Div {
 }
 
 pub fn clock() -> Clock {
-    static DAY_CLOCK: OnceLock<bool> = OnceLock::new();
-    let hour24 = *DAY_CLOCK.get_or_init(|| motion::now().day_clock);
-    Clock { hour24, ..crate::actions::clock() }
+    crate::actions::clock()
 }
 
 #[cfg(test)]

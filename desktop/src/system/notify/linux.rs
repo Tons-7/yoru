@@ -8,9 +8,11 @@ use anyhow::{Context as _, Result, bail};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::future::{Either, select};
 use futures::{FutureExt as _, StreamExt as _};
+use gpui_platform_linux::{allow_activation, take_activation};
 use serde::{Deserialize, Serialize};
 use zbus::{Connection, Message, Proxy, Variant};
 
+use super::super::single::ACTIVATION;
 use super::super::{Post, apart, bus, identity, let_go, post};
 use super::{Button, Click, Notice, plain};
 
@@ -141,6 +143,13 @@ impl Board {
         let (number, pressed) = match header.member()?.as_str() {
             "ActionInvoked" => body.deserialize::<(u32, String)>().ok().map(|(number, key)| (number, Some(key)))?,
             "NotificationClosed" => (body.deserialize::<(u32, u32)>().ok()?.0, None),
+            "ActivationToken" => {
+                let (number, token) = body.deserialize::<(u32, String)>().ok()?;
+                if self.shown.values().any(|shown| *shown == number) {
+                    allow_activation(token);
+                }
+                return None;
+            }
             _ => return None,
         };
         let tag = self.shown.iter().find(|(_, shown)| **shown == number)?.0.clone();
@@ -198,10 +207,11 @@ pub fn errand(args: &[String]) -> Option<i32> {
     args.first().filter(|arg| *arg == ALONE)?;
     let shown = args.get(1).context("nothing to show").and_then(|words| {
         let alone: Alone = serde_json::from_str(words)?;
-        let bus = bus::session()?;
+        let (app, bus) = (std::env::current_exe()?, bus::session()?);
         if zbus::block_on(wait_for_click(&bus, &alone))? {
-            let mut command = Command::new(std::env::current_exe()?);
+            let mut command = Command::new(app);
             command.arg(&alone.link).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            command.envs(take_activation().map(|token| (ACTIVATION, token)));
             apart(&mut command).spawn()?;
         }
         Ok(())

@@ -136,6 +136,14 @@ func (c *check) run(key ed25519.PrivateKey) error {
 	if err != nil {
 		return err
 	}
+	if err := c.move(before); err != nil || !c.back {
+		return err
+	}
+	fmt.Println("the same version is tried again")
+	return c.move(before)
+}
+
+func (c *check) move(before map[string]any) error {
 	if err := c.update(); err != nil {
 		return err
 	}
@@ -236,7 +244,7 @@ func (c *check) update() error {
 		case st.Stage == "ready":
 			fmt.Println("the update is downloaded and its signature is right")
 			return c.ask("POST", "/api/update/restart", map[string]any{}, nil)
-		case st.Stage == "failed" || st.CheckError != "":
+		case st.Stage == "failed" || st.CheckError != "" && !st.Available:
 			return fmt.Errorf("the update failed: %s %s", st.Error, st.CheckError)
 		case st.Available && !asked:
 			asked = true

@@ -14,11 +14,17 @@ const (
 )
 
 func (s *Server) maybeReadyNext(ctx context.Context, animeID, episode int, position, duration float64) {
-	if s.playback == nil || s.streams == nil || duration <= 0 || duration-position > readyLead.Seconds() {
-		return
-	}
-	current, ok := s.streams.EpisodeOf(sessionID(animeID, episode), duration)
-	if !ok || !s.sourceComplete(ctx, current) {
+	s.readyNext(ctx, animeID, episode, position, duration, func() bool {
+		if s.streams == nil {
+			return false
+		}
+		current, ok := s.streams.EpisodeOf(sessionID(animeID, episode), duration)
+		return ok && s.sourceComplete(ctx, current)
+	})
+}
+
+func (s *Server) readyNext(ctx context.Context, animeID, episode int, position, duration float64, whole func() bool) {
+	if s.playback == nil || duration <= 0 || duration-position > readyLead.Seconds() || !whole() {
 		return
 	}
 	key := sessionID(animeID, episode)

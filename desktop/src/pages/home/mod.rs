@@ -17,6 +17,8 @@ use gpui::{
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::scroll::Scrollbar;
 
+pub use self::kept::share as share_layout;
+
 use self::edit::EditSheet;
 use self::feed::{Feed, clock};
 use self::queue::QueueSheet;
@@ -26,6 +28,7 @@ use super::Page;
 use super::library::views::HEAD;
 use crate::look::{self, Words, u};
 use crate::nav::{self, Spot, Top};
+use crate::pages::settings::pc;
 use crate::parts::button::{Button, button, icon_button};
 use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
@@ -36,7 +39,7 @@ use crate::rules::home::{Layout, Opens, Period, Row};
 use crate::rules::search::Query;
 use crate::state::places::{Browse, Local, Place, Schedule, Settings, Tab, Watch, When};
 use crate::state::tabs::Scroll;
-use crate::state::{store, undo};
+use crate::state::{saved, store, undo};
 
 const TOP: f32 = BAR + 8.;
 const FIRST_ROW: f32 = TOP + HEAD + 8.;
@@ -133,6 +136,24 @@ fn place_of(opens: Opens) -> Place {
 
 fn browse(query: Query) -> Place {
     Place::Browse(Browse { wanted: query.wanted, studio: query.studio_name, page: query.page })
+}
+
+#[derive(Clone, Copy)]
+enum Held {
+    Nowhere,
+    Stop(usize),
+    Before(usize),
+}
+
+impl Held {
+    fn next(self, down: bool) -> Option<usize> {
+        match (self, down) {
+            (Self::Nowhere, _) => Some(0),
+            (Self::Stop(at), true) => Some(at + 1),
+            (Self::Before(at), true) => Some(at),
+            (Self::Stop(at) | Self::Before(at), false) => at.checked_sub(1),
+        }
+    }
 }
 
 fn neighbour(shown: &[Row], row: Row, by: isize) -> Option<Row> {
@@ -278,27 +299,25 @@ impl Home {
 
     fn step(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut stops: Vec<(Option<Row>, FocusHandle)> = Vec::new();
-        let mut here = None;
+        let mut here = Held::Nowhere;
         let slides = self.slides.read(cx);
         if slides.there() {
-            here = slides.whole().contains_focused(window, cx).then_some(0);
+            if slides.whole().contains_focused(window, cx) {
+                here = Held::Stop(0);
+            }
             stops.push((None, slides.main().clone()));
         }
         for row in &self.order {
             let strip = self.strip(*row).read(cx);
-            if strip.takes_focus() {
-                if strip.whole().contains_focused(window, cx) {
-                    here = Some(stops.len());
-                }
+            let (holds, takes) = (strip.whole().contains_focused(window, cx), strip.takes_focus());
+            if holds {
+                here = if takes { Held::Stop(stops.len()) } else { Held::Before(stops.len()) };
+            }
+            if takes {
                 stops.push((Some(*row), strip.focus_handle(cx)));
             }
         }
-        let to = match (here, down) {
-            (None, _) => Some(0),
-            (Some(at), true) => Some(at + 1),
-            (Some(at), false) => at.checked_sub(1),
-        };
-        let Some((row, stop)) = to.and_then(|to| stops.get(to)) else { return false };
+        let Some((row, stop)) = here.next(down).and_then(|to| stops.get(to)) else { return false };
         stop.focus(window, cx);
         match *row {
             Some(row) => self.bring(row, window, cx),
@@ -481,8 +500,17 @@ impl Home {
                 crate::start::wake_phone(cx);
                 store::try_again(cx);
             });
-            let told = empty("cloud-off", "Yoru isn't answering.").line("Your rows come back as soon as it does.");
-            return told.button(again).into_any_element();
+            let words = pc::away().unwrap_or_else(|| "Your rows come back as soon as it does.".into());
+            let some = saved::own(cx).is_some_and(|saved| saved.read(cx).count() > 0);
+            let kept = some.then(|| {
+                button("saved", "Saved episodes").on_click(|_, window, cx| {
+                    crate::actions::open_device_list(window, cx);
+                })
+            });
+            let told = empty("cloud-off", "Yoru isn't answering.").line(words).button(again);
+            let told = kept.into_iter().fold(told, |told, saved| told.button(saved));
+            let ways = pc::allow().into_iter().chain(pc::anew()).chain(pc::alone());
+            return ways.fold(told, |told, way| told.button(way)).into_any_element();
         }
         let words = if self.order.is_empty() { "Every row is off." } else { "Nothing to show right now." };
         empty("house", words).button(self.edit_button(cx).main()).into_any_element()
@@ -624,6 +652,14 @@ mod tests {
         assert_eq!(neighbour(&shown, Row::Airing, -1), Some(Row::UpNext));
         assert_eq!(neighbour(&shown, Row::UpNext, -1), None);
         assert_eq!(neighbour(&shown, Row::Season, 1), None);
+    }
+
+    #[test]
+    fn a_row_without_cards_lies_between_its_neighbours() {
+        assert_eq!((Held::Nowhere.next(true), Held::Nowhere.next(false)), (Some(0), Some(0)));
+        assert_eq!((Held::Stop(1).next(true), Held::Stop(1).next(false)), (Some(2), Some(0)));
+        assert_eq!((Held::Before(2).next(true), Held::Before(2).next(false)), (Some(2), Some(1)));
+        assert_eq!(Held::Before(0).next(false), None);
     }
 
     #[test]

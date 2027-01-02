@@ -5,6 +5,7 @@ use std::process::Command;
 
 const LIBRARIES: [&str; 5] = ["avutil", "swresample", "swscale", "avcodec", "avformat"];
 const CODEC_SERIES: &str = "63";
+const DOWNLOADED: &str = "../internal/deps/sources.go";
 
 const CHECK_ONLY: &str = "YORU_CHECK_ONLY";
 const ICONS: &str = "assets/icons";
@@ -82,6 +83,25 @@ fn ffmpeg() -> Ffmpeg {
         .find(|folder| has_headers(folder))
         .expect("FFmpeg with libraries is missing. Install it (winget install Gyan.FFmpeg.Shared) or set YORU_FFMPEG");
     Ffmpeg::inside(&folder)
+}
+
+fn fits_the_player(headers: &Path, files: &[String]) {
+    let header = headers.join("libavcodec/version_major.h");
+    let text = std::fs::read_to_string(&header).unwrap_or_else(|why| panic!("{}: {why}", header.display()));
+    let series =
+        text.lines().find_map(|line| line.strip_prefix("#define LIBAVCODEC_VERSION_MAJOR")).unwrap_or_default();
+    assert!(
+        series.trim() == CODEC_SERIES,
+        "{} has libavcodec {}, and Yoru downloads {CODEC_SERIES}. Set YORU_FFMPEG to the folder of FFmpeg 9.1",
+        headers.display(),
+        series.trim()
+    );
+    let Ok(sources) = std::fs::read_to_string(DOWNLOADED) else { return };
+    println!("cargo:rerun-if-changed={DOWNLOADED}");
+    let listed = sources.lines().find(|line| line.trim_start().starts_with("PlayerFiles ")).expect("PlayerFiles");
+    for file in files {
+        assert!(listed.contains(&format!("\"{file}\"")), "Yoru doesn't download {file}; {DOWNLOADED} lists{listed}");
+    }
 }
 
 fn package_config(ask: &str) -> Option<String> {
@@ -265,6 +285,11 @@ fn compile_once(made: &Path, name: &str, from: &[&str], build: fn() -> cc::Build
     note(Path::new(SETTINGS), &mut hasher);
     for folder in from {
         note(&Path::new(VENDOR).join(folder), &mut hasher);
+    }
+    if on_android()
+        && let Ok(about) = std::fs::metadata(PHONE_FONTS)
+    {
+        (PHONE_FONTS, about.len(), about.modified().ok()).hash(&mut hasher);
     }
     let state = format!("{:016x}", hasher.finish());
     let stamp = made.join(format!("{name}.stamp"));
@@ -549,6 +574,7 @@ fn main() {
     if msvc {
         println!("cargo:rustc-link-search=native={}", made.display());
         let files = LIBRARIES.map(|name| library_file(&ffmpeg.programs, name));
+        fits_the_player(&ffmpeg.headers, &files);
         for (name, file) in LIBRARIES.iter().zip(&files) {
             link_file(&ffmpeg.libraries, &made, name, file);
             println!("cargo:rustc-link-arg=/DELAYLOAD:{file}");

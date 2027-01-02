@@ -10,6 +10,10 @@ use crate::parts::{BAR, RAIL, TARGET, docked, icon, on_phone, ring_inside};
 use crate::state::places::Section;
 
 const SHADE: f32 = 116.;
+const WORDS: f32 = 12.;
+const LEAST_WORDS: f32 = 10.5;
+const LONGEST_WORD: f32 = 67.;
+const OPEN_WORD: f32 = 50.;
 
 pub fn lit(look: &Look) -> Hsla {
     if look.plain { look.accent } else { look.accent.opacity(0.24) }
@@ -17,6 +21,14 @@ pub fn lit(look: &Look) -> Hsla {
 
 pub fn round() -> f32 {
     if docked() { 14. } else { 12. }
+}
+
+fn word_size(tab: f32, open: bool) -> Option<f32> {
+    let size = (WORDS * tab / LONGEST_WORD).min(WORDS);
+    match size >= LEAST_WORDS {
+        true => Some(size),
+        false => (open && tab >= OPEN_WORD).then_some(LEAST_WORDS),
+    }
 }
 
 fn name(section: Section) -> &'static str {
@@ -64,7 +76,11 @@ impl Frame {
             .when(!open && !plain, |item| item.hover(|item| item.bg(over)).active(|item| item.bg(press)))
             .focus_visible(|item| item.shadow(ring_inside(look)))
             .child(icon(face).size(u(22.)).text_color(ink))
-            .child(div().tiny_words().whitespace_nowrap().text_color(words).child(name))
+            .children(
+                word_size(self.tab_wide.get(), open).map(|size| {
+                    div().tiny_words().text_size(u(size)).whitespace_nowrap().text_color(words).child(name)
+                }),
+            )
     }
 
     pub fn rail_item(
@@ -100,6 +116,7 @@ impl Frame {
     }
 
     pub fn rail(&self, stage: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        self.tab_wide.set(f32::INFINITY);
         let spot = Spot::default();
         let look = look::of(cx);
         let mark = spot.mark(lit(look), round());
@@ -142,5 +159,20 @@ impl Frame {
                         rail.child(div().flex_1()).child(self.rail_item(Section::Settings, stage, &spot, cx))
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_shrink_a_little_and_then_only_the_open_tab_keeps_its_own() {
+        assert_eq!(word_size(f32::INFINITY, false), Some(WORDS));
+        assert_eq!(word_size(70., false), Some(WORDS));
+        assert!(word_size(63., false).is_some_and(|size| size < WORDS && size >= LEAST_WORDS));
+        assert_eq!(word_size(57., false), None);
+        assert_eq!(word_size(57., true), Some(LEAST_WORDS));
+        assert_eq!(word_size(39., true), None);
     }
 }

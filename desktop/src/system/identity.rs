@@ -4,14 +4,28 @@ use std::path::Path;
 pub const APP: &str = if cfg!(windows) { "Yoru.Desktop" } else { super::APP_ID };
 pub const NAME: &str = "Yoru";
 
+#[cfg(any(windows, target_os = "linux"))]
+const PICTURE: &[u8] = include_bytes!("../../assets/yoru.ico");
+#[cfg(any(windows, target_os = "linux"))]
+const SIDE: usize = 256;
+
 pub fn settle(app: &Path, icon: Option<&Path>) -> io::Result<()> {
     platform::settle(app, icon)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn largest(icon: &[u8]) -> Option<Vec<u8>> {
+    let count = u16::from_le_bytes(icon.get(4..6)?.try_into().ok()?);
+    let number = |at: usize| Some(u32::from_le_bytes(icon.get(at..at + 4)?.try_into().ok()?) as usize);
+    let entry = (0..usize::from(count)).map(|n| 6 + n * 16).find(|&at| icon.get(at) == Some(&((SIDE % 256) as u8)))?;
+    let (size, start) = (number(entry + 8)?, number(entry + 12)?);
+    icon.get(start..start.checked_add(size)?).filter(|bytes| bytes.starts_with(b"\x89PNG")).map(<[u8]>::to_vec)
 }
 
 #[cfg(windows)]
 mod platform {
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use windows::Win32::Foundation::WIN32_ERROR;
     use windows::Win32::System::Registry::{
@@ -21,7 +35,7 @@ mod platform {
     use windows::core::{HSTRING, PCWSTR};
 
     use super::super::link::SCHEME;
-    use super::{APP, NAME};
+    use super::{APP, NAME, PICTURE, largest};
 
     const CLASSES: &str = r"Software\Classes";
 
@@ -40,7 +54,21 @@ mod platform {
     }
 
     pub fn settle(app: &Path, icon: Option<&Path>) -> io::Result<()> {
-        settle_under(HKEY_CURRENT_USER, app, icon)
+        let own = icon.is_none().then(|| own_icon().inspect_err(|error| eprintln!("Yoru's picture: {error}")).ok());
+        settle_under(HKEY_CURRENT_USER, app, icon.or(own.flatten().as_deref()))
+    }
+
+    fn own_icon() -> io::Result<PathBuf> {
+        let path = crate::state::folder("yoru.png").ok_or(io::ErrorKind::NotFound)?;
+        let picture = largest(PICTURE).ok_or(io::ErrorKind::InvalidData)?;
+        if std::fs::metadata(&path).is_ok_and(|file| file.len() == picture.len() as u64) {
+            return Ok(path);
+        }
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::fs::write(&path, picture)?;
+        Ok(path)
     }
 
     pub(super) fn settle_under(root: HKEY, app: &Path, icon: Option<&Path>) -> io::Result<()> {

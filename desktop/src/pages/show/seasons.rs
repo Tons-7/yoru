@@ -105,7 +105,7 @@ fn tile(
         .bg(look.card)
         .cursor_pointer()
         .hover(move |it| it.bg(over))
-        .when(ringed, |it| it.shadow(ring))
+        .when(ringed, |it| it.aria_active_descendant().shadow(ring))
         .tooltip(tip(told.name.clone()))
         .on_click(press)
         .on_aux_click(aside(place))

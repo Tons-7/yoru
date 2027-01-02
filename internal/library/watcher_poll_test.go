@@ -110,6 +110,31 @@ func TestWatcherAnnouncesOnlyTheLatestWhateverWasRecordedBefore(t *testing.T) {
 	}
 }
 
+func TestAutoDownloadLeavesAPlannedEpisodeToItsTime(t *testing.T) {
+	st := watchedShow(t, time.Now().Add(time.Hour))
+	ctx := context.Background()
+	if err := st.SetAnimePref(ctx, 1, "autodownload.enabled", "true"); err != nil {
+		t.Fatal(err)
+	}
+	tonight := time.Now().Add(time.Hour)
+	if _, err := st.PlanDownloads(ctx, 1, 0, []int{4}, tonight); err != nil {
+		t.Fatal(err)
+	}
+	w := watcherWith(st, release(goodHash, "[Best] Show - 04 [1080p].mkv", 500)).
+		WithDownloader(NewDownloader(st, nil, nil, discard()))
+	for range 2 {
+		if _, err := w.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if queued, _ := st.QueuedDownloads(ctx); len(queued) != 0 || !st.StartsLater(ctx, 1, 4) {
+		t.Errorf("queued = %+v, want the episode left for its time", queued)
+	}
+	if got, err := st.StartLater(ctx, tonight); err != nil || len(got) != 1 {
+		t.Errorf("started %v, %v at its time", got, err)
+	}
+}
+
 func TestAutoDownloadCatchesUpWhatAiredWhileOff(t *testing.T) {
 	st := prefetchStore(t)
 	setAiring(t, st, 6, time.Now().Add(time.Hour))
@@ -203,6 +228,16 @@ func TestAFixedReleaseReplacesTheTakenOne(t *testing.T) {
 		release(v2, "[Best] Show - 04v2 [1080p].mkv", 20),
 	).WithDownloader(NewDownloader(st, nil, nil, discard()))
 
+	if _, err := st.PlanDownloads(ctx, 1, 0, []int{4}, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	w.Poll(ctx)
+	if early, _ := st.QueuedDownloads(ctx); len(early) != 0 || !st.StartsLater(ctx, 1, 4) {
+		t.Fatalf("queued %+v, want the planned episode left for its time", early)
+	}
+	if _, err := st.DropLater(ctx, 1, []int{4}); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		w.Poll(ctx)
 	}

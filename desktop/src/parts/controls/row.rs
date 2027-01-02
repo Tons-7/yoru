@@ -30,6 +30,7 @@ pub struct SettingRow {
     act: Act,
     control: Option<AnyElement>,
     below: Vec<AnyElement>,
+    drawer: Option<AnyElement>,
     error: Option<SharedString>,
     off: Option<SharedString>,
     changed: Option<(SharedString, AnyElement)>,
@@ -49,6 +50,7 @@ pub fn setting_row(id: impl Into<ElementId>, name: impl Into<SharedString>) -> S
         act: Act::Nothing,
         control: None,
         below: Vec::new(),
+        drawer: None,
         error: None,
         off: None,
         changed: None,
@@ -105,6 +107,10 @@ impl SettingRow {
         self
     }
 
+    pub fn drawer(self, drawer: impl IntoElement) -> Self {
+        Self { drawer: Some(drawer.into_any_element()), ..self }
+    }
+
     pub fn error(self, error: impl Into<Option<SharedString>>) -> Self {
         Self { error: error.into().filter(|words| !words.is_empty()), ..self }
     }
@@ -149,6 +155,9 @@ impl RenderOnce for SettingRow {
         let ink = if self.off.is_some() { look.muted } else { look.text };
         let line = |words: SharedString| div().small_words().text_color(look.muted).child(words);
         let labelled = self.this_pc && !self.name.ends_with(here!());
+        let described = [self.help.clone(), self.off.clone().unwrap_or_default()];
+        let described = described.iter().filter(|words| !words.is_empty()).map(|words| words.as_str());
+        let described = described.collect::<Vec<_>>().join(" ");
         let (usual, reset) = self.changed.unzip();
         let usual = usual.filter(|usual| !usual.is_empty());
         let words = div()
@@ -183,6 +192,9 @@ impl RenderOnce for SettingRow {
                         .test_support()
                 }),
             ));
+        let apart = Space::of(window).narrow() && shown.is_some();
+        let (control, under_words) = if apart { (None, self.control) } else { (self.control, None) };
+        let words = words.when(apart, |words| words.min_w(u(120.)));
         let side = div()
             .flex()
             .flex_none()
@@ -191,7 +203,7 @@ impl RenderOnce for SettingRow {
             .justify_end()
             .gap(u(12.))
             .when(still, |all| all.opacity(0.4))
-            .children(self.control)
+            .children(control)
             .children(shown);
         let side = match reset {
             Some(reset) => {
@@ -203,7 +215,7 @@ impl RenderOnce for SettingRow {
             .id(self.id)
             .role(role)
             .aria_label(self.name)
-            .when(!self.help.is_empty(), |all| all.aria_description(self.help))
+            .when(!described.is_empty(), |all| all.aria_description(described))
             .when_some(toggled, |all, on| all.aria_toggled(on.into()))
             .when_some(unfolded, |all, open| all.aria_expanded(open))
             .w_full()
@@ -227,8 +239,11 @@ impl RenderOnce for SettingRow {
                     .child(words.py(u(2.)))
                     .child(side.py(u(2.))),
             )
+            .children(
+                under_words.map(|control| div().w_full().flex().when(still, |all| all.opacity(0.4)).child(control)),
+            )
             .children(self.below);
-        whole
+        let whole = whole
             .when(acts, |all| all.tab_index(0).focus_visible(move |all| all.shadow(ring)))
             .when(acts && still, |all| all.aria_disabled(true))
             .when_some(press, |all, press| {
@@ -237,7 +252,13 @@ impl RenderOnce for SettingRow {
                     press(window, cx);
                 })
             })
-            .test_support()
+            .test_support();
+        match self.drawer {
+            Some(drawer) => {
+                div().w_full().child(whole).child(div().w_full().px(u(16.)).child(drawer)).into_any_element()
+            }
+            None => whole.into_any_element(),
+        }
     }
 }
 

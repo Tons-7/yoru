@@ -88,6 +88,10 @@ fn rows(items: &[Aired], from: usize, to: usize) -> impl Iterator<Item = What> {
         .map(move |item| What::Row { item, first: item == from || items[item - 1].airing_at != items[item].airing_at })
 }
 
+pub fn worth_opening(day: &Day) -> bool {
+    day.missing || !day.items.is_empty()
+}
+
 fn of_day(day: &Day, passed: bool, open: bool, now: i64) -> Vec<What> {
     if passed && !open {
         return Vec::new();
@@ -115,9 +119,17 @@ fn of_day(day: &Day, passed: bool, open: bool, now: i64) -> Vec<What> {
 
 impl Lines {
     pub fn of(days: &[Day], open: &HashSet<String>, clock: &Clock) -> Self {
+        Self::with(days, open, clock, |_| true)
+    }
+
+    pub fn of_own(days: &[Day], open: &HashSet<String>, clock: &Clock) -> Self {
+        Self::with(days, open, clock, |day| day.today || worth_opening(day))
+    }
+
+    fn with(days: &[Day], open: &HashSet<String>, clock: &Clock, keep: impl Fn(&Day) -> bool) -> Self {
         let today = days.iter().position(|day| day.today).unwrap_or(0);
         let mut lines = Self::default();
-        for (at, day) in days.iter().enumerate() {
+        for (at, day) in days.iter().enumerate().filter(|(_, day)| keep(day)) {
             let own = of_day(day, at < today, open.contains(&day.date), clock.now());
             if !lines.all.is_empty() && !own.is_empty() {
                 lines.height += BETWEEN;
@@ -287,6 +299,19 @@ mod tests {
         assert_eq!(kinds(&Lines::of(&days, &open, &clock()), 0), [head, What::Nothing]);
         let failed = [Day { missing: true, ..days[0].clone() }, days[1].clone()];
         assert_eq!(kinds(&Lines::of(&failed, &open, &clock()), 0), [head, What::Failed]);
+    }
+
+    #[test]
+    fn days_without_own_shows_are_left_out() {
+        let days = [day("2026-12-29", true, &[]), day("2026-12-30", false, &[]), day("2026-12-31", false, &[60])];
+        let own = Lines::of_own(&days, &HashSet::new(), &clock());
+        assert_eq!(kinds(&own, 0), [What::Head, What::Nothing]);
+        assert_eq!(kinds(&own, 1), []);
+        assert_eq!(kinds(&own, 2), [What::Head, What::Row { item: 0, first: true }]);
+        assert_eq!(own.day_top(2), Some(HEAD + SAID + BETWEEN));
+        let failed = [days[0].clone(), Day { missing: true, ..days[1].clone() }];
+        assert_eq!(kinds(&Lines::of_own(&failed, &HashSet::new(), &clock()), 1), [What::Head, What::Failed]);
+        assert_eq!(kinds(&Lines::of(&days, &HashSet::new(), &clock()), 1), [What::Head, What::Nothing]);
     }
 
     #[test]

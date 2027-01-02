@@ -33,7 +33,7 @@ pub fn ask_to_clear(total: i64, window: &mut Window, cx: &mut App) {
         words: format!(
             "{} will be removed from History, with the place you stopped in each.\n\n\
              Your list progress here, on AniList and on MyAnimeList stays, and so does your watch time.\n\n\
-             Finished episodes, genres, studios and seasons in Statistics start over.",
+             In Statistics only the finished episodes start over.",
             episodes_of(total)
         )
         .into(),

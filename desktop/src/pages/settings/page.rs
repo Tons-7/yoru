@@ -27,7 +27,7 @@ use crate::parts::controls::{setting_group, setting_row, skeleton};
 use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
 use crate::parts::settle::{Beneath as _, Settle, settle, slot, under};
-use crate::parts::{BAR, Space, below, motion};
+use crate::parts::{BAR, Space, below, motion, on_phone};
 use crate::rules::options::{Kind, newer};
 use crate::server::live::Reach;
 use crate::state::places::{self, Place, Tab};
@@ -267,7 +267,7 @@ impl Settings {
         }
         self.view = view;
         if !typing {
-            self.pieces.clear();
+            self.pieces.retain(|id, _| *id == "auto-download-preview");
             self.follow.forget();
             own::forget_words(cx);
         }
@@ -336,12 +336,14 @@ impl Settings {
         let groups = ground.groups(cx);
         let rows = || groups.iter().flat_map(|shown| &shown.rows);
         let from = self.new_from(cx);
+        let unseen = self.unseen(cx);
+        let from = from.filter(|_| unseen || self.view == View::Tab(Tab::New));
         let news = from.map_or(0, |from| rows().filter(|row| newer(row.since, &from)).count());
         Told {
             view: self.view.clone(),
             changed: rows().filter(|row| row.changed).count(),
             news,
-            unseen: news > 0 && self.unseen(cx),
+            unseen: news > 0 && unseen,
             whole: self.whole,
             tight: false,
         }
@@ -569,8 +571,10 @@ impl Settings {
                 vec![made.button(again(cx)).into_any_element()]
             }
             Look::Away => {
-                let made = empty("cloud-off", "Yoru isn't answering");
-                vec![made.button(again(cx)).into_any_element()]
+                let made = empty("cloud-off", "Yoru isn't answering").button(again(cx));
+                let made = super::pc::away().into_iter().fold(made, |made, words| made.line(words));
+                let ways = super::pc::allow().into_iter().chain(super::pc::anew()).chain(super::pc::alone());
+                vec![ways.fold(made, |made, way| made.button(way)).into_any_element()]
             }
             _ => {
                 let tall = [3., 4., 2.].into_iter().map(|rows| rows * 56.).enumerate();
@@ -736,7 +740,7 @@ impl Render for Settings {
         let look = look::of(cx).clone();
         let space = Space::of(window);
         let mut told = self.told(cx);
-        told.tight = !self.whole && space.height - BAR - below(cx) < told.tall() + 40.;
+        told.tight = !on_phone() && !self.whole && space.height - BAR - below(cx) < told.tall() + 40.;
         let list = if space.class == Class::M { LIST_M } else { LIST };
         let gap = if space.class == Class::M { 24. } else { 48. };
         let beside = !self.whole;
@@ -763,7 +767,15 @@ impl Render for Settings {
                     page.waiting = None;
                     write(&page.search, "", window, cx);
                     let place = Place::Settings(places::Settings::default());
-                    window.defer(cx, move |window, cx| nav::change(place, window, cx));
+                    window.defer(cx, move |window, cx| {
+                        let came = nav::tabs(window, cx, |tabs| {
+                            let came = tabs.open().behind().next().is_some_and(|(_, entry)| entry.place == place);
+                            came && tabs.step(-1)
+                        });
+                        if came != Some(true) {
+                            nav::change(place, window, cx);
+                        }
+                    });
                 },
             ));
             div().flex().ml(u(-16.)).pt(u(8.)).child(back)

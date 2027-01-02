@@ -8,11 +8,11 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSColor, NSEvent, NSEventMask, NSResponder, NSView};
-use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{NSError, NSHTTPURLResponse, NSPoint, NSRect, NSSize, NSString, NSURL};
 use objc2_web_kit::{
     WKAudiovisualMediaTypes, WKFrameInfo, WKFullscreenState, WKMediaCaptureType, WKNavigation, WKNavigationAction,
-    WKNavigationActionPolicy, WKNavigationDelegate, WKPermissionDecision, WKSecurityOrigin, WKUIDelegate, WKWebView,
-    WKWebViewConfiguration, WKWindowFeatures,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy,
+    WKPermissionDecision, WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 
 use super::{Area, Page, Told};
@@ -27,6 +27,7 @@ struct Ears {
     own: String,
     post: Post<Told>,
     first: Cell<bool>,
+    answered: Cell<bool>,
 }
 
 define_class!(
@@ -64,9 +65,33 @@ define_class!(
             }
         }
 
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn answers(
+            &self,
+            _: &WKWebView,
+            answer: &WKNavigationResponse,
+            decide: &DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            if unsafe { !answer.isForMainFrame() }
+                && !self.ivars().answered.get()
+                && let Ok(response) = unsafe { answer.response() }.downcast::<NSHTTPURLResponse>()
+            {
+                match response.statusCode() {
+                    200..400 => self.ivars().answered.set(true),
+                    status => self.once(Told::Broken(format!("the page did not load: {status}"))),
+                }
+            }
+            decide.call((if unsafe { answer.canShowMIMEType() } {
+                WKNavigationResponsePolicy::Allow
+            } else {
+                WKNavigationResponsePolicy::Cancel
+            },));
+        }
+
         #[unsafe(method(webView:didFinishNavigation:))]
         fn arrives(&self, _: &WKWebView, _: Option<&WKNavigation>) {
-            self.once(Told::Shown);
+            let answered = self.ivars().answered.get();
+            self.once(if answered { Told::Shown } else { Told::Broken("the page did not load".into()) });
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
@@ -165,7 +190,7 @@ impl Web {
         let host = unsafe { Retained::retain(window as *mut NSView) }.context("no window")?;
         let address = NSURL::URLWithString(&NSString::from_str(&page.address)).context("no address")?;
         let html = if page.quiet { page.html.replace(SOUNDS, SILENT) } else { page.html };
-        let ears = Ears { own: page.address, post: post.clone(), first: Cell::new(true) };
+        let ears = Ears { own: page.address, post: post.clone(), first: Cell::new(true), answered: Cell::default() };
         let listener = Listener::alloc(main).set_ivars(ears);
         let listener: Retained<Listener> = unsafe { msg_send![super(listener), init] };
         let view = unsafe {

@@ -138,7 +138,7 @@ shapes! {
 
     SkipFinder { available: bool, missing: bool }
 
-    Marked { anime_id: i64, episode: i64, watched: bool, undo: Option<Before> }
+    Marked { anime_id: i64, episode: i64, watched: bool, undo: Option<Before>, kept: String }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -185,6 +185,18 @@ pub struct Before {
     pub up_next: Vec<i64>,
     pub place: i64,
     pub begun: Vec<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<PlanBefore>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PlanBefore {
+    pub episode: i64,
+    pub season: i64,
+    pub start_at: i64,
+    pub info_hash: String,
+    pub release: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -232,6 +244,15 @@ impl Client {
     pub fn mark_unwatched(&self, id: i64, episode: i64, through: i64) -> Reply<Marked> {
         let body = json!({ "animeId": id, "episode": episode, "watched": false, "through": through });
         self.post("/api/watched", body)
+    }
+
+    pub fn unmark(&self, id: i64, episode: i64) -> Reply<Marked> {
+        let body = json!({ "animeId": id, "episode": episode, "watched": false, "undoable": true });
+        self.post("/api/watched", body)
+    }
+
+    pub fn undo_unmark(&self, id: i64, episode: i64, kept: &str) -> Reply<Marked> {
+        self.within(60).post("/api/watched", json!({ "animeId": id, "episode": episode, "kept": kept }))
     }
 
     pub fn undo_watched(&self, id: i64, episode: i64, before: &Before) -> Reply<Marked> {

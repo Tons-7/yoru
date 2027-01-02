@@ -17,6 +17,7 @@ futures = "0.3"
 ureq = "=3.6.1"
 cpal = "0.18"
 dirs = "6"
+emojis = "=0.9.1"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff = "1.1.1"
@@ -25,6 +26,9 @@ raw-window-handle = "0.6"
 regex = "1"
 unicode-properties = "0.1.3"
 unicode-script = "0.5.9"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ureq = { version = "=3.6.1", features = ["platform-verifier"] }
 
 [target.'cfg(not(windows))'.dependencies]
 flyhigh-engine = { path = "vendor/flyhigh/crates/flyhigh-engine" }
@@ -47,6 +51,7 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "WKNavigation",
     "WKNavigationAction",
     "WKNavigationDelegate",
+    "WKNavigationResponse",
     "WKPreferences",
     "WKSecurityOrigin",
     "WKUIDelegate",
@@ -58,8 +63,9 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+gpui-fast-linux = "=0.1.25"
+wayland-client = { version = "0.31.15", features = ["system"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 x11rb = { version = "0.13.2", features = ["randr"] }
 zbus = { version = "6.11", default-features = false, features = ["default-rt", "proxy", "service"] }
 
@@ -106,6 +112,7 @@ windows = { version = "0.62", features = [
 
 [patch.crates-io]
 gpui-fast-linux = { path = "vendor/gpui-fast-linux" }
+taffy = { path = "vendor/taffy" }
 
 [features]
 cross =["dep:wgpu", "dep:flyhigh-engine"]

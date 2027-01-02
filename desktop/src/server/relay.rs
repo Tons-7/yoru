@@ -8,6 +8,7 @@ use super::{Client, new_device};
 const LONGEST_HEAD: u64 = 16 << 10;
 const HEAD_WAIT: Duration = Duration::from_secs(10);
 const PIECE: usize = 128 << 10;
+const NEEDED: bool = cfg!(any(target_os = "android", target_os = "linux"));
 const PASSED_ON: [&str; 5] = ["content-type", "content-length", "content-range", "accept-ranges", "last-modified"];
 
 static PORT: OnceLock<Option<u16>> = OnceLock::new();
@@ -62,7 +63,7 @@ fn relayed(yoru: &Client, url: &str) -> Option<String> {
 }
 
 pub fn through(yoru: &Client, url: String, headers: String) -> (String, String) {
-    if !cfg!(target_os = "android") || !url.starts_with("https://") {
+    if !NEEDED || !url.starts_with("https://") {
         return (url, headers);
     }
     match relayed(yoru, &url) {
@@ -149,10 +150,10 @@ mod tests {
     }
 
     #[test]
-    fn only_a_phone_with_a_secure_address_takes_the_relay() {
+    fn only_a_phone_or_linux_with_a_secure_address_takes_the_relay() {
         let yoru = Client::new(Place::at("https://yoru.example"));
         let given = || ("https://yoru.example/api/film".to_string(), "Cookie: x\r\n".to_string());
         let (url, headers) = given();
-        assert_eq!(through(&yoru, url, headers) == given(), !cfg!(target_os = "android"));
+        assert_eq!(through(&yoru, url, headers) == given(), !NEEDED);
     }
 }

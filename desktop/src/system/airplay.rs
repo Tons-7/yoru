@@ -94,6 +94,11 @@ pub struct AirPlay {
     _listener: Retained<Listener>,
 }
 
+fn at_the_end(was: bool, moves: bool, at: f64, length: f64) -> bool {
+    let went_back = moves && at < length - 2. * NEAR_END;
+    length > 0. && at >= length - NEAR_END || was && !went_back
+}
+
 impl AirPlay {
     pub fn new(window: isize, post: Post<ListClosed>) -> Result<Self> {
         let main = MainThreadMarker::new().context("not on the main thread")?;
@@ -230,7 +235,7 @@ impl AirPlay {
         let now: isize = unsafe { msg_send![&*self.player, timeControlStatus] };
         word.at = seconds(unsafe { msg_send![&*self.player, currentTime] });
         word.length = seconds(unsafe { msg_send![&*item, duration] });
-        self.ends |= word.length > 0. && word.at >= word.length - NEAR_END;
+        self.ends = at_the_end(self.ends, [PLAYS, WAITS].contains(&now), word.at, word.length);
         word.phase = match (state, now) {
             (FAILED, _) => Phase::Failed,
             (READY, PLAYS) => Phase::Playing,
@@ -271,6 +276,15 @@ mod tests {
     fn times_go_to_apple_and_back() {
         let at = seconds(unsafe { CMTimeMakeWithSeconds(62.5, SCALE) });
         assert!((at - 62.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn going_back_on_the_tv_takes_the_end_away() {
+        assert!(at_the_end(false, true, 1439., 1440.) && !at_the_end(false, true, 1430., 1440.));
+        assert!(!at_the_end(true, true, 1200., 1440.));
+        assert!(at_the_end(true, true, 1438., 1440.));
+        assert!(at_the_end(true, false, 0., 1440.) && at_the_end(true, true, 1440., 0.));
+        assert!(!at_the_end(false, true, 0., 0.));
     }
 
     #[test]

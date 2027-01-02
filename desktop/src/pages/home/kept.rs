@@ -90,6 +90,15 @@ fn save_here(key: &'static str, own_key: &'static str, value: String, cx: &mut A
         .send(cx);
 }
 
+pub fn share(cx: &mut App) {
+    for (key, own_key) in [(ORDER, OWN_ORDER), (FOLDED, OWN_FOLDED)] {
+        let value = own::get(own_key, cx);
+        if !value.is_empty() {
+            save_here(key, own_key, value, cx);
+        }
+    }
+}
+
 fn save_hidden(hidden: String, cx: &mut App) {
     let again = hidden.clone();
     write(HIDDEN, hidden)

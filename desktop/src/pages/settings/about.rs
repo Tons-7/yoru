@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use super::act::{self, Ask};
-use super::bits::{Below, answer, bar, ear, gone, item, line, save_as, small, stack, told};
+use super::bits::{Below, answer, bar, ear, gone, item, line, save_as, saved, small, stack, told};
 use super::facts::{Entry, Ground, clock};
 use super::own;
 use crate::here::alone;
@@ -18,9 +18,13 @@ use crate::nav;
 use crate::pages::setup::part_name;
 use crate::parts::button::{Button, button};
 use crate::parts::card::Tone;
+use crate::parts::controls::setting_row;
+use crate::parts::on_phone;
 use crate::parts::settle::{settle, slot};
 use crate::rules::activity::size;
-use crate::rules::options::{self, UpdateStep, restart_lines, restart_words, update_buttons, update_percent};
+use crate::rules::options::{
+    self, UpdateStep, newer_phone_app, restart_lines, restart_words, update_buttons, update_percent,
+};
 use crate::server::Client;
 use crate::server::live::Stale;
 use crate::server::system::{Component, Install, InstallStage, Notes, Setup, Update, UpdateStage};
@@ -29,6 +33,7 @@ use crate::state::places::{Place, Step};
 use crate::state::store::{self, Change};
 use crate::state::undo;
 
+const OWN_VERSION: &str = env!("YORU_APP_VERSION");
 const UPDATE: &str = "update";
 const LOG: &str = "log";
 const JOBS: &str = "jobs";
@@ -196,16 +201,49 @@ fn pending_words(count: usize) -> String {
     }
 }
 
+fn told_by(version: &str, published: &str) -> String {
+    let when = day(published);
+    if when.is_empty() { format!("Yoru {version}") } else { format!("Yoru {version} · {when}") }
+}
+
 pub struct Versions {
     ground: Entity<Ground>,
     brings: bool,
+    open: Option<bool>,
     turned: Vec<String>,
     _ear: Subscription,
 }
 
 impl Versions {
     pub fn new(ground: &Entity<Ground>, brings: bool, cx: &mut Context<Self>) -> Self {
-        Self { ground: ground.clone(), brings, turned: Vec::new(), _ear: ear(ground, cx) }
+        Self { ground: ground.clone(), brings, open: None, turned: Vec::new(), _ear: ear(ground, cx) }
+    }
+
+    pub fn is_open(&self, cx: &App) -> bool {
+        let update = || self.ground.read(cx).update.as_ref().and_then(|update| update.data(cx));
+        self.open.unwrap_or_else(|| update().is_some_and(|update| !update.updated_from.is_empty()))
+    }
+
+    pub fn about(&self, cx: &App) -> String {
+        match &self.notes(cx)[..] {
+            [] => String::new(),
+            [only] => told_by(&only.version, &only.published),
+            several => format!("{} releases", several.len()),
+        }
+    }
+
+    pub fn turn(&mut self, cx: &mut Context<Self>) {
+        self.open = Some(!self.is_open(cx));
+        cx.notify();
+        self.ground.update(cx, |_, cx| cx.notify());
+    }
+
+    fn turn_one(&mut self, version: &String, cx: &mut Context<Self>) {
+        match self.turned.iter().position(|one| one == version) {
+            Some(at) => drop(self.turned.remove(at)),
+            None => self.turned.push(version.clone()),
+        }
+        cx.notify();
     }
 
     fn notes(&self, cx: &App) -> Vec<Notes> {
@@ -228,43 +266,23 @@ impl Render for Versions {
         let notes = self.notes(cx);
         let count = notes.len();
         let part = if self.brings { "pending" } else { "since" };
+        if let ([only], false) = (&notes[..], self.brings) {
+            return stack().child(notes_body(&only.notes, &look));
+        }
         let made: Vec<_> = notes
             .into_iter()
             .enumerate()
             .map(|(at, notes)| {
-                let turned = self.turned.contains(&notes.version);
-                let open = (at == 0) != turned;
-                let version = notes.version.clone();
-                let when = day(&notes.published);
-                let words = if open { "Hide" } else { "Show" };
-                stack()
-                    .gap(u(0.))
-                    .child(
-                        item(
-                            SharedString::from(format!("notes-{part}-{version}")),
-                            format!("Yoru {version}"),
-                            when,
-                            cx,
-                        )
-                        .child(
-                            button(SharedString::from(format!("show-notes-{part}-{version}")), words)
-                                .plain()
-                                .name(format!("{words} what's new in Yoru {version}"))
-                                .opens(open)
-                                .on_click(cx.listener(move |versions, _, _, cx| {
-                                    match versions.turned.iter().position(|one| *one == version) {
-                                        Some(at) => {
-                                            versions.turned.remove(at);
-                                        }
-                                        None => versions.turned.push(version.clone()),
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .child(settle(("notes-fold", at), open, {
-                        div().children(open.then(|| notes_body(&notes.notes, &look)))
-                    }))
+                let open = (at == 0) != self.turned.contains(&notes.version);
+                let (version, versions) = (notes.version.clone(), cx.weak_entity());
+                let id = SharedString::from(format!("notes-{part}-{version}"));
+                let row = setting_row(id, format!("Yoru {version}")).help(day(&notes.published)).under(true);
+                let row = row.folds(open, move |_, cx| {
+                    let _ = versions.update(cx, |versions, cx| versions.turn_one(&version, cx));
+                });
+                stack().gap(u(0.)).child(div().mx(u(-16.)).child(row)).child(settle(("notes-fold", at), open, {
+                    div().children(open.then(|| notes_body(&notes.notes, &look)))
+                }))
             })
             .collect();
         stack()
@@ -320,6 +338,12 @@ fn step(step: UpdateStep, window: &mut Window, cx: &mut App) {
         UpdateStep::Check => act::ask_yoru(UPDATE, |yoru| yoru.check_update(), keep_update, cx),
         UpdateStep::Download => act::ask_yoru(UPDATE, |yoru| yoru.download_update(), keep_update, cx),
         UpdateStep::Restart => ask_restart(window, cx),
+        UpdateStep::Fetch => {
+            let link = store::known(&UpdateNow, cx).and_then(|update| newer_phone_app(&update, OWN_VERSION));
+            if let Some((_, link)) = link {
+                cx.open_url(&link);
+            }
+        }
     }
 }
 
@@ -330,7 +354,12 @@ fn own_update(ground: &Entity<Ground>, cx: &App) -> Option<Arc<Update>> {
 }
 
 pub fn update_control(entry: &Entry, ground: &Entity<Ground>, cx: &App) -> Option<AnyElement> {
-    let update = own_update(ground, cx)?;
+    let Some(update) = own_update(ground, cx) else {
+        let update = ground.read(cx).update.as_ref()?.data(cx).filter(|_| on_phone() && !alone())?;
+        newer_phone_app(&update, OWN_VERSION)?;
+        let get = button("update-phone", "Update this app").main();
+        return Some(get.on_click(|_, window, cx| step(UpdateStep::Fetch, window, cx)).into_any_element());
+    };
     let off = gone(cx);
     let buttons = update_buttons(&update).into_iter().enumerate().map(|(at, (which, words, ready))| {
         let check = which == UpdateStep::Check;
@@ -356,6 +385,14 @@ pub fn setup_guide() -> AnyElement {
     button("setup-guide-open", "Open").on_click(open).into_any_element()
 }
 
+const FITS_A_PHONE: usize = 200_000;
+
+fn newest(log: &str, most: usize) -> &str {
+    let from = log.ceil_char_boundary(log.len().saturating_sub(most));
+    let cut = &log[from..];
+    if from == 0 { cut } else { cut.find('\n').map_or(cut, |at| &cut[at + 1..]) }
+}
+
 pub fn log_buttons(entry: &Entry, cx: &App) -> AnyElement {
     let (busy, off) = (entry.busy, gone(cx));
     let made = |id: &'static str, words: &'static str| button(id, words).busy(busy).off(off.clone());
@@ -364,15 +401,20 @@ pub fn log_buttons(entry: &Entry, cx: &App) -> AnyElement {
         Change::new(|yoru| yoru.log())
             .then(|words, cx| {
                 own::done(LOG, cx);
-                cx.write_to_clipboard(ClipboardItem::new_string(words.clone()));
-                undo::copied("Copied", cx);
+                let part = if on_phone() { newest(words, FITS_A_PHONE) } else { words };
+                cx.write_to_clipboard(ClipboardItem::new_string(part.to_string()));
+                if part.len() < words.len() {
+                    undo::say("Copied the newest part of the log", cx);
+                } else {
+                    undo::copied("Copied", cx);
+                }
             })
             .otherwise(|_, cx| own::blame(LOG, "Couldn't copy the log; Save log keeps it as a file.", cx))
             .send(cx);
     };
     let save = |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
         let took = |path: PathBuf, _: &mut Window, cx: &mut App| {
-            let words = format!("Saved: {}", path.display());
+            let kept = path.clone();
             let run = move |yoru: &Client| {
                 let words = yoru.log()?;
                 std::fs::write(&path, words).map_err(|_| {
@@ -380,7 +422,7 @@ pub fn log_buttons(entry: &Entry, cx: &App) -> AnyElement {
                     crate::server::fault::Fault::words(trouble, "The log couldn't be saved there.")
                 })
             };
-            act::ask_yoru(LOG, run, move |_, cx| own::tell(LOG, words.clone(), cx), cx);
+            act::ask_yoru(LOG, run, move |_, cx| own::tell(LOG, saved(&kept), cx), cx);
         };
         save_as("yoru-log.txt", took, window, cx);
     };
@@ -526,14 +568,16 @@ pub fn part(name: &str, setup: &Setup, cx: &App) -> Option<AnyElement> {
 
 pub fn programs(entry: &Entry, cx: &App) -> AnyElement {
     let Some(setup) = store::known(&SetupNow, cx) else { return div().into_any_element() };
-    let rows = entry.lines.iter().map(|line| {
+    let rows = entry.lines.iter().enumerate().map(|(at, line)| {
         let title = part_name(&line.id).map_or_else(|| line.title.clone(), Into::into);
         let parts = beside(&line.id, &setup, cx);
         let progress = setup.progress.iter().find(|progress| progress.component == line.id);
         let own = setup.components.iter().find(|part| part.name == line.id);
         let moving = own.is_some_and(|own| matches!(state(own, progress), State::Moving(..)));
         let key = parts.len() as u64 * 2 + u64::from(moving);
-        let row = item(SharedString::from(format!("part-{}", line.id)), title, line.about.clone(), cx).children(parts);
+        let row = item(SharedString::from(format!("part-{}", line.id)), title, line.about.clone(), cx)
+            .when(at == 0, |row| row.border_t_0())
+            .children(parts);
         settle(SharedString::from(format!("part-slot-{}", line.id)), key, row)
     });
     stack().gap(u(0.)).children(rows.collect::<Vec<_>>()).into_any_element()
@@ -640,6 +684,13 @@ mod tests {
 
     fn read(text: &str) -> Vec<(Shape, String)> {
         blocks(text).into_iter().map(|block| (block.shape, block.text)).collect()
+    }
+
+    #[test]
+    fn a_long_log_is_cut_to_its_newest_whole_lines() {
+        assert_eq!(newest("one\ntwo\nthree", 100), "one\ntwo\nthree");
+        assert_eq!(newest("one\ntwo\nthree", 7), "three");
+        assert_eq!(newest("日本日本", 4), "本");
     }
 
     #[test]

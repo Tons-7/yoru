@@ -52,9 +52,14 @@ plain() {
 plain "$here/linux/install.sh" >"$pack/install.sh"
 plain "$here/linux/uninstall.sh" >"$pack/uninstall.sh"
 plain "$root/LICENSE.md" >"$pack/licenses/LICENSE.md"
-plain "$root/scripts/THIRD-PARTY.txt" >"$pack/licenses/THIRD-PARTY.txt"
-plain "$root/internal/bt/LICENSE" >>"$pack/licenses/THIRD-PARTY.txt"
 cp "$YORU_FFMPEG/licenses/"* "$pack/licenses/"
+if [ -n "${SERVER_LICENSES:-}" ]; then
+    plain "$SERVER_LICENSES" >"$pack/licenses/THIRD-PARTY.txt"
+else
+    plain "$root/scripts/THIRD-PARTY.txt" >"$pack/licenses/THIRD-PARTY.txt"
+    plain "$root/internal/bt/LICENSE" >>"$pack/licenses/THIRD-PARTY.txt"
+    echo "SERVER_LICENSES is not set: this copy lacks the licenses of the server's parts, so it is for testing only." >&2
+fi
 if [ -n "${APP_LICENSES:-}" ]; then
     plain "$APP_LICENSES" >"$pack/licenses/THIRD-PARTY-APP.txt"
 else
@@ -97,6 +102,9 @@ Run it from this folder:
 Or put it in your apps, with yoru: links, for your user only:
     ./install.sh
 
+To keep the settings and downloads of an older Yoru in another folder:
+    ./install.sh /folder/of/the/older/yoru
+
 To remove it: ~/.local/share/yoru/uninstall.sh
 
 It needs glibc $glibc or newer and these libraries, which most desktops have:
@@ -104,13 +112,20 @@ It needs glibc $glibc or newer and these libraries, which most desktops have:
 
 It draws with Vulkan (libvulkan.so.1 and your graphics driver) or OpenGL
 (libEGL.so.1), in a Wayland or X11 session. Decoding on the graphics card needs
-libva.so.2, libva-drm.so.2 and your card's VAAPI driver. Without them the
-processor decodes.
+libva.so.2, libva-drm.so.2 and your card's VAAPI driver; for NVIDIA cards that is
+nvidia-vaapi-driver. Without them the processor decodes.
+
+On a system that is too old for the app, ./yoru still works in your browser.
 
 On Debian and Ubuntu:
     sudo apt install libfontconfig1 libasound2 libxkbcommon0 libxkbcommon-x11-0 \\
         libxcb1 libwayland-client0 libvulkan1 mesa-vulkan-drivers libva-drm2
 On newer Ubuntu and Debian libasound2 is called libasound2t64.
+
+Choosing a folder or file needs a desktop portal with a file picker, such as
+xdg-desktop-portal-gtk. Japanese titles and subtitles need a Japanese font, such
+as Noto Sans CJK:
+    sudo apt install xdg-desktop-portal-gtk fonts-noto-cjk
 
 The licenses are in the folder licenses. FFmpeg's files in lib are LGPL, and you
 may replace them with your own build of the same version.

@@ -99,11 +99,15 @@ impl Core {
         let path = held.path.to_string_lossy().into_owned();
         let session = session_of(&held, start);
         let file = facts::file_of(&session);
+        let picks_kept = std::mem::take(&mut self.picks_kept);
         if self.file != file {
-            (self.quality.sound, self.quality.titles, self.quality.fonts) = (None, None, None);
             let kept = self.kept_delay(&session.title, cx).filter(|kept| *kept != 0.);
-            self.delay = kept.unwrap_or_default();
-            self.run.delay_kept = kept.is_some();
+            if !picks_kept {
+                (self.quality.sound, self.quality.titles) = (None, None);
+                self.delay = kept.unwrap_or_default();
+            }
+            self.quality.fonts = None;
+            self.run.delay_kept = kept == Some(self.delay);
             self.file = file;
         }
         self.scripts.retain(|own| !(SERVED..OWN_FILE).contains(&own.track));

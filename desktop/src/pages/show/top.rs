@@ -182,7 +182,11 @@ fn fact(kind: Fact, words: String, page: &Page, look: &Look, cx: &App) -> AnyEle
         }
         (Fact::Delay, _) => {
             let hint = page.delay.as_ref().map(|delay| delay_hint(delay, &clock())).unwrap_or_default();
-            div().id("delay").tooltip(tip(hint)).child(chip(words, look.wait, cx)).into_any_element()
+            div()
+                .id(SharedString::from(format!("delay {words}")))
+                .tooltip(tip(hint))
+                .child(chip(words, look.wait, cx))
+                .into_any_element()
         }
         (Fact::Season, Some(place)) => link("season", words, place, cx).into_any_element(),
         _ => div().child(words).into_any_element(),
@@ -194,22 +198,51 @@ fn plain(kind: Fact, page: &Page) -> bool {
     !matches!(kind, Fact::Score | Fact::Delay) && !(kind == Fact::Status && airing)
 }
 
-fn facts_that_fit(line: Vec<(Fact, String)>, bare: impl Fn(Fact) -> bool, free: f32) -> Vec<(Fact, String)> {
+type Line = Vec<(Fact, String)>;
+
+fn in_lines(all: Line, wide: impl Fn(&(Fact, String)) -> f32, free: f32) -> Vec<Line> {
+    let (mut lines, mut filled) = (vec![Line::new()], 0.);
+    for fact in all {
+        let wide = wide(&fact);
+        if filled > 0. && filled + wide > free {
+            lines.push(Line::new());
+            filled = 0.;
+        }
+        filled += wide;
+        lines.last_mut().unwrap().push(fact);
+    }
+    lines
+}
+
+fn facts_that_fit(line: Line, bare: impl Fn(Fact) -> bool, free: f32, most: usize) -> Vec<Line> {
     let wide = |(kind, words): &(Fact, String)| {
         let beside = if bare(*kind) { DOT } else { CHIP };
         words.chars().count() as f32 * LETTER + BETWEEN + beside
     };
     let mut kept = line;
+    if most > 1 {
+        let parts =
+            |(kind, words): (Fact, String)| words.split(" · ").map(|part| (kind, part.to_string())).collect::<Vec<_>>();
+        kept = kept.into_iter().flat_map(parts).collect();
+    }
+    let without = |gone: &[Fact]| {
+        let left = kept.iter().filter(|(kind, _)| !gone.contains(kind)).cloned().collect::<Line>();
+        in_lines(left, wide, free)
+    };
+    let mut gone = Vec::new();
     for least in [Fact::Season, Fact::Rewatched, Fact::Format, Fact::Episodes, Fact::Score] {
-        if kept.iter().map(wide).sum::<f32>() > free {
-            kept.retain(|(kind, _)| *kind != least);
+        if without(&gone).len() > most {
+            gone.push(least);
         }
     }
-    kept
-}
-
-fn line_of(page: &Page, episodes: &[Episode], free: f32) -> Vec<(Fact, String)> {
-    facts_that_fit(facts_line(page, episodes, &clock()), |kind| plain(kind, page), free)
+    for back in gone.clone().into_iter().rev() {
+        let fewer: Vec<Fact> = gone.iter().copied().filter(|kind| *kind != back).collect();
+        if without(&fewer).len() <= most {
+            gone = fewer;
+        }
+    }
+    let lines = without(&gone);
+    if most > 1 { lines } else { vec![lines.into_iter().flatten().collect()] }
 }
 
 fn roomy(title: &str, plan: Plan, window: &Window) -> Plan {
@@ -259,29 +292,31 @@ struct Fold {
     shown: f32,
 }
 
-fn facts(page: &Page, episodes: &[Episode], free: f32, cx: &App) -> Div {
+fn facts(page: &Page, episodes: &[Episode], free: f32, most: usize, cx: &App) -> Div {
     let look = look::of(cx).clone();
-    let line = line_of(page, episodes, free);
-    let mut all: Vec<AnyElement> = Vec::new();
-    let mut before = false;
-    for (kind, words) in line {
-        let bare = plain(kind, page);
-        if before && bare {
-            all.push(div().child("·").into_any_element());
+    let all = facts_line(page, episodes, &clock());
+    let lines = facts_that_fit(all, |kind| plain(kind, page), free, most).into_iter().map(|line| {
+        let mut all: Vec<AnyElement> = Vec::new();
+        let mut before = false;
+        for (kind, words) in line {
+            let bare = plain(kind, page);
+            if before && bare {
+                all.push(div().child("·").into_any_element());
+            }
+            before = bare;
+            all.push(fact(kind, words, page, &look, cx));
         }
-        before = bare;
-        all.push(fact(kind, words, page, &look, cx));
-    }
+        div().h(u(plan::FACTS)).flex().items_center().gap(u(BETWEEN)).children(all)
+    });
     div()
         .mt(u(8.))
-        .h(u(24.))
         .flex()
-        .items_center()
-        .gap(u(BETWEEN))
+        .flex_col()
+        .gap(u(plan::FACTS_APART))
         .label_words()
         .whitespace_nowrap()
         .text_color(look.text)
-        .children(all)
+        .children(lines)
 }
 
 fn genres_that_fit(names: &[String], room: f32) -> usize {
@@ -312,7 +347,7 @@ fn genres(page: &Page, room: f32, cx: &App) -> Div {
         .gap(u(8.))
         .body_words()
         .whitespace_nowrap()
-        .overflow_hidden()
+        .overflow_x_hidden()
         .text_color(look.body)
         .children(all)
 }
@@ -428,7 +463,7 @@ impl Top {
                         .child(others),
                 )
             })
-            .child(facts(&page, episodes, plan.free, cx))
+            .child(facts(&page, episodes, plan.free, fits.facts, cx))
             .when(with_genres, |it| it.child(genres(&page, plan.title_width, cx)))
             .children((!plan.under).then(|| self.story(&page, plan, fold, cx)).flatten())
     }
@@ -544,8 +579,15 @@ mod tests {
         };
         let bare = |kind: Fact| !matches!(kind, Fact::Score | Fact::Status | Fact::Delay);
         let kept = |delayed: bool, free: f32| {
-            facts_that_fit(line(delayed), bare, free).into_iter().map(|(kind, _)| kind).collect::<Vec<_>>()
+            let lines = facts_that_fit(line(delayed), bare, free, 1);
+            lines.into_iter().flatten().map(|(kind, _)| kind).collect::<Vec<_>>()
         };
+        let phone = facts_that_fit(line(true), bare, 209., 3);
+        let words = |line: &Line| line.iter().map(|(_, words)| words.as_str()).collect::<Vec<_>>().join(", ");
+        assert_eq!(
+            phone.iter().map(words).collect::<Vec<_>>(),
+            ["★ 8.5, TV, Airing", "Ep 13 Wed, Dec 31", "Ep 13 delayed"]
+        );
         assert_eq!(kept(false, 1355.).len(), 6);
         assert_eq!(kept(false, 628.), [Fact::Score, Fact::Format, Fact::Episodes, Fact::Rewatched, Fact::Status]);
         assert_eq!(kept(false, 436.), [Fact::Score, Fact::Format, Fact::Episodes, Fact::Status]);

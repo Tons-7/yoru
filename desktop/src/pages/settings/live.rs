@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::prelude::*;
 use gpui::{App, Entity, Global, SharedString, Subscription, Window, px};
@@ -7,12 +8,17 @@ use gpui_kit::component::Theme;
 
 use super::own::{self, Own};
 use super::table::own_row;
-use crate::alerts;
 use crate::parts::button::{Button, button};
-use crate::parts::{dock, docked, on_phone};
+use crate::parts::caption::move_lights;
+use crate::parts::{dock, docked, keyboard_open, on_phone};
+use crate::system::motion;
+use crate::{alerts, nav};
 
 const SIZES: std::ops::RangeInclusive<f32> = 0.5..=2.;
 const ALERTS: &str = "alerts-here";
+const NARROWEST: f32 = 320.;
+
+static SHORT: AtomicU32 = AtomicU32::new(0);
 
 type Test = Rc<dyn Fn(&mut App) -> Result<(), SharedString>>;
 
@@ -47,10 +53,11 @@ fn next_size(now: &str, step: i32) -> Option<&'static str> {
 }
 
 pub fn grow(step: i32, cx: &mut App) {
+    let Some(usual) = own_row("own.size").map(|row| row.usual()) else { return };
     let now = here("own.size", cx);
-    let next = if step == 0 { Some("1") } else { next_size(&now, step) };
+    let next = if step == 0 { Some(usual) } else { next_size(&now, step) };
     if let Some(next) = next {
-        let _ = own::set(own::SIZE, if next == "1" { "" } else { next }, cx);
+        let _ = own::set(own::SIZE, if next == usual { "" } else { next }, cx);
     }
 }
 
@@ -60,14 +67,14 @@ struct Live {
     _ear: Subscription,
 }
 
-struct Following(#[allow(dead_code)] Entity<Live>);
+struct Following(Entity<Live>);
 
 impl Global for Following {}
 
 pub fn here(id: &str, cx: &App) -> String {
     let Some(row) = own_row(id) else { return String::new() };
     let kept = own::get(row.key, cx);
-    if row.takes(&kept) { kept } else { row.default.into() }
+    if row.takes(&kept) { kept } else { row.usual().into() }
 }
 
 fn tried_size() -> Option<f32> {
@@ -81,7 +88,23 @@ pub fn size(cx: &App) -> f32 {
     if let Some(size) = tried_size() {
         return size;
     }
-    here("own.size", cx).parse().ok().filter(|size| SIZES.contains(size)).unwrap_or(1.)
+    let size: f32 = here("own.size", cx).parse().ok().filter(|size| SIZES.contains(size)).unwrap_or(1.);
+    within(size * if cfg!(target_os = "android") { motion::now().text } else { 1. }, SHORT.load(Ordering::Relaxed))
+}
+
+fn within(asked: f32, short: u32) -> f32 {
+    if asked <= 1. || short == 0 { asked } else { asked.min((short as f32 / NARROWEST).max(1.)) }
+}
+
+pub fn keep_readable(window: &Window, cx: &mut App) {
+    if !on_phone() || keyboard_open() {
+        return;
+    }
+    let whole = window.viewport_size();
+    let short = f32::from(whole.width.min(whole.height)) as u32;
+    if SHORT.swap(short, Ordering::Relaxed) != short {
+        cx.defer(follow_comfort);
+    }
 }
 
 fn at_the_bottom(cx: &App) -> bool {
@@ -92,12 +115,19 @@ pub fn fit(window: &mut Window, cx: &App) {
     window.set_rem_size(px(16. * size(cx)));
 }
 
+fn place_lights(window: &Window, cx: &App) {
+    if nav::known(cx).is_some_and(|yoru| yoru.read(cx).holds(window)) {
+        move_lights(size(cx), window);
+    }
+}
+
 fn fit_all(cx: &mut App) {
     Theme::global_mut(cx).font_size = px(16. * size(cx));
     cx.defer(|cx| {
         for window in cx.windows() {
             let _ = window.update(cx, |_, window, cx| {
                 fit(window, cx);
+                place_lights(window, cx);
                 window.refresh();
             });
         }
@@ -108,8 +138,22 @@ fn wish(motion: &str) -> ReduceMotionPreference {
     match motion {
         "on" => ReduceMotionPreference::Reduce,
         "off" => ReduceMotionPreference::Allow,
-        _ => ReduceMotionPreference::System,
+        _ if !cfg!(target_os = "android") => ReduceMotionPreference::System,
+        _ if motion::now().still => ReduceMotionPreference::Reduce,
+        _ => ReduceMotionPreference::Allow,
     }
+}
+
+pub fn follow_comfort(cx: &mut App) {
+    let Some(live) = cx.try_global::<Following>().map(|following| following.0.clone()) else { return };
+    live.update(cx, |live, cx| {
+        set_reduce_motion_preference(wish(&live.motion), cx);
+        let size = size(cx);
+        if live.size != size {
+            live.size = size;
+            fit_all(cx);
+        }
+    });
 }
 
 impl Live {
@@ -153,8 +197,14 @@ mod tests {
     fn a_step_in_size_stays_inside_the_choices() {
         assert_eq!(next_size("1", 1), Some("1.1"));
         assert_eq!(next_size("1", -1), Some("0.9"));
-        assert_eq!(next_size("1.5", 1), Some("1.5"));
+        assert_eq!(next_size("2", 1), Some("2"));
         assert_eq!(next_size("0.8", -1), Some("0.8"));
         assert_eq!(next_size("7", 1), None);
+    }
+
+    #[test]
+    fn a_large_size_leaves_a_phone_its_way_back_to_settings() {
+        assert_eq!((within(1.5, 360), within(1.5, 800), within(1.5, 0)), (1.125, 1.5, 1.5));
+        assert_eq!((within(1.5, 280), within(0.8, 360)), (1., 0.8));
     }
 }

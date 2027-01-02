@@ -10,7 +10,11 @@ use crate::server::devices::{Firewall, FirewallStatus};
 use crate::server::downloads::Cache;
 use crate::server::episodes::SkipFinder;
 use crate::server::settings::{Account, Prefs, Profile, Tracker};
-use crate::server::system::{Component, GpuVideo, Install, InstallStage, Job, Setup, Startup, Update, UpdateStage};
+use crate::server::system::{
+    Component, GpuVideo, Install, InstallStage, Job, Setup, Since, Startup, Update, UpdateStage,
+};
+
+pub const NEXT: &str = "2027.01.01.1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -629,6 +633,12 @@ pub fn news_since<'a>(updated_from: &'a str, seen: &'a str) -> Option<&'a str> {
     (!updated_from.is_empty()).then_some(from)
 }
 
+pub fn has_unseen(since: &Since, facts: &Facts) -> bool {
+    let seen = facts.prefs.map(|prefs| prefs.word("settings.new_seen")).unwrap_or_default();
+    let from = news_since(&since.updated_from, seen).filter(|_| seen != since.current);
+    from.is_some_and(|from| !news(from, facts).is_empty())
+}
+
 pub fn newer(one: &str, other: &str) -> bool {
     let parts = |version: &str| version.split('.').map(|n| n.parse().unwrap_or(f64::NAN)).collect::<Vec<f64>>();
     let (one, other) = (parts(one), parts(other));
@@ -861,8 +871,40 @@ fn every(seconds: f64) -> String {
 }
 
 const HERE_ONLY: &str = "Changed on the computer Yoru runs on.";
+const USES_THE_PC: &str = "This device already uses the PC's setup.";
 const NEEDS_AHEAD: &str = "Needs Download ahead while watching.";
+const NEEDS_NEXT: &str = "Needs Auto next episode.";
+
+fn needs(there: bool, why: &'static str) -> Open {
+    if there { Open::Yes } else { Open::Off(why) }
+}
+
+fn here_is<'a>(facts: &'a Facts, key: &str) -> &'a str {
+    facts.device.and_then(|device| device.get(key)).map_or("", String::as_str)
+}
+
+fn sharper_on(facts: &Facts) -> bool {
+    facts.on("playback.anime4k") || ["light", "balanced", "full"].contains(&here_is(facts, "yoru.anime4k"))
+}
+
+fn smooth_needs(facts: &Facts) -> Option<&'static str> {
+    if cfg!(target_os = "android") || facts.elsewhere() {
+        return None;
+    }
+    let name = if cfg!(windows) { "motion" } else { "flyhigh" };
+    let missing = facts.setup?.components.iter().any(|part| part.name == name && !part.present);
+    missing.then_some("It isn't working yet. Get its files in Settings, About, under Programs Yoru uses.")
+}
+
+fn smooth_on(facts: &Facts) -> bool {
+    facts.on("playback.smooth") || here_is(facts, "yoru.smooth") == "on"
+}
 const NOT_READ_YET: &str = "Not read yet.";
+const THEME_WORDS: &str = if cfg!(target_os = "android") {
+    "colour color accent appearance look dark blurple violet moon sakura tide black white hex wallpaper material you"
+} else {
+    "colour color accent appearance look dark blurple violet moon sakura tide black white custom picker hex"
+};
 const SKIPS: Pairs = &[("off", "Off"), ("button", "Button"), ("auto", "Auto")];
 const LOUDER_VOICE: Pairs = &[("off", "Off"), ("medium", "Medium (+6 dB)"), ("high", "High (+12 dB)")];
 const LOUDER: Pairs = &[("off", "Off"), ("medium", "Medium (twice as loud)"), ("high", "High (four times)")];
@@ -964,9 +1006,9 @@ fn finder_hint(facts: &Facts) -> String {
 fn jimaku_hint(facts: &Facts) -> String {
     match (facts.jimaku, facts.elsewhere()) {
         (None, _) => "Japanese subtitles in the player, from jimaku.cc.",
-        (Some(true), true) => "Set on the PC. Jimaku's files show in the player's subtitles menu.",
+        (Some(true), true) => "Set on the PC. Jimaku's files show in the player's Audio & subtitles.",
         (Some(false), true) => "Add a Jimaku key on the PC.",
-        (Some(true), false) => "Saved. Jimaku's files show in the player's subtitles menu.",
+        (Some(true), false) => "Saved. Jimaku's files show in the player's Audio & subtitles.",
         (Some(false), false) => "Paste an API key from jimaku.cc for Japanese subtitles in the player.",
     }
     .into()
@@ -1108,13 +1150,17 @@ fn close_hint(facts: &Facts) -> String {
             "Downloads and your other devices keep going. Open Yoru again to get back to it, or exit it in the \
              profile menu."
         }
-        _ if facts.mac => {
-            "Downloads and your other devices stop when you quit the window with ⌘Q. Its red button leaves Yoru \
-             running."
-        }
-        _ => "Downloads and your other devices stop with it.",
+        _ => "Downloads, alerts and your other devices stop with it.",
     }
     .into()
+}
+
+pub fn alerts_reach(stays: bool) -> &'static str {
+    match stays {
+        _ if cfg!(target_os = "android") => "Also with Yoru closed.",
+        true => "Also with the window closed, while Yoru keeps running.",
+        false => "Only while Yoru is open. It can keep running with its window closed.",
+    }
 }
 
 fn startup_hint(facts: &Facts) -> String {
@@ -1144,7 +1190,7 @@ fn ahead_hint(facts: &Facts) -> String {
     if facts.on("cache.prefetch_next") && budget > 0. && budget < 2. * largest {
         let budget = size(budget);
         return format!(
-            "Downloads whole episodes while one plays. Skips one that doesn't fit your {budget} storage budget."
+            "Downloads whole episodes while one plays. Skips one that doesn't fit the {budget} for watched episodes."
         );
     }
     "Downloads whole episodes while one plays. Leave off on a slow line.".into()
@@ -1324,7 +1370,7 @@ fn pair_hint(facts: &Facts) -> String {
         return "Pair new devices on the computer running Yoru.".into();
     }
     let address = pair_address(facts).unwrap_or_default();
-    format!("On a TV or console, open {address}: it shows a code to type here.")
+    format!("Type the code the Yoru app shows. A TV or console shows one at {address}.")
 }
 
 fn mobile_choices(alone: bool) -> Vec<Choice> {
@@ -1349,7 +1395,7 @@ fn link_hint(facts: &Facts) -> String {
         (true, _) if access.urls.is_empty() => {
             "This computer has no home-network address (not on Wi-Fi or Ethernet, or only on a VPN)."
         }
-        (true, _) => "Scan, or open this on the device:",
+        (true, _) => "Scan with the phone's camera to open the Yoru app or the browser. Or open this on the device:",
         (_, false) => "Devices open Yoru through a proxy on the computer it runs on.",
         _ if access.proxy.is_some() => "Only this computer, and the proxy on it, can open Yoru right now.",
         _ => "Only this computer can open Yoru right now.",
@@ -1362,7 +1408,10 @@ fn link_notes(facts: &Facts) -> Vec<Note> {
     if access.urls.iter().any(|url| url.starts_with("https:")) {
         return Vec::new();
     }
-    note(Tone::Waiting, "If this computer's address changes, phones must scan again. A DuckDNS name below avoids that.")
+    note(
+        Tone::Waiting,
+        "If this computer's address changes, phones must scan again. A DuckDNS name below avoids that in the browser.",
+    )
 }
 
 fn proxy_hint(facts: &Facts) -> String {
@@ -1497,8 +1546,25 @@ fn newest(update: &Update) -> &str {
     update.latest.as_ref().map_or("", |latest| &latest.version)
 }
 
+pub fn newer_phone_app(update: &Update, own: &str) -> Option<(String, String)> {
+    if update.by_link {
+        let latest = update.latest.as_ref().filter(|latest| update.available && !latest.url.is_empty())?;
+        return Some((latest.version.clone(), latest.url.clone()));
+    }
+    let there = if newer(newest(update), &update.current) { newest(update) } else { &update.current };
+    let link = || format!("https://github.com/Tons-7/yoru/releases/download/v{there}/yoru-phone.apk");
+    newer(there, own).then(|| (there.to_string(), link()))
+}
+
 pub fn update_percent(update: &Update) -> Option<i64> {
     (update.total > 0).then(|| (update.bytes as f64 / update.total as f64 * 100.).round() as i64)
+}
+
+fn not_checked(error: &str, again: &str) -> String {
+    if error.starts_with("Get \"") {
+        return format!("Couldn't check for updates{again}. GitHub didn't answer.");
+    }
+    format!("Couldn't check for updates{again}: {}.", error.trim_end_matches('.'))
 }
 
 fn update_line(facts: &Facts) -> String {
@@ -1520,10 +1586,14 @@ fn update_line(facts: &Facts) -> String {
         UpdateStage::Failed => update.error.clone(),
         _ if update.available && refused_to_start(update) => update.error.clone(),
         _ if update.available && update.latest.is_some() => format!("{} is available", newest(update)),
-        _ if !update.check_error.is_empty() => format!("Could not check: {}", update.check_error),
-        _ if !update.checked_at.is_empty() => "Up to date".into(),
-        _ => "Not checked yet".into(),
+        _ if !update.check_error.is_empty() => running(update, &not_checked(&update.check_error, "")),
+        _ if !update.checked_at.is_empty() => running(update, "Up to date"),
+        _ => running(update, "Not checked yet"),
     }
+}
+
+fn running(update: &Update, state: &str) -> String {
+    if update.current.is_empty() { state.into() } else { format!("Yoru {} · {state}", update.current) }
 }
 
 fn update_hint(facts: &Facts) -> String {
@@ -1532,8 +1602,11 @@ fn update_hint(facts: &Facts) -> String {
         return "To update, install a newer Yoru over this one.".into();
     }
     let mut parts = Vec::new();
+    if update.by_link && update.available {
+        parts.push("It downloads in your browser. Open it there to install it over this one.".into());
+    }
     if update.available && !update.check_error.is_empty() {
-        parts.push(format!("Could not check again: {}.", update.check_error));
+        parts.push(not_checked(&update.check_error, " again"));
     }
     if let Some(at) = unix(&update.checked_at) {
         let did = if update.check_error.is_empty() { "Checked" } else { "Tried" };
@@ -1552,12 +1625,17 @@ pub enum UpdateStep {
     Check,
     Download,
     Restart,
+    Fetch,
 }
 
 pub fn update_buttons(update: &Update) -> Vec<(UpdateStep, String, bool)> {
     let busy = update.changing();
     let mut buttons = vec![(UpdateStep::Check, "Check now".to_string(), !busy)];
     if !update.available {
+        return buttons;
+    }
+    if update.by_link {
+        buttons.push((UpdateStep::Fetch, format!("Get {}", newest(update)), true));
         return buttons;
     }
     buttons.push(match update.stage {
@@ -1812,7 +1890,7 @@ pub fn folders(facts: &Facts) -> Vec<Line> {
     vec![
         line("data", "History and settings", "What you watched, your lists and every choice in Settings.".into()),
         line("cache", "Episodes", episodes),
-        line("bin", "Programs", "The player engine and the other parts from Essentials.".into()),
+        line("bin", "Programs", "The player and the other programs Yoru uses.".into()),
         line("own", "Your own files", own),
     ]
 }
@@ -1859,7 +1937,7 @@ fn in_use_hint(facts: &Facts) -> String {
     facts.cache.map_or_else(|| "Loading…".into(), told)
 }
 
-pub static GROUPS: [Group; 42] = [
+pub static GROUPS: [Group; 43] = [
     Group::new(
         Tab::Playback,
         "Automatic",
@@ -1890,8 +1968,9 @@ pub static GROUPS: [Group; 42] = [
             )
             .told(|f| {
                 let hint = "After this many episodes untouched, Auto next stops and asks.";
-                text(f.on("playback.autonext"), hint, "Needs Auto next episode.")
+                text(f.on("playback.autonext"), hint, NEEDS_NEXT)
             })
+            .open(|f| needs(f.on("playback.autonext"), NEEDS_NEXT))
             .under(),
             switch(
                 "playback.ask_score",
@@ -2026,7 +2105,7 @@ pub static GROUPS: [Group; 42] = [
         )
         .told(|f| {
             let on = "The TV shows them as here, signs included. Needs the episode downloaded.";
-            text(f.on("cast.burn_subtitles"), on, "The TV shows plain text, without fonts and signs.")
+            text(f.on("cast.burn_subtitles"), on, "Off: the TV shows plain text. Turn on to keep fonts and signs.")
         })],
     ),
     Group::new(
@@ -2038,7 +2117,7 @@ pub static GROUPS: [Group; 42] = [
             choice(
                 "audio.prefer",
                 "sub",
-                &[("sub", "Subbed"), ("dub", "Dubbed"), ("either", "Either")],
+                &[("sub", "Japanese"), ("dub", "English dub"), ("either", "Either")],
                 "Audio preference",
                 "",
                 "sub dub dubbed subbed language japanese english whichever is ready first",
@@ -2121,7 +2200,7 @@ pub static GROUPS: [Group; 42] = [
                 Kind::Choice,
                 "Theme",
                 "",
-                "colour color accent appearance look dark blurple violet moon sakura tide black white custom picker hex",
+                THEME_WORDS,
             )
             .kept(Kept::Server("display.theme"))
             .buttons(&["Change", "Done"])
@@ -2157,7 +2236,7 @@ pub static GROUPS: [Group; 42] = [
                     ("off", "Off"),
                 ],
                 "Hide spoilers",
-                "Blurs unwatched episodes and hides their titles. An episode's ⋯ menu shows it.",
+                "Blurs unwatched episodes and hides their titles. Press an episode's name to see it.",
                 "spoilers blur hide titles synopsis thumbnails",
             ),
         ],
@@ -2205,7 +2284,7 @@ pub static GROUPS: [Group; 42] = [
     Group::new(
         Tab::Sound,
         "Sound",
-        "On every device, in the browser, mpv and VLC. Also in the player's sound menu.",
+        "On every device, in the browser, mpv and VLC. Also in the player, under Settings, Sound.",
         "",
         &[
             choice("playback.voice", "off", LOUDER_VOICE, "Voice boost", "", "dialogue speech clear").told(voice_hint),
@@ -2268,6 +2347,7 @@ pub static GROUPS: [Group; 42] = [
                 let mode = f.word("playback.anime4k_mode");
                 ANIME4K_MODES.iter().find(|(id, _)| *id == mode).map_or("", |(_, hint)| hint).into()
             })
+            .open(|f| needs(sharper_on(f), "Needs Sharper picture."))
             .under(),
             choice(
                 "playback.anime4k_size",
@@ -2335,7 +2415,8 @@ pub static GROUPS: [Group; 42] = [
                 "Adds frames for smoother motion. Phones stay off unless turned on there.",
                 "frame generation interpolation fps flyhigh 60fps",
             )
-            .since("2026.11.09"),
+            .since("2026.11.09")
+            .noted(|f| warned(smooth_needs(f), smooth_on(f))),
             choice(
                 "playback.smooth_rate",
                 "auto",
@@ -2344,6 +2425,7 @@ pub static GROUPS: [Group; 42] = [
                 "Even steps of each episode's frame rate, at most 120 fps.",
                 "smooth motion frame generation fps",
             )
+            .open(|f| needs(smooth_on(f), "Needs Smooth motion."))
             .under(),
             switch(
                 "playback.smooth_held",
@@ -2352,6 +2434,7 @@ pub static GROUPS: [Group; 42] = [
                 "Smooths characters too, not just the camera. Fast moves can look blurry.",
                 "smooth motion frame generation cadence twos",
             )
+            .open(|f| needs(smooth_on(f), "Needs Smooth motion."))
             .under(),
         ],
     )
@@ -2616,8 +2699,8 @@ pub static GROUPS: [Group; 42] = [
             .read(|f| (f.kept_here("yoru.notify.desktop") != "0").to_string())
             .told(|f| {
                 let off = "Nothing alerts you until New episode alerts is on.";
-                let closed = "A new episode shows on this device, even with Yoru closed.";
-                text(f.word("notify.enabled") == "false", off, closed)
+                let reach = alerts_reach(f.word("window.on_close") == "tray");
+                text(f.word("notify.enabled") == "false", off, reach)
             })
             .native("One switch and Send a test: Windows asks for no permission, HTTPS or installing."),
             choice(
@@ -2639,7 +2722,7 @@ pub static GROUPS: [Group; 42] = [
             .kept(Kept::Request("/api/sites"))
             .buttons(&["Test", "Add", "Move up", "Remove"])
             .fixed(&[("nyaa", "Nyaa-style"), ("tokyotosho", "TokyoTosho")])
-            .example("https://…")
+            .example("example.org")
             .told(|f| {
                 let here = "Yoru ships with no torrent sites. Add one below: its feed type and address.";
                 text(f.elsewhere(), "No release sites yet. Add one on the computer Yoru runs on.", here)
@@ -2733,7 +2816,7 @@ pub static GROUPS: [Group; 42] = [
                 "cellular wifi metered data",
             )
             .open(|_| if crate::here::alone() { Open::Yes } else { Open::No("Only on a phone.") })
-            .since("2026.12.30"),
+            .since(NEXT),
             choice(
                 "downloads.parallel",
                 "1",
@@ -2758,10 +2841,10 @@ pub static GROUPS: [Group; 42] = [
             choice(
                 "quality.prefer",
                 "best",
-                &[("best", "Best available"), ("720p", "Up to 720p"), ("480p", "Up to 480p")],
+                &[("best", "Best there is"), ("720p", "Up to 720p"), ("480p", "Up to 480p")],
                 "Preferred quality",
                 "",
-                "resolution 1080p 720p 480p quality data saver",
+                "resolution 1080p 720p 480p quality data saver best available",
             )
             .told(|f| {
                 let limited = "The best release up to this; a bigger one only when nothing smaller exists.";
@@ -2970,10 +3053,10 @@ pub static GROUPS: [Group; 42] = [
             choice(
                 "cache.autodelete",
                 "off",
-                &[("off", "Off"), ("now", "Right after watching"), ("keep2", "Once two more are watched")],
+                &[("off", "Leave it"),("keep2", "After two"), ("now", "Right away")],
                 "Auto-delete watched",
                 "",
-                "remove clean up tidy",
+                "remove clean up tidy off keep it leave right after watching once two more are watched",
             )
             .told(|f| {
                 match f.word("cache.autodelete") {
@@ -2992,7 +3075,7 @@ pub static GROUPS: [Group; 42] = [
             )
             .under()
             .open(|f| match f.word("cache.autodelete") {
-                "" | "off" => Open::No("Needs Auto-delete watched."),
+                "" | "off" => Open::No("Only when finished episodes are deleted."),
                 _ => Open::Yes,
             }),
         ],
@@ -3035,6 +3118,23 @@ pub static GROUPS: [Group; 42] = [
             .noted(folder_notes)],
     )
     .open(|f| once_known(f.setup)),
+    Group::new(
+        Tab::Devices,
+        "Your other devices",
+        "",
+        "",
+        &[row(
+            "copy-setup",
+            Kind::Action,
+            "Copy setup between devices",
+            "Release sites, AniList, settings and list, once. Each device then goes on by itself.",
+            "transfer move sync import send new phone pc computer jimaku accounts torrents",
+        )
+        .kept(Kept::Request("/api/carry"))
+        .buttons(&["Start"])
+        .open(|f| needs(!f.elsewhere(), USES_THE_PC))
+        .since(NEXT)],
+    ),
     Group::new(
         Tab::Devices,
         "Watch on your phone or TV",
@@ -3201,7 +3301,7 @@ pub static GROUPS: [Group; 42] = [
             choice(
                 "window.mode",
                 "fullscreen",
-                &[("fullscreen", "Fullscreen"), ("maximized", "Maximized")],
+                &[("fullscreen", "Full screen"), ("maximized", "Maximised")],
                 "Open Yoru",
                 "",
                 "window fullscreen maximized",
@@ -3445,7 +3545,7 @@ pub const UNLISTED: [Unlisted; 18] = [
         &[("1", "Next episode"), ("2", "Next 2 episodes")],
         "Saved with Download ahead while watching.",
     ),
-    unlisted(Kept::Server("subtitle.delay"), "", &[], "One show's delay, kept from the player's subtitles menu."),
+    unlisted(Kept::Server("subtitle.delay"), "", &[], "One show's delay, kept from the player's Audio & subtitles."),
     unlisted(Kept::Server("schedule.mine"), "false", ON_OFF, "Schedule: only shows on the list."),
     unlisted(Kept::Server("recent.mine"), "false", ON_OFF, "Recently released: only shows on the list."),
     unlisted(Kept::Server("autodownload.want"), "", &[], "One show's episode to download once it is out."),
@@ -3463,7 +3563,7 @@ pub const UNLISTED: [Unlisted; 18] = [
         Kept::Device("yoru.player.subScale"),
         "1",
         &[("0.75", "XS"), ("0.9", "S"), ("1", "M"), ("1.15", "L"), ("1.3", "XL"), ("1.5", "XXL")],
-        "Subtitle size, in the player's subtitles menu.",
+        "Subtitle size, in the player's Audio & subtitles.",
     ),
     unlisted(
         Kept::Device("yoru.anime4k"),
@@ -4128,7 +4228,7 @@ pub fn recheck_word(checking: bool, still_down: bool) -> &'static str {
 mod tests {
     use super::*;
     use crate::server::settings::Range;
-    use crate::server::system::Notes;
+    use crate::server::system::{Latest, Notes};
 
     fn prefs(values: &[(&str, &str)]) -> Prefs {
         let kept = values.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
@@ -4137,6 +4237,26 @@ mod tests {
 
     fn titles(sections: &[Section]) -> Vec<&str> {
         sections.iter().flat_map(|section| &section.items).map(|item| item.title.as_str()).collect()
+    }
+
+    #[test]
+    fn a_failed_update_check_is_told_without_the_address() {
+        let offline = "Get \"https://api.github.com/repos\": dial tcp: lookup api.github.com: no such host";
+        assert_eq!(not_checked(offline, ""), "Couldn't check for updates. GitHub didn't answer.");
+        let busy = not_checked("github: HTTP 503", " again");
+        assert_eq!(busy, "Couldn't check for updates again: github: HTTP 503.");
+    }
+
+    #[test]
+    fn the_running_version_is_always_told() {
+        let line = |checked_at: &str, check_error: &str| {
+            let (current, checked_at) = ("2027.01.01".into(), checked_at.into());
+            let update = Update { current, checked_at, check_error: check_error.into(), ..Update::default() };
+            update_line(&Facts { update: Some(&update), ..Facts::default() })
+        };
+        assert_eq!(line("", ""), "Yoru 2027.01.01 · Not checked yet");
+        assert_eq!(line("2027-01-02T08:00:00Z", ""), "Yoru 2027.01.01 · Up to date");
+        assert!(line("2027-01-02T08:00:00Z", "HTTP 503").starts_with("Yoru 2027.01.01 · Couldn't check"));
     }
 
     #[test]
@@ -4181,6 +4301,30 @@ mod tests {
         assert_eq!(open("cache.autodelete_downloads"), Open::Yes);
         assert_eq!(open("cache.prefetch_sequel"), Open::Off(NEEDS_AHEAD));
         assert!(matches!(open("discord.everywhere"), Open::No(_)));
+        assert_eq!(open("playback.still_watching"), Open::Off(NEEDS_NEXT));
+        for id in ["playback.anime4k_mode", "playback.smooth_rate", "playback.smooth_held"] {
+            assert!(matches!(open(id), Open::Off(why) if why.starts_with("Needs S")), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_setup_is_copied_only_where_yoru_itself_runs() {
+        let open = |host| {
+            let access = Access { host, ..Access::default() };
+            Row::find("copy-setup").unwrap().open_for(&Facts { access: Some(&access), ..Facts::default() })
+        };
+        assert_eq!((open(true), open(false)), (Open::Yes, Open::Off(USES_THE_PC)));
+        assert!(titles(&search("copy setup", &Facts::default())).contains(&"Copy setup between devices"));
+    }
+
+    #[test]
+    fn a_choice_made_on_this_device_opens_its_rows_too() {
+        let saved = prefs(&[("playback.smooth", "true")]);
+        let device: BTreeMap<String, String> = [("yoru.anime4k".to_string(), "balanced".to_string())].into();
+        let facts = Facts { prefs: Some(&saved), device: Some(&device), ..Facts::default() };
+        for id in ["playback.anime4k_mode", "playback.smooth_rate", "playback.smooth_held"] {
+            assert_eq!(Row::find(id).unwrap().open_for(&facts), Open::Yes, "{id}");
+        }
     }
 
     #[test]
@@ -4325,8 +4469,29 @@ mod tests {
     }
 
     #[test]
+    fn new_settings_stop_asking_once_they_are_seen() {
+        let since = Since { current: "2027.01.01".into(), updated_from: "2026.10.30".into() };
+        let unseen = |since: &Since, seen: &str| {
+            let prefs = prefs(&[("settings.new_seen", seen)]);
+            has_unseen(since, &Facts { prefs: Some(&prefs), ..Facts::default() })
+        };
+        assert!(unseen(&since, "") && unseen(&since, "2026.10.30") && unseen(&since, "2026.10.25"));
+        assert!(!unseen(&since, "2027.01.01"));
+        assert!(!unseen(&Since { updated_from: String::new(), ..since }, ""));
+    }
+
+    #[test]
     fn news_show_once_for_each_version() {
         let notes = Notes { notes: "- New".into(), ..Notes::default() };
+        let newest = Latest { version: "3".into(), url: "link".into(), ..Latest::default() };
+        let on_pc = Update { current: "2".into(), latest: Some(newest), available: true, ..Update::default() };
+        assert_eq!(newer_phone_app(&on_pc, "3"), None);
+        assert!(newer_phone_app(&on_pc, "2").is_some_and(|(version, link)| version == "3" && link.contains("/v3/")));
+        let own = Update { by_link: true, ..on_pc };
+        assert_eq!(newer_phone_app(&own, "2"), Some(("3".into(), "link".into())));
+        assert_eq!(update_buttons(&own)[1], (UpdateStep::Fetch, "Get 3".into(), true));
+        assert_eq!(newer_phone_app(&Update { available: false, ..own }, "2"), None);
+        assert_eq!(newer_phone_app(&Update { current: "dev".into(), ..Update::default() }, "2"), None);
         let mut update = Update { current: "2".into(), updated_from: "1".into(), ..Update::default() };
         assert_eq!(whats_new(&update, ""), None);
         update.whats_new = vec![notes];

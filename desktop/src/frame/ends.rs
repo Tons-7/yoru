@@ -8,12 +8,13 @@ use super::Frame;
 use crate::look::{self, Class, u};
 use crate::parts::button::icon_button;
 use crate::parts::glide::Glide;
-use crate::parts::{DOCK_ROOM, Space, below, docked, on_phone, toast};
+use crate::parts::{DOCK, DOCK_ROOM, DOCK_UNDER, DOCK_WIDE, EDGE, Space, TARGET, below, docked, on_phone, toast};
 use crate::player::device;
 
-const EDGE: f32 = 24.;
 const CORNER: f32 = 16.;
 const FAR: f32 = 4.;
+const PAIR: f32 = 2. * TARGET + 3.;
+const ONE_MORE: f32 = 74.;
 const COMES: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +44,11 @@ fn place(rolls: &[Roll]) -> Option<Place> {
 
 fn far(rolls: &[Roll]) -> bool {
     rolls.iter().any(|roll| roll.window > 0. && roll.seen > roll.window * FAR)
+}
+
+fn fits_beside(page: f32, room: bool) -> bool {
+    let bar = if room { DOCK_WIDE } else { DOCK_WIDE - ONE_MORE };
+    (page - bar) / 2. >= CORNER + PAIR + CORNER
 }
 
 fn measured(glide: &Glide) -> Roll {
@@ -75,10 +81,18 @@ impl Frame {
         let rolls: Vec<Roll> = self.page()?.rolls(cx).iter().map(measured).collect();
         let place = place(&rolls).filter(|_| !on_phone() || far(&rolls))?;
         let look = look::of(cx).clone();
-        let small = Space::of(window).class == Class::S;
+        let space = Space::of(window);
+        let small = space.class == Class::S;
         let bar = if docked() { DOCK_ROOM } else { 0. };
         let player = below(cx) > bar && !device::of(cx).corner().left();
-        let above = if player || small { below(cx) + 8. } else { CORNER };
+        let flat = docked() && !on_phone() && !player && fits_beside(space.page, self.session.read(cx).inside());
+        let above = if flat {
+            DOCK_UNDER + (DOCK - TARGET) / 2. - 1.
+        } else if player || small {
+            below(cx) + 8.
+        } else {
+            CORNER
+        };
         let button = |id, sign, name, bottom: bool, there: bool, cx: &mut Context<Self>| {
             icon_button(id, sign, name).off(there.then(SharedString::default)).on_click(cx.listener(
                 move |frame, _, window, cx| {
@@ -98,7 +112,7 @@ impl Frame {
             .on_any_mouse_down(|_, window, _| window.prevent_default())
             .block_mouse_except_scroll()
             .flex()
-            .flex_col()
+            .when(!flat, |all| all.flex_col())
             .items_center()
             .rounded_full()
             .bg(if look.plain { look.page } else { look.float.opacity(0.97) })
@@ -107,7 +121,11 @@ impl Frame {
             .shadow(look.floating())
             .child(button("to-top", "chevron-up", "Scroll to top", false, place.top, cx))
             .when(!on_phone(), |all| {
-                all.child(div().w(u(20.)).h(gpui::px(1.)).bg(look.line)).child(button(
+                let line = match flat {
+                    true => div().w(gpui::px(1.)).h(u(20.)),
+                    false => div().w(u(20.)).h(gpui::px(1.)),
+                };
+                all.child(line.bg(look.line)).child(button(
                     "to-bottom",
                     "chevron-down",
                     "Scroll to bottom",
@@ -147,6 +165,12 @@ mod tests {
         assert_eq!(place(&[roll(400., 600.)]), Some(Place { top: false, bottom: false }));
         assert_eq!(place(&[]), None);
         assert!(!far(&[roll(3900., 9000.)]) && far(&[roll(4100., 9000.)]));
+    }
+
+    #[test]
+    fn they_lie_beside_the_bottom_bar_where_there_is_room() {
+        assert!(fits_beside(900., false) && fits_beside(760., false) && fits_beside(900., true));
+        assert!(!fits_beside(700., false) && !fits_beside(760., true));
     }
 
     #[test]

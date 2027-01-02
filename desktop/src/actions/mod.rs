@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 mod info;
+mod later;
 mod list_panel;
 mod many;
 mod on_device;
@@ -15,13 +16,16 @@ mod this_show;
 
 use gpui::{App, ClipboardItem, Keystroke, SharedString, Window};
 
+#[cfg(target_os = "android")]
+pub use info::closed_info;
 pub use info::{about, info_card, watch_pointer};
+pub use later::{Plan, Set, drop_plan, plan_panel, start_plan};
 pub use list_panel::{Focus, list_panel};
 pub use on_device::open_list as open_device_list;
 pub use pc::remove as remove_downloads;
 pub use picked::{Picked, bar};
 pub use releases::{Choose, choose_release};
-pub use send::{pref_change, remember_alert};
+pub use send::{keep_listed, offer_unmarked, pref_change, remember_alert, switch_downloads};
 pub use table::{Action, Offer, heard, line_of, offer, opens_menu, order};
 pub use things::{Download, Episode, Episodes, In, Loaded, Show, Thing, clock};
 pub use this_show::{this_show, when_filler_changes};
@@ -199,7 +203,22 @@ fn downloads(show: &Show, cx: &App) -> Vec<Item> {
         let show = show.clone();
         Item::run(words, move |window, cx| get(&show, 0, numbers.clone(), window, cx))
     };
-    runs(&left, &out).into_iter().map(item).collect()
+    let all = runs(&left, &out);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let set = |(words, numbers): &(String, Vec<i64>)| Set {
+        words: words.clone().into(),
+        numbers: numbers.clone(),
+        ..Set::default()
+    };
+    let plan = Plan { sets: all.iter().map(set).collect(), ..Plan::of(show, 0, Vec::new()) };
+    let own = show.clone();
+    let later = Item::run("Later…", move |window, cx| {
+        let at = info::place_of(&Thing::Show(own.clone()), window, cx);
+        plan_panel(plan.clone(), at, None, window, cx);
+    });
+    all.into_iter().map(item).chain([Item::line(), later.icon("calendar-clock")]).collect()
 }
 
 pub fn get(show: &Show, season: i64, numbers: Vec<i64>, window: &mut Window, cx: &mut App) {
@@ -249,6 +268,14 @@ pub fn run_at(action: Action, thing: &Thing, at: Option<At>, window: &mut Window
             list_panel(show, at, focus, window, cx);
             return;
         }
+        (Action::Later, _) => {
+            let at = at.unwrap_or_else(|| info::place_of(thing, window, cx));
+            info::close_info(window, cx);
+            if let Some(plan) = planned(thing, cx) {
+                plan_panel(plan, at, None, window, cx);
+            }
+            return;
+        }
         _ => info::close_info(window, cx),
     }
     match thing {
@@ -256,6 +283,18 @@ pub fn run_at(action: Action, thing: &Thing, at: Option<At>, window: &mut Window
         Thing::Episode(it) => run_episode(action, it, window, cx),
         Thing::Download(it) => run_download(action, it, window, cx),
         _ => many::run(action, thing, at, window, cx),
+    }
+}
+
+fn planned(thing: &Thing, cx: &App) -> Option<Plan> {
+    match thing {
+        Thing::Show(show) => {
+            let show = show.now(cx);
+            table::next_out(&show).map(|episode| Plan::of(&show, 0, vec![episode]))
+        }
+        Thing::Episode(it) => Some(Plan::of(&it.show, it.season, vec![it.number])),
+        Thing::Episodes(some) => Some(Plan::of(&some.show, some.season, some.numbers.clone())),
+        _ => None,
     }
 }
 
@@ -351,11 +390,11 @@ fn run_episode(action: Action, it: &Episode, window: &mut Window, cx: &mut App) 
         }
         Action::Keep => {
             let rows = table::rows_of(it, cx);
-            let keep = !rows.first().is_some_and(|row| row.kept);
+            let keep = !rows.iter().find(|row| row.finished()).is_some_and(|row| row.kept);
             pc::keep(&rows, keep, cx);
         }
         Action::ShowInFolder => {
-            if let Some(row) = table::rows_of(it, cx).first() {
+            if let Some(row) = table::rows_of(it, cx).iter().find(|row| row.finished()) {
                 pc::show_in_folder(format!("episode {}", it.shown), row.info_hash.clone(), cx);
             }
         }

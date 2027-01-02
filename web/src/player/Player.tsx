@@ -2682,7 +2682,7 @@ export function Player({
                                   })
                                   .catch((e: Error) => toast(e.message, 'error')),
                             })
-                          : showNotice('AirPlay needs access from other devices: turn it on in Settings › Devices.', 6000)
+                          : showNotice('AirPlay needs access from other devices: turn it on in Settings › Phones and TVs.', 6000)
                     }
                   >
                     <AirPlayIcon on={airplay.active} />
@@ -4987,7 +4987,7 @@ function CastButton({
       ) : https ? (
         <a href={httpsHere()} className="text-accent-300 underline underline-offset-2">Open this page at the HTTPS address</a>
       ) : (
-        'Casting needs HTTPS. Set it up on the PC running Yoru, in Settings › Devices.'
+        'Casting needs HTTPS. Set it up on the PC running Yoru, in Settings › Phones and TVs.'
       ),
     },
     {
@@ -5007,7 +5007,7 @@ function CastButton({
           {openUp.isError && <span className="text-red-300">{openUp.error.message}</span>}
         </span>
       ) : (
-        'The TV plays from Yoru over your network: turn this on in Settings › Devices.'
+        'The TV plays from Yoru over your network: turn this on in Settings › Phones and TVs.'
       ),
     },
     {

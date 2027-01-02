@@ -97,8 +97,22 @@ shapes! {
 
     Short { free_bytes: i64, drive: String, need_bytes: i64 }
 
+    Later {
+        anime_id: i64,
+        season: i64,
+        episodes: Vec<i64>,
+        start_at: i64,
+        title: String,
+        cover: Option<String>,
+        film: bool,
+        chosen: Vec<Chosen>,
+    }
+
+    Chosen { episode: i64, info_hash: String, release: String }
+
     Queue {
         items: Vec<Queued>,
+        later: Vec<Later>,
         waiting: BTreeMap<String, i64>,
         paused: bool,
         watching: bool,
@@ -203,9 +217,11 @@ impl Queue {
 }
 
 #[derive(Deserialize)]
-struct Counted {
+pub struct Counted {
     #[serde(default)]
-    queued: i64,
+    pub queued: i64,
+    #[serde(default)]
+    pub added: Vec<i64>,
 }
 
 impl Client {
@@ -223,8 +239,34 @@ impl Client {
     }
 
     pub fn download_episodes(&self, id: i64, season: i64, episodes: &[i64]) -> Reply<i64> {
+        Ok(self.queue_episodes(id, season, episodes)?.queued)
+    }
+
+    pub fn queue_episodes(&self, id: i64, season: i64, episodes: &[i64]) -> Reply<Counted> {
         let body = json!({ "animeId": id, "season": season, "episodes": episodes });
-        Ok(self.post::<Counted>("/api/download/episodes", body)?.queued)
+        self.post("/api/download/episodes", body)
+    }
+
+    pub fn plan_downloads(&self, id: i64, season: i64, episodes: &[i64], at: i64) -> Reply<usize> {
+        self.plan_chosen(id, season, episodes, at, &[])
+    }
+
+    pub fn plan_chosen(&self, id: i64, season: i64, episodes: &[i64], at: i64, chosen: &[Chosen]) -> Reply<usize> {
+        #[derive(serde::Deserialize)]
+        struct Told {
+            planned: usize,
+        }
+        let chosen: Vec<_> = chosen
+            .iter()
+            .map(|one| json!({ "episode": one.episode, "infoHash": one.info_hash, "release": one.release }))
+            .collect();
+        let body = json!({ "animeId": id, "season": season, "episodes": episodes, "startAt": at, "chosen": chosen });
+        self.post::<Told>("/api/download/later", body).map(|told| told.planned)
+    }
+
+    pub fn drop_planned(&self, id: i64, episodes: &[i64]) -> Reply<()> {
+        let route = episodes.iter().fold(Route::to(format!("/api/download/later/{id}")), |r, ep| r.with("episode", ep));
+        self.delete::<Done>(route).map(|_| ())
     }
 
     pub fn download_release(&self, ask: &TakeRelease) -> Reply<Taken> {

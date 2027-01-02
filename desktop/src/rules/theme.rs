@@ -61,6 +61,7 @@ pub enum Theme {
     Tide,
     Mono,
     Custom,
+    Wallpaper,
 }
 
 impl Theme {
@@ -80,6 +81,7 @@ impl Theme {
             Self::Tide => "tide",
             Self::Mono => "mono",
             Self::Custom => "custom",
+            Self::Wallpaper => "wallpaper",
         }
     }
 
@@ -92,6 +94,7 @@ impl Theme {
             Self::Tide => "Tide",
             Self::Mono => "Black and white",
             Self::Custom => "Custom colour",
+            Self::Wallpaper => "Match my wallpaper",
         }
     }
 
@@ -103,11 +106,24 @@ impl Theme {
         match self {
             Self::Blurple | Self::Custom => BLURPLE,
             Self::Violet => VIOLET,
-            Self::Moon => MOON,
+            Self::Moon | Self::Wallpaper => MOON,
             Self::Sakura => SAKURA,
             Self::Tide => TIDE,
             Self::Mono => MONO,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wallpaper {
+    pub accents: [Colour; 6],
+    pub grey: Colour,
+}
+
+impl Wallpaper {
+    pub fn of([first, second, third, fourth, fifth, sixth, grey]: [u32; 7]) -> Self {
+        let accents = [first, second, third, fourth, fifth, sixth].map(Colour::rgb);
+        Self { accents, grey: Colour::rgb(grey) }
     }
 }
 
@@ -227,21 +243,44 @@ const MONO: Palette = Palette {
 
 impl Palette {
     pub fn of(theme: Theme, accent: Option<Colour>, pure_black: bool, high_contrast: bool) -> Self {
-        let mut palette = match accent {
+        let palette = match accent {
             Some(accent) if theme == Theme::Custom => custom(accent),
             _ => theme.built_in(),
         };
+        let own = match (theme, accent) {
+            (Theme::Custom, Some(accent)) => Some(Tint::picked(accent)),
+            (Theme::Blurple | Theme::Mono | Theme::Custom, _) => None,
+            _ => Some(Tint::built_in(theme)),
+        };
+        palette.finished(own, pure_black, high_contrast)
+    }
+
+    pub fn matched(wallpaper: &Wallpaper, pure_black: bool, high_contrast: bool) -> Self {
+        let seed = Self::of(Theme::Custom, Some(wallpaper.accents[4]), false, false);
+        let own = |at: usize, made: Colour| {
+            let accent = wallpaper.accents[at];
+            if contrast(accent, seed.base_700) >= 4.5 { accent } else { made }
+        };
+        let pressed = contrast(seed.accent_600, seed.on_accent) >= 4.5;
+        let palette = Self {
+            accent_600: if pressed { seed.accent_600 } else { seed.accent_500 },
+            accent_100: own(0, seed.accent_100),
+            accent_200: own(1, seed.accent_200),
+            accent_300: own(2, seed.accent_300),
+            accent_400: own(3, seed.accent_400),
+            ..custom(wallpaper.accents[4])
+        };
+        palette.finished(Some(Tint::matched(wallpaper.grey)), pure_black, high_contrast)
+    }
+
+    fn finished(self, tint: Option<Tint>, pure_black: bool, high_contrast: bool) -> Self {
+        let mut palette = self;
         if high_contrast {
             palette.base_600 = Colour::rgb(0x8b93a5);
             palette.base_500 = Colour::rgb(0xb3bbcc);
             palette.base_400 = Colour::rgb(0xc8cfdc);
         }
-        let own = match (theme, accent) {
-            (Theme::Custom, Some(accent)) => Some(Tint::picked(accent)),
-            (Theme::Violet | Theme::Moon | Theme::Sakura | Theme::Tide, _) => Some(Tint::built_in(theme)),
-            _ => None,
-        };
-        if let Some(tint) = own {
+        if let Some(tint) = tint {
             palette = palette.tinted(tint);
         }
         if pure_black {
@@ -390,6 +429,11 @@ impl Tint {
     fn picked(accent: Colour) -> Self {
         let Oklch { c, h, .. } = Oklch::of(accent.exact());
         Self { hue: h, strength: (c * 0.2).min(Self::FULL) * warmth(h) }
+    }
+
+    fn matched(grey: Colour) -> Self {
+        let Oklch { c, h, .. } = Oklch::of(grey.exact());
+        Self { hue: h, strength: (c * 2.).min(Self::FULL) * warmth(h) }
     }
 
     fn over(self, grey: Colour, share: f64) -> Colour {
@@ -633,6 +677,36 @@ mod tests {
             assert!(contrast(palette.accent_600, palette.on_accent) > 4.4, "{}", accent.hex());
             assert!(contrast(palette.base_100, palette.base_700) > 7., "{}", accent.hex());
         }
+    }
+
+    #[test]
+    fn every_wallpaper_stays_readable() {
+        let grey = |tone: u32| tone * 0x010101;
+        for step in 0..4096_u32 {
+            let seed = (step >> 8) * 0x110000 + (step >> 4 & 15) * 0x1100 + (step & 15) * 0x11;
+            let wallpaper = Wallpaper::of([seed, seed, grey(step % 256), seed, seed, seed, seed]);
+            for (black, strong) in [(false, false), (true, false), (false, true)] {
+                let palette = Palette::matched(&wallpaper, black, strong);
+                for fill in [palette.accent_500, palette.accent_600] {
+                    assert!(contrast(fill, palette.on_accent) >= 4.5, "{seed:06x}");
+                }
+                assert!(contrast(palette.accent_500, palette.base_950) > 2.9, "{seed:06x}");
+                assert!(contrast(palette.accent_300, palette.base_800) >= 4.5, "{seed:06x}");
+                assert!(contrast(palette.base_100, palette.base_700) > 7., "{seed:06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_wallpaper_gives_its_own_colours() {
+        let green = Wallpaper::of([0xe4f7d8, 0xcdeeb8, 0xb1d29d, 0x96b784, 0x4a683b, 0x335025, 0x2f312c]);
+        let palette = Palette::matched(&green, false, false);
+        assert_eq!((palette.accent_300, palette.on_accent), (green.accents[2], Colour::WHITE));
+        let hue = |colour: Colour| Hsv::from(colour).hue_name();
+        assert_eq!(hue(palette.accent_500), hue(green.accents[4]));
+        assert_ne!(palette.base_850, BLURPLE.base_850);
+        assert_eq!(Palette::matched(&green, true, false).base_950, Colour::BLACK);
+        assert_eq!((Theme::of("wallpaper"), Theme::Wallpaper.id()), (Theme::Moon, "wallpaper"));
     }
 
     #[test]

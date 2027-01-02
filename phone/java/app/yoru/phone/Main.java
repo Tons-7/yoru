@@ -2,15 +2,14 @@ package app.yoru.phone;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.PictureInPictureParams;
+import android.app.UiModeManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
@@ -32,6 +31,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.format.DateFormat;
 import android.util.Log;
 import android.util.Rational;
 import android.view.Choreographer;
@@ -48,17 +48,14 @@ import android.widget.FrameLayout;
 import android.widget.Toast;
 import android.window.OnBackInvokedDispatcher;
 import java.io.File;
-import java.io.IOException;
-import java.util.List;
+import java.util.Locale;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public final class Main extends Activity {
     static final String TAG = "Yoru";
-    private static final int FILM = 0;
-    private static final int TITLES = 1;
-    private static final int CONTROLS = 2;
-    static final int PLAY_KEY = 0;
     static final int BACK_KEY = 1;
     static final int FORWARD_KEY = 2;
     static final int NEXT_KEY = 3;
@@ -75,6 +72,20 @@ public final class Main extends Activity {
     private static final int NEAR_YES = 1;
     private static final int NEAR_NO = 2;
     private static final int NEAR_UNASKED = 3;
+
+    private static final float STRONG = 0.5f;
+    private static final int LONGEST_SHARED = 200;
+    private static final int LONGEST_MAGNET = 16 * 1024;
+    private static final Pattern LINK = Pattern.compile("(?:https?|yoru)://[^\\s<>\"]+", Pattern.CASE_INSENSITIVE);
+    private static final int[] WALLPAPER = {
+        android.R.color.system_accent1_50,
+        android.R.color.system_accent1_100,
+        android.R.color.system_accent1_200,
+        android.R.color.system_accent1_300,
+        android.R.color.system_accent1_600,
+        android.R.color.system_accent1_700,
+        android.R.color.system_neutral1_800,
+    };
 
     private static final Handler ON_UI = new Handler(Looper.getMainLooper());
     private static final AtomicBoolean ASKED = new AtomicBoolean();
@@ -94,34 +105,30 @@ public final class Main extends Activity {
 
     private FrameLayout stage;
     private Turned turned;
-    private Layer film;
-    private Layer titles;
     private Layer controls;
-    private AlertDialog picker;
-    private static boolean watching;
     private static int shapeWidth;
     private static int shapeHeight;
     private boolean playing;
 
-    static native String begin(Context app, String filesDir, String nativeDir, String fontsDir, String timeZone);
+    static native String begin(Context app, String filesDir, String nativeDir, String timeZone);
 
-    static native void surface(int layer, Surface surface, int width, int height, float density);
+    static native void surface(Surface surface, int width, int height, float density);
 
-    static native void surfaceGone(int layer);
+    static native void surfaceGone();
 
     static native void touch(int action, int pointer, float x, float y, long timeMillis);
 
-    static native void insets(int left, int top, int right, int bottom);
+    static native void scroll(float x, float y, float across, float down);
+
+    static native void rightPress(float x, float y);
 
     static native void keyboard(boolean open);
 
-    static native void frame(long nanos);
+    static native void frame();
 
     static native boolean back();
 
     static native void shown(boolean shown);
-
-    static native void play(String path, String title);
 
     static native void run(boolean playing);
 
@@ -143,13 +150,25 @@ public final class Main extends Activity {
 
     static native void pushed(String endpoint, String point, String auth);
 
-    static native boolean isApp();
-
     static native void key(String name, String letter, int held);
 
     static native void write(int from, int to, String text, String whole, int start, int end);
 
-    static native void close();
+    static native void select(int start, int end);
+
+    static native void restored();
+
+    static native void comfort(boolean still, boolean contrast, float text, int width, boolean dayClock, int[] colours);
+
+    static native String television();
+
+    static native int televisionPlays();
+
+    static native void televisionStops();
+
+    static native int handed();
+
+    static native void picked(String path, String trouble);
 
     static native void end();
 
@@ -166,17 +185,17 @@ public final class Main extends Activity {
 
     private static void onFrame(long nanos) {
         ASKED.set(false);
-        frame(nanos);
+        frame();
     }
 
     static void say(String text) {
         ON_UI.post(() -> Toast.makeText(app, text, Toast.LENGTH_LONG).show());
     }
 
-    static void field(boolean there, String text, int from, int to) {
+    static void field(boolean there, String text, int from, int to, boolean secret) {
         ON_UI.post(() -> {
             if (here != null) {
-                here.controls.writing().field(there, text, from, to);
+                here.controls.writing().field(there, text, from, to, secret);
             }
         });
     }
@@ -301,8 +320,13 @@ public final class Main extends Activity {
 
     static void floatNow() {
         ON_UI.post(() -> {
-            if (here != null && here.canFloat()) {
-                here.enterPictureInPictureMode(here.small());
+            if (here == null) {
+                return;
+            }
+            if (!here.canFloat()) {
+                say("This device has no picture in picture.");
+            } else if (!here.enterPictureInPictureMode(here.small())) {
+                say("Picture in picture is off for Yoru in Android's settings.");
             }
         });
     }
@@ -348,11 +372,11 @@ public final class Main extends Activity {
         return loudness;
     }
 
-    static void playing(boolean open, boolean playing, long at, long length, float speed, String title, String show,
-            boolean previous, boolean next, byte[] cover) {
-        listening.tell(open, playing, false, at, length, speed, title, show, previous, next, cover);
+    static void playing(boolean open, boolean playing, boolean elsewhere, long at, long length, float speed,
+            String title, String show, boolean previous, boolean next, byte[] cover) {
+        listening.tell(open, playing, elsewhere, at, length, speed, title, show, previous, next, cover);
         if (here != null) {
-            here.follow(playing);
+            here.follow(playing && !elsewhere);
         }
     }
 
@@ -379,27 +403,62 @@ public final class Main extends Activity {
     }
 
     static void browse(String link) {
+        ON_UI.post(() -> opens(link));
+    }
+
+    static void signIn(String link) {
         ON_UI.post(() -> {
-            try {
-                Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(link)).addCategory(Intent.CATEGORY_BROWSABLE);
-                app.startActivity(open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            } catch (ActivityNotFoundException err) {
-                Toast.makeText(app, "No app here can open this link.", Toast.LENGTH_LONG).show();
+            if (opens(link)) {
+                SignIn.start(app);
             }
         });
     }
 
-    static void handOver(boolean plays, String link, String title) {
+    private static boolean opens(String link) {
+        try {
+            Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(link)).addCategory(Intent.CATEGORY_BROWSABLE);
+            app.startActivity(open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return true;
+        } catch (ActivityNotFoundException err) {
+            Toast.makeText(app, "No app here can open this link.", Toast.LENGTH_LONG).show();
+            return false;
+        }
+    }
+
+    static void handOver(boolean plays, boolean ours, String link, String title) {
         ON_UI.post(() -> {
             Intent given = plays
                     ? new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(link), "video/*").putExtra("title", title)
                     : new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, link);
             try {
                 app.startActivity(Intent.createChooser(given, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                if (ours) {
+                    Handed.start(app);
+                }
             } catch (ActivityNotFoundException err) {
                 Toast.makeText(app, "No app here can take this.", Toast.LENGTH_LONG).show();
             }
         });
+    }
+
+    static void openFile() {
+        ON_UI.post(() -> Picks.open(here));
+    }
+
+    static void saveFile(String path) {
+        File file = new File(path);
+        File folder = file.getParentFile();
+        if (folder != null && folder.getName().equals("screenshots")) {
+            new Thread(() -> Picks.toGallery(app, file), "to-gallery").start();
+            return;
+        }
+        ON_UI.post(() -> Picks.save(app, here, file));
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent answer) {
+        super.onActivityResult(request, result, answer);
+        Picks.answered(this, request, result, answer);
     }
 
     static void leave() {
@@ -410,40 +469,14 @@ public final class Main extends Activity {
         });
     }
 
-    static void fade(float strength) {
-        ON_UI.post(() -> {
-            if (here != null) {
-                here.controls.setAlpha(strength);
-            }
-        });
-    }
-
     static void shape(int width, int height) {
         ON_UI.post(() -> {
             shapeWidth = width;
             shapeHeight = height;
             if (here != null) {
-                here.fit();
+                here.floatWhilePlaying();
             }
         });
-    }
-
-    static void left() {
-        ON_UI.post(() -> {
-            boolean left = watching;
-            watching = false;
-            if (left && here != null) {
-                here.pick();
-            }
-        });
-    }
-
-    static void news(boolean open, boolean playing, boolean waiting, long at, long length, String title) {
-        listening.tell(open, playing, waiting, at, length, 1, title, "", false, false, null);
-        if (here != null) {
-            here.stayAwake(playing);
-            here.follow(playing);
-        }
     }
 
     private void stayAwake(boolean on) {
@@ -478,7 +511,7 @@ public final class Main extends Activity {
             small.setAspectRatio(new Rational((int) (shape * 10_000), 10_000));
         }
         Rect place = new Rect();
-        if (!isInPictureInPictureMode() && (isApp() ? shownAt(place) : film.getGlobalVisibleRect(place))) {
+        if (!isInPictureInPictureMode() && shownAt(place)) {
             small.setSourceRectHint(place);
         }
         return small.build();
@@ -509,6 +542,9 @@ public final class Main extends Activity {
             return;
         }
         here = this;
+        if (state != null) {
+            restored();
+        }
         turned = new Turned(this);
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
@@ -518,42 +554,27 @@ public final class Main extends Activity {
         look.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         window.setAttributes(look);
 
-        film = new Layer(this, FILM);
-        titles = new Layer(this, TITLES);
-        titles.setZOrderMediaOverlay(true);
-        titles.getHolder().setFormat(PixelFormat.TRANSLUCENT);
-        controls = new Layer(this, CONTROLS);
+        controls = new Layer(this);
         controls.setZOrderOnTop(true);
         controls.getHolder().setFormat(PixelFormat.TRANSLUCENT);
 
         stage = new FrameLayout(this);
-        stage.addView(film, whole());
-        stage.addView(titles, whole());
-        stage.addView(controls, whole());
+        stage.addView(controls, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
         stage.setOnApplyWindowInsetsListener(Main::onInsets);
         stage.addOnLayoutChangeListener((view, l, t, r, b, wasL, wasT, wasR, wasB) -> {
             if (r - l != wasR - wasL || b - t != wasB - wasT) {
-                ON_UI.post(this::fit);
+                ON_UI.post(this::floatWhilePlaying);
             }
         });
         setContentView(stage);
-        hideBars();
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             NewBack.follow(this);
         }
-        if (isApp()) {
-            film.setVisibility(View.INVISIBLE);
-            titles.setVisibility(View.INVISIBLE);
-            paintPage();
-            if (state == null) {
-                follow(getIntent());
-            }
-        } else {
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
-            if (!watching) {
-                pick();
-            }
+        paintPage();
+        if (state == null) {
+            follow(getIntent());
         }
     }
 
@@ -571,16 +592,40 @@ public final class Main extends Activity {
             trouble = "A part of Yoru can't be loaded: " + err.getMessage();
             return;
         }
-        File fonts = new File(app.getFilesDir(), "fonts");
-        try {
-            Fonts.copy(app, fonts);
-        } catch (IOException err) {
-            Log.e(TAG, "fonts", err);
-        }
-        trouble = begin(app, app.getFilesDir().getPath(), app.getApplicationInfo().nativeLibraryDir, fonts.getPath(),
+        tellComfort(from);
+        trouble = begin(app, app.getFilesDir().getPath(), app.getApplicationInfo().nativeLibraryDir,
                 TimeZone.getDefault().getID());
         if (isReady()) {
             followNetwork();
+        }
+    }
+
+    private static void tellComfort(Context from) {
+        Configuration now = from.getResources().getConfiguration();
+        boolean still = Settings.Global.getFloat(app.getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1)
+                == 0;
+        boolean contrast = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                && app.getSystemService(UiModeManager.class).getContrast() >= STRONG;
+        int[] colours = new int[WALLPAPER.length];
+        for (int at = 0; at < colours.length; at++) {
+            colours[at] = from.getColor(WALLPAPER[at]);
+        }
+        comfort(still, contrast, now.fontScale, now.smallestScreenWidthDp, DateFormat.is24HourFormat(app), colours);
+    }
+
+    @Override
+    public void onMultiWindowModeChanged(boolean several, Configuration look) {
+        super.onMultiWindowModeChanged(several, look);
+        if (stage != null) {
+            stage.requestApplyInsets();
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration now) {
+        super.onConfigurationChanged(now);
+        if (isReady()) {
+            tellComfort(this);
         }
     }
 
@@ -612,90 +657,29 @@ public final class Main extends Activity {
         }
     }
 
-    private static FrameLayout.LayoutParams whole() {
-        return new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER);
-    }
-
-    private void fit() {
-        int width = stage.getWidth();
-        int height = stage.getHeight();
-        if (width == 0 || height == 0 || shapeWidth <= 0 || shapeHeight <= 0) {
-            return;
-        }
-        long wide = (long) height * shapeWidth / shapeHeight;
-        if (wide <= width) {
-            width = (int) wide;
-        } else {
-            height = (int) ((long) width * shapeHeight / shapeWidth);
-        }
-        for (Layer layer : new Layer[] {film, titles}) {
-            FrameLayout.LayoutParams now = (FrameLayout.LayoutParams) layer.getLayoutParams();
-            if (now.width != width || now.height != height) {
-                layer.setLayoutParams(new FrameLayout.LayoutParams(width, height, Gravity.CENTER));
-            }
-        }
-        stage.post(this::floatWhilePlaying);
-    }
-
     @Override
     public void onPictureInPictureModeChanged(boolean small, Configuration look) {
         super.onPictureInPictureModeChanged(small, look);
-        if (isApp()) {
-            small(small);
-        } else {
-            controls.setVisibility(small ? View.INVISIBLE : View.VISIBLE);
-        }
+        small(small);
     }
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (isApp()) {
-            return Keys.press(event) || super.dispatchKeyEvent(event);
-        }
-        int key = keyOf(event.getKeyCode());
-        if (!watching || key < 0) {
-            return super.dispatchKeyEvent(event);
-        }
-        if (event.getAction() == KeyEvent.ACTION_DOWN && (key != PLAY_KEY || event.getRepeatCount() == 0)) {
-            press(key);
-        }
-        return true;
-    }
-
-    private static int keyOf(int code) {
-        switch (code) {
-            case KeyEvent.KEYCODE_SPACE:
-            case KeyEvent.KEYCODE_ENTER:
-            case KeyEvent.KEYCODE_DPAD_CENTER:
-                return PLAY_KEY;
-            case KeyEvent.KEYCODE_DPAD_LEFT:
-                return BACK_KEY;
-            case KeyEvent.KEYCODE_DPAD_RIGHT:
-                return FORWARD_KEY;
-            default:
-                return -1;
-        }
+        return Keys.press(event) || super.dispatchKeyEvent(event);
     }
 
     private static WindowInsets onInsets(View view, WindowInsets all) {
-        if (isApp()) {
-            Insets hole = all.getInsets(WindowInsets.Type.displayCutout());
-            Insets keys = all.getInsets(WindowInsets.Type.ime());
-            Insets taken = Insets.max(Insets.max(hole, keys), all.getInsets(WindowInsets.Type.systemBars()));
-            if (scene == SIDEWAYS) {
-                int side = Math.max(hole.left, hole.right);
-                taken = Insets.of(side, 0, side, keys.bottom);
-            }
-            if (here != null) {
-                here.keepClear(here.isInPictureInPictureMode() ? Insets.NONE : taken);
-            }
-            keyboard(all.isVisible(WindowInsets.Type.ime()));
-            return WindowInsets.CONSUMED;
+        Insets hole = all.getInsets(WindowInsets.Type.displayCutout());
+        Insets keys = all.getInsets(WindowInsets.Type.ime());
+        Insets taken = Insets.max(Insets.max(hole, keys), all.getInsets(WindowInsets.Type.systemBars()));
+        if (scene == SIDEWAYS && (here == null || !here.isInMultiWindowMode())) {
+            int side = Math.max(hole.left, hole.right);
+            taken = Insets.of(side, 0, side, keys.bottom);
         }
-        Insets room = all.getInsetsIgnoringVisibility(
-                WindowInsets.Type.displayCutout() | WindowInsets.Type.navigationBars());
-        insets(room.left, room.top, room.right, room.bottom);
+        if (here != null) {
+            here.keepClear(here.isInPictureInPictureMode() ? Insets.NONE : taken);
+        }
+        keyboard(all.isVisible(WindowInsets.Type.ime()));
         return WindowInsets.CONSUMED;
     }
 
@@ -713,58 +697,9 @@ public final class Main extends Activity {
         stage.invalidate();
     }
 
-    private void hideBars() {
-        WindowInsetsController bars = getWindow().getInsetsController();
-        if (bars != null && !isApp()) {
-            bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-            bars.hide(WindowInsets.Type.systemBars());
-        }
-    }
-
-    private void pick() {
-        if (isFinishing() || (picker != null && picker.isShowing())) {
-            return;
-        }
-        film.setVisibility(View.INVISIBLE);
-        List<File> found = Episodes.find(this);
-        AlertDialog.Builder box = new AlertDialog.Builder(this)
-                .setTitle("Pick an episode")
-                .setNegativeButton("Close", (dialog, which) -> finish())
-                .setNeutralButton("Look again", (dialog, which) -> ON_UI.post(this::pick))
-                .setOnCancelListener(dialog -> finish());
-        if (found.isEmpty()) {
-            box.setMessage("Copy a video to this folder first:\n" + Episodes.shared(this));
-        } else {
-            String[] names = found.stream().map(Episodes::title).toArray(String[]::new);
-            box.setItems(names, (dialog, which) -> watch(found.get(which)));
-        }
-        picker = box.create();
-        picker.setCanceledOnTouchOutside(false);
-        picker.show();
-    }
-
-    private void watch(File file) {
-        watching = true;
-        film.setVisibility(View.VISIBLE);
-        hideBars();
-        say("Opening the episode.");
-        play(file.getPath(), Episodes.title(file));
-    }
-
     void goBack() {
-        if (isApp()) {
-            if (back()) {
-                return;
-            }
-            if (!playing || !canFloat() || !enterPictureInPictureMode(small())) {
-                moveTaskToBack(true);
-            }
-        } else if (!watching) {
-            finish();
-        } else if (!back()) {
-            watching = false;
-            close();
-            pick();
+        if (!back() && (!playing || !canFloat() || !enterPictureInPictureMode(small()))) {
+            moveTaskToBack(true);
         }
     }
 
@@ -779,13 +714,21 @@ public final class Main extends Activity {
         super.onStart();
         visible = true;
         listening.setShown(true);
+        Television.stop(app);
+        SignIn.stop();
+        tellComfort(this);
         shown(true);
         Fetcher.stop(app);
         Keeper.stop(app);
         askForNotes();
-        if (isApp()) {
-            Watcher.start(app);
-        }
+        Picks.shown(this);
+        Watcher.start(app);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        Handed.returned();
     }
 
     @Override
@@ -795,9 +738,25 @@ public final class Main extends Activity {
     }
 
     private static void follow(Intent asked) {
-        boolean old = (asked.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
-        if (isApp() && !old && asked.getData() != null) {
+        if ((asked.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            return;
+        }
+        if (asked.getData() != null) {
+            SignIn.stop();
             link(asked.getDataString());
+        } else if (Intent.ACTION_SEND.equals(asked.getAction())) {
+            CharSequence text = asked.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            String shared = text == null ? "" : text.toString().trim();
+            int magnet = shared.toLowerCase(Locale.ROOT).indexOf("magnet:?");
+            Matcher found = LINK.matcher(shared);
+            if (magnet >= 0) {
+                String whole = shared.substring(magnet).split("\\s", 2)[0];
+                link(whole.substring(0, Math.min(whole.length(), LONGEST_MAGNET)));
+            } else if (found.find()) {
+                link(found.group());
+            } else if (!shared.isEmpty()) {
+                link(shared.substring(0, Math.min(shared.length(), LONGEST_SHARED)));
+            }
         }
     }
 
@@ -810,9 +769,13 @@ public final class Main extends Activity {
     }
 
     static void rest(Context from) {
-        if (!visible && !Fetcher.waits(from) && !Keeper.runs()) {
+        if (!visible && !Keeper.runs() && !isNeeded(from)) {
             end();
         }
+    }
+
+    private static boolean isNeeded(Context from) {
+        return Fetcher.waits(from) || Television.runs() || Handed.runs() || SignIn.runs();
     }
 
     static boolean alerts() {
@@ -831,6 +794,12 @@ public final class Main extends Activity {
 
     static void alertSettings() {
         ON_UI.post(() -> Alerts.settings(app));
+    }
+
+    static void appSettings() {
+        ON_UI.post(() -> app.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.fromParts("package", app.getPackageName(), null))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
     }
 
     static void alert(String tag, String title, String body, String link, String picture) {
@@ -858,15 +827,14 @@ public final class Main extends Activity {
         visible = false;
         listening.setShown(false);
         shown(false);
+        Television.start(app);
         if (!isFinishing()) {
             new Thread(Main::keepDownloading, "downloads").start();
         }
     }
 
     private static void keepDownloading() {
-        if (isApp()) {
-            check(false);
-        }
+        check(false);
         Downloads now = Downloads.look();
         if (now.over()) {
             return;
@@ -876,8 +844,16 @@ public final class Main extends Activity {
                 return;
             }
             kept = true;
-            if (!Fetcher.start(app, now) && now.runs()) {
+            if (Fetcher.start(app, now)) {
+                if (now.waits()) {
+                    Fetcher.tellWaiting(app);
+                }
+                return;
+            }
+            if (now.runs()) {
                 Keeper.start(app);
+            } else {
+                Fetcher.later(app);
             }
         });
     }
@@ -930,10 +906,16 @@ public final class Main extends Activity {
     }
 
     static void again() {
+        again(app);
+    }
+
+    static void again(Context from) {
         ON_UI.post(() -> {
-            Fetcher.stop(app);
-            Keeper.stop(app);
-            app.startActivity(Intent.makeRestartActivityTask(new ComponentName(app, Main.class)));
+            Fetcher.stop(from);
+            Keeper.stop(from);
+            Television.stop(from);
+            Handed.stop(from);
+            from.startActivity(Intent.makeRestartActivityTask(new ComponentName(from, Main.class)));
             Runtime.getRuntime().exit(0);
         });
     }
@@ -941,10 +923,8 @@ public final class Main extends Activity {
     @Override
     public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (focused && isApp()) {
+        if (focused) {
             paintPage();
-        } else if (focused) {
-            hideBars();
         }
     }
 
@@ -954,19 +934,11 @@ public final class Main extends Activity {
             super.onDestroy();
             return;
         }
-        if (picker != null) {
-            picker.dismiss();
-        }
         turned.disable();
         if (here == this) {
             here = null;
-            if (isFinishing()) {
-                watching = false;
-                close();
-                Keeper.stop(app);
-                if (!Fetcher.waits(app)) {
-                    end();
-                }
+            if (isFinishing() && !Keeper.runs() && !isNeeded(app)) {
+                end();
             }
         }
         super.onDestroy();

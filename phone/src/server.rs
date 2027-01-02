@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +14,8 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer};
 use sha2::Sha256;
 
-const PORT: u16 = 4396;
+const PORT: u16 = 4321;
+const SPARE: u16 = 4396;
 const PROGRAM: &str = "libyoru.so";
 const OWNER: &str = "X-Yoru-Owner";
 const ASK: &str = "X-Yoru-Ask";
@@ -22,14 +24,12 @@ const ASKED: &str = "yoru health ";
 const KEY_BYTES: usize = 32;
 const QUESTION_BYTES: usize = 16;
 const ANSWER: Duration = Duration::from_secs(5);
-const START: Duration = Duration::from_secs(45);
-const SCAN: Duration = Duration::from_secs(60);
+const START: Duration = Duration::from_secs(180);
 const LEAVE: Duration = Duration::from_secs(15);
 const SOON: Duration = Duration::from_millis(150);
 const LOSSES: usize = 3;
 const LOSSES_WITHIN: Duration = Duration::from_secs(60);
 const ON_MOBILE: &str = "downloads.on_mobile_data";
-const PER_PAGE: usize = 200;
 const LARGEST_ANSWER: u64 = 8 << 20;
 const LOG_TAIL: usize = 5;
 
@@ -53,9 +53,11 @@ struct Server {
 
 pub type Hold = fn(base: &str, key: &str);
 
+#[derive(Default)]
 struct Running {
     home: Option<Home>,
     server: Option<Server>,
+    wanted: bool,
     lost: Vec<Instant>,
     hold: Option<Hold>,
 }
@@ -64,25 +66,6 @@ struct Running {
 struct Problem {
     #[serde(default)]
     error: String,
-    #[serde(default)]
-    paths: HashMap<String, String>,
-}
-
-#[derive(Deserialize)]
-struct Library {
-    #[serde(default)]
-    scanning: bool,
-}
-
-#[derive(Deserialize)]
-struct Files {
-    items: Vec<File>,
-}
-
-#[derive(Deserialize)]
-struct File {
-    id: u64,
-    path: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +109,20 @@ struct Prefs {
     effective: HashMap<String, String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Screen {
+    phase: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cast {
+    Over = 0,
+    Plays = 1,
+    Paused = 2,
+    Unknown = 3,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Doing {
     Nothing,
@@ -135,13 +132,20 @@ enum Doing {
 }
 
 static MOBILE: AtomicBool = AtomicBool::new(false);
-static RUNNING: Mutex<Running> = Mutex::new(Running { home: None, server: None, lost: Vec::new(), hold: None });
+static RUNNING: Mutex<Running> =
+    Mutex::new(Running { home: None, server: None, wanted: false, lost: Vec::new(), hold: None });
 static ON_LOSS: OnceLock<fn(again: bool)> = OnceLock::new();
 static BASE: OnceLock<String> = OnceLock::new();
 
 impl Home {
     pub fn inside(native: &Path, files: &Path, zone: String) -> Self {
-        Self { program: native.join(PROGRAM), files: files.into(), zone, port: PORT }
+        let last = fs::read_to_string(files.join("app/config.toml")).unwrap_or_default();
+        let ours = last.contains(&format!("127.0.0.1:{PORT}\""));
+        let port = port_for(PORT, SPARE, || ours && !leftovers().is_empty());
+        if port != PORT {
+            log::warn!("another app holds port {PORT}, so the server uses {port}");
+        }
+        Self { program: native.join(PROGRAM), files: files.into(), zone, port }
     }
 
     fn base(&self) -> String {
@@ -196,6 +200,14 @@ impl Home {
         let lines: Vec<_> = log.lines().collect();
         lines[lines.len().saturating_sub(LOG_TAIL)..].join("\n")
     }
+}
+
+fn taken(port: u16) -> bool {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err()
+}
+
+fn port_for(usual: u16, spare: u16, by_us: impl FnOnce() -> bool) -> u16 {
+    if taken(usual) && !by_us() && !taken(spare) { spare } else { usual }
 }
 
 fn random<const BYTES: usize>() -> io::Result<String> {
@@ -273,12 +285,6 @@ fn leads_from(door: &Door, place: &str) -> Result<String, String> {
     Err(refusal(answer.status().as_u16(), &content))
 }
 
-pub fn stream(path: &str) -> Result<(String, String), String> {
-    let door = running().ready()?;
-    let path = fs::canonicalize(path).map_err(|err| format!("{path}: {err}"))?;
-    Ok((stream_at(&door, &path)?, format!("{OWNER}: {}\r\n", door.owner)))
-}
-
 pub fn stop() {
     running().stop();
 }
@@ -301,19 +307,62 @@ pub fn tell_mobile() {
     }
 }
 
+fn open_door() -> Option<Door> {
+    let mut running = running();
+    let server = running.server.as_mut()?;
+    server.lives().then(|| server.door.clone())
+}
+
+pub fn television(id: &str) -> Cast {
+    open_door().map_or(Cast::Over, |door| phase_at(&door, &format!("/api/tv/{id}")))
+}
+
+pub fn handed() -> Cast {
+    open_door().map_or(Cast::Over, |door| phase_at(&door, "/api/stream/external"))
+}
+
+fn phase_at(door: &Door, place: &str) -> Cast {
+    match ask("GET", door, place, None) {
+        Ok(answer) => match serde_json::from_slice::<Screen>(&answer).unwrap_or_default().phase.as_str() {
+            "connecting" | "loading" | "playing" => Cast::Plays,
+            "paused" => Cast::Paused,
+            _ => Cast::Over,
+        },
+        Err(why) => {
+            log::info!("nobody knows what plays elsewhere: {why}");
+            Cast::Unknown
+        }
+    }
+}
+
+pub fn stop_television(id: &str) {
+    let Some(door) = open_door() else { return };
+    if let Err(why) = ask("POST", &door, &format!("/api/tv/{id}/do"), Some(r#"{"what":"stop","to":0}"#)) {
+        log::warn!("the TV didn't stop: {why}");
+    }
+}
+
 pub fn downloads() -> String {
     let door = {
         let mut running = running();
-        if running.server.as_mut().is_some_and(|server| !server.lives()) && running.may_return(Instant::now()) {
-            let _ = running.ready().inspect_err(|err| log::warn!("{err}"));
+        if !running.wanted {
+            return String::new();
+        }
+        let now = Instant::now();
+        if !running.server.as_mut().is_some_and(Server::lives)
+            && running.may_return(now)
+            && let Err(err) = running.ready()
+        {
+            log::warn!("{err}");
+            running.lost.push(now);
         }
         running.server.as_mut().filter(|server| proves(&server.door)).map(|server| server.door.clone())
     };
-    door.map(|door| downloads_at(&door)).unwrap_or_default()
+    door.and_then(|door| downloads_at(&door)).unwrap_or_else(|| format!("looking\n0\n\n{}", words_for(&[])))
 }
 
-fn downloads_at(door: &Door) -> String {
-    let Some(queue) = read::<Queue>(door, "/api/download/queue") else { return String::new() };
+fn downloads_at(door: &Door) -> Option<String> {
+    let queue = read::<Queue>(door, "/api/download/queue")?;
     let now = read::<Downloads>(door, "/api/downloads").map(|now| now.items).unwrap_or_default();
     let anywhere = read::<Prefs>(door, "/api/prefs")
         .is_some_and(|prefs| prefs.effective.get(ON_MOBILE).is_some_and(|value| value != "wait"));
@@ -325,7 +374,7 @@ fn downloads_at(door: &Door) -> String {
         Doing::Looking => "looking",
         Doing::Moving => "moving",
     };
-    format!("{doing}\n{}\n{}\n{}", percent as u8, if anywhere { "anywhere" } else { "" }, words_for(&moving))
+    Some(format!("{doing}\n{}\n{}\n{}", percent as u8, if anywhere { "anywhere" } else { "" }, words_for(&moving)))
 }
 
 fn or_nothing<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(from: D) -> Result<T, D::Error> {
@@ -396,6 +445,7 @@ impl Running {
                 log::info!("server answered after {} ms", since.elapsed().as_millis());
                 watch(server.child.id());
                 self.tell(&server.door.base, &server.door.owner);
+                self.wanted = true;
                 return Ok(self.server.insert(server).door.clone());
             }
             if let Ok(Some(status)) = server.child.try_wait() {
@@ -419,16 +469,17 @@ impl Running {
         let server = self.server.as_ref().filter(|server| server.child.id() == pid)?;
         log::warn!("the server was lost");
         self.tell(&server.door.base, "");
+        self.lost.push(now);
         Some(self.may_return(now))
     }
 
     fn may_return(&mut self, now: Instant) -> bool {
         self.lost.retain(|then| now.duration_since(*then) < LOSSES_WITHIN);
-        self.lost.push(now);
         self.lost.len() <= LOSSES
     }
 
     fn stop(&mut self) {
+        self.wanted = false;
         let Some(mut server) = self.server.take() else { return };
         self.tell(&server.door.base, "");
         let asked = server.answers() && ask("POST", &server.door, "/api/app/exit", None).is_ok();
@@ -483,57 +534,12 @@ fn end_leftovers() {
 }
 
 #[cfg(not(target_os = "android"))]
+fn leftovers() -> Vec<i32> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "android"))]
 fn end_leftovers() {}
-
-fn stream_at(door: &Door, path: &Path) -> Result<String, String> {
-    let folder = path.parent().and_then(Path::to_str).ok_or("This folder can't be read")?;
-    let folders = serde_json::json!({ "paths": [folder] }).to_string();
-    ask("POST", door, "/api/local/paths", Some(&folders))?;
-    if let Some(id) = find(door, path)? {
-        return Ok(stream_of(door, id));
-    }
-    ask("POST", door, "/api/local/scan", None)?;
-    let since = Instant::now();
-    loop {
-        let over = !scans(door)? || since.elapsed() > SCAN;
-        if let Some(id) = find(door, path)? {
-            return Ok(stream_of(door, id));
-        }
-        if over {
-            return Err(format!("The server didn't take {}", path.display()));
-        }
-        sleep(SOON);
-    }
-}
-
-fn stream_of(door: &Door, id: u64) -> String {
-    format!("{}/api/local/{id}/stream", door.base)
-}
-
-fn scans(door: &Door) -> Result<bool, String> {
-    let answer = ask("GET", door, "/api/local", None)?;
-    let library: Library = serde_json::from_slice(&answer).map_err(|err| format!("The library is broken: {err}"))?;
-    Ok(library.scanning)
-}
-
-fn find(door: &Door, path: &Path) -> Result<Option<u64>, String> {
-    for page in 1.. {
-        let answer = ask("GET", door, &format!("/api/local/files?page={page}&perPage={PER_PAGE}"), None)?;
-        let files: Files = serde_json::from_slice(&answer).map_err(|err| format!("The file list is broken: {err}"))?;
-        let last = files.items.len() < PER_PAGE;
-        if let Some(file) = files.items.into_iter().find(|file| same(&file.path, path)) {
-            return Ok(Some(file.id));
-        }
-        if last {
-            break;
-        }
-    }
-    Ok(None)
-}
-
-fn same(listed: &Path, path: &Path) -> bool {
-    listed == path || fs::canonicalize(listed).is_ok_and(|listed| listed == path)
-}
 
 fn proves(door: &Door) -> bool {
     let Ok(question) = random::<QUESTION_BYTES>() else { return false };
@@ -593,15 +599,14 @@ fn refusal(status: u16, content: &[u8]) -> String {
     let Ok(problem) = serde_json::from_slice::<Problem>(content) else {
         return format!("The server answered {status}");
     };
-    let paths = problem.paths.into_iter().map(|(path, why)| format!("; {path}: {why}")).collect::<String>();
-    format!("The server answered {status}: {}{paths}", problem.error)
+    format!("The server answered {status}: {}", problem.error)
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpStream;
     use std::sync::Arc;
 
     use super::*;
@@ -682,59 +687,13 @@ mod tests {
         (format!("{} {body}", first.trim_end_matches(" HTTP/1.1\r\n")).trim().into(), owner, question)
     }
 
-    fn list(files: &[(u64, &Path)]) -> String {
-        let items: Vec<_> = files.iter().map(|(id, path)| serde_json::json!({ "id": id, "path": path })).collect();
-        serde_json::json!({ "items": items, "page": 1 }).to_string()
-    }
-
     #[test]
-    fn an_episode_gets_its_stream_once_the_scan_finds_it() {
-        let place = folder("scan");
-        let path = place.join("Show - 01.mkv");
-        fs::write(&path, "film").unwrap();
-        let path = fs::canonicalize(path).unwrap();
-        let listed = path.clone();
-        let (door, asked) = serve(move |line, times| match line {
-            line if line.starts_with("GET /api/local/files") && times == 0 => {
-                (200, list(&[(3, Path::new("other.mkv"))]))
-            }
-            line if line.starts_with("GET /api/local/files") => {
-                (200, list(&[(3, Path::new("other.mkv")), (7, &listed)]))
-            }
-            _ => (200, "{}".into()),
-        });
-        assert_eq!(stream_at(&door, &path), Ok(format!("{}/api/local/7/stream", door.base)));
+    fn a_refusal_says_why_and_the_app_shows_who_it_is() {
+        let (door, asked) = serve(|_, _| (400, r#"{"error":"not now"}"#.into()));
+        let refused = ask("POST", &door, "/api/network/mobile", Some(r#"{"mobile":true}"#));
+        assert_eq!(refused, Err("The server answered 400: not now".into()));
         let asked = asked.lock().unwrap();
-        let folders = serde_json::json!({ "paths": [path.parent().unwrap()] });
-        assert_eq!(asked[0].0, format!("POST /api/local/paths {folders}"));
-        assert_eq!(asked[2].0, "POST /api/local/scan");
-        assert_eq!(asked.len(), 5);
-        assert!(asked.iter().all(|(_, owner)| owner == MINE));
-    }
-
-    #[test]
-    fn a_file_the_scan_leaves_out_is_not_waited_for() {
-        let place = folder("small");
-        let path = place.join("Clip.mkv");
-        fs::write(&path, "clip").unwrap();
-        let path = fs::canonicalize(path).unwrap();
-        let (door, asked) = serve(|line, times| match line {
-            "GET /api/local" => (200, format!(r#"{{"scanning":{}}}"#, times < 2)),
-            line if line.starts_with("GET") => (200, list(&[])),
-            _ => (200, "{}".into()),
-        });
-        let since = Instant::now();
-        assert!(stream_at(&door, &path).is_err_and(|why| why.starts_with("The server didn't take")));
-        assert!(since.elapsed() < ANSWER);
-        assert_eq!(asked.lock().unwrap().iter().filter(|(line, _)| line == "GET /api/local").count(), 3);
-    }
-
-    #[test]
-    fn a_refused_folder_says_why() {
-        let (door, _) =
-            serve(|_, _| (400, r#"{"error":"unusable paths","paths":{"/x":"this folder doesn't exist"}}"#.into()));
-        let refused = stream_at(&door, Path::new("/x/Show - 01.mkv"));
-        assert_eq!(refused, Err("The server answered 400: unusable paths; /x: this folder doesn't exist".into()));
+        assert_eq!(asked[0], (r#"POST /api/network/mobile {"mobile":true}"#.into(), MINE.into()));
     }
 
     #[test]
@@ -791,6 +750,22 @@ mod tests {
     }
 
     #[test]
+    fn the_tv_is_followed_until_it_is_over() {
+        let now = |status: u16, body: &'static str| {
+            let (door, asked) = serve(move |_, _| (status, body.into()));
+            let now = phase_at(&door, "/api/tv/living-room");
+            assert_eq!(asked.lock().unwrap()[0].0, "GET /api/tv/living-room");
+            now
+        };
+        assert_eq!(now(200, r#"{"phase":"playing"}"#), Cast::Plays);
+        assert_eq!(now(200, r#"{"phase":"loading"}"#), Cast::Plays);
+        assert_eq!(now(200, r#"{"phase":"paused"}"#), Cast::Paused);
+        assert_eq!(now(200, r#"{"phase":"ended"}"#), Cast::Over);
+        assert_eq!(now(200, "{}"), Cast::Over);
+        assert_eq!(now(404, r#"{"error":"Nothing plays on this TV."}"#), Cast::Unknown);
+    }
+
+    #[test]
     fn every_key_is_long_and_new() {
         let (one, two) = (random::<KEY_BYTES>().unwrap(), random::<KEY_BYTES>().unwrap());
         assert!(one != two && one.len() == 64 && one.bytes().all(|letter| letter.is_ascii_hexdigit()));
@@ -800,7 +775,7 @@ mod tests {
     fn a_missing_program_is_reported_and_its_folders_are_ready() {
         let files = folder("missing");
         let home = Home { program: files.join(PROGRAM), files: files.clone(), zone: "Asia/Tokyo".into(), port: 1 };
-        let mut running = Running { home: Some(home), server: None, lost: Vec::new(), hold: None };
+        let mut running = Running { home: Some(home), ..Running::default() };
         assert!(running.ready().is_err_and(|why| why.starts_with("The server didn't start")));
         let settings = fs::read_to_string(files.join("app/config.toml")).unwrap();
         assert!(settings.starts_with("addr = \"127.0.0.1:1\"\n"));
@@ -808,13 +783,38 @@ mod tests {
     }
 
     #[test]
+    fn another_app_on_the_usual_port_sends_the_server_to_the_spare_one() {
+        let hold = || TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = |held: &TcpListener| held.local_addr().unwrap().port();
+        let (usual, spare) = (hold(), hold());
+        let (first, second) = (port(&usual), port(&spare));
+        assert_eq!(port_for(first, second, || false), first);
+        drop(spare);
+        assert_eq!(port_for(first, second, || false), second);
+        assert_eq!(port_for(first, second, || true), first);
+        drop(usual);
+        assert_eq!(port_for(first, second, || false), first);
+    }
+
+    #[test]
+    fn my_anime_list_sends_people_back_to_the_usual_port() {
+        assert_eq!(PORT, 4321);
+    }
+
+    #[test]
     fn a_server_that_keeps_stopping_is_left_alone_for_a_minute() {
-        let mut running = Running { home: None, server: None, lost: Vec::new(), hold: None };
+        let mut running = Running::default();
         let first = Instant::now();
         let after = |seconds| first + Duration::from_secs(seconds);
-        let tries = [0, 5, 10, 15, 90].map(|seconds| running.may_return(after(seconds)));
+        let tries = [0, 5, 10, 15, 90].map(|seconds| {
+            running.lost.push(after(seconds));
+            let asked = [(); 3].map(|()| running.may_return(after(seconds)));
+            assert_eq!(asked, [asked[0]; 3]);
+            asked[0]
+        });
         assert_eq!(tries, [true, true, true, false, true]);
         assert_eq!(running.lose(1, first), None);
+        assert_eq!(running.lost.len(), 1);
     }
 
     #[test]
@@ -828,7 +828,7 @@ mod tests {
             Server { child: child.unwrap(), door: Door { base: "http://127.0.0.1:1".into(), owner: MINE.into() } }
         };
         let gone = vec![("http://127.0.0.1:1".to_string(), String::new())];
-        let mut running = Running { home: Some(home), server: Some(started()), lost: Vec::new(), hold: Some(hold) };
+        let mut running = Running { home: Some(home), server: Some(started()), hold: Some(hold), ..Running::default() };
         let pid = running.server.as_ref().unwrap().child.id();
         assert_eq!(running.lose(pid + 1, Instant::now()), None);
         assert!(TOLD.take().is_empty());
@@ -880,8 +880,9 @@ mod tests {
                 };
                 (200, answer)
             });
-            downloads_at(&door)
+            downloads_at(&door).unwrap_or_default()
         };
+        assert_eq!(said("[]", "not a queue", "wait"), "");
         let one = r#"[{"title":"Frieren","episode":"3","episodes":["3"],"percent":40.5,"mbps":1.5},{"paused":true,"mbps":2}]"#;
         assert_eq!(said(one, r#"{"items":[]}"#, "wait"), "moving\n40\n\nFrieren · Ep 3");
         let pack = r#"[{"title":"Conan","episode":"3","episodes":["3","4"],"percent":10,"mbps":1}]"#;

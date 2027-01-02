@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui::prelude::*;
-use gpui::{App, Bounds, Context, Entity, Global, Pixels, Subscription, Task, Window, WindowBounds, point, px, size};
+use gpui::{
+    App, Bounds, Context, DisplayId, Entity, Global, Pixels, PlatformDisplay, Subscription, Task, Window, WindowBounds,
+    point, px, size,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::alerts;
@@ -15,7 +18,7 @@ use crate::state::fetching::PrefsOf;
 use crate::state::pc;
 use crate::state::store::{self, Watch, watch};
 use crate::state::tabs::{self, Desk, Keep};
-use crate::system::server::{Home, Server, State, Why};
+use crate::system::server::{Home, Run, Server, State, Why};
 use crate::system::single::{self, Door, Entry};
 use crate::system::{News, identity, shell};
 
@@ -68,6 +71,9 @@ pub struct Begun {
 impl Begun {
     pub fn hear_links(&mut self, app: &gpui::Application) {
         let (post, links) = crate::system::post();
+        if real() {
+            crate::system::notify::hear_early(post.clone());
+        }
         app.on_open_urls(move |urls| {
             post.send(urls);
         });
@@ -79,9 +85,9 @@ pub fn real() -> bool {
     !cfg!(any(debug_assertions, feature = "driver")) && std::env::var_os("YORU_URL").is_none()
 }
 
-fn left(name: &str, args: &[String], since: Instant) -> i32 {
+fn left(name: &str, since: Instant) -> i32 {
     while since.elapsed() < CLOSES_WITHIN {
-        if matches!(single::enter(name, args), Ok(Entry::First(..))) {
+        if single::is_free(name) {
             return DONE;
         }
         std::thread::sleep(LOOK_AGAIN);
@@ -94,10 +100,23 @@ fn frames_only_x11(desktops: &str) -> bool {
     desktops.split(':').any(|desktop| desktop.eq_ignore_ascii_case("gnome"))
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn blurs_x11(features: &str) -> bool {
+    features.contains("scale-monitor-framebuffer") && !features.contains("xwayland-native-scaling")
+}
+
 #[cfg(target_os = "linux")]
 fn let_the_desktop_draw_the_frame() {
-    let x11 = std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty());
-    if x11 && std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| frames_only_x11(&desktops)) {
+    let told = |name: &str| std::env::var(name).is_ok_and(|value| !value.is_empty());
+    let x11 = told("DISPLAY") && told("WAYLAND_DISPLAY") && std::env::var("YORU_WAYLAND").as_deref() != Ok("1");
+    if !x11 || !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| frames_only_x11(&desktops)) {
+        return;
+    }
+    let features = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.mutter", "experimental-features"])
+        .output()
+        .map(|told| String::from_utf8_lossy(&told.stdout).into_owned());
+    if !blurs_x11(&features.unwrap_or_default()) {
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
 }
@@ -129,9 +148,11 @@ pub fn begin() -> Result<Begun, i32> {
             return Err(NO_ALERTS);
         }
     }
+    #[cfg(target_os = "linux")]
+    let args = single::pass_on(args);
     let since = Instant::now();
     let door = match single::enter(&name, &args) {
-        Ok(Entry::HandedOver) if quits => return Err(left(&name, &args, since)),
+        Ok(Entry::HandedOver) if quits => return Err(left(&name, since)),
         Ok(Entry::HandedOver) => return Err(DONE),
         Ok(Entry::First(..)) if quits => return Err(NOT_OPEN),
         Ok(Entry::First(door, news)) => {
@@ -176,18 +197,28 @@ pub fn identify(cx: &mut App) {
 #[serde(default)]
 struct Placed {
     updating: bool,
+    run: Option<Run>,
     maximized: bool,
+    screen: Option<Screen>,
     x: f32,
     y: f32,
     width: f32,
     height: f32,
 }
 
+type Screen = (u64, u64);
+
+fn screen_of(display: &dyn PlatformDisplay) -> Option<Screen> {
+    if cfg!(target_os = "macos") { Some(display.uuid().ok()?.as_u64_pair()) } else { None }
+}
+
 impl Placed {
-    fn of(bounds: Bounds<Pixels>, maximized: bool) -> Self {
+    fn of(bounds: Bounds<Pixels>, maximized: bool, screen: Option<Screen>) -> Self {
         Self {
             updating: false,
+            run: None,
             maximized,
+            screen,
             x: bounds.origin.x.into(),
             y: bounds.origin.y.into(),
             width: bounds.size.width.into(),
@@ -200,8 +231,9 @@ impl Placed {
         Bounds::new(point(px(self.x), px(self.y)), whole)
     }
 
-    fn tabs_back(self) -> Keep {
-        if self.updating { Keep::All } else { Keep::Pinned }
+    fn tabs_back(self, run: Option<Run>) -> Keep {
+        let same = self.run.is_some() && self.run == run;
+        if self.updating || same { Keep::All } else { Keep::Pinned }
     }
 
     fn is_seen(self, screens: &[Bounds<Pixels>]) -> bool {
@@ -215,16 +247,28 @@ impl Placed {
     }
 }
 
+fn run_now() -> Option<Run> {
+    real().then(|| Home::find().run()).flatten()
+}
+
 fn read_place(folder: &Path) -> Placed {
     let text = std::fs::read(folder.join("window.json")).unwrap_or_default();
     serde_json::from_slice(&text).unwrap_or_default()
 }
 
 #[cfg(target_os = "android")]
+static UNTOLD: std::sync::Mutex<Option<Crash>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "android")]
 impl Begun {
     pub fn at_home() -> Self {
         let folder = crate::state::folder("");
-        Self { call: Call::Open(None), door: None, server: None, folder, crash: None, links: None }
+        let mut kept = UNTOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let crash = match folder.as_deref().and_then(crash::last) {
+            Some(crash) => kept.insert(crash).clone().into(),
+            None => kept.take(),
+        };
+        Self { call: Call::Open(None), door: None, server: None, folder, crash, links: None }
     }
 }
 
@@ -232,20 +276,30 @@ impl Begun {
     pub fn desk(&self) -> Desk {
         match &self.folder {
             Some(folder) => {
-                let back = self.crash.as_ref().map_or_else(|| read_place(folder).tabs_back(), Crash::tabs_back);
+                let back =
+                    self.crash.as_ref().map_or_else(|| read_place(folder).tabs_back(run_now()), Crash::tabs_back);
                 Desk::load(&folder.join("tabs.json"), back).0
             }
             None => Desk::read("", Keep::Pinned).0,
         }
     }
 
-    pub fn bounds(&self, cx: &App) -> WindowBounds {
+    pub fn bounds(&self, cx: &App) -> (WindowBounds, Option<DisplayId>) {
         let usual = Bounds::centered(None, size(px(USUAL.0), px(USUAL.1)), cx);
-        let Some(folder) = self.folder.as_ref().filter(|_| real()) else { return WindowBounds::Windowed(usual) };
+        let Some(folder) = self.folder.as_ref().filter(|_| real()) else {
+            return (WindowBounds::Windowed(usual), None);
+        };
         let placed = read_place(folder);
-        let screens: Vec<_> = cx.displays().iter().map(|screen| screen.bounds()).collect();
-        let bounds = if placed.is_seen(&screens) { placed.bounds() } else { usual };
-        if placed.maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Fullscreen(bounds) }
+        let displays = cx.displays();
+        let last = displays.iter().find(|display| placed.screen.is_some() && screen_of(&***display) == placed.screen);
+        let gone = placed.screen.is_some() && last.is_none();
+        let screens: Vec<_> = match last {
+            Some(display) => vec![display.bounds()],
+            None => displays.iter().map(|display| display.bounds()).collect(),
+        };
+        let bounds = if !gone && placed.is_seen(&screens) { placed.bounds() } else { usual };
+        let bounds = if placed.maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Fullscreen(bounds) };
+        (bounds, last.map(|display| display.id()))
     }
 }
 
@@ -280,6 +334,9 @@ fn answer(call: Call, window: &mut Window, cx: &mut App) {
             }
         }
         Call::Quit { for_update } => {
+            if !for_update && replaces_older_yoru(cx) {
+                return;
+            }
             if let Some(held) = cx.try_global::<Held>() {
                 held.0.clone().update(cx, |keeper, _| keeper.for_update |= for_update);
             }
@@ -298,10 +355,11 @@ pub fn follow(begun: Begun, window: &mut Window, cx: &mut App) {
     let (door, calls) = door.unzip();
     let (server, states) = server.unzip();
     let keeper = cx.new(|cx| {
-        let placed = Placed { updating: false, ..folder.as_deref().map(read_place).unwrap_or_default() };
+        let placed = Placed { updating: false, run: None, ..folder.as_deref().map(read_place).unwrap_or_default() };
         let mut ears = vec![
             cx.observe_window_bounds(window, |keeper: &mut Keeper, window, cx| {
-                keeper.placed = Placed::of(bounds_now(window), keeper.placed.maximized);
+                let screen = window.display(cx).and_then(|display| screen_of(&*display));
+                keeper.placed = Placed::of(bounds_now(window), keeper.placed.maximized, screen);
                 keeper.save_soon(cx);
             }),
             cx.observe(&nav::yoru(cx), |keeper, _, cx| keeper.save_soon(cx)),
@@ -311,9 +369,15 @@ pub fn follow(begun: Begun, window: &mut Window, cx: &mut App) {
             }),
         ];
         let prefs = watch(PrefsOf(0), cx);
-        ears.push(cx.observe(prefs.slot(), |keeper: &mut Keeper, _, cx| {
+        let mut first = !cfg!(target_os = "android")
+            && real()
+            && folder.as_deref().is_some_and(|folder| !folder.join("window.json").exists());
+        ears.push(cx.observe_in(prefs.slot(), window, move |keeper: &mut Keeper, _, window, cx| {
             let Some(prefs) = keeper.prefs.data(cx) else { return };
             let maximized = prefs.word("window.mode") == "maximized";
+            if std::mem::take(&mut first) && maximized && window.is_fullscreen() {
+                window.defer(cx, |window, cx| crate::pages::settings::window_mode(false, window, cx));
+            }
             if keeper.placed.maximized != maximized {
                 keeper.placed.maximized = maximized;
                 keeper.save_soon(cx);
@@ -323,6 +387,8 @@ pub fn follow(begun: Begun, window: &mut Window, cx: &mut App) {
         for mut calls in [calls, links].into_iter().flatten() {
             news.push(cx.spawn_in(window, async move |_, cx| {
                 while let Some(args) = calls.next().await {
+                    #[cfg(target_os = "linux")]
+                    single::may_come_forward(&args);
                     if cx.update(|window, cx| answer(Call::read(&args), window, cx)).is_err() {
                         break;
                     }
@@ -357,6 +423,9 @@ pub fn serve(state: State, cx: &mut App) {
     cx.set_global(Serving(state));
     if here {
         store::try_again(cx);
+        if !cfg!(target_os = "android") && real() {
+            crate::pages::settings::carried::from_the_old_window(cx);
+        }
     }
 }
 
@@ -370,12 +439,47 @@ fn why_away(state: &State) -> Option<&'static str> {
         State::Missing(Why::NotStarted(_)) => "Yoru couldn't start here.",
         State::Missing(Why::Stopped(_)) => "Yoru stopped by itself.",
         State::Missing(Why::NotBack) => "Yoru didn't come back after it closed.",
+        State::Missing(Why::NotReady) => {
+            "Yoru isn't ready yet. After an update this can take a few minutes. It connects by itself."
+        }
+        State::Missing(Why::OneAddress) if cfg!(not(windows)) => {
+            "addr in config.toml names one network address, so this window can't reach Yoru. Change it to \
+             127.0.0.1:4321, close Yoru, then open it again."
+        }
+        State::Missing(Why::OneAddress) => {
+            "addr in config.toml names one network address, so this window can't reach Yoru. Change it to \
+             127.0.0.1:4321, exit Yoru from its tray icon, then open it again."
+        }
         State::Looking | State::Here { .. } | State::Away => return None,
     })
 }
 
 pub fn why_not_connected(cx: &App) -> Option<&'static str> {
     cx.try_global::<Serving>().and_then(|serving| why_away(&serving.0))
+}
+
+pub fn why_not_started(cx: &App) -> Option<String> {
+    let serving = cx.try_global::<Serving>().filter(|_| cfg!(target_os = "android"))?;
+    match &serving.0 {
+        State::Missing(Why::NotStarted(why)) => Some(why.trim().to_string()).filter(|why| !why.is_empty()),
+        _ => None,
+    }
+}
+
+pub fn older_yoru(cx: &App) -> Option<String> {
+    let held = cx.try_global::<Held>()?;
+    held.0.read(cx).server.as_ref()?.older(env!("YORU_APP_VERSION"))
+}
+
+fn replaces_older_yoru(cx: &App) -> bool {
+    let held = cx.try_global::<Held>();
+    held.is_some_and(|held| held.0.read(cx).server.as_ref().is_some_and(Server::replaces))
+}
+
+pub fn replace_older_yoru(cx: &App) {
+    if let Some(server) = cx.try_global::<Held>().and_then(|held| held.0.read(cx).server.as_ref()) {
+        server.replace();
+    }
 }
 
 pub fn start_server(cx: &mut App) {
@@ -407,6 +511,18 @@ fn write(folder: &Path, tabs: &str, placed: Placed) -> std::io::Result<()> {
     tabs::keep(&folder.join("window.json"), &serde_json::to_string(&placed)?)
 }
 
+#[cfg(target_os = "android")]
+pub fn keep_now(cx: &mut App) {
+    let Some(keeper) = cx.try_global::<Held>().map(|held| held.0.clone()) else { return };
+    keeper.update(cx, |keeper, cx| {
+        keeper.saving = None;
+        let Some(folder) = &keeper.folder else { return };
+        if let Err(error) = write(folder, &nav::yoru(cx).read(cx).desk.save(), keeper.placed) {
+            eprintln!("window and tabs not saved: {error}");
+        }
+    });
+}
+
 impl Keeper {
     fn save_soon(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self.folder.clone() else { return };
@@ -425,12 +541,16 @@ impl Keeper {
         self.saving = None;
         single::leaving();
         if let Some(folder) = &self.folder {
-            let placed = Placed { updating: self.for_update, ..self.placed };
+            let placed = Placed { updating: self.for_update, run: run_now(), ..self.placed };
             let _ = write(folder, &nav::yoru(cx).read(cx).desk.save(), placed);
+        }
+        if let Some(server) = &self.server {
+            server.end_out_of_reach();
         }
         if self.server.take().is_some() && !self.for_update {
             let yoru = store::here(cx).read(cx).yoru().clone();
-            let starting = cx.try_global::<Serving>().is_some_and(|serving| serving.0 == State::Starting);
+            let starts = |state: &State| matches!(state, State::Starting | State::Missing(Why::NotReady));
+            let starting = cx.try_global::<Serving>().is_some_and(|serving| starts(&serving.0));
             let tries = if starting { 8 } else { 1 };
             for left in (0..tries).rev() {
                 if yoru.app_closed().is_ok() || left == 0 {
@@ -454,6 +574,8 @@ mod tests {
     fn gnome_draws_the_frame_only_through_x11() {
         assert!(frames_only_x11("GNOME") && frames_only_x11("ubuntu:GNOME"));
         assert!(!frames_only_x11("KDE") && !frames_only_x11("Hyprland") && !frames_only_x11(""));
+        assert!(blurs_x11("['scale-monitor-framebuffer']") && !blurs_x11("@as []"));
+        assert!(!blurs_x11("['scale-monitor-framebuffer', 'xwayland-native-scaling']"));
     }
 
     #[test]
@@ -481,14 +603,26 @@ mod tests {
     }
 
     #[test]
+    fn every_tab_comes_back_from_the_tray_but_not_after_an_exit() {
+        let closed = Placed { run: Some((71, 900)), ..Placed::default() };
+        assert_eq!(closed.tabs_back(Some((71, 900))), Keep::All);
+        assert_eq!(closed.tabs_back(Some((71, 901))), Keep::Pinned);
+        assert_eq!(closed.tabs_back(Some((72, 900))), Keep::Pinned);
+        assert_eq!(closed.tabs_back(None), Keep::Pinned);
+        assert_eq!(Placed::default().tabs_back(None), Keep::Pinned);
+    }
+
+    #[test]
     fn a_broken_file_is_a_first_start() {
         let folder = std::env::temp_dir().join(format!("yoru-start-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("window.json"), "{\"x\":").unwrap();
         assert_eq!(read_place(&folder), Placed::default());
-        assert_eq!(read_place(&folder).tabs_back(), Keep::Pinned);
-        let placed = Placed { updating: true, maximized: true, x: 4., y: 5., width: 900., height: 600. };
-        assert_eq!(placed.tabs_back(), Keep::All);
+        assert_eq!(read_place(&folder).tabs_back(None), Keep::Pinned);
+        let run = Some((71, u64::MAX));
+        let screen = Some((u64::MAX, 7));
+        let placed = Placed { updating: true, run, maximized: true, screen, x: 4., y: 5., width: 900., height: 600. };
+        assert_eq!(placed.tabs_back(None), Keep::All);
         write(&folder, &Desk::default().save(), placed).unwrap();
         assert_eq!(read_place(&folder), placed);
         assert_eq!(Desk::load(&folder.join("tabs.json"), Keep::All).1, tabs::Health::Fine);

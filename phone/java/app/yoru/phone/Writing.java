@@ -13,11 +13,15 @@ import android.view.inputmethod.InputMethodManager;
 final class Writing {
     private static final int DONE = EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
             | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+    private static final String HIDDEN = "\u2022";
 
     private final View view;
     private final InputMethodManager keyboard;
     private final Editable words = Editable.Factory.getInstance().newEditable("");
     private boolean open;
+    private boolean secret;
+    private int toldStart;
+    private int toldEnd;
 
     Writing(View view) {
         this.view = view;
@@ -28,7 +32,7 @@ final class Writing {
         return open;
     }
 
-    void field(boolean there, String text, int from, int to) {
+    void field(boolean there, String text, int from, int to, boolean secret) {
         if (!there) {
             if (open) {
                 open = false;
@@ -37,15 +41,17 @@ final class Writing {
             }
             return;
         }
-        boolean changed = !words.toString().equals(text);
-        if (changed) {
+        boolean changed = this.secret != secret;
+        this.secret = secret;
+        if (!words.toString().equals(text)) {
+            changed = true;
             BaseInputConnection.removeComposingSpans(words);
             words.replace(0, words.length(), text);
         }
-        int start = Math.max(0, Math.min(from, words.length()));
-        int end = Math.max(0, Math.min(to, words.length()));
-        boolean moved = Selection.getSelectionStart(words) != start || Selection.getSelectionEnd(words) != end;
-        Selection.setSelection(words, start, end);
+        toldStart = Math.max(0, Math.min(from, words.length()));
+        toldEnd = Math.max(0, Math.min(to, words.length()));
+        boolean moved = Selection.getSelectionStart(words) != toldStart || Selection.getSelectionEnd(words) != toldEnd;
+        Selection.setSelection(words, toldStart, toldEnd);
         if (!open) {
             open = true;
             view.requestFocus();
@@ -73,8 +79,8 @@ final class Writing {
         if (!open) {
             return null;
         }
-        about.inputType = InputType.TYPE_CLASS_TEXT;
-        about.imeOptions = DONE;
+        about.inputType = InputType.TYPE_CLASS_TEXT | (secret ? InputType.TYPE_TEXT_VARIATION_PASSWORD : 0);
+        about.imeOptions = DONE | (secret ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0);
         about.initialSelStart = Selection.getSelectionStart(words);
         about.initialSelEnd = Selection.getSelectionEnd(words);
         about.setInitialSurroundingText(words);
@@ -83,19 +89,43 @@ final class Writing {
 
     private void send(String before) {
         String now = words.toString();
-        int same = 0;
-        int most = Math.min(before.length(), now.length());
-        while (same < most && before.charAt(same) == now.charAt(same)) {
-            same++;
-        }
-        int end = 0;
-        while (end < most - same
-                && before.charAt(before.length() - 1 - end) == now.charAt(now.length() - 1 - end)) {
-            end++;
-        }
+        int start = Math.max(0, Selection.getSelectionStart(words));
+        int end = Math.max(0, Selection.getSelectionEnd(words));
         if (!before.equals(now)) {
-            Main.write(same, before.length() - end, now.substring(same, now.length() - end), now,
-                    Selection.getSelectionStart(words), Selection.getSelectionEnd(words));
+            int most = Math.min(before.length(), now.length());
+            int front = Math.min(most, Math.min(start, end));
+            int same = 0;
+            while (same < front && before.charAt(same) == now.charAt(same)) {
+                same++;
+            }
+            if (same > 0 && Character.isHighSurrogate(now.charAt(same - 1))) {
+                same--;
+            }
+            int rest = 0;
+            while (rest < most - same
+                    && before.charAt(before.length() - 1 - rest) == now.charAt(now.length() - 1 - rest)) {
+                rest++;
+            }
+            if (rest > 0 && Character.isLowSurrogate(now.charAt(now.length() - rest))) {
+                rest--;
+            }
+            String added = now.substring(same, now.length() - rest);
+            int shown = added.length();
+            if (secret) {
+                shown = added.codePointCount(0, added.length());
+                words.replace(same, now.length() - rest, HIDDEN.repeat(shown));
+                start = Math.min(start, words.length());
+                end = Math.min(end, words.length());
+                Selection.setSelection(words, start, end);
+            }
+            Main.write(same, before.length() - rest, added, words.toString(), start, end);
+            toldStart = same + shown;
+            toldEnd = toldStart;
+        }
+        if (start != toldStart || end != toldEnd) {
+            Main.select(start, end);
+            toldStart = start;
+            toldEnd = end;
         }
         tell();
     }
@@ -172,8 +202,32 @@ final class Writing {
         }
 
         @Override
+        public boolean setSelection(int start, int end) {
+            begin();
+            boolean done = super.setSelection(start, end);
+            finish();
+            return done;
+        }
+
+        @Override
+        public boolean performContextMenuAction(int action) {
+            if (action == android.R.id.selectAll) {
+                Keys.tap("a", Keys.CONTROL);
+            } else if (action == android.R.id.copy) {
+                Keys.tap("c", Keys.CONTROL);
+            } else if (action == android.R.id.cut) {
+                Keys.tap("x", Keys.CONTROL);
+            } else if (action == android.R.id.paste || action == android.R.id.pasteAsPlainText) {
+                Keys.tap("v", Keys.CONTROL);
+            } else {
+                return super.performContextMenuAction(action);
+            }
+            return true;
+        }
+
+        @Override
         public boolean performEditorAction(int action) {
-            Main.key("enter", "", 0);
+            Keys.tap("enter", 0);
             return true;
         }
 

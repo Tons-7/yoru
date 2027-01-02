@@ -6,15 +6,19 @@ pub fn alone() -> bool {
 }
 
 pub fn the_pc() -> &'static str {
-    if alone() { "this phone" } else { "the PC" }
+    if alone() { "this device" } else { "the PC" }
+}
+
+pub fn files_go() -> &'static str {
+    if alone() { "The files are deleted from this device" } else { "The files are deleted from the drive" }
 }
 
 pub fn drive(name: &str) -> &str {
-    if alone() && !name.is_empty() { "this phone" } else { name }
+    if alone() && !name.is_empty() { "this device" } else { name }
 }
 
 pub fn on_the_pc() -> &'static str {
-    if alone() { "On this phone" } else { "On the PC" }
+    if alone() { "On this device" } else { "On the PC" }
 }
 
 #[cfg(windows)]
@@ -40,10 +44,10 @@ macro_rules! here {
 #[cfg(target_os = "android")]
 macro_rules! here {
     () => {
-        "this phone"
+        "this device"
     };
     (This) => {
-        "This phone"
+        "This device"
     };
 }
 
@@ -55,4 +59,8 @@ macro_rules! here {
     (This) => {
         "This computer"
     };
+}
+
+pub fn where_yoru_runs() -> &'static str {
+    if on_phone() { the_pc() } else { here!() }
 }

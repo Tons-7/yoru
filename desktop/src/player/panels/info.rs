@@ -4,6 +4,7 @@ use gpui::prelude::*;
 use gpui::{Context, Entity, EventEmitter, Role, SharedString, Task, Window, div, px};
 use gpui_kit::TestSupportExt as _;
 
+use super::GAP;
 use super::chat::copy;
 use super::desk::{Desk, Facts, Moment, Tracks, Tune, Words};
 use super::work::ask;
@@ -238,6 +239,7 @@ impl Render for Info {
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .w(u(WIDTH))
+            .max_w(window.viewport_size().width - u(2. * GAP).to_pixels(window.rem_size()))
             .max_h(most)
             .overflow_y_scroll()
             .restrict_scroll_to_axis()

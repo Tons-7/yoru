@@ -1,6 +1,7 @@
 package deps
 
 import (
+	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
@@ -49,8 +50,27 @@ func TestAMacGetsTheWholeFFmpeg(t *testing.T) {
 	if got := manualCommandFor("mpv", "darwin"); got != "brew install mpv" {
 		t.Errorf("mpv: %q", got)
 	}
-	if got := manualCommandFor("mpv", "linux"); got != "sudo apt install mpv" {
-		t.Errorf("mpv on Linux: %q", got)
+}
+
+func TestLinuxIsToldItsOwnInstallCommand(t *testing.T) {
+	was := lookPath
+	t.Cleanup(func() { lookPath = was })
+	for has, want := range map[string]string{
+		"apt":    "sudo apt install mpv",
+		"dnf":    "sudo dnf install mpv",
+		"pacman": "sudo pacman -S mpv",
+		"zypper": "sudo zypper install mpv",
+		"emerge": "Install mpv with your package manager",
+	} {
+		lookPath = func(name string) (string, error) {
+			if name == has {
+				return name, nil
+			}
+			return "", exec.ErrNotFound
+		}
+		if got := manualCommandFor("mpv", "linux"); got != want {
+			t.Errorf("with %s: %q, want %q", has, got, want)
+		}
 	}
 }
 

@@ -10,7 +10,7 @@ use super::panel::beyond_badge;
 use super::row::{self, Shown};
 use super::send;
 use super::side::{Side, beside};
-use super::strip::{Strip, Track, at, stacked, step};
+use super::strip::{Back, Strip, Track, at, stacked, step};
 use crate::actions::clock;
 use crate::look::{self, Class, Look, Words, u};
 use crate::nav::{self, Spot, Top};
@@ -37,6 +37,7 @@ const HEADING: f32 = 40.;
 const FOOT: f32 = 60.;
 const TIGHT: f32 = 384.;
 const REFRESH_FAILED: &str = "Couldn't refresh. You see what was loaded before.";
+const OLDER_FAILED: &str = "Couldn't load older ones. Try again.";
 
 enum Line {
     Heading(&'static str),
@@ -46,6 +47,8 @@ enum Line {
 pub struct Notifications {
     spot: Spot,
     notes: Watch<OlderNotes>,
+    earlier: Option<Watch<OlderNotes>>,
+    missed: bool,
     side: Entity<Side>,
     rows: Vec<Shown>,
     lines: Vec<Line>,
@@ -54,7 +57,7 @@ pub struct Notifications {
     at: usize,
     track: Track,
     strip: Strip,
-    back_to: Option<f32>,
+    back_to: Back,
     most: (i64, i64),
     focus: FocusHandle,
     list: FocusHandle,
@@ -79,6 +82,8 @@ impl Notifications {
         let page = Self {
             spot,
             notes: watch(OlderNotes(kept), cx),
+            earlier: None,
+            missed: false,
             side,
             rows: Vec::new(),
             lines: Vec::new(),
@@ -87,7 +92,7 @@ impl Notifications {
             at: 0,
             strip: Strip::new(&track),
             track,
-            back_to: (back < 0.).then_some(back),
+            back_to: Back::to(back),
             most: (0, 0),
             focus: cx.focus_handle(),
             list: cx.focus_handle().tab_stop(true),
@@ -123,10 +128,27 @@ impl Notifications {
     }
 
     fn older(&mut self, cx: &mut Context<Self>) {
-        let limit = (self.notes.ask(cx).0 + PAGE).min(MOST);
+        let now = self.notes.ask(cx).0;
+        let limit = (now + PAGE).min(MOST);
+        self.earlier = Some(watch(OlderNotes(now), cx));
+        self.missed = false;
         self.spot.keep("limit", &limit.to_string(), cx);
         self.notes.turn(OlderNotes(limit), cx);
         cx.notify();
+    }
+
+    fn settle_older(&mut self, cx: &mut Context<Self>) {
+        match self.notes.look(cx) {
+            Got::Failed(_) | Got::Away => {
+                let Some(earlier) = self.earlier.take() else { return };
+                let (spot, limit) = (self.spot, earlier.ask(cx).0.to_string());
+                self.notes = earlier;
+                self.missed = true;
+                cx.defer(move |cx| spot.keep("limit", &limit, cx));
+            }
+            Got::Shown(_) => self.earlier = None,
+            _ => {}
+        }
     }
 
     fn fill(&mut self, notes: Option<&Notes>, clock: &Clock) {
@@ -231,6 +253,7 @@ impl Notifications {
 
     fn feed(&self, look: &Look, window: &Window, cx: &Context<Self>) -> AnyElement {
         let lit = self.list.is_focused(window) && window.last_input_was_keyboard();
+        let tight = Space::of(window).content < 440.;
         let drawn = self.strip.seen(&self.tops, window).map(|line| {
             let (child, height) = match &self.lines[line] {
                 Line::Heading(words) => (
@@ -245,7 +268,9 @@ impl Notifications {
                         .into_any_element(),
                     HEADING,
                 ),
-                Line::Row(index) => (row::draw(&self.rows[*index], lit && *index == self.at, true, cx), row::HEIGHT),
+                Line::Row(index) => {
+                    (row::draw(&self.rows[*index], lit && *index == self.at, true, tight, cx), row::HEIGHT)
+                }
             };
             at(self.tops[line], height, self.moves.put(&self.key_of(&self.lines[line]), child))
         });
@@ -270,7 +295,9 @@ impl Notifications {
             let more = button("show-older", if loading { "Loading…" } else { "Show older" })
                 .busy(loading)
                 .on_click(cx.listener(|page, _, _, cx| page.older(cx)));
-            return Some(div().flex().child(more).into_any_element());
+            let missed = self.missed.then(|| div().small_words().text_color(look.muted).child(OLDER_FAILED));
+            let line = div().flex().flex_wrap().items_center().gap(u(12.)).child(more).children(missed);
+            return Some(line.into_any_element());
         }
         let words = || div().small_words().text_color(look.muted).child(NEWEST_ONLY).into_any_element();
         (loaded >= MOST).then(words)
@@ -303,16 +330,10 @@ impl Notifications {
         div().flex().flex_col().child(slot("old", old)).child(body).into_any_element()
     }
 
-    fn follow_scroll(&mut self, cx: &mut Context<Self>) {
-        if let Some(back) = self.back_to
-            && !self.rows.is_empty()
-            && self.track.reaches(back)
-        {
-            self.track.place(back);
-            self.back_to = None;
-        }
+    fn follow_scroll(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.track.come_back(&mut self.back_to, !self.rows.is_empty(), window);
         let offset = self.track.offset();
-        let (spot, waits) = (self.spot, self.back_to.is_some());
+        let (spot, waits) = (self.spot, self.back_to.waits());
         cx.defer(move |cx| {
             spot.top(Top { stage: false, scrolled: offset < 0. }, cx);
             if !waits {
@@ -352,6 +373,7 @@ impl Render for Notifications {
         let look = look::of(cx).clone();
         let space = Space::of(window);
         let clock = clock();
+        self.settle_older(cx);
         let got = self.notes.look(cx);
         let notes = got.data().cloned();
         let old = self.places();
@@ -368,7 +390,7 @@ impl Render for Notifications {
         let limit = self.notes.ask(cx).0;
         let before = if self.most.0 == limit { self.most.1 } else { 0 };
         self.most = (limit, before.max(notes.as_ref().map_or(0, |notes| notes.items.len() as i64)));
-        self.follow_scroll(cx);
+        self.follow_scroll(window, cx);
         let two = beside(space);
         let aside = match space.class {
             Class::XL => 400.,

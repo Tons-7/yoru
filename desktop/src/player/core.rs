@@ -4,15 +4,16 @@ mod onto;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::{AnyWindowHandle, App, Bounds, Context, EventEmitter, Global, Pixels, SharedString, Task, Window};
+use gpui::{AnyWindowHandle, App, Bounds, Context, EventEmitter, Global, Pixels, SharedString, Window};
 
 use self::converted::{Line, SERVED};
 use self::onto::Onto;
+pub use self::onto::{ORIGINAL, still_on};
 use super::device;
 use super::errands::{Errands, away};
 use super::facts::{self, Facts, Told};
@@ -34,7 +35,7 @@ use crate::server::stream::{Health, Loaded, Stream};
 use crate::server::tv::{self, Tv};
 use crate::server::watch::{Arrived, Media, Opened};
 use crate::server::watching::{LookedAgain, Outside, Session, Stage as Finding};
-use crate::server::{Client, Fault, Reply, Trouble};
+use crate::server::{Client, Fault, Raw, Reply, Trouble};
 use crate::state::fetching::{AccessNow, AfterEpisode, EpisodeList, PrefsOf, SeasonsOf, ShowPage, SkipTimes};
 use crate::state::places::Watch as Place;
 use crate::state::saved::{self, Held};
@@ -43,14 +44,15 @@ use crate::state::undo;
 use crate::system::shell;
 use crate::video::files::Script;
 use crate::video::{
-    LastPicture, Own, Screen, Source, Stage, Status, SubtitleLook, Voice, Wanted, Wish, WithDub, preview, sharper,
-    smooth, titles_for, voice,
+    LastPicture, Own, Screen, Source, Stage, Status, SubtitleLook, Voice, Wanted, Wish, WithDub, give_japanese_font,
+    preview, sharper, smooth, titles_for, voice, wants_japanese_font,
 };
 
 const PREVIEW_ROOM: (u32, u32) = (640, 480);
 pub const RING_AFTER: i64 = 500;
 const LAST_STAYS: i64 = 15_000;
 const REASON_AFTER: i64 = 5000;
+const HEARD_UNSEEN: f64 = 1.;
 const LATE: i64 = 13;
 const FAST: f64 = 2.;
 const LEAST_RESUME: f64 = 1.;
@@ -58,8 +60,11 @@ const RESUMED_FOR: i64 = 5000;
 const OUTSIDE_EVERY: i64 = 5000;
 const REOPEN_EVERY: i64 = 5000;
 const NEVER: i64 = i64::MAX;
+const CUT_BACK: f64 = 5.;
 const LAST_ERRANDS: Duration = Duration::from_secs(20);
 const QUIT_WAIT: Duration = Duration::from_secs(3);
+const THIN: f64 = 15.;
+const THIN_END: f64 = 2.;
 const ON_MOBILE: &str = "yoru.mobileData";
 const ON_MOBILE_NOW: &str = "Now on mobile data";
 const AWAY_NOW: &str = "Now away from home";
@@ -185,6 +190,7 @@ struct Run {
     asked: Option<String>,
     made: Option<Arc<Stream>>,
     titles: Option<i32>,
+    cut_at: Option<f64>,
     fonts_asked: bool,
     measuring: bool,
     still: bool,
@@ -210,6 +216,7 @@ struct Run {
     slept: bool,
     settled: bool,
     titles_picked: bool,
+    ticket: String,
     titles_told: bool,
     start_at: f64,
     from: Option<f64>,
@@ -230,6 +237,8 @@ pub struct Core {
     follow: Option<Follow>,
     onto: Option<Onto>,
     turns: Option<Option<Onto>>,
+    stopping: Option<(String, Arc<AtomicBool>)>,
+    lasts: Option<((i64, i64), f64)>,
     seen: Option<Told>,
     facts: Arc<Facts>,
     errands: Errands,
@@ -237,6 +246,7 @@ pub struct Core {
     yoru: Client,
     yoru_gone: bool,
     room: Room,
+    pub friends: usize,
     volume: f32,
     muted: bool,
     speed: f64,
@@ -256,7 +266,14 @@ pub struct Core {
     status: Status,
     lively: bool,
     was: Still,
-    _hear: Task<()>,
+    picks_kept: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Start {
+    carried: bool,
+    arrival: Option<&'static str>,
+    from: Option<f64>,
 }
 
 struct Kept {
@@ -264,6 +281,24 @@ struct Kept {
     episode: i64,
     last: bool,
     reply: Result<bool, Fault>,
+}
+
+impl Kept {
+    fn settle(self, cx: &mut App) {
+        let of_show = Stale::show(self.show, &[Topic::Show, Topic::Episodes]);
+        match self.reply {
+            Ok(true) => make_old(Stale::after_list_change().and(of_show), cx),
+            Ok(false) if self.last => {
+                make_old(Stale::of(&[Topic::Continue, Topic::History, Topic::UpNext]).and(of_show), cx)
+            }
+            Ok(false) => {}
+            Err(fault) => {
+                if let Some(words) = watching::place_not_saved(&fault) {
+                    undo::warn(words, None, cx);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -274,6 +309,8 @@ struct Still {
     skip: Option<(u64, u64)>,
     count: Option<i64>,
     second: i64,
+    place: i64,
+    read_to: i64,
     offered: bool,
     resumed: bool,
     trouble: bool,
@@ -305,6 +342,12 @@ fn raw(track: i32) -> i32 {
 
 fn languages_wanted(chosen: Option<Vec<String>>) -> Vec<String> {
     chosen.filter(|chosen| !chosen.is_empty()).unwrap_or_else(|| vec!["en".to_string()])
+}
+
+fn ticket() -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{:x}-{:x}-{:x}", now.as_nanos(), std::process::id(), LAST.fetch_add(1, Ordering::Relaxed))
 }
 
 pub fn titles_from(prefs: Option<&Prefs>) -> (Vec<String>, WithDub) {
@@ -355,8 +398,10 @@ impl Run {
             arrival: "open",
             wants_play: false,
             slept: false,
+            cut_at: None,
             settled: false,
             titles_picked: false,
+            ticket: String::new(),
             titles_told: false,
             start_at: 0.,
             from: None,
@@ -372,13 +417,13 @@ impl Core {
     pub fn new(what: What, cx: &mut Context<Self>) -> Self {
         let yoru = here(cx).read(cx).yoru().clone();
         let (tell, mut told) = unbounded();
-        let hear = cx.spawn(async move |core, cx| {
+        cx.spawn(async move |core, cx| {
             while let Some(news) = told.next().await {
-                if core.update(cx, |core, cx| core.hear(news, cx)).is_err() {
-                    return;
-                }
+                let _ = core.update(cx, |core, _| core.hear(&news));
+                cx.update(|cx| news.settle(cx));
             }
-        });
+        })
+        .detach();
         cx.on_app_quit(|core, cx| {
             core.leave(cx);
             core.errands.finish(QUIT_WAIT);
@@ -402,6 +447,8 @@ impl Core {
             follow: None,
             onto: None,
             turns: None,
+            stopping: None,
+            lasts: None,
             seen: None,
             facts: Arc::new(Facts::default()),
             errands: Errands::new(yoru.clone()),
@@ -409,6 +456,7 @@ impl Core {
             yoru,
             yoru_gone: false,
             room: Room::default(),
+            friends: 0,
             volume,
             muted,
             speed,
@@ -428,13 +476,13 @@ impl Core {
             status: Status::default(),
             lively: true,
             was: Still::default(),
-            _hear: hear,
+            picks_kept: false,
         };
-        core.begin(what, false, cx);
+        core.begin(what, Start::default(), cx);
         core
     }
 
-    fn begin(&mut self, what: What, carried: bool, cx: &mut Context<Self>) {
+    fn begin(&mut self, what: What, start: Start, cx: &mut Context<Self>) {
         self.turn += 1;
         let at = |what: &What| match what {
             What::Episode(place) => Some((place.show, place.episode)),
@@ -448,7 +496,8 @@ impl Core {
         self.lets_go_of_tv();
         self.run = Run::new(self.place(), clock());
         self.joins_tv(cx);
-        (self.run.wants_play, self.run.audio) = (carried, audio);
+        (self.run.wants_play, self.run.audio, self.run.from) = (start.carried, audio, start.from);
+        self.run.arrival = start.arrival.unwrap_or(self.run.arrival);
         self.status = Status::default();
         let (word, sitting) = (std::mem::take(&mut self.quality.word), self.quality.sitting);
         self.quality = Quality { word, sitting, ..Quality::default() };
@@ -490,8 +539,7 @@ impl Core {
         let again = self.place().is_some_and(|at| (at.show, at.episode) == (place.show, place.episode));
         let carried = self.moving() || again && self.run.wants_play;
         let from = self.live_place().filter(|_| again);
-        self.go(place, carried, cx);
-        self.run.from = from;
+        self.go(place, Start { carried, from, ..Start::default() }, cx);
     }
 
     fn live_place(&self) -> Option<f64> {
@@ -503,9 +551,9 @@ impl Core {
         live_place(self.run.settled, self.run.from.unwrap_or(self.run.start_at), status.seconds, ended)
     }
 
-    pub fn go(&mut self, place: Place, carried: bool, cx: &mut Context<Self>) {
+    fn go(&mut self, place: Place, start: Start, cx: &mut Context<Self>) {
         self.leave(cx);
-        self.begin(What::Episode(place.clone()), carried, cx);
+        self.begin(What::Episode(place.clone()), start, cx);
         nav::yoru(cx).update(cx, |yoru, cx| {
             yoru.desk.play_next(place);
             cx.notify();
@@ -514,13 +562,22 @@ impl Core {
 
     pub fn go_from(&mut self, place: Place, from: f64, cx: &mut Context<Self>) {
         let carried = self.moving();
-        self.go(place, carried, cx);
-        self.run.from = (from > 0.).then_some(from);
+        self.go(place, Start { carried, from: (from > 0.).then_some(from), ..Start::default() }, cx);
     }
 
     fn leave(&mut self, cx: &mut App) {
         self.run.gone.store(true, Ordering::Release);
+        let ticket = std::mem::take(&mut self.run.ticket);
+        if self.run.step == Step::Finding && !ticket.is_empty() {
+            let yoru = self.yoru.clone();
+            drop(away("leaving the start", move || drop(yoru.leave_play(&ticket))));
+        }
         self.settle_votes(true);
+        if let Some(held) = &self.run.held
+            && let Some(live) = self.live_skips(cx).filter(|live| !live.finding)
+        {
+            saved::keep_skips(held.stored.key(), &live.ranges, cx);
+        }
         if let Some(at) = self.run.progress.left(!self.status.playing) {
             self.report(at, true, cx);
         }
@@ -588,14 +645,18 @@ impl Core {
     }
 
     pub fn titles(&self) -> Option<i32> {
+        if let Some((titles, _)) = self.picked_on_tv() {
+            return titles;
+        }
         if self.run.made.is_some() { self.run.titles } else { self.status().titles }
     }
 
     pub fn pick_titles(&mut self, track: Option<i32>, cx: &mut Context<Self>) {
-        self.run.titles_picked = true;
-        if !self.yoru.is_here() {
-            self.quality.titles = Some(track);
+        if self.titles_on_tv(track, cx) {
+            return;
         }
+        self.run.titles_picked = true;
+        self.quality.titles = Some(track);
         if self.run.made.is_some() {
             self.show_titles(track, cx);
         } else {
@@ -604,6 +665,9 @@ impl Core {
     }
 
     pub fn pick_sound(&mut self, track: i32, cx: &mut Context<Self>) {
+        if self.sound_on_tv(track, cx) {
+            return;
+        }
         let made = self.run.made.clone();
         let at = match &made {
             Some(made) => made.audio.iter().position(|sound| sound.index == i64::from(track)),
@@ -613,9 +677,7 @@ impl Core {
             }
         };
         let at = at.and_then(|at| i64::try_from(at).ok());
-        if !self.yoru.is_here() {
-            self.quality.sound = at.map(|at| (at, track));
-        }
+        self.quality.sound = at.map(|at| (at, track));
         match made {
             None => self.with_screen(|screen| screen.set_sound(track)),
             Some(made) if at.is_some_and(|at| at != made.audio_track) => self.open_here_again(cx),
@@ -693,7 +755,7 @@ impl Core {
         }
     }
 
-    fn away(&self, cx: &App) -> bool {
+    pub fn away(&self, cx: &App) -> bool {
         let access = self.follow.as_ref().and_then(|follow| follow.access.as_ref());
         access.is_some_and(|access| access.data(cx).is_none_or(|access| access.away))
     }
@@ -987,8 +1049,8 @@ impl Core {
             _ => Voice::Either,
         };
         self.drop_screen(cx);
-        let signs = self.run.made.is_some() && !self.plays_saved();
-        let headers = if signs { link::signed(self.yoru.place()) } else { String::new() };
+        let made = self.run.made.is_some() && !self.plays_saved();
+        let headers = link::for_film(self.yoru.place(), &url, made);
         let (url, headers) = relay::through(&self.yoru, url, headers);
         self.from = Some(Source {
             url,
@@ -1136,8 +1198,10 @@ impl Core {
             raw: self.run.raw,
             outside: self.run.outside,
             arrival: if media.is_none() { self.run.arrival } else { "" },
+            ticket: ticket(),
             media,
         };
+        self.run.ticket = way.ticket.clone();
         let (yoru, gone, waits) = (self.yoru.clone(), self.run.gone.clone(), self.errands.done());
         let told = away("player start", move || {
             let _ = waits.recv_timeout(LAST_ERRANDS);
@@ -1216,11 +1280,17 @@ impl Core {
         }
         let file = facts::file_of(&session);
         let another = self.file != file;
-        let fresh = !resuming || another || self.run.made.is_some() != made.is_some();
+        let stopped = matches!(self.run.step, Step::Broken { .. }) || self.screen().and_then(Screen::trouble).is_some();
+        let stuck = resuming && stopped;
+        let fresh = !resuming || stuck || another || self.run.made.is_some() != made.is_some();
         let start = self.run.from.take().unwrap_or(session.start_at);
         let start = if resuming && fresh { self.status.seconds } else { start };
+        let picks_kept = std::mem::take(&mut self.picks_kept);
         if another {
-            (self.quality.sound, self.quality.titles, self.quality.fonts) = (None, None, None);
+            if !picks_kept {
+                (self.quality.sound, self.quality.titles) = (None, None);
+            }
+            self.quality.fonts = None;
             self.quality.inside.clear();
             self.run.fonts_asked = false;
         }
@@ -1235,8 +1305,10 @@ impl Core {
         self.run.made = made;
         if another {
             let kept = self.kept_delay(&session.title, cx).filter(|kept| *kept != 0.);
-            self.delay = kept.unwrap_or_default();
-            self.run.delay_kept = kept.is_some();
+            if !picks_kept {
+                self.delay = kept.unwrap_or_default();
+            }
+            self.run.delay_kept = kept == Some(self.delay);
             self.file = file;
         }
         self.run.session = Some(session);
@@ -1253,7 +1325,7 @@ impl Core {
             }
         } else {
             if resuming {
-                self.run.wants_play = self.status.playing;
+                self.run.wants_play = if stuck { self.run.wants_play } else { self.status.playing };
                 (self.run.settled, self.run.described) = (false, false);
             }
             let place = self.place().map_or((0, 0), |place| (place.show, place.episode));
@@ -1305,7 +1377,8 @@ impl Core {
     pub fn film(&self) -> Option<preview::Episode> {
         let opened = self.run.opened.as_ref().filter(|_| self.run.made.is_none() || self.plays_saved())?;
         let path = (opened.complete && !opened.path.is_empty()).then(|| opened.path.clone().into());
-        let (url, headers) = relay::through(&self.yoru, opened.url.clone(), String::new());
+        let headers = link::for_film(self.yoru.place(), &opened.url, false);
+        let (url, headers) = relay::through(&self.yoru, opened.url.clone(), headers);
         Some(preview::Episode { url, headers, path, room: PREVIEW_ROOM })
     }
 
@@ -1319,6 +1392,12 @@ impl Core {
 
     pub fn room(&self) -> Room {
         self.room
+    }
+
+    pub fn forget_room(&mut self) {
+        if let What::Episode(place) = &mut self.what {
+            place.room = None;
+        }
     }
 
     pub fn set_room(&mut self, room: Room, cx: &mut Context<Self>) {
@@ -1341,9 +1420,11 @@ impl Core {
     }
 
     pub fn skips(&self, cx: &App) -> Option<Arc<Skips>> {
-        if let Some(held) = &self.run.held {
-            return Some(held.skips.clone());
-        }
+        let held = self.run.held.as_ref().map(|held| held.skips.clone());
+        self.live_skips(cx).filter(|live| held.is_none() || !live.finding).or(held)
+    }
+
+    fn live_skips(&self, cx: &App) -> Option<Arc<Skips>> {
         self.follow.as_ref()?.skips.as_ref()?.data(cx)
     }
 
@@ -1355,7 +1436,7 @@ impl Core {
     }
 
     pub fn delay(&self) -> f64 {
-        self.delay
+        self.picked_on_tv().map_or(self.delay, |(_, delay)| delay)
     }
 
     pub fn told_delay(&mut self) -> Option<f64> {
@@ -1396,7 +1477,7 @@ impl Core {
     }
 
     pub fn can_go_fast(&self) -> bool {
-        self.status().playing && !self.room.on
+        self.status().playing && !self.room.on && self.tv().is_none()
     }
 
     pub fn set_fast(&mut self, fast: bool) -> bool {
@@ -1579,6 +1660,12 @@ impl Core {
         Some(self.run.start_at).filter(|at| fresh && *at >= LEAST_RESUME)
     }
 
+    pub fn hold_resumed(&mut self) {
+        if self.resumed().is_some() {
+            self.run.ready_at = Some(clock());
+        }
+    }
+
     pub fn ended(&self) -> bool {
         self.run.ended.is_some() && !self.run.dismissed
     }
@@ -1692,6 +1779,7 @@ impl Core {
     }
 
     fn report(&self, at: crate::server::watching::At, last: bool, cx: &mut App) {
+        let at = crate::server::watching::At { friends: self.friends, ..at };
         if self.run.held.is_some() {
             if saved::finishes(&at, last, cx)
                 && let Some(next) = self.with_ahead(cx, |ahead| ahead.to_save()).flatten()
@@ -1713,28 +1801,9 @@ impl Core {
         });
     }
 
-    fn hear(&mut self, news: Kept, cx: &mut Context<Self>) {
-        let Kept { show, episode, last, reply } = news;
-        match reply {
-            Ok(true) => {
-                make_old(Stale::after_list_change().and(Stale::show(show, &[Topic::Show, Topic::Episodes])), cx)
-            }
-            Ok(false) if last => make_old(
-                Stale::of(&[Topic::Continue, Topic::History, Topic::UpNext])
-                    .and(Stale::show(show, &[Topic::Show, Topic::Episodes])),
-                cx,
-            ),
-            Ok(false) => {}
-            Err(fault) => {
-                let here = self.place().is_some_and(|place| (place.show, place.episode) == (show, episode));
-                if here && fault.away() {
-                    self.yoru_gone = true;
-                }
-                if let Some(words) = watching::place_not_saved(&fault) {
-                    undo::warn(words, None, cx);
-                }
-            }
-        }
+    fn hear(&mut self, news: &Kept) {
+        let here = self.place().is_some_and(|place| (place.show, place.episode) == (news.show, news.episode));
+        self.yoru_gone |= here && news.reply.as_ref().is_err_and(Fault::away);
     }
 
     pub fn note(&self, event: &'static str, detail: serde_json::Value) {
@@ -1766,12 +1835,20 @@ impl Core {
             cx.emit(Said::Notice(words.into()));
         }
         self.look_for_trouble(cx);
+        self.settles_on_tv(now, cx);
+        if self.skips_on_tv() {
+            self.skip_by_itself(&status, now, cx);
+        }
         let waiting = self.run.step == Step::Ready && status.waiting;
         self.run.waiting_since = waiting.then(|| self.run.waiting_since.unwrap_or(now));
         if waiting && self.run.due.health > now + watching::HEALTH_EVERY.as_millis() as i64 {
             self.run.due.health = now + 1000;
         }
         if self.run.step == Step::Ready {
+            let thin = status.read_to < (status.seconds + THIN).min(status.length - THIN_END);
+            if status.playing && thin && self.run.held.is_none() {
+                saved::give_way();
+            }
             if status.playing {
                 self.run.progress.moved(status.seconds, status.length);
             } else if !status.ended && !before.playing {
@@ -1810,7 +1887,7 @@ impl Core {
         self.watch_line(&status, now, cx);
         self.settle_votes(false);
         let still = self.still(&status, now, cx);
-        if self.lively || still != self.was {
+        if self.lively && status.playing || still != self.was {
             self.was = still;
             cx.notify();
         }
@@ -1830,7 +1907,10 @@ impl Core {
     fn still(&mut self, status: &Status, now: i64, cx: &App) -> Still {
         let skip = self.skip_offered(cx).map(|skip| (skip.start.to_bits(), skip.end.to_bits()));
         let counts = !matches!(self.run.step, Step::Ready);
+        let rests = self.lively && !status.playing;
         Still {
+            place: if rests { (status.seconds * 10.).round() as i64 } else { 0 },
+            read_to: if rests { status.read_to as i64 } else { 0 },
             playing: status.playing,
             waiting: self.run.waiting_since.is_some_and(|since| now - since >= RING_AFTER),
             ended: self.ended(),
@@ -1845,7 +1925,11 @@ impl Core {
 
     fn shown_something(&self) -> bool {
         let blind = |status: &Status| status.ended || !status.tracks.iter().any(converted::is_film);
-        self.screen().is_some_and(|screen| screen.shown() > 0 || blind(&screen.status()))
+        let heard = |status: &Status| status.playing && status.seconds > self.run.start_at + HEARD_UNSEEN;
+        self.screen().is_some_and(|screen| {
+            let status = screen.status();
+            screen.shown() > 0 || blind(&status) || heard(&status)
+        })
     }
 
     fn became_ready(&mut self, now: i64, cx: &mut Context<Self>) {
@@ -1853,6 +1937,7 @@ impl Core {
         self.run.settled = true;
         self.run.ready_at = Some(now);
         let length = self.status.length;
+        self.lasts = self.place().map(|place| (place.show, place.episode)).zip(Some(length).filter(|all| *all > 0.));
         if self.run.held.is_none()
             && let (Some(place), Some(opened)) = (self.place().cloned(), self.run.opened.clone())
         {
@@ -1877,6 +1962,11 @@ impl Core {
                 });
             })
             .detach();
+        } else if let Some((spot, length)) = self.lasts
+            && !saved::cut_off(cx)
+            && let Some(follow) = &mut self.follow
+        {
+            follow.skips = Some(watch(SkipTimes(spot.0, spot.1, length.round() as i64), cx));
         }
         self.say_quality(cx);
         cx.emit(Said::Opened);
@@ -1889,6 +1979,9 @@ impl Core {
             return;
         }
         let words = facts::trouble_words(self.run.settled);
+        if self.run.opened.is_some() {
+            self.run.due.health = clock();
+        }
         self.broken(words, &why, cx);
     }
 
@@ -1922,6 +2015,17 @@ impl Core {
         if now >= self.run.due.titles {
             self.run.due.titles = NEVER;
             self.load_titles(cx);
+        }
+        if wants_japanese_font() {
+            let then = |core: &mut Self, font: Reply<Raw>, _: &mut Context<Self>| match font {
+                Ok(font) => {
+                    if give_japanese_font(font.bytes) {
+                        core.with_screen(Screen::fonts_came);
+                    }
+                }
+                Err(error) => eprintln!("no Japanese font: {error}"),
+            };
+            self.poll(|yoru| yoru.raw("/api/fonts/japanese"), then, cx);
         }
         if now >= self.run.due.reopen {
             self.run.due.reopen = NEVER;
@@ -2010,8 +2114,7 @@ impl Core {
                 let Ok(told) = told else { return };
                 if facts::outside_moved(&told, show, episode) {
                     let to = Place::new(told.anime_id, told.episode);
-                    core.go(to, false, cx);
-                    core.run.arrival = "moved";
+                    core.go(to, Start { arrival: Some("moved"), ..Start::default() }, cx);
                 } else {
                     core.run.step = Step::Outside(told);
                     cx.notify();
@@ -2048,8 +2151,10 @@ impl Core {
         if playing && self.run.ended.is_some() {
             self.run.ended = None;
             self.run.dismissed = false;
+            let from = self.run.cut_at.take().map_or(0., |at| (at - CUT_BACK).max(0.));
             let place = self.place().map_or((0, 0), |place| (place.show, place.episode));
-            self.run.progress = Progress::new(place.0, place.1, 0., clock());
+            self.run.progress = Progress::new(place.0, place.1, from, clock());
+            self.with_screen(|screen| screen.seek(from));
         }
         self.run.wants_play = playing;
         if let Some(screen) = self.screen() {
@@ -2066,6 +2171,7 @@ impl Core {
         let length = self.seen().length;
         let to = if length > 0. { to.clamp(0., length) } else { to.max(0.) };
         if self.drives_tv(tv::Do::Seek(to), cx) {
+            self.run.skipper.sought(to, length);
             return;
         }
         let was_over = self.run.ended.is_some();
@@ -2085,6 +2191,7 @@ impl Core {
         self.run.progress.sought(to);
         self.run.skipper.sought(to, length);
         self.run.ready_at = None;
+        self.run.cut_at = None;
         if self.run.ended.take().is_some() {
             self.run.dismissed = false;
         }
@@ -2118,7 +2225,11 @@ impl Core {
     }
 
     pub fn set_delay(&mut self, delay: f64, cx: &mut Context<Self>) {
-        self.delay = (delay * 10.).round() / 10.;
+        let delay = (delay * 10.).round() / 10.;
+        if self.delay_on_tv(delay, cx) {
+            return;
+        }
+        self.delay = delay;
         if let Some(screen) = self.screen() {
             screen.set_delay(self.delay);
         }
@@ -2152,6 +2263,10 @@ impl Core {
     fn jump(&mut self, to: f64, cx: &mut Context<Self>) {
         let length = self.status().length;
         let to = if length > 0. { to.min(length) } else { to };
+        if self.drives_tv(tv::Do::Seek(to), cx) {
+            cx.emit(Said::Sought(to));
+            return;
+        }
         if let Some(screen) = self.screen() {
             screen.seek(to);
         }
@@ -2161,8 +2276,12 @@ impl Core {
         cx.notify();
     }
 
+    fn skips_on_tv(&self) -> bool {
+        self.tv().is_some_and(|tv| tv.phase.lives() && !tv.phase.opens() && tv.length > 0.) && !self.lost_tv()
+    }
+
     pub fn skip_offered(&self, cx: &App) -> Option<Skip> {
-        if self.run.step != Step::Ready || self.run.ended.is_some() {
+        if self.run.step != Step::Ready && !self.skips_on_tv() || self.run.ended.is_some() {
             return None;
         }
         let skips = self.skips(cx)?;
@@ -2217,7 +2336,24 @@ impl Core {
         }
     }
 
+    fn stopped_early(&mut self, cx: &mut Context<Self>) {
+        let (at, length) = (self.status.seconds, self.status.length);
+        self.run.progress.rests(at, length);
+        if let Some(at) = self.run.progress.changed(true) {
+            self.report(at, false, cx);
+        }
+        cx.default_global::<Evening>().sleep.episode_ended();
+        (self.run.ended, self.run.dismissed) = (Some(Ended::default()), true);
+        self.run.cut_at = Some(at);
+        cx.emit(Said::Notice(facts::stops_early(at, length).into()));
+        cx.notify();
+    }
+
     fn finished(&mut self, now: i64, cx: &mut Context<Self>) {
+        if self.status.cut {
+            return self.stopped_early(cx);
+        }
+        self.run.cut_at = None;
         if let Some(at) = self.run.progress.ended() {
             self.report(at, true, cx);
         }
@@ -2283,7 +2419,7 @@ impl Core {
         let room = self.place().and_then(|place| place.room.clone());
         let to = Place { room, ..Place::new(goal.anime_id, goal.episode) };
         self.note("next", serde_json::json!({ "by": by.word(), "to": format!("/watch/{}/{}", to.show, to.episode) }));
-        self.go(to, carried, cx);
+        self.go(to, Start { carried, ..Start::default() }, cx);
         true
     }
 
@@ -2306,7 +2442,7 @@ impl Core {
         let Some((show, room)) = self.place().map(|place| (place.show, place.room.clone())) else { return false };
         self.note("previous", serde_json::json!({ "to": format!("/watch/{show}/{number}") }));
         let carried = self.moving();
-        self.go(Place { room, ..Place::new(show, number) }, carried, cx);
+        self.go(Place { room, ..Place::new(show, number) }, Start { carried, ..Start::default() }, cx);
         true
     }
 
@@ -2380,6 +2516,9 @@ impl Core {
     }
 
     pub fn play_outside(&mut self, cx: &mut Context<Self>) {
+        if self.tv().is_some() {
+            return self.play_from_tv(|run| run.asks_outside = true, cx);
+        }
         self.restart(None, |run| run.asks_outside = true, true, cx);
     }
 
@@ -2388,6 +2527,7 @@ impl Core {
         let was = if by_hand { self.run.heard } else { self.run.audio.filter(|_| self.room.guest()) };
         let place = if was.is_some_and(|was| was != audio) { self.without_release() } else { None };
         (self.quality.sound, self.quality.titles) = (None, None);
+        self.another_voice();
         self.restart(place, |run| run.audio = Some(audio), playing, cx);
     }
 

@@ -415,6 +415,27 @@ fn entity(name: &str) -> Option<String> {
     char::from_u32(code).filter(|letter| *letter != '\0').map(String::from)
 }
 
+pub fn decoded(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        match after.split_once(';').and_then(|(name, tail)| Some((entity(name)?, tail))) {
+            Some((letter, tail)) => {
+                out.push_str(&letter);
+                rest = tail;
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn synopsis(html: &str) -> String {
     let mut text = String::new();
     let mut rest = html;
@@ -492,11 +513,11 @@ impl Tile {
 }
 
 const KINDS: [&str; 10] =
-    ["Movie", "Special", "OVA", "ONA", "Side story", "Main story", "Spin-off", "Alternative", "Recap", "Related"];
+    ["Film", "Special", "OVA", "ONA", "Side story", "Main story", "Spin-off", "Alternative", "Recap", "Related"];
 
 fn kind_of(season: &Season) -> usize {
     let name = match (season.format.as_deref(), season.kind.as_str()) {
-        (Some("MOVIE"), _) => "Movie",
+        (Some("MOVIE"), _) => "Film",
         (_, "SUMMARY") => "Recap",
         (Some("SPECIAL"), _) => "Special",
         (Some("OVA"), _) => "OVA",
@@ -965,7 +986,7 @@ impl Poster {
             "NOT_YET_RELEASED" => start_line(card, clock).unwrap_or_else(|| "Date not set yet".into()),
             "RELEASING" => match (aired, total) {
                 (Some(aired), Some(total)) if total > aired => format!("Airing · {aired}/{total}"),
-                (Some(aired), _) => format!("Airing · Ep {aired}"),
+                (Some(aired), _) => format!("Ep {aired} out"),
                 _ => "Airing".into(),
             },
             _ => {
@@ -1193,7 +1214,7 @@ mod tests {
         let related = Related::of(&entries).unwrap();
         assert_eq!(related.title(), "Related");
         let pills: Vec<_> = related.pills().into_iter().map(|(_, label, count)| (label, count)).collect();
-        assert_eq!(pills, [("All".into(), 3), ("Movie".into(), 1), ("OVAs".into(), 2)]);
+        assert_eq!(pills, [("All".into(), 3), ("Film".into(), 1), ("OVAs".into(), 2)]);
         assert_eq!(related.shown(Some("OVA")).iter().map(|(_, own)| own.id).collect::<Vec<_>>(), [1, 3]);
         assert_eq!(related.shown(Some("Gone")).len(), 3);
         assert_eq!(Related::of(&[]), None);

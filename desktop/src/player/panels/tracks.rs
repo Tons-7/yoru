@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::collections::HashSet;
 
 use gpui::prelude::*;
 use gpui::{
@@ -10,9 +10,8 @@ use gpui_kit::TestSupportExt as _;
 use super::bits::{EPISODE, PC, SHOW, bad, heading, line, more, note, pick, plain, segments};
 use super::desk::{DELAY_STEP, Desk, Do, SCALE, SCALES, Track, Words, delay_saved, delay_words, stepped};
 use super::keeper::Keeper;
-use super::own_file;
 use super::room::{self, Session};
-use super::work::{ask, away, language};
+use super::work::{ask, language};
 use crate::look::{self, Look, Words as _, u};
 use crate::parts::button::{button, icon_button, spinner};
 use crate::parts::glide::Glide;
@@ -22,7 +21,6 @@ use crate::server::episodes::Audio;
 use crate::server::stream::Jimaku;
 use crate::state::fetching::SubtitleKeySet;
 use crate::state::store::{Watch, watch};
-use crate::state::undo;
 use crate::video::SubtitleLook;
 
 const NO_DUB: &str = "There is no English dub of this episode.";
@@ -50,9 +48,7 @@ pub struct TracksPanel {
     jimaku: Option<Found>,
     keeper: Entity<Keeper>,
     asked: (String, i64, i64),
-    working: Task<()>,
     looking: Task<()>,
-    reading: Task<()>,
 }
 
 impl Focusable for TracksPanel {
@@ -84,6 +80,11 @@ fn names(tracks: &[&Track]) -> String {
     names.join(", ")
 }
 
+fn busy(id: &'static str, words: &'static str, look: &Look) -> Div {
+    let row = note("", look).flex().items_center().gap(u(8.));
+    row.child(spinner(id, 16., look.muted)).child(words)
+}
+
 impl TracksPanel {
     pub fn new(desk: Entity<Desk>, keeper: Entity<Keeper>, cx: &mut Context<Self>) -> Self {
         let scroll = ScrollHandle::new();
@@ -103,9 +104,7 @@ impl TracksPanel {
             jimaku: None,
             keeper,
             asked: Default::default(),
-            working: Task::ready(()),
             looking: Task::ready(()),
-            reading: Task::ready(()),
         };
         panel.settle(cx);
         panel
@@ -121,6 +120,7 @@ impl TracksPanel {
         if self.asked != now {
             self.asked = now;
             (self.jimaku, self.all) = (None, false);
+            self.looking = Task::ready(());
         }
         cx.notify();
     }
@@ -142,57 +142,31 @@ impl TracksPanel {
         cx.notify();
     }
 
-    fn take_jimaku(&mut self, file: &Jimaku, cx: &mut Context<Self>) {
-        let (index, name, url) = (file.index, file.name.clone(), file.url.clone());
-        self.working = ask(
-            cx,
-            move |yoru| yoru.text(&url),
-            move |panel, got, cx| match got {
-                Ok(ass) => panel.desk.update(cx, |desk, cx| desk.show_script(Words::Jimaku(index), name, ass, cx)),
-                Err(fault) => {
-                    undo::warn(format!("Couldn't load {name}: {}", fault.words), None, cx);
-                }
-            },
-        );
-    }
-
     fn choose_file(&mut self, cx: &mut Context<Self>) {
+        let keeper = self.keeper.clone();
         if crate::hidden() {
             if let Some(path) = std::env::var_os("YORU_SUBTITLE_FILE") {
-                self.load(path.into(), cx);
+                keeper.update(cx, |keeper, cx| keeper.load(path.into(), cx));
             }
             return;
         }
+        let at = (self.asked.1, self.asked.2);
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some("Load a subtitle file".into()),
         });
-        self.working = cx.spawn(async move |panel, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                panel.update(cx, |panel, cx| panel.load(path, cx)).ok();
-            }
-        });
-    }
-
-    fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let at = (self.asked.1, self.asked.2);
-        self.reading = away(
-            cx,
-            move || own_file::read(&path),
-            move |panel, got, cx| match got {
-                Err(words) => {
-                    undo::warn(words, None, cx);
+        cx.spawn(async move |_, cx| {
+            let paths = chosen.await;
+            keeper.update(cx, |keeper, cx| {
+                let paths = crate::pages::settings::chosen(paths, cx);
+                if let Some(path) = paths.and_then(|paths| paths.into_iter().next()).filter(|_| keeper.at() == at) {
+                    keeper.load(path, cx);
                 }
-                Ok((name, ass)) if (panel.asked.1, panel.asked.2) == at => {
-                    panel.keeper.update(cx, |keeper, cx| keeper.take(name, ass, cx));
-                }
-                Ok(_) => {}
-            },
-        );
+            });
+        })
+        .detach();
     }
 
     fn take_audio(&mut self, audio: Audio, cx: &mut Context<Self>) {
@@ -261,10 +235,11 @@ impl TracksPanel {
             .does(move |_, cx| off.update(cx, |desk, cx| desk.show_words(Words::Off, cx)));
         let mut unshown: Vec<String> =
             tracks.unshown.iter().map(|tag| language(tag).unwrap_or_else(|| "Some".into())).collect();
-        unshown.dedup();
+        let mut told = HashSet::new();
+        unshown.retain(|name| told.insert(name.clone()));
         let files = desk.cannot.files.clone();
         let keeper = self.keeper.read(cx);
-        let kept = keeper.kept();
+        let (kept, loading) = (keeper.kept(), keeper.loading());
         let own = keeper.file().map(|(name, ass)| {
             let (desk, name, ass) = (self.desk.clone(), name.clone(), ass.clone());
             pick("words-own", name.clone(), shown == Words::Own).under("Your file").off(files.clone()).does(
@@ -299,6 +274,7 @@ impl TracksPanel {
                 let words = format!("{} subtitles are pictures. They show at Original quality.", unshown.join(", "));
                 all.child(note(words, look))
             })
+            .when(loading, |all| all.child(busy("loading-words", "Loading subtitles…", look)))
             .children(self.jimaku(files.clone(), look, cx))
             .child(plain("load-file", "Load a subtitle file…", Some("upload")).off(files).does(move |_, cx| {
                 load.update(cx, |panel, cx| panel.choose_file(cx)).ok();
@@ -317,7 +293,10 @@ impl TracksPanel {
         let open = more("jimaku", "Japanese from Jimaku", self.jimaku.is_some()).off(off).does(move |_, cx| {
             panel
                 .update(cx, |panel, cx| match panel.jimaku.take() {
-                    Some(_) => cx.notify(),
+                    Some(_) => {
+                        panel.looking = Task::ready(());
+                        cx.notify();
+                    }
                     None => panel.look_for_jimaku(cx),
                 })
                 .ok();
@@ -325,14 +304,7 @@ impl TracksPanel {
         let all = div().child(open);
         Some(match &self.jimaku {
             None => all,
-            Some(Found::Looking) => all.child(
-                note("", look)
-                    .flex()
-                    .items_center()
-                    .gap(u(8.))
-                    .child(spinner("looking", 16., look.muted))
-                    .child("Looking…"),
-            ),
+            Some(Found::Looking) => all.child(busy("looking", "Looking…", look)),
             Some(Found::Failed(why)) => {
                 let again = cx.weak_entity();
                 all.child(bad(why.clone(), look)).child(plain("jimaku-again", "Try again", Some("refresh-cw")).does(
@@ -343,11 +315,10 @@ impl TracksPanel {
             }
             Some(Found::Files(files)) if files.is_empty() => all.child(note("None for this episode", look)),
             Some(Found::Files(files)) => all.children(files.iter().map(|file| {
-                let (panel, file) = (cx.weak_entity(), file.clone());
+                let (keeper, file) = (self.keeper.clone(), file.clone());
                 let chosen = shown == Words::Jimaku(file.index);
-                pick(("jimaku-file", file.index as usize), file.name.clone(), chosen).does(move |_, cx| {
-                    panel.update(cx, |panel, cx| panel.take_jimaku(&file, cx)).ok();
-                })
+                pick(("jimaku-file", file.index as usize), file.name.clone(), chosen)
+                    .does(move |_, cx| keeper.update(cx, |keeper, cx| keeper.take_jimaku(&file, cx)))
             })),
         })
     }
@@ -405,15 +376,12 @@ impl TracksPanel {
             false => all.child(preview).child(div().flex().px(u(8.)).pt(u(8.)).children(tiles)),
         };
         all.child(line(look))
-            .child(heading("Size", PC, look))
-            .child(
-                div().px(u(12.)).child(
-                    segments("size", "Size", steps, tune.scale.to_string(), move |value, _, cx| {
-                        size.update(cx, |desk, cx| desk.device(SCALE, value, cx));
-                    })
-                    .bare(),
-                ),
-            )
+            .when(!pictures, |all| {
+                let sizes = segments("size", "Size", steps, tune.scale.to_string(), move |value, _, cx| {
+                    size.update(cx, |desk, cx| desk.device(SCALE, value, cx));
+                });
+                all.child(heading("Size", PC, look)).child(div().px(u(12.)).child(sizes.bare()))
+            })
             .when(!pictures, |all| {
                 let options = [("false", "Low"), ("true", "Raised")];
                 let choose = segments("place", "Position", options, tune.raised.to_string(), move |value, _, cx| {

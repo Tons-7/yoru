@@ -9,6 +9,7 @@ use crate::rules::activity::{capital, episode_count, size};
 use crate::rules::downloads::{
     Card, Entry, Item, Nested, Scene, entry_card, episodes_in, hold_card, offer_card, run_card, show_card, size_in,
 };
+use crate::rules::later::episodes_words;
 use crate::server::downloads::{Cache, QueueState};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -133,6 +134,16 @@ fn card_of(line: &Line, scene: &Scene, room: Option<&Cache>) -> Card {
             menu_title: pack.title.clone(),
             ..Card::default()
         },
+        Body::Later(later) => Card {
+            name: later.title.clone(),
+            title: later.title.clone(),
+            episode: episodes_words(&later.episodes, later.film),
+            status: capital(&actions::clock().planned(later.start_at))
+                .replace(" AM", "\u{a0}AM")
+                .replace(" PM", "\u{a0}PM"),
+            menu_title: later.title.clone(),
+            ..Card::default()
+        },
         Body::Done(one) => Card {
             name: one.name.clone(),
             title: one.name.clone(),
@@ -201,7 +212,7 @@ pub fn face(line: &Line, scene: &Scene, room: Option<&Cache>) -> Face {
     if let Body::Offer(offer) = &line.body {
         add(Ink::Muted, replaces(&offer.kept));
         add(Ink::Wait, card.buttons.first().map(|choice| room_needed(&choice.note).to_string()).unwrap_or_default());
-    } else if !repeats_the_show(line, &card) {
+    } else if !(repeats_the_show(line, &card) || line.nested() && card.episode.is_empty()) {
         add(Ink::Muted, card.file.clone());
     }
     Face { card: Rc::new(card), notes: notes.into() }
@@ -219,7 +230,7 @@ fn text_tall(line: &Line, card: &Card, notes: usize, fit: Fit) -> f32 {
 pub fn tall(line: &Line, card: &Card, notes: usize, fit: Fit) -> f32 {
     let least = match &line.body {
         Body::Entry(_) if line.nested() => fit.small_row,
-        Body::Run(..) | Body::Show(..) | Body::Pack(_) => fit.head_row,
+        Body::Run(..) | Body::Show(..) | Body::Pack(_) | Body::Later(_) => fit.head_row,
         _ => fit.row,
     };
     (text_tall(line, card, notes, fit) + PAD).max(least)
@@ -234,6 +245,9 @@ pub enum Press {
     Play,
     Dismiss,
     FreeSpace,
+    StartPlan,
+    ChangePlan,
+    DropPlan,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -307,6 +321,17 @@ pub fn taps(line: &Line, card: &Card, wide: f32, cx: &App) -> Vec<Tap> {
         let hide = plain("dismiss", "x", "", Press::Dismiss, format!("Hide {name} from this list"));
         return play.into_iter().chain([hide]).collect();
     }
+    if matches!(line.body, Body::Later(_)) {
+        let more = plain("more", "ellipsis", "", Press::Menu, format!("More for {name}"));
+        let change =
+            plain("change-plan", "calendar-clock", "", Press::ChangePlan, format!("Change day and time: {name}"));
+        if wide < NARROW {
+            return vec![change, more];
+        }
+        let start = plain("start-plan", "download", "Start now", Press::StartPlan, format!("Start now: {name}"));
+        let drop = plain("drop-plan", "x", "", Press::DropPlan, format!("Don't download: {name}"));
+        return vec![Tap { width: 120., ..start }, change, drop, more];
+    }
     let Some(thing) = thing(line, card) else { return Vec::new() };
     let failed = matches!(line.item(), Some(Item::Wish(wish, _)) if wish.state == QueueState::Failed);
     let going = matches!(line.item(), Some(Item::Download(row, _)) if !row.finished());
@@ -322,6 +347,7 @@ pub fn taps(line: &Line, card: &Card, wide: f32, cx: &App) -> Vec<Tap> {
             Action::Release => !failed,
             Action::Now => wide < PHONE,
             Action::Keep => wide < PHONE || (going && wide < ROOMY),
+            Action::Remove => wide < PHONE && !line.finished().is_empty(),
             _ => false,
         };
         let Some(offer) = actions::offer(action, &thing, cx).filter(|_| !hidden) else { continue };
@@ -358,6 +384,18 @@ pub fn taps(line: &Line, card: &Card, wide: f32, cx: &App) -> Vec<Tap> {
         _ => {}
     }
     taps
+}
+
+pub fn seen_and_details(card: &Card) -> SharedString {
+    let parts = [card.seen.as_str(), card.details.as_str()];
+    parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ").into()
+}
+
+pub fn wrapping(line: &Line, card: &Card, fit: Fit) -> [Option<SharedString>; 2] {
+    let tight = fit == TIGHT && line.gone.is_empty();
+    let status = tight && matches!(line.body, Body::Later(_)) && !card.status.is_empty();
+    let details = tight && card.percent.is_none() && !(card.details.is_empty() && card.seen.is_empty());
+    [status.then(|| card.status.clone().into()), details.then(|| seen_and_details(card))]
 }
 
 pub fn taps_wide(taps: &[Tap]) -> f32 {

@@ -110,7 +110,7 @@ pub fn set_budget(from: i64, to: i64, window: &mut Window, cx: &mut App) {
                     }
                     let (words, yes) = over_budget_words(to, going.episodes, going.bytes);
                     let answers = vec![Answer { words: yes.into(), red: true, run: save }];
-                    ask("A smaller budget", words, answers, window, cx);
+                    ask("Less room for watched episodes", words, answers, window, cx);
                 })
                 .ok();
         })

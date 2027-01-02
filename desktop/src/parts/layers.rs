@@ -22,6 +22,17 @@ const TALLEST_BUTTON: f32 = 80.;
 const ABOVE_ALL: usize = 100;
 const TALLEST_TOP: f32 = 0.7;
 const TALLEST_SHEET: f32 = 0.85;
+const SHEET_ENDS: (f32, f32) = (8., 12.);
+
+pub(super) fn tallest_menu(window: &Window) -> Pixels {
+    let tall = window.viewport_size().height;
+    let line = px(2.);
+    if super::Space::of(window).narrow() {
+        tall * TALLEST_SHEET - window.rem_size() * ((SHEET_ENDS.0 + SHEET_ENDS.1) / 16.) - line
+    } else {
+        tall - px(2. * EDGE) - line
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum At {
@@ -41,15 +52,19 @@ enum Kind {
     Stage,
 }
 
+pub type Act = Rc<dyn Fn(&mut Window, &mut App)>;
+
 struct Layer {
     id: u64,
     kind: Kind,
     title: SharedString,
     view: AnyView,
     focus: FocusHandle,
+    inside: FocusHandle,
     before: Option<FocusHandle>,
     by_key: bool,
-    closed: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    closed: Option<Act>,
+    back: Option<Act>,
 }
 
 impl Layer {
@@ -97,7 +112,18 @@ fn show(kind: Kind, title: SharedString, view: AnyView, focus: FocusHandle, wind
         layers.last += 1;
         let id = layers.last;
         layers.going.retain(|old| old.view.entity_id() != view.entity_id());
-        layers.list.push(Layer { id, kind, title, view, focus: focus.clone(), before, by_key, closed: None });
+        layers.list.push(Layer {
+            id,
+            kind,
+            title,
+            view,
+            focus: focus.clone(),
+            inside: cx.focus_handle(),
+            before,
+            by_key,
+            closed: None,
+            back: None,
+        });
         cx.notify();
         focus.focus(window, cx);
         id
@@ -179,6 +205,26 @@ pub fn when_closed(id: u64, run: impl Fn(&mut Window, &mut App) + 'static, windo
     }
 }
 
+pub fn goes_back(id: u64, to: Act, window: &Window, cx: &mut App) {
+    if let Some(layers) = here(window, cx) {
+        layers.update(cx, |layers, _| {
+            if let Some(layer) = layers.list.iter_mut().find(|layer| layer.id == id) {
+                layer.back = Some(to);
+            }
+        });
+    }
+}
+
+pub fn step_back(window: &mut Window, cx: &mut App) -> bool {
+    let Some(layers) = here(window, cx) else { return false };
+    let back = layers.read(cx).list.last().and_then(|layer| layer.back.clone());
+    let closed = close(window, cx);
+    if let Some(back) = back.filter(|_| closed) {
+        back(window, cx);
+    }
+    closed
+}
+
 pub fn any(window: &Window, cx: &App) -> bool {
     here(window, cx).is_some_and(|layers| !layers.read(cx).list.is_empty())
 }
@@ -212,7 +258,7 @@ pub fn close_one(id: u64, window: &mut Window, cx: &mut App) -> bool {
         let at = layers.list.iter().position(|layer| layer.id == id)?;
         cx.notify();
         let layer = layers.list.remove(at);
-        let (inside, closed) = (layer.focus.clone(), layer.closed.clone());
+        let (inside, closed) = (layer.inside.clone(), layer.closed.clone());
         let before = match layers.list.get_mut(at) {
             Some(above) => {
                 above.before = layer.before.clone();
@@ -258,13 +304,16 @@ pub fn close_all(window: &mut Window, cx: &mut App) {
 
 pub fn walk(window: &mut Window, cx: &mut App, step: fn(&mut Window, &mut App)) {
     step(window, cx);
-    let top = here(window, cx).and_then(|layers| Some(layers.read(cx).list.last()?.focus.clone()));
-    let Some(inside) = top else { return };
+    let top = here(window, cx).and_then(|layers| {
+        let layer = layers.read(cx).list.last()?;
+        Some((layer.inside.clone(), layer.focus.clone()))
+    });
+    let Some((inside, first)) = top else { return };
     let mut seen = Vec::new();
     while !inside.contains_focused(window, cx) {
         let focused = window.focused(cx);
         if seen.contains(&focused) {
-            return inside.focus(window, cx);
+            return first.focus(window, cx);
         }
         seen.push(focused);
         step(window, cx);
@@ -300,12 +349,24 @@ impl Render for Asked {
         let yes = button("yes", self.question.yes.clone());
         let yes = if self.question.red { yes.full_red() } else { yes.main() };
         let no = button("no", self.question.no.clone());
-        let (yes, no) = if self.question.red { (yes, no.focus(&self.safe)) } else { (yes.focus(&self.safe), no) };
+        let words = self.question.words.clone();
+        let (yes, no) = match self.question.red {
+            true => (yes, no.focus(&self.safe).says(words.clone())),
+            false => (yes.focus(&self.safe).says(words.clone()), no),
+        };
         div()
             .flex()
             .flex_col()
             .gap(u(20.))
-            .child(div().body_words().text_color(look.body).child(self.question.words.clone()))
+            .child(
+                div()
+                    .id("question-words")
+                    .role(Role::Label)
+                    .aria_label(words.clone())
+                    .body_words()
+                    .text_color(look.body)
+                    .child(words),
+            )
             .child(
                 div()
                     .flex()
@@ -353,7 +414,11 @@ impl Layers {
         let body = div()
             .id(("layer", id as usize))
             .occlude()
-            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_any_mouse_down(|event, _, cx| {
+                if event.button != gpui::MouseButton::Right {
+                    cx.stop_propagation();
+                }
+            })
             .aria_label(layer.title.clone())
             .text_color(look.text)
             .opacity(words);
@@ -436,8 +501,8 @@ impl Layers {
                 .border_color(look.line)
                 .rounded_t(u(20.))
                 .shadow(look.lifted())
-                .pt(u(8.))
-                .pb(u(12.))
+                .pt(u(SHEET_ENDS.0))
+                .pb(u(SHEET_ENDS.1))
                 .child(layer.view.clone())
                 .children(shield())
                 .into_any_element(),
@@ -507,6 +572,17 @@ impl Layers {
                     .children(shield());
                 grown(Place::Middle, 16., look.lifted(), None, body.into_any_element())
             }
+            Kind::Top(width) if super::on_phone() => body
+                .role(Role::Dialog)
+                .absolute()
+                .inset_0()
+                .bg(look.page)
+                .opacity(shown.clamp(0., 1.))
+                .flex()
+                .justify_center()
+                .child(div().w_full().max_w(u(width)).h_full().child(layer.view.clone()))
+                .children(shield())
+                .into_any_element(),
             Kind::Top(width) => {
                 let whole = super::Space::of(window).class == Class::S;
                 let body = body
@@ -527,7 +603,8 @@ impl Layers {
         let under = if !dims { under } else { under.bg(gpui::black().opacity(dim * shown.clamp(0., 1.))) };
         let whole = div().absolute().inset_0().child(under).child(layer_in);
         if top {
-            div().absolute().inset_0().child(whole.focus_trap(("trap", id as usize), &layer.focus)).into_any_element()
+            let holds = div().absolute().inset_0().child(whole.track_focus(&layer.focus));
+            div().absolute().inset_0().child(holds.focus_trap(("trap", id as usize), &layer.inside)).into_any_element()
         } else {
             whole.into_any_element()
         }

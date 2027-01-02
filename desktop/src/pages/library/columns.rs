@@ -148,6 +148,11 @@ impl Columns {
         }
     }
 
+    pub fn lands_after(&self, col: Col, at: Col) -> bool {
+        let place = |col| self.0.iter().position(|(own, _)| *own == col);
+        at == Col::Title || place(col) < place(at)
+    }
+
     pub fn put(&mut self, col: Col, at: Col) {
         let place = |all: &Self, col| all.0.iter().position(|(own, _)| *own == col);
         let Some(from) = place(self, col) else { return };

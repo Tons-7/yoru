@@ -46,6 +46,10 @@ func (p *Presence) Apply(prefs store.Prefs) {
 }
 
 func (p *Presence) Report(ctx context.Context, animeID, episode int, position, duration float64, paused, final, local bool) {
+	p.ReportRoom(ctx, animeID, episode, 0, position, duration, paused, final, local)
+}
+
+func (p *Presence) ReportRoom(ctx context.Context, animeID, episode, friends int, position, duration float64, paused, final, local bool) {
 	if p == nil {
 		return
 	}
@@ -86,7 +90,8 @@ func (p *Presence) Report(ctx context.Context, animeID, episode int, position, d
 	if a.Format != nil && *a.Format == "MOVIE" && a.Episodes != nil && *a.Episodes == 1 {
 		line = "Movie"
 	}
-	w := discord.Watching{Title: title, Episode: line, Position: position, Duration: duration, Paused: paused}
+	w := discord.Watching{Title: title, Episode: line, Position: position, Duration: duration, Paused: paused,
+		Friends: min(max(friends, 0), 99)}
 	if a.Cover != nil {
 		w.Cover = *a.Cover
 	}

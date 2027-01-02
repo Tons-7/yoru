@@ -30,7 +30,7 @@ mod video;
 
 use std::path::PathBuf;
 
-use gpui::{App, AppContext, TaskExt, TitlebarOptions, WindowOptions, px, size};
+use gpui::{App, AppContext, TitlebarOptions, WindowOptions, px, size};
 use gpui_kit::component::TitleBar;
 
 use look::Taste;
@@ -139,8 +139,10 @@ pub fn main() {
         nav::install(desk, cx);
         let larger = pages::settings::size(cx).clamp(1., 1.25);
         let least = if parts::on_phone() { (320., 320.) } else { (760. * larger, 520. * larger) };
+        let (bounds, display_id) = begun.bounds(cx);
         let options = WindowOptions {
-            window_bounds: Some(begun.bounds(cx)),
+            window_bounds: Some(bounds),
+            display_id,
             window_min_size: Some(size(px(least.0), px(least.1))),
             show: !hidden,
             focus: !hidden,
@@ -155,6 +157,13 @@ pub fn main() {
             start::follow(begun, window, cx);
             cx.new(|cx| frame::Frame::new(main, window, cx))
         };
-        gpui_kit::open_window(options, cx, build).detach_and_log_err(cx);
+        let opening = gpui_kit::open_window(options, cx, build);
+        cx.spawn(async move |_| {
+            if let Err(error) = opening.await {
+                eprintln!("the window could not open: {error:#}");
+                std::process::exit(1);
+            }
+        })
+        .detach();
     });
 }

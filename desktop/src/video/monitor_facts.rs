@@ -32,7 +32,7 @@ impl Hdr {
             Self::Cannot => "This screen can't show HDR.",
             Self::Refused => "The graphics driver doesn't offer HDR to Yoru.",
             Self::Unsure if cfg!(target_os = "linux") => {
-                "HDR needs a Wayland desktop that supports it, such as KDE Plasma or GNOME."
+                "HDR needs a Wayland desktop that supports it, such as KDE Plasma."
             }
             Self::Unsure => "The system doesn't say if this screen can show HDR.",
         }

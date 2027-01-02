@@ -32,6 +32,20 @@ type Unpacking struct{ error }
 
 func (u Unpacking) Unwrap() error { return u.error }
 
+type Refused struct{ Err error }
+
+func (r Refused) Error() string { return r.Err.Error() }
+func (r Refused) Unwrap() error { return r.Err }
+
+var errNoAnswer = errors.New("the new version gave no answer in time")
+
+func judged(err error) error {
+	if errors.Is(err, errNoAnswer) || errors.Is(err, os.ErrPermission) {
+		return err
+	}
+	return Refused{err}
+}
+
 func PackageName(version string) string {
 	switch {
 	case System == "windows":
@@ -59,29 +73,42 @@ func Root(exe string) string {
 	return filepath.Dir(exe)
 }
 
-func Install(archive, exe, version string) error {
+func Install(archive, exe, version string) error { return InstallWhen(archive, exe, version, nil) }
+
+func InstallWhen(archive, exe, version string, ready func() error) error {
+	if ready == nil {
+		ready = func() error { return nil }
+	}
 	switch {
 	case bundleOf(exe) != "":
-		return installBundle(archive, bundleOf(exe), version)
+		return installBundle(archive, bundleOf(exe), version, ready)
 	case System == "darwin":
 		return ErrNoApp
 	case strings.HasSuffix(archive, ".tar.gz"):
-		return installFolder(archive, exe, version)
+		return installFolder(archive, exe, version, ready)
 	}
 	names, err := unpack(archive, exe)
 	if err != nil {
 		return Unpacking{err}
 	}
-	if err := Starts(exe+".new", version); err != nil {
+	err = Starts(exe+".new", version)
+	if err == nil && slices.Contains(names, filepath.Base(appOf(exe))) {
+		err = AppRuns(appOf(exe)+".new", version)
+	}
+	if err != nil {
 		os.Remove(exe + ".new")
 		dropNew(exe, names)
-		return Unpacking{err}
+		return judged(err)
 	}
-	return takeIn(exe, names)
+	return takeIn(exe, names, ready)
 }
 
-func takeIn(exe string, names []string) error {
-	if err := swapAll(exe, names); err != nil {
+func takeIn(exe string, names []string, ready func() error) error {
+	err := ready()
+	if err == nil {
+		err = swapAll(exe, names)
+	}
+	if err != nil {
 		os.Remove(exe + ".new")
 		dropNew(exe, names)
 		return err
@@ -123,10 +150,16 @@ func Rollback(exe string) error {
 }
 
 func Cleanup(exe string) {
-	for _, end := range []string{".old", ".new", ".failed"} {
+	for _, end := range []string{".old", ".new", moverEnd, otherMoverEnd} {
 		os.Remove(exe + end)
 	}
 	os.Remove(StartsMark(exe))
+	beside, _ := os.ReadDir(Root(exe))
+	for _, file := range beside {
+		if strings.HasPrefix(file.Name(), PackagePrefix) {
+			os.Remove(filepath.Join(Root(exe), file.Name()))
+		}
+	}
 	cleanPair(exe)
 	if bundle := bundleOf(exe); bundle != "" {
 		os.RemoveAll(asideOf(bundle))
@@ -153,13 +186,30 @@ func Relaunch(exe string, args []string) *exec.Cmd {
 }
 
 func Start(exe string, args []string) error {
-	err := Relaunch(exe, args).Start()
+	_, err := Launch(exe, args)
+	return err
+}
+
+func Launch(exe string, args []string) (*exec.Cmd, error) {
+	app := Relaunch(exe, args)
+	err := app.Start()
 	if !errors.Is(err, os.ErrPermission) {
-		return err
+		return app, err
 	}
 	again := Relaunch(exe, args)
 	again.SysProcAttr = nil
-	return again.Start()
+	return again, again.Start()
+}
+
+func leftOutMark(exe string) string { return exe + ".left-out" }
+
+func LeftOut(exe string) string {
+	raw, err := os.ReadFile(leftOutMark(exe))
+	if err != nil {
+		return ""
+	}
+	os.Remove(leftOutMark(exe))
+	return strings.TrimSpace(string(raw))
 }
 
 func ArgsAfter(pid int, current []string) []string {

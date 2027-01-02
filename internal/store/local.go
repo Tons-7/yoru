@@ -357,10 +357,17 @@ func (s *Store) AssignLocalFile(ctx context.Context, id, animeID, episode int) e
 	return err
 }
 
+func (s *Store) PutBackLocalMatch(ctx context.Context, id, animeID, episode int, confidence float64) error {
+	_, err := s.w.ExecContext(ctx, `
+		UPDATE local_file SET anime_id = ?, episode = ?, confidence = ?
+		WHERE id = ?`, zeroToNull(animeID), zeroToNull(episode), min(max(confidence, 0), 1), id)
+	return err
+}
+
 func (s *Store) LocalNeighbours(ctx context.Context, f LocalFile) ([]LocalFile, error) {
 	folder := filepath.Dir(f.Path)
 	rows, err := s.r.QueryContext(ctx, `
-		SELECT id, path, coalesce(episode, 0), coalesce(season, 0), coalesce(parsed_title, '')
+		SELECT id, path, coalesce(episode, 0), coalesce(season, 0), coalesce(parsed_title, ''), confidence
 		FROM local_file
 		WHERE missing = 0 AND anime_id IS ? AND path LIKE ? ESCAPE '\'
 		ORDER BY path`, zeroToNull(f.AnimeID), likePrefix(folder)+"%")
@@ -372,7 +379,7 @@ func (s *Store) LocalNeighbours(ctx context.Context, f LocalFile) ([]LocalFile, 
 	var out []LocalFile
 	for rows.Next() {
 		n := LocalFile{AnimeID: f.AnimeID}
-		if err := rows.Scan(&n.ID, &n.Path, &n.Episode, &n.Season, &n.Title); err != nil {
+		if err := rows.Scan(&n.ID, &n.Path, &n.Episode, &n.Season, &n.Title, &n.Confidence); err != nil {
 			return nil, err
 		}
 		if filepath.Dir(n.Path) == folder {

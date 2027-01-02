@@ -26,6 +26,7 @@ type trackerStatus struct {
 	SecretRequired bool   `json:"secretRequired"`
 	OwnKeys        bool   `json:"ownKeys"`
 	TokenURL       string `json:"tokenUrl,omitempty"`
+	Straight       bool   `json:"straight,omitempty"`
 	ScoreFormat    string `json:"scoreFormat,omitempty"`
 }
 
@@ -71,7 +72,8 @@ func (s *Server) trackers(w http.ResponseWriter, r *http.Request) {
 		ScoreFormat:    anilistFormat,
 	}}
 	if anilist.YoruClientID != "" {
-		list[0].TokenURL = s.anilist.AuthorizeTokenURL(anilist.YoruClientID)
+		list[0].TokenURL = s.anilist.AuthorizeTokenURL(anilist.YoruClientID, "")
+		list[0].Straight = s.comesStraightBack(anilistID)
 		saved, _ := s.store.Setting(ctx, "anilist.client_id")
 		list[0].OwnKeys = saved != ""
 	}

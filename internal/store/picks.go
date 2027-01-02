@@ -45,6 +45,18 @@ func (s *Store) Known(ctx context.Context) (map[int]bool, error) {
 	return listed, err
 }
 
+func (s *Store) Favourites(ctx context.Context) (map[int]bool, error) {
+	ids, err := s.ids(s.r.QueryContext(ctx, `SELECT anime_id FROM user_anime WHERE favourite = 1`))
+	if err != nil {
+		return nil, err
+	}
+	liked := make(map[int]bool, len(ids))
+	for _, id := range ids {
+		liked[id] = true
+	}
+	return liked, nil
+}
+
 func (s *Store) ids(rows *sql.Rows, err error) ([]int, error) {
 	if err != nil {
 		return nil, err

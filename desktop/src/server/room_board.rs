@@ -34,7 +34,16 @@ shapes! {
 
     Changed { state: RoomState, by: String, reason: Reason, title: String, waiting_for: Vec<String> }
 
-    Said { id: Option<i64>, from: String, member: String, text: String, reacts: Vec<Reacts> }
+    Quote { id: i64, from: String, member: String, text: String }
+
+    Said {
+        id: Option<i64>,
+        from: String,
+        member: String,
+        text: String,
+        reacts: Vec<Reacts>,
+        reply: Option<Quote>,
+    }
 
     Reacted { id: i64, reacts: Vec<Reacts> }
 
@@ -106,6 +115,7 @@ pub struct Line {
     pub text: String,
     pub message: Option<i64>,
     pub reacts: Vec<Reacts>,
+    pub reply: Option<Quote>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -225,8 +235,8 @@ impl Board {
             self.lines.pop_front();
         }
         self.made += 1;
-        let Said { id: message, from, member, text, reacts } = said;
-        self.lines.push_back(Line { id: self.made, kind, from, member, text, message, reacts });
+        let Said { id: message, from, member, text, reacts, reply } = said;
+        self.lines.push_back(Line { id: self.made, kind, from, member, text, message, reacts, reply });
     }
 
     fn event(&mut self, text: String) {
@@ -297,12 +307,23 @@ impl Board {
     }
 
     fn chat(&mut self, message: i64) -> Option<&mut Line> {
-        self.lines.iter_mut().find(|l| l.kind == LineKind::Chat && l.message == Some(message))
+        self.lines.iter_mut().find(|l| l.message == Some(message))
+    }
+
+    pub fn said(&self, message: i64) -> Option<&Line> {
+        self.lines.iter().find(|l| l.message == Some(message))
+    }
+
+    pub fn quotes_me(&self, quote: &Quote) -> bool {
+        !self.me.is_empty() && quote.member == self.me
+    }
+
+    pub fn quoted<'a>(&self, quote: &'a Quote) -> &'a str {
+        if self.quotes_me(quote) { "You" } else { &quote.from }
     }
 
     pub fn reacted(&self, message: i64, emoji: &str) -> bool {
-        let line = self.lines.iter().find(|l| l.kind == LineKind::Chat && l.message == Some(message));
-        let given = line.and_then(|l| l.reacts.iter().find(|r| r.emoji == emoji));
+        let given = self.said(message).and_then(|l| l.reacts.iter().find(|r| r.emoji == emoji));
         given.is_some_and(|r| r.by.iter().any(|b| b.member == self.me))
     }
 
@@ -389,6 +410,27 @@ mod tests {
         assert!(board.lines[0].reacts.is_empty());
         heard(&mut board, r#"{"type":"reacts","id":4,"reacts":[{"emoji":"y","by":[{"member":"a","name":"Ann"}]}]}"#);
         assert!(board.reacted(4, "y"));
+        heard(&mut board, r#"{"type":"react","from":"Bo","member":"b","text":"z","id":5}"#);
+        board.set_react(5, "x", true);
+        assert!(board.reacted(5, "x") && board.said(5).is_some_and(|line| line.kind == LineKind::React));
+        assert_eq!(board.unread(0), 1);
+    }
+
+    #[test]
+    fn a_reply_keeps_the_message_it_answers() {
+        let mut board = board();
+        heard(&mut board, r#"{"type":"chat","from":"Ann","member":"a","text":"hi","id":4}"#);
+        heard(
+            &mut board,
+            r#"{"type":"chat","from":"Bo","member":"b","text":"hey","id":5,
+                "reply":{"id":4,"from":"Ann","member":"a","text":"hi"}}"#,
+        );
+        let quote = board.lines[1].reply.clone().unwrap();
+        assert_eq!((quote.id, quote.text.as_str()), (4, "hi"));
+        assert!(board.quotes_me(&quote) && board.said(4).is_some() && board.said(9).is_none());
+        assert_eq!(board.quoted(&quote), "You");
+        assert_eq!(board.quoted(&Quote { member: "b".into(), from: "Bo".into(), ..quote }), "Bo");
+        assert_eq!(board.lines[0].reply, None);
     }
 
     #[test]

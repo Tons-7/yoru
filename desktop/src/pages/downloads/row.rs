@@ -2,14 +2,14 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Hsla, MouseButton, Role, SharedString, Toggled, Window, canvas, div,
-    relative,
+    AnyElement, App, Context, Div, ElementId, HighlightStyle, Hsla, MouseButton, Role, SharedString, StyledText,
+    Toggled, Window, canvas, div, relative,
 };
 use gpui_kit::TestSupportExt as _;
 
 use super::Downloads;
 use super::board::{Body, GAP, Head, Line, Shape};
-use super::face::{BAR, Face, Fit, Ink, LONGEST, TAP, Tap, taps};
+use super::face::{BAR, Face, Fit, Ink, LONGEST, TAP, Tap, taps, wrapping};
 use crate::images::picture;
 use crate::look::{self, Look, Words, u};
 use crate::nav;
@@ -64,6 +64,10 @@ pub fn lane_id(line: &Line) -> Option<String> {
     }
 }
 
+pub fn grip_id(line: &Line) -> Option<String> {
+    lane_id(line).filter(|_| matches!(line.body, Body::Entry(_)))
+}
+
 fn picture_size(line: &Line, fit: Fit) -> (f32, f32) {
     match &line.body {
         Body::Entry(_) if line.nested() => fit.nested,
@@ -75,7 +79,7 @@ fn picture_size(line: &Line, fit: Fit) -> (f32, f32) {
 }
 
 pub fn before_words(line: &Line, fit: Fit) -> f32 {
-    let grip = if lane_id(line).is_some() { TAP } else { SIDE };
+    let grip = if grip_id(line).is_some() { TAP } else { SIDE };
     grip + picture_size(line, fit).0 + BETWEEN
 }
 
@@ -95,6 +99,7 @@ fn cover(line: &Line) -> Option<String> {
         Body::Show(show, _) => show.cover.clone(),
         Body::Hold(hold) => hold.cover.clone(),
         Body::Offer(offer) => offer.cover.clone(),
+        Body::Later(later) => later.cover.clone(),
         Body::Done(one) => one.cover.clone(),
         _ => None,
     }
@@ -108,6 +113,7 @@ pub fn show_of(line: &Line) -> i64 {
         Body::Show(show, _) => show.anime_id,
         Body::Hold(hold) => hold.anime_id,
         Body::Offer(offer) => offer.anime_id,
+        Body::Later(later) => later.anime_id,
         Body::Done(one) => one.anime_id,
         _ => 0,
     }
@@ -203,7 +209,7 @@ impl Downloads {
         let face = own.faces.get(at).cloned().unwrap_or_default();
         let shell = div().w(u(wide)).h(size.height);
         match &line.body {
-            Body::Group(head) => shell.child(self.group(head, cx)).into_any_element(),
+            Body::Group(head) => shell.child(self.group(head, wide < NARROW, cx)).into_any_element(),
             Body::Tools => shell.child(self.shelf_tools(wide < NARROW, cx)).into_any_element(),
             Body::End => shell.into_any_element(),
             _ => {
@@ -215,14 +221,19 @@ impl Downloads {
         }
     }
 
-    fn group(&self, head: &Head, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn group(&self, head: &Head, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let look = look::of(cx);
         let failed = self.sections.failed.clone();
         let under = matches!(head.kind, Some(GroupKind::Kept | GroupKind::NotKept));
         let id = SharedString::from(format!("group-{}", head.title));
         let words = SharedString::from(head.title.clone());
-        let note = (!head.note.is_empty())
+        let note = (!narrow && !head.note.is_empty())
             .then(|| div().h(u(22.)).small_words().text_color(look.muted).truncate().child(head.note.clone()));
+        let below = narrow.then(|| {
+            head.under()
+                .map(|words| div().small_words().text_color(look.muted).child(words.clone()))
+                .collect::<Vec<_>>()
+        });
         div()
             .id(id)
             .role(Role::Heading)
@@ -250,7 +261,7 @@ impl Downloads {
                             .truncate()
                             .small_words()
                             .text_color(look.muted)
-                            .child(head.meta.clone()),
+                            .when(!narrow, |line| line.child(head.meta.clone())),
                     )
                     .when(head.retry, |line| {
                         line.child(button("try-all", "Try all again").icon("refresh-cw").on_click(move |_, _, cx| {
@@ -263,7 +274,7 @@ impl Downloads {
                             nav::open(Place::Settings(settings), window, cx);
                         }))
                     })
-                    .when(head.kind.is_none(), |line| {
+                    .when(head.clear, |line| {
                         let clear = cx.listener(|page, _, _, cx| {
                             super::log::log(cx).update(cx, |log, cx| {
                                 log.dismiss_all();
@@ -276,6 +287,7 @@ impl Downloads {
                     }),
             )
             .children(note)
+            .children(below.into_iter().flatten())
             .test_support()
     }
 
@@ -416,6 +428,17 @@ impl Downloads {
                 .children(seen)
                 .child(div().min_w_0().truncate().child(card.details.clone()))
         });
+        let [long_status, long_details] = wrapping(line, card, fit);
+        let wraps = || written(fit.under).line_clamp(LONGEST).text_ellipsis();
+        let details = match long_details {
+            Some(words) => {
+                let good = if card.seen == "Watched" { look.good } else { look.accent_text };
+                let lit = [(0..card.seen.len(), HighlightStyle::from(good))];
+                let words = StyledText::new(words).with_highlights(lit);
+                Some(wraps().text_color(look.muted).child(words).into_any_element())
+            }
+            None => details.map(IntoElement::into_any_element),
+        };
         let notes = face.notes.iter().map(|note| {
             written(fit.under)
                 .text_color(ink(note.ink, &look))
@@ -432,8 +455,8 @@ impl Downloads {
             .child(self.heads(line, card, fit, cx))
             .when(!gone, |all| all.children(card.percent.map(|percent| thin_bar(percent, colour, look.control))))
             .when(!status.is_empty(), |all| {
-                let words = under().font_weight(gpui::FontWeight::MEDIUM);
-                all.child(words.text_color(look.body).truncate().child(status))
+                let words = if long_status.is_some() { wraps() } else { under().truncate() };
+                all.child(words.font_weight(gpui::FontWeight::MEDIUM).text_color(look.body).child(status))
             })
             .children(details)
             .when(!gone, |all| all.children(notes))
@@ -463,7 +486,7 @@ impl Downloads {
             .items_center()
             .justify_center()
             .rounded(u(12.))
-            .when(ringed, |it| it.shadow(ring))
+            .when(ringed, |it| it.aria_active_descendant().shadow(ring))
             .when(tap.off, |it| it.opacity(0.4).aria_disabled(true))
             .when(!worded || told, |it| it.tooltip(tip(hint)))
             .child(
@@ -602,7 +625,8 @@ impl Downloads {
         let spoken: Vec<&str> =
             spoken.into_iter().chain([notes.as_str(), line.gone.as_str()]).filter(|part| !part.is_empty()).collect();
         let spoken = spoken.join(", ");
-        let left = tick.is_some() || lane.is_some();
+        let grip = grip_id(line).filter(|_| !self.picked.on);
+        let left = tick.is_some() || grip.is_some();
         let inside = match &line.body {
             Body::More(_, rest) => self.more(line, *rest, cx),
             _ => div()
@@ -612,7 +636,7 @@ impl Downloads {
                 .flex()
                 .items_center()
                 .children(tick)
-                .children(lane.clone().filter(|_| !self.picked.on).map(|id| self.grip(line, &card, id, cx)))
+                .children(grip.map(|id| self.grip(line, &card, id, cx)))
                 .child(self.still(line, &card, fit, cx))
                 .child(self.words(line, face, fit, cx).pl(u(BETWEEN)).pr(u(12.)))
                 .children(taps.into_iter().enumerate().map(|(at, tap)| self.tap(&key, tap, stop == Some(at), cx)))
@@ -641,7 +665,7 @@ impl Downloads {
                 let over = look.hover_row;
                 row.hover(move |row| row.bg(over))
             })
-            .when(ringed && stop.is_none(), |row| row.shadow(ring_inside(&look)))
+            .when(ringed && stop.is_none(), |row| row.aria_active_descendant().shadow(ring_inside(&look)))
             .child(
                 canvas(
                     move |bounds, _, _| {

@@ -33,10 +33,37 @@ pub fn enter(name: &str, args: &[String]) -> io::Result<Entry> {
     platform::enter(name, args)
 }
 
+pub fn is_free(name: &str) -> bool {
+    platform::is_free(name)
+}
+
 pub fn name() -> String {
     let folder = ["LOCALAPPDATA", "HOME"].iter().find_map(std::env::var_os).unwrap_or_default();
     let app = if cfg!(windows) { "yoru-desktop" } else { super::APP_ID };
     format!("{app}-{:016x}", mark(&folder.to_string_lossy().to_lowercase()))
+}
+
+#[cfg(target_os = "linux")]
+pub const ACTIVATION: &str = "XDG_ACTIVATION_TOKEN";
+#[cfg(any(test, target_os = "linux"))]
+const GIVEN: &str = "--activation=";
+
+#[cfg(any(test, target_os = "linux"))]
+fn given(args: &[String]) -> Option<&str> {
+    args.iter().find_map(|arg| arg.strip_prefix(GIVEN)).filter(|token| !token.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+pub fn pass_on(mut args: Vec<String>) -> Vec<String> {
+    args.extend(std::env::var(ACTIVATION).ok().map(|token| format!("{GIVEN}{token}")));
+    args
+}
+
+#[cfg(target_os = "linux")]
+pub fn may_come_forward(args: &[String]) {
+    if let Some(token) = given(args) {
+        gpui_platform_linux::allow_activation(token.into());
+    }
 }
 
 fn mark(text: &str) -> u64 {
@@ -114,6 +141,10 @@ mod platform {
                 Err(_) => std::thread::sleep(LOOK),
             }
         }
+    }
+
+    pub fn is_free(name: &str) -> bool {
+        claim(&format!(r"\\.\pipe\{name}")).is_ok_and(|pipe| pipe.is_some())
     }
 
     fn claim(path: &str) -> io::Result<Option<File>> {
@@ -251,6 +282,13 @@ mod tests {
     fn arguments_survive_the_trip() {
         let args = ["yoru://watch/1/2", "a \"quoted\" one\nwith a line", "日本語", ""].map(String::from).to_vec();
         assert_eq!(read(&written(&args).unwrap()), Some(args));
+    }
+
+    #[test]
+    fn the_right_to_come_forward_travels_with_the_link() {
+        let args = ["yoru://anime/3", "--activation=kwin-7"].map(String::from);
+        assert_eq!(given(&args), Some("kwin-7"));
+        assert_eq!((given(&args[..1]), given(&["--activation=".into()])), (None, None));
     }
 
     #[test]

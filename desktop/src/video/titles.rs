@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ptr::{NonNull, null};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, anyhow, ensure};
 
@@ -9,7 +11,21 @@ use super::piece::Piece;
 use super::tones::Tones;
 
 const FAMILY: &CStr = c"Arial";
-const JAPANESE_FAMILY: &CStr = c"Yu Gothic";
+const JAPANESE_FAMILY: &CStr = if cfg!(target_os = "macos") { c"Hiragino Sans" } else { c"Yu Gothic" };
+const GIVEN_FAMILY: &CStr = c"Noto Sans JP";
+static JAPANESE_FONT: OnceLock<Vec<u8>> = OnceLock::new();
+static WANTS_JAPANESE: AtomicBool = AtomicBool::new(false);
+
+#[allow(dead_code)]
+pub fn wants_japanese_font() -> bool {
+    WANTS_JAPANESE.swap(false, Ordering::AcqRel)
+}
+
+#[allow(dead_code)]
+pub fn give_japanese_font(font: Vec<u8>) -> bool {
+    !font.is_empty() && JAPANESE_FONT.set(font).is_ok()
+}
+
 const MOST_OUTLINES: c_int = 10_000;
 const CACHE_MEGABYTES: c_int = 256;
 const LARGEST_HEADER: usize = 64 << 20;
@@ -223,6 +239,13 @@ impl Titles {
     pub fn set_japanese(&mut self, japanese: bool) {
         self.fonts_changed |= self.japanese != japanese;
         self.japanese = japanese;
+        if !japanese {
+            return;
+        }
+        match JAPANESE_FONT.get() {
+            Some(font) => self.add_font("NotoSansJP-Regular.otf", font),
+            None => WANTS_JAPANESE.store(cfg!(target_os = "linux"), Ordering::Release),
+        }
     }
 
     pub fn start(&mut self, header: &[u8], own_order: bool) -> Result<()> {
@@ -338,7 +361,11 @@ impl Titles {
 
     fn load_fonts(&mut self) {
         if std::mem::take(&mut self.fonts_changed) {
-            let family = if self.japanese { JAPANESE_FAMILY } else { FAMILY };
+            let family = match JAPANESE_FONT.get() {
+                Some(_) if self.japanese => GIVEN_FAMILY,
+                None if self.japanese => JAPANESE_FAMILY,
+                _ => FAMILY,
+            };
             unsafe { yt_load_fonts(self.raw.as_ptr(), family.as_ptr()) }
         }
     }
@@ -599,6 +626,26 @@ mod tests {
         assert_eq!(titles.draw(100), None);
         titles.line(2000, 1000, &words(1, "Later"));
         assert!(!titles.draw(2500).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_line_with_its_own_margin_rises_with_its_style() {
+        let own = |order: i32, text: &str| format!("{order},0,Main,,0,0,90,,{text}").into_bytes();
+        let mut titles = started(false);
+        titles.line(0, 1000, &own(0, "Hello"));
+        let before = titles.draw(100).unwrap()[0].y;
+        let mut styles = titles.styles();
+        let mut raise = |titles: &mut Titles, to: i32| {
+            styles.iter_mut().find(|style| style.name == "Main").unwrap().margin_v = to;
+            titles.set_styles(&styles);
+        };
+        raise(&mut titles, 200);
+        assert_eq!(titles.draw(100).unwrap()[0].y, before - 160);
+        titles.line(2000, 1000, &own(1, "Hallo"));
+        assert_eq!(titles.draw(2500).unwrap()[0].y, before - 160);
+        raise(&mut titles, 40);
+        assert_eq!(titles.draw(100).unwrap()[0].y, before);
+        assert_eq!(titles.draw(2500).unwrap()[0].y, before);
     }
 
     #[test]

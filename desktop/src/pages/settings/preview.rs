@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, Subscription, Window, div};
 
 use super::act;
-use super::bits::{answer, ear, gone, item, small, stack, told};
+use super::bits::{Below, answer, ear, gone, item, silent, small, stack, told};
 use super::facts::Ground;
 use super::own;
 use crate::actions::{Choose, Show, choose_release};
@@ -117,6 +117,12 @@ impl Trial {
             act::send(ID, change.makes_old(Stale::after_download_change()), done, cx);
         };
         choose_release(Choose::download(&whole, episode, 0).on_pick(took), window, cx);
+    }
+}
+
+impl Below for Trial {
+    fn empty(&self, cx: &App) -> bool {
+        self.rows.is_none() && silent(ID, cx)
     }
 }
 

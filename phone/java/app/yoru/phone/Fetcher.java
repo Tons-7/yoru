@@ -1,5 +1,7 @@
 package app.yoru.phone;
 
+import android.app.Notification;
+import android.app.NotificationManager;
 import android.app.job.JobInfo;
 import android.app.job.JobParameters;
 import android.app.job.JobScheduler;
@@ -14,6 +16,7 @@ import android.util.Log;
 public final class Fetcher extends JobService {
     private static final int JOB = 1;
     private static final int NOTE = 3;
+    private static final int WAITS = 9;
     private static final long LOOK_AGAIN = 3_000;
 
     private Run running;
@@ -31,8 +34,50 @@ public final class Fetcher extends JobService {
         return taken;
     }
 
+    static void later(Context app) {
+        JobInfo job = new JobInfo.Builder(JOB, new ComponentName(app, Fetcher.class))
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
+                .build();
+        if (app.getSystemService(JobScheduler.class).schedule(job) == JobScheduler.RESULT_SUCCESS) {
+            Log.i(Main.TAG, "downloads wait for Wi-Fi as a job");
+            app.getSystemService(NotificationManager.class).notify(NOTE, Downloads.waiting(app));
+        } else {
+            Log.w(Main.TAG, "Android refused the job that waits for Wi-Fi");
+        }
+    }
+
+    static void tellWaiting(Context app) {
+        app.getSystemService(NotificationManager.class).notify(WAITS, Downloads.waiting(app));
+    }
+
     static void stop(Context app) {
         app.getSystemService(JobScheduler.class).cancel(JOB);
+        NotificationManager notes = app.getSystemService(NotificationManager.class);
+        notes.cancel(NOTE);
+        notes.cancel(WAITS);
+    }
+
+    private void tell(JobParameters job, Notification note) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            setNotification(job, NOTE, note, JOB_END_NOTIFICATION_POLICY_REMOVE);
+        } else {
+            getSystemService(NotificationManager.class).notify(NOTE, note);
+        }
+    }
+
+    private void ended(boolean forWifi) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (forWifi) {
+                tellWaiting(this);
+            }
+            return;
+        }
+        NotificationManager notes = getSystemService(NotificationManager.class);
+        if (forWifi) {
+            notes.notify(NOTE, Downloads.waiting(this));
+        } else {
+            notes.cancel(NOTE);
+        }
     }
 
     static boolean waits(Context app) {
@@ -42,9 +87,11 @@ public final class Fetcher extends JobService {
     @Override
     public boolean onStartJob(JobParameters job) {
         Log.i(Main.TAG, "download job started");
-        setNotification(job, NOTE, Downloads.started(this), JOB_END_NOTIFICATION_POLICY_REMOVE);
+        getSystemService(NotificationManager.class).cancel(WAITS);
+        tell(job, Downloads.started(this));
         Main.prepare(this);
         if (!Main.isReady()) {
+            ended(false);
             return false;
         }
         running = new Run(job);
@@ -57,6 +104,7 @@ public final class Fetcher extends JobService {
         if (running != null) {
             running.leave();
         }
+        ended(job.getStopReason() == JobParameters.STOP_REASON_CONSTRAINT_CONNECTIVITY);
         return job.getStopReason() != JobParameters.STOP_REASON_USER;
     }
 
@@ -77,7 +125,7 @@ public final class Fetcher extends JobService {
             if (Main.serve()) {
                 look();
             } else {
-                getMainExecutor().execute(() -> end(true));
+                getMainExecutor().execute(() -> end(true, false));
             }
         }
 
@@ -86,9 +134,12 @@ public final class Fetcher extends JobService {
             boolean over = quiet.lasts(now);
             getMainExecutor().execute(() -> {
                 if (over) {
-                    end(false);
+                    if (running == this && !now.over() && !now.waits()) {
+                        Keeper.tellPaused(Fetcher.this);
+                    }
+                    end(now.waits(), now.waits());
                 } else if (running == this) {
-                    setNotification(job, NOTE, now.note(Fetcher.this), JOB_END_NOTIFICATION_POLICY_REMOVE);
+                    tell(job, now.note(Fetcher.this));
                 }
             });
             if (!over) {
@@ -96,10 +147,11 @@ public final class Fetcher extends JobService {
             }
         }
 
-        private void end(boolean again) {
+        private void end(boolean again, boolean forWifi) {
             if (running == this) {
                 Log.i(Main.TAG, "download job is over");
                 leave();
+                ended(forWifi);
                 jobFinished(job, again);
             }
         }

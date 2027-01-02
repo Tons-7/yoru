@@ -1,6 +1,7 @@
 use serde::Serialize;
 use serde_json::json;
 
+use super::stream::Track;
 use super::{Client, Reply};
 
 const LIST_WAIT: u64 = 20;
@@ -48,6 +49,13 @@ shapes! {
         volume: f64,
         problem: String,
         original: bool,
+        growing: bool,
+        cannot: String,
+        sounds: Vec<Track>,
+        words: Vec<Track>,
+        sound: Option<i64>,
+        word: Option<i64>,
+        delay: f64,
     }
 
     Tvs { reachable: bool, tvs: Vec<Tv> }
@@ -78,6 +86,14 @@ pub struct PlayOnTv {
     pub look: String,
     pub scale: f64,
     pub next: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,7 +166,7 @@ mod tests {
     fn the_place_is_left_to_yoru_when_none_is_known() {
         let told = json!(PlayOnTv { anime_id: 7, episode: 2, next: true, ..PlayOnTv::default() });
         assert_eq!(told["animeId"], 7);
-        assert!(told.get("at").is_none());
+        assert!(["at", "length", "track", "sound", "delay"].iter().all(|name| told.get(name).is_none()));
         assert_eq!(json!(PlayOnTv { at: Some(4.), ..PlayOnTv::default() })["at"], 4.);
     }
 

@@ -227,7 +227,7 @@ func TestSettingsExposesSeededDefaults(t *testing.T) {
 }
 
 func TestAuthLoginRequiresCredentials(t *testing.T) {
-	h := newHarness(t, config.Config{}, nil)
+	h := newHarness(t, config.Config{Addr: "127.0.0.1:4396"}, nil)
 	res, body := h.do(t, "GET", "/api/auth/login")
 
 	if res.StatusCode != http.StatusPreconditionFailed {

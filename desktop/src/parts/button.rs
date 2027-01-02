@@ -13,6 +13,7 @@ use super::{TARGET, icon, on_phone, ring, ring_inside, tip};
 use crate::look::{self, Words, u};
 
 const TURN: Duration = Duration::from_millis(900);
+pub const TIGHT: f32 = 32.;
 
 type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -43,6 +44,7 @@ pub struct Button {
     busy: bool,
     off: Option<SharedString>,
     tip: Option<SharedString>,
+    says: Option<SharedString>,
     opens: Option<bool>,
     focus: Option<FocusHandle>,
     click: Option<Click>,
@@ -74,6 +76,7 @@ fn bare(id: ElementId, name: SharedString) -> Button {
         busy: false,
         off: None,
         tip: None,
+        says: None,
         opens: None,
         focus: None,
         click: None,
@@ -111,6 +114,10 @@ impl Button {
 
     pub fn full_red(self) -> Self {
         self.kind(Kind::FullRed)
+    }
+
+    pub fn tight(self) -> Self {
+        Self { height: TIGHT, ..self }
     }
 
     pub fn tall(self) -> Self {
@@ -151,6 +158,10 @@ impl Button {
 
     pub fn tip(self, words: impl Into<SharedString>) -> Self {
         Self { tip: Some(words.into()), ..self }
+    }
+
+    pub fn says(self, words: impl Into<SharedString>) -> Self {
+        Self { says: Some(words.into()), ..self }
     }
 
     pub fn name(self, name: impl Into<SharedString>) -> Self {
@@ -202,10 +213,13 @@ impl RenderOnce for Button {
         let (outline, line) = (look.outline, look.text);
         let still = self.off.is_some() || self.busy;
         let silent = self.off.as_ref().is_some_and(|why| why.is_empty()) && self.tip.is_none();
-        let size = if round { 20. } else { 18. };
+        let tight = self.height == TIGHT;
+        let least = if tight { TIGHT } else { TARGET };
+        let size = if round && !tight { 20. } else { 18. };
         let sides = if self.kind == Kind::Main { 20. } else { 16. };
         let spinning = self.busy.then(|| spinner("busy", 16., ink).into_any_element());
         let sign = spinning.or_else(|| Some(icon(self.icon?).size(u(size)).text_color(ink).into_any_element()));
+        let why = self.off.clone().filter(|why| !why.is_empty()).or(self.says);
         let tip_words = self.off.clone().filter(|why| !why.is_empty()).or(self.tip);
         let face = div()
             .id("face")
@@ -238,13 +252,14 @@ impl RenderOnce for Button {
             .group("button")
             .role(Role::Button)
             .aria_label(self.name)
+            .when_some(why, |whole, why| whole.aria_description(why))
             .when_some(self.opens, |whole, open| whole.aria_expanded(open))
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
-            .min_h(u(TARGET))
-            .min_w(u(TARGET))
+            .min_h(u(least))
+            .min_w(u(least))
             .when(self.wide, |whole| whole.w_full())
             .when_some(self.focus, |whole, focus| whole.track_focus(&focus.tab_stop(!silent)))
             .tab_index(0)

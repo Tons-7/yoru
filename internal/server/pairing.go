@@ -27,6 +27,8 @@ type pairing struct {
 	created  time.Time
 	approved bool
 	app      bool
+	scanned  bool
+	carry    *carryAsk
 }
 
 func newPairCode() string {
@@ -63,7 +65,7 @@ func (s *Server) pairOf(r *http.Request, now time.Time) (string, *pairing) {
 		}
 		secret = c.Value
 	}
-	if p := s.pairs[secret]; p != nil && p.app == app {
+	if p := s.pairs[secret]; p != nil && p.app == app && p.carry == nil {
 		return secret, p
 	}
 	return "", nil
@@ -83,7 +85,7 @@ func (s *Server) newPairing(r *http.Request, now time.Time, app bool) (string, *
 	secret := NewAccessToken()
 	p := &pairing{code: newPairCode(), name: deviceName(r.UserAgent()), addr: addr, created: now, app: app}
 	s.pairs[secret] = p
-	s.log.Info("device asks to pair with a code", "device", p.name, "addr", addr)
+	s.log.Info("device asks to pair", "device", p.name, "addr", addr)
 	return secret, p
 }
 
@@ -146,13 +148,21 @@ func (s *Server) pairPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pairWait(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
+	now, gated := time.Now(), s.gated(r.Context())
 	s.pairMu.Lock()
 	secret, p := s.pairOf(r, now)
+	if p != nil && p.scanned && gated {
+		delete(s.pairs, secret)
+		p = nil
+	}
 	approved := p != nil && p.approved
 	name := ""
 	if approved {
 		name = p.name
+		if p.scanned {
+			name = deviceName(r.UserAgent())
+			s.log.Info("device paired with a scanned code", "device", name)
+		}
 		delete(s.pairs, secret)
 		s.paired[p.code] = p
 	}
@@ -204,7 +214,8 @@ func (s *Server) acceptPaired(r *http.Request, name string) string {
 
 func (s *Server) pairApprove(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Code string `json:"code"`
+		Code    string `json:"code"`
+		Confirm bool   `json:"confirm"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -219,7 +230,11 @@ func (s *Server) pairApprove(w http.ResponseWriter, r *http.Request) {
 	defer s.pairMu.Unlock()
 	s.expirePairs(now)
 	for _, p := range s.pairs {
-		if p.code == code {
+		if p.code == code && (p.carry == nil || p.carry.shared != nil) {
+			if p.carry != nil {
+				s.carryConfirm(w, r, p, body.Confirm)
+				return
+			}
 			if !p.approved {
 				p.approved = true
 				s.log.Info("device paired with a code", "device", p.name)
@@ -232,7 +247,7 @@ func (s *Server) pairApprove(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusOK, map[string]any{"paired": p.name})
 		return
 	}
-	send(w, http.StatusNotFound, map[string]any{"error": "No device is showing that code. Codes last 10 minutes; reload the TV's page for a new one."})
+	send(w, http.StatusNotFound, map[string]any{"error": "No device is showing that code. Check the letters, or start again on the other device for a new one."})
 }
 
 func pairingPage(code, name string, gated bool) string {
@@ -246,7 +261,7 @@ func pairingPage(code, name string, gated bool) string {
 	if code != "" {
 		script = `setInterval(async()=>{try{const r=await fetch('/api/pair/wait',{cache:'no-store'});const s=(await r.json()).status;
 if(s==='approved'||s==='expired')location.reload()}catch{}},3000)`
-		shown = `<p>` + where + `, open Settings, then Devices, and enter this code under
+		shown = `<p>` + where + `, open Settings, then Phones and TVs, and enter this code under
 Pair a device:</p><div class="code">` + code[:3] + "-" + code[3:] + `</div><p class="small">` + html.EscapeString(name) +
 			` · the code lasts 10 minutes. This page opens Yoru as soon as it's entered.</p>`
 	}

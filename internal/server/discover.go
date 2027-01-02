@@ -44,6 +44,7 @@ type discoverItem struct {
 
 	ListStatus *string `json:"listStatus,omitempty"`
 	AlertOn    *bool   `json:"alertOn,omitempty"`
+	Favourite  *bool   `json:"favourite,omitempty"`
 
 	MalID        *int             `json:"malId,omitempty"`
 	NextEpisode  int              `json:"nextEpisode,omitempty"`

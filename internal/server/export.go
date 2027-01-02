@@ -59,6 +59,9 @@ func (s *Server) exportLibrary(w http.ResponseWriter, r *http.Request) {
 
 func writeLibraryText(w http.ResponseWriter, entries []store.ExportEntry) {
 	for _, e := range entries {
+		if e.Status == "" && e.Progress == 0 && e.Score == 0 && !e.Favourite {
+			continue
+		}
 		var b strings.Builder
 		b.WriteString(e.Title)
 
@@ -142,8 +145,13 @@ func (s *Server) importLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 	rep.Skipped += unmatched
 
-	ids := make([]int, 0, len(file.Entries))
-	for _, e := range file.Entries {
+	s.hydrateEntries(file.Entries)
+	send(w, http.StatusOK, rep)
+}
+
+func (s *Server) hydrateEntries(entries []store.ExportEntry) {
+	ids := make([]int, 0, len(entries))
+	for _, e := range entries {
 		ids = append(ids, e.AnimeID)
 	}
 	go func() {
@@ -153,5 +161,4 @@ func (s *Server) importLibrary(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		s.hydrate(ctx, ids)
 	}()
-	send(w, http.StatusOK, rep)
 }

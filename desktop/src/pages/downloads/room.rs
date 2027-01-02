@@ -6,12 +6,14 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 
 use super::{free, now_millis, tidy};
+use crate::here::alone;
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::button::{Button, button};
 use crate::parts::controls::{Choice, field, select};
 use crate::parts::icon;
 use crate::parts::settle::{Beneath as _, folds};
+use crate::rules::activity::whole_numbers;
 use crate::rules::downloads::{Growth, Sections, episode_rows};
 use crate::rules::storage::{CustomBudget, Space, Storage, TIDY_CHOICES, budget_choices, budget_in_use};
 use crate::server::downloads::Remove;
@@ -22,6 +24,7 @@ use crate::state::store::{Look, Watch, watch};
 const FREE_UP: &str = "Free up space";
 
 const CUSTOM: &str = "custom";
+const AFTER: &str = "After you finish an episode";
 
 pub struct Room {
     space: Watch<DriveSpace>,
@@ -148,7 +151,7 @@ impl Room {
         let away = self.is_away(cx);
         let (words, over, percent) = budget_in_use(cache.as_deref(), sections, now);
         let room = cx.weak_entity();
-        let pick = select("budget", "Budget for episodes you didn't keep", now.to_string(), choices).wide().on_change(
+        let pick = select("budget", "Room for watched episodes", now.to_string(), choices).wide().on_change(
             move |value, window, cx| {
                 room.update(cx, |room, cx| match value.parse::<i64>() {
                     Ok(to) => {
@@ -168,7 +171,7 @@ impl Room {
                 .flex()
                 .flex_col()
                 .gap(u(8.))
-                .child(field("custom-budget", state, "Budget in GB").labelled().help(limits).error(wrong))
+                .child(field("custom-budget", state, "Room in GB").labelled().help(limits).error(wrong))
                 .child(
                     div()
                         .flex()
@@ -187,8 +190,8 @@ impl Room {
                 .flex()
                 .flex_col()
                 .gap(u(8.))
-                .child(title("Budget", &look))
-                .child(about("For episodes you didn't keep.", look.muted))
+                .child(title("Room for watched episodes", &look))
+                .child(about("Episodes you keep don't count.", look.muted))
                 .child(pick.beneath(folds("custom-slot", 8., custom)))
                 .when(now > 0 && !away, |all| all.child(bar((percent, 0.), over, cx)))
                 .when(!away, |all| all.child(about(whole(&words), if over { look.wait } else { look.muted }))),
@@ -205,7 +208,7 @@ impl Room {
         let choices: Vec<Choice> = TIDY_CHOICES.iter().map(|(mode, words)| Choice::new(mode.word(), *words)).collect();
         let kept_too = now != Remove::Never && prefs.on("cache.autodelete_downloads");
         let words = if kept_too { "Kept ones go too." } else { "Kept ones stay." };
-        let pick = select("autodelete", "Auto-delete watched", now.word(), choices)
+        let pick = select("autodelete", AFTER, now.word(), choices)
             .wide()
             .on_change(move |value, window, cx| tidy::set_auto(now, Remove::from(value.as_ref()), window, cx));
         Some(
@@ -213,7 +216,7 @@ impl Room {
                 .flex()
                 .flex_col()
                 .gap(u(8.))
-                .child(title("Auto-delete watched", &look))
+                .child(title(AFTER, &look))
                 .child(pick)
                 .when(now != Remove::Never, |all| all.child(about(words, look.muted))),
         )
@@ -239,7 +242,7 @@ impl Room {
     pub fn slim(&self, narrow: bool, cx: &App) -> Option<impl IntoElement + use<>> {
         let look = look::of(cx);
         let storage = self.storage(&self.sections(cx), cx)?;
-        let line = if narrow { fact(&storage.line) } else { storage.line.to_string() };
+        let line = whole_numbers(&if narrow { fact(&storage.line) } else { storage.line.to_string() });
         let free = free_button("free-up-slim", if narrow { "Free up" } else { FREE_UP }, &storage);
         let ink = if storage.low { look.wait } else { look.body };
         Some(
@@ -265,7 +268,7 @@ impl Room {
 fn free_button(id: &'static str, words: &'static str, storage: &Storage) -> Button {
     button(id, words)
         .name(FREE_UP)
-        .off((!storage.can_free).then(|| SharedString::from("Nothing finished to remove yet")))
+        .off((!storage.can_free).then(|| SharedString::from("Nothing to remove yet")))
         .on_click(|_, window, cx| free::open(window, cx))
 }
 
@@ -314,8 +317,11 @@ impl Render for Room {
                 )
                 .children(storage.bar.map(|shares| bar(shares, storage.low, cx)))
                 .child(free_button("free-up", FREE_UP, &storage).wide()),
-            None if failed => div().child(about("Couldn't check the drive.", look.muted)),
-            None => div().child(about("Checking the drive…", look.muted)),
+            None => {
+                let drive = if alone() { "this device's storage" } else { "the drive" };
+                let words = if failed { format!("Couldn't check {drive}.") } else { format!("Checking {drive}…") };
+                div().child(about(words, look.muted))
+            }
         };
         let line = || div().h(gpui::px(1.)).w_full().bg(look.line);
         div()
@@ -350,8 +356,8 @@ mod tests {
     fn sizes_and_warnings_are_short_beside_the_button() {
         assert_eq!(whole("700.0 MB in use of 5.0 GB"), "700.0 MB in use of 5 GB");
         assert_eq!(whole("1.5 GB"), "1.5 GB");
-        let low = "Space is running low: 43.5 GB free on C:. Clear episodes you didn't keep to free 700.0 MB.";
-        assert_eq!(fact(low), "Space is running low: 43.5 GB free on C:.");
+        let low = "C: is running low on space: 8.2 GB free. Clear episodes you didn't keep to free 700.0 MB.";
+        assert_eq!(fact(low), "C: is running low on space: 8.2 GB free.");
         assert_eq!(fact("Yoru 3.0 GB"), "Yoru 3.0 GB");
     }
 }

@@ -15,7 +15,7 @@ const (
 func Build(kind, base string, adult bool) (Source, error) {
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" {
-		return nil, errors.New("Type the full address, starting with https://")
+		return nil, errors.New("Type the site's address, such as example.org")
 	}
 	switch strings.ToLower(kind) {
 	case KindNyaa:

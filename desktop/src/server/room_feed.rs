@@ -17,6 +17,7 @@ const LOST: Duration = Duration::from_secs(2 * 60);
 const GONE: Duration = Duration::from_secs(30 * 60);
 const MISS_CAP: Duration = Duration::from_secs(60);
 const SILENT_SOCKETS: u32 = 3;
+const LEAVES_AGAIN: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(6), Duration::from_secs(20)];
 const SAY_AGAIN: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Deserialize)]
@@ -158,7 +159,7 @@ impl Follow {
                 self.said.get_or_insert(room.said);
                 self.status = Status::In;
             }
-            Event::Chat(chat) if self.said.is_some() && chat.id.is_some() => self.said = chat.id,
+            Event::Chat(chat) | Event::React(chat) if self.said.is_some() && chat.id.is_some() => self.said = chat.id,
             _ => {}
         }
         let sample = message.now.map(|now| {
@@ -195,7 +196,7 @@ impl Follow {
 }
 
 fn lost_on_the_way(fault: &Fault) -> bool {
-    matches!(fault.trouble, Trouble::Unreachable | Trouble::Cut)
+    fault.nobody_there() || fault.trouble == Trouble::Cut
 }
 
 type Answered = Box<dyn FnOnce(Reply<()>) + Send>;
@@ -212,12 +213,27 @@ impl Acts {
             let mut unsure = Unsure::default();
             for (act, answered) in asked {
                 let act = unsure.keyed(act);
-                let reply = link.act(&seat, &act);
+                let mut reply = link.act(&seat, &act);
+                for pause in LEAVES_AGAIN {
+                    let lost = |fault: &Fault| fault.nobody_there() || fault.trouble == Trouble::Cut;
+                    if act != Act::Leave || !reply.as_ref().is_err_and(lost) {
+                        break;
+                    }
+                    std::thread::sleep(pause);
+                    reply = link.act(&seat, &act);
+                }
                 unsure.learn(&act, reply.is_ok());
                 answered(reply);
             }
         };
         let _ = std::thread::Builder::new().name("room-acts".into()).spawn(send);
+        Self { queue }
+    }
+
+    #[cfg(test)]
+    pub fn unanswered() -> Self {
+        let (queue, asked) = mpsc::channel();
+        std::mem::forget(asked);
         Self { queue }
     }
 
@@ -227,8 +243,8 @@ impl Acts {
         }
     }
 
-    pub fn chat(&self, text: &str, answered: impl FnOnce(Reply<()>) + Send + 'static) {
-        self.act(Act::Chat { text: text.to_string(), key: String::new() }, answered);
+    pub fn chat(&self, text: &str, reply: Option<i64>, answered: impl FnOnce(Reply<()>) + Send + 'static) {
+        self.act(Act::Chat { text: text.to_string(), key: String::new(), reply }, answered);
     }
 }
 
@@ -241,16 +257,16 @@ impl Unsure {
     fn keyed(&mut self, act: Act) -> Act {
         self.keys.retain(|_, (_, at)| at.elapsed() < SAY_AGAIN);
         match act {
-            Act::Chat { text, key } if key.is_empty() => {
+            Act::Chat { text, key, reply } if key.is_empty() => {
                 let key = self.keys.get(&text).map_or_else(|| new_device()[..24].to_string(), |(key, _)| key.clone());
-                Act::Chat { text, key }
+                Act::Chat { text, key, reply }
             }
             act => act,
         }
     }
 
     fn learn(&mut self, act: &Act, arrived: bool) {
-        let Act::Chat { text, key } = act else { return };
+        let Act::Chat { text, key, .. } = act else { return };
         if arrived {
             self.keys.remove(text);
         } else {
@@ -264,7 +280,17 @@ mod tests {
     use super::*;
 
     fn chat(text: &str) -> Act {
-        Act::Chat { text: text.into(), key: String::new() }
+        Act::Chat { text: text.into(), key: String::new(), reply: None }
+    }
+
+    #[test]
+    fn only_yoru_itself_can_say_that_a_room_is_over() {
+        let lost = |status, body: &str| lost_on_the_way(&Fault::answered(status, body.as_bytes()));
+        for status in [502, 504, 530] {
+            assert!(lost(status, "<html>Argo Tunnel error</html>"), "{status}");
+        }
+        assert!(!lost(404, r#"{"error":"the room has ended"}"#));
+        assert!(!lost(403, "") && !lost(500, r#"{"error":"broken"}"#));
     }
 
     #[test]

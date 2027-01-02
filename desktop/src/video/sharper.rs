@@ -1,4 +1,5 @@
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -41,6 +42,7 @@ pub enum Stage {
     Off,
     Starting,
     On,
+    Bright,
     Slow,
     Failed(String),
 }
@@ -52,6 +54,9 @@ pub struct Status {
     pub cost: Option<Duration>,
 }
 
+static LEARNED: Mutex<Option<Auto>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
 struct Auto {
     level: Option<Level>,
     since: Instant,
@@ -71,12 +76,15 @@ pub struct Sharper {
     sharp: Option<(Size, Sharp)>,
     building: Option<Building>,
     failed: Option<String>,
+    bright: bool,
     gaps: Vec<Duration>,
     next_gap: usize,
     last: Option<Instant>,
     slow_since: Option<Instant>,
     asked: u32,
     held: Option<View>,
+    wished: bool,
+    lasts: Option<&'static Mutex<Option<Auto>>>,
 }
 
 impl Level {
@@ -145,13 +153,38 @@ impl Sharper {
             sharp: None,
             building: None,
             failed: None,
+            bright: false,
             gaps: Vec::new(),
             next_gap: 0,
             last: None,
             slow_since: None,
             asked: 0,
             held: None,
+            wished: false,
+            lasts: None,
         }
+    }
+
+    pub fn lasting() -> Self {
+        Self::learning(&LEARNED)
+    }
+
+    fn learning(lasts: &'static Mutex<Option<Auto>>) -> Self {
+        let new = Self::new();
+        let known = *lasts.lock().unwrap_or_else(PoisonError::into_inner);
+        let auto = known.map_or(new.auto, |auto| Auto { since: Instant::now(), ..auto });
+        Self { auto, lasts: Some(lasts), ..new }
+    }
+
+    fn learn(&self) {
+        if let Some(lasts) = self.lasts {
+            *lasts.lock().unwrap_or_else(PoisonError::into_inner) = Some(self.auto);
+        }
+    }
+
+    fn step_down(&mut self, now: Instant) {
+        self.auto.down(now);
+        self.learn();
     }
 
     pub fn level(&self) -> Option<Level> {
@@ -159,7 +192,7 @@ impl Sharper {
     }
 
     pub fn can_lower(&self) -> bool {
-        self.wish.level.is_none() && self.level().is_some() && self.failed.is_none()
+        self.wish.level.is_none() && self.level().is_some() && self.failed.is_none() && !self.bright
     }
 
     pub fn status(&self) -> Status {
@@ -167,6 +200,7 @@ impl Sharper {
             _ if !self.wish.on => Stage::Off,
             (Some(why), _) => Stage::Failed(why.clone()),
             (_, None) => Stage::Slow,
+            _ if self.bright => Stage::Bright,
             _ if self.sharp.is_none() => Stage::Starting,
             _ => Stage::On,
         };
@@ -178,8 +212,13 @@ impl Sharper {
         if self.wish == wish {
             return false;
         }
-        if !self.wish.on || self.wish.mode != wish.mode {
+        if !self.wish.on || (self.wish.mode, self.wish.level) != (wish.mode, wish.level) {
             self.failed = None;
+        }
+        let again = self.wish.level.is_some() || (!self.wish.on && self.auto.level.is_none());
+        if std::mem::replace(&mut self.wished, true) && again && wish.on && wish.level.is_none() {
+            self.auto = Auto::new(Instant::now());
+            self.learn();
         }
         self.wish = wish;
         self.rest();
@@ -200,7 +239,7 @@ impl Sharper {
         if !wanted || !self.can_lower() {
             return false;
         }
-        self.auto.down(Instant::now());
+        self.step_down(Instant::now());
         self.rest();
         true
     }
@@ -225,9 +264,10 @@ impl Sharper {
         let gap = middle(&self.gaps).filter(|_| self.gaps.len() >= ENOUGH_GAPS).unwrap_or(PLAIN_GAP);
         let slow = stays_slow(&mut self.slow_since, cost, gap, now);
         if slow {
-            self.auto.down(now);
+            self.step_down(now);
         }
         if slow || self.auto.climb(now) {
+            self.learn();
             self.rest();
         }
     }
@@ -248,7 +288,13 @@ impl Sharper {
     }
 
     fn fail(&mut self, error: &anyhow::Error) {
-        self.failed = Some(format!("{error:#}"));
+        (self.sharp, self.building, self.held) = (None, None, None);
+        if self.wish.level.is_none() && self.auto.level.and_then(Level::lower).is_some() {
+            eprintln!("trying a lighter sharper picture: {error:#}");
+            self.step_down(Instant::now());
+        } else {
+            self.failed = Some(format!("{error:#}"));
+        }
         self.rest();
     }
 
@@ -280,7 +326,7 @@ impl Sharper {
 
     pub fn run(&mut self, gpu: &Gpu, input: (&gpu::View, Size), shown: Size) {
         let now = Instant::now();
-        self.held = None;
+        (self.held, self.bright) = (None, false);
         self.pace(now);
         self.collect();
         self.judge(now);
@@ -297,8 +343,8 @@ impl Sharper {
         }
     }
 
-    pub fn skip(&mut self) {
-        self.held = None;
+    pub fn skip(&mut self, bright: bool) {
+        (self.held, self.bright) = (None, bright);
     }
 
     pub fn made(&self) -> Option<&View> {
@@ -314,6 +360,21 @@ mod tests {
         let mut sharper = Sharper::new();
         sharper.set_wish(Wish { on: true, mode: Mode::A, level });
         sharper
+    }
+
+    #[test]
+    fn the_next_episode_starts_with_the_level_that_kept_up() {
+        static KEPT: Mutex<Option<Auto>> = Mutex::new(None);
+        let automatic = Wish { on: true, mode: Mode::A, level: None };
+        let mut first = Sharper::learning(&KEPT);
+        first.set_wish(automatic);
+        assert!(first.level() == Some(Level::Full) && first.lower(1));
+        let mut next = Sharper::learning(&KEPT);
+        next.set_wish(automatic);
+        assert_eq!(next.level(), Some(Level::Balanced));
+        next.set_wish(Wish { level: Some(Level::Light), ..automatic });
+        next.set_wish(automatic);
+        assert_eq!((next.level(), Sharper::learning(&KEPT).auto.level), (Some(Level::Full), Some(Level::Full)));
     }
 
     #[test]
@@ -377,6 +438,21 @@ mod tests {
         assert!(!slow(30, 4000) && !slow(30, 7900) && slow(30, 8000));
         assert!(!slow(7, 8100) && !slow(60, 9000) && !slow(60, 9900) && slow(60, 10000));
         assert!(!stays_slow(&mut since, None, gap, start + ms(20000)) && since.is_none());
+    }
+
+    #[test]
+    fn a_level_that_cannot_run_makes_room_for_a_lighter_one() {
+        let why = anyhow::anyhow!("no memory");
+        let mut sharper = on(None);
+        sharper.fail(&why);
+        assert_eq!((sharper.level(), sharper.status().stage), (Some(Level::Balanced), Stage::Starting));
+        sharper.fail(&why);
+        sharper.fail(&why);
+        assert_eq!(sharper.status().stage, Stage::Failed("no memory".into()));
+        sharper.set_wish(Wish { on: true, mode: Mode::A, level: Some(Level::Light) });
+        assert_eq!(sharper.status().stage, Stage::Starting);
+        sharper.skip(true);
+        assert_eq!(sharper.status().stage, Stage::Bright);
     }
 
     #[test]

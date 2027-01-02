@@ -518,7 +518,8 @@ pub fn same_sender(before: Option<&Line>, line: &Line) -> bool {
             _ => &line.member,
         }
     }
-    line.kind != LineKind::Event && before.is_some_and(|before| sender(before) == sender(line))
+    let goes_on = line.kind != LineKind::Event && line.reply.is_none();
+    goes_on && before.is_some_and(|before| sender(before) == sender(line))
 }
 
 pub fn give_back(text: &str, draft: &str) -> String {
@@ -616,6 +617,7 @@ fn worth_telling(line: &Line) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::room_board::Quote;
 
     fn pick(anime_id: i64, episode: i64) -> Pick {
         Pick { anime_id, episode }
@@ -634,7 +636,16 @@ mod tests {
     }
 
     fn line(id: u64, kind: LineKind, text: &str) -> Line {
-        Line { id, kind, from: "Bo".into(), member: "b".into(), text: text.into(), message: None, reacts: Vec::new() }
+        Line {
+            id,
+            kind,
+            from: "Bo".into(),
+            member: "b".into(),
+            text: text.into(),
+            message: None,
+            reacts: Vec::new(),
+            reply: None,
+        }
     }
 
     #[test]
@@ -797,6 +808,13 @@ mod tests {
         let chat = line(1, LineKind::Chat, "a");
         assert!(same_sender(Some(&chat), &line(2, LineKind::React, "b")));
         assert!(!same_sender(Some(&line(1, LineKind::Event, "a")), &chat) && !same_sender(None, &chat));
+    }
+
+    #[test]
+    fn a_reply_shows_who_says_it_again() {
+        let chat = line(1, LineKind::Chat, "a");
+        let reply = Line { reply: Some(Quote::default()), ..line(2, LineKind::Chat, "b") };
+        assert!(!same_sender(Some(&chat), &reply) && same_sender(Some(&reply), &line(3, LineKind::Chat, "c")));
     }
 
     #[test]

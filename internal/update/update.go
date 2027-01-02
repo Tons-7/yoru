@@ -39,7 +39,8 @@ const (
 	sumsFile  = "SHA256SUMS.txt"
 	sigFile   = sumsFile + ".sig"
 
-	AppAsset = "Yoru-native-mac-arm64.zip"
+	AppAsset   = "Yoru-native-mac-arm64.zip"
+	PhoneAsset = "yoru-phone.apk"
 )
 
 var signingKeyHex = "22e0c47d84c95b91d24c386c08e994718a23cec6332f187c92bb3ed5ad4c279b"
@@ -96,6 +97,8 @@ type Status struct {
 	WhatsNew []Notes `json:"whatsNew,omitempty"`
 
 	UpdatedFrom string `json:"updatedFrom,omitempty"`
+
+	ByLink bool `json:"byLink,omitempty"`
 }
 
 type Updater struct {
@@ -135,6 +138,18 @@ func New(st *store.Store, exe, staging string, log *slog.Logger) *Updater {
 }
 
 func (u *Updater) WithRestart(f func()) *Updater { u.restart = f; return u }
+
+func (u *Updater) OnlyLinks() *Updater {
+	u.status.ByLink = true
+	return u
+}
+
+func (u *Updater) needs(version string) []string {
+	if u.Status().ByLink {
+		return []string{PhoneAsset}
+	}
+	return []string{AppAsset, AssetName(version)}
+}
 
 func (u *Updater) Status() Status {
 	u.mu.Lock()
@@ -268,21 +283,15 @@ func (u *Updater) latest(ctx context.Context) (Release, error) {
 	}
 
 	rel := Release{Version: strings.TrimPrefix(gh.Tag, "v"), Notes: gh.Body}
-	want, hasApp := AssetName(rel.Version), false
+	there := map[string]string{}
 	for _, a := range gh.Assets {
-		switch a.Name {
-		case want:
-			rel.URL = a.URL
-		case sumsFile:
-			rel.Sums = a.URL
-		case sigFile:
-			rel.Sig = a.URL
-		case AppAsset:
-			hasApp = true
-		}
+		there[a.Name] = a.URL
 	}
-	if !hasApp {
-		rel.URL = ""
+	rel.Sums, rel.Sig = there[sumsFile], there[sigFile]
+	for _, name := range u.needs(rel.Version) {
+		if rel.URL = there[name]; rel.URL == "" {
+			break
+		}
 	}
 	return rel, nil
 }
@@ -337,8 +346,10 @@ func (u *Updater) latestFromSite(ctx context.Context) (Release, error) {
 	base := u.web + "/" + Repo + "/releases/download/" + tag + "/"
 	rel.Sums, rel.Sig = base+sumsFile, base+sigFile
 
-	for _, name := range []string{AppAsset, AssetName(rel.Version)} {
-		there, err := u.published(ctx, base+name)
+	link := ""
+	for _, name := range u.needs(rel.Version) {
+		link = base + name
+		there, err := u.published(ctx, link)
 		if err != nil {
 			return Release{}, fmt.Errorf("github: %s: %w", name, err)
 		}
@@ -346,7 +357,7 @@ func (u *Updater) latestFromSite(ctx context.Context) (Release, error) {
 			return rel, nil
 		}
 	}
-	rel.URL = base + AssetName(rel.Version)
+	rel.URL = link
 	return rel, nil
 }
 
@@ -675,10 +686,14 @@ func (u *Updater) notify(ctx context.Context, rel Release) {
 		return
 	}
 	u.readOffers(ctx, rel.Version)
+	where := "Update it in Settings → About on the computer Yoru runs on"
+	if u.Status().ByLink {
+		where = "Get it in Settings → About"
+	}
 	if _, err := u.store.AddNotification(ctx, store.Notification{
 		Kind:    store.NotifyUpdate,
 		Title:   fmt.Sprintf("Yoru %s is available", rel.Version),
-		Body:    "Update it in Settings → About on the computer Yoru runs on",
+		Body:    where,
 		Payload: map[string]any{"version": rel.Version},
 	}); err != nil {
 		u.log.Warn("update notification", "err", err)
@@ -699,6 +714,10 @@ func (u *Updater) Prepare() error {
 	if !st.Available || st.Latest == nil {
 		u.mu.Unlock()
 		return errors.New("no update available")
+	}
+	if st.ByLink {
+		u.mu.Unlock()
+		return errors.New("Android installs the new version, from its download link")
 	}
 	rel := *st.Latest
 	if err := replaceable(u.exe); err != nil {
@@ -944,6 +963,9 @@ func (u *Updater) install(version string) error {
 	if err := install.Install(archive, u.exe, version); err != nil {
 		if unread, ok := errors.AsType[install.Unpacking](err); ok {
 			return worded{"The update couldn't be unpacked. Check the free disk space, then try again.", fmt.Errorf("unpack: %w", unread)}
+		}
+		if refused, ok := errors.AsType[install.Refused](err); ok {
+			return worded{fmt.Sprintf("Yoru %s doesn't run on this computer, so this version stays.", version), refused}
 		}
 		if errors.Is(err, install.ErrNoApp) {
 			return worded{"Download the new version from Yoru's page and put it in place of this one. Your history and settings stay.", err}

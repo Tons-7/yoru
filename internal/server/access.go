@@ -21,6 +21,7 @@ import (
 	qrcode "github.com/yeqown/go-qrcode/v2"
 
 	"yoru/internal/certs"
+	"yoru/internal/config"
 	"yoru/internal/firewall"
 	"yoru/internal/netlist"
 )
@@ -224,7 +225,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if s.browserSignsIn(r) {
+		if s.browserSignsIn(r) || fileLinkHere(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -241,7 +242,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			return
 		}
 		if safeMethod(r.Method) && (strings.HasPrefix(r.URL.Path, "/x/") || strings.HasPrefix(r.URL.Path, "/c/") ||
-			r.URL.Path == "/api/pair/wait") || r.Method == http.MethodPost && r.URL.Path == "/api/pair/ask" {
+			r.URL.Path == "/api/pair/wait") || r.Method == http.MethodPost && openToAsk[r.URL.Path] {
 			defer s.remote.track(w, r)()
 			next.ServeHTTP(w, r)
 			return
@@ -281,9 +282,16 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		if pageLoad(r) {
 			renewCookies(w, r, token)
 		}
+		if s.offersApp(w, r, token) {
+			return
+		}
 		defer s.remote.track(w, r)()
 		next.ServeHTTP(w, r)
 	})
+}
+
+func fileLinkHere(r *http.Request) bool {
+	return safeMethod(r.Method) && strings.HasPrefix(r.URL.Path, "/x/") && isLoopback(r.RemoteAddr) && loopbackHost(r.Host) && !relayed(r)
 }
 
 func renewCookies(w http.ResponseWriter, r *http.Request, token string) {
@@ -498,7 +506,7 @@ func (s *Server) access(w http.ResponseWriter, r *http.Request) {
 		"away":      awayFromHome(clientAddr(r)),
 	}
 	if s.lanFailed.Load() {
-		out["problem"] = "Phones and TVs can't connect: another program on this computer uses port " + s.port() + ". Close it, then turn this on again."
+		out["problem"] = "Phones and TVs can't connect: another program on this " + config.Machine() + " uses port " + s.port() + ". Close it, then turn this on again."
 	}
 	s.proxyMu.Lock()
 	if p := s.proxy; host && !p.at.IsZero() {
@@ -554,7 +562,7 @@ func (s *Server) setAccessNetwork(w http.ResponseWriter, r *http.Request) {
 	if err := s.rebind(addr); err != nil {
 		s.log.Error("move the listener", "addr", addr, "err", err)
 		send(w, http.StatusConflict, map[string]any{
-			"error": "Nothing changed: Yoru couldn't open port " + s.port() + ". Another program on this computer may be using it.",
+			"error": "Nothing changed: Yoru couldn't open port " + s.port() + ". Another program on this " + config.Machine() + " may be using it.",
 		})
 		return
 	}

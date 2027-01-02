@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"yoru/internal/score"
 	"yoru/internal/store"
@@ -41,6 +42,21 @@ func TestAnEpisodePausedInsideAPackKeepsItsPlaceInLine(t *testing.T) {
 	}
 	if next, ok, _ := st.NextQueued(ctx); !ok || next.Episode != 3 {
 		t.Errorf("the queue should move on to episode 3, took %+v", next)
+	}
+}
+
+func TestAPlannedEpisodePausedByHandBeforeStartsAtItsTime(t *testing.T) {
+	d, st, _ := workerQueueWith(t)
+	ctx := t.Context()
+	recordPack(t, st, otherHash, "2", "3")
+	d.SetUserPaused(FileKey(otherHash, 2), true)
+	soon := time.Now().Add(time.Minute)
+	if _, err := st.PlanDownloads(ctx, 1, 1, []int{2}, soon); err != nil {
+		t.Fatal(err)
+	}
+	d.startPlanned(ctx, soon)
+	if rows := queued(t, st); len(rows) != 1 || d.PausedByHand(FileKey(otherHash, 2)) {
+		t.Errorf("queue %+v, paused by hand %v", rows, d.PausedByHand(FileKey(otherHash, 2)))
 	}
 }
 

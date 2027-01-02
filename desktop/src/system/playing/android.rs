@@ -34,6 +34,7 @@ impl Controls {
             (shell.playing)(&shell::Playing {
                 open: true,
                 playing: beat.playing,
+                elsewhere: now.elsewhere,
                 at: beat.position,
                 length: beat.length,
                 speed: beat.speed,

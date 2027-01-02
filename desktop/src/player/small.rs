@@ -13,6 +13,7 @@ use super::core::{RING_AFTER, Step};
 use super::device::{self, Corner};
 use super::ending::{STAYED, airs};
 use super::float::{self, EDGES, Grab};
+use super::televisions::headline;
 use crate::look::{self, Class, Words, u};
 use crate::nav;
 use crate::parts::button::{button, icon_button, spinner};
@@ -20,6 +21,7 @@ use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::{BAR, DOCK_ROOM, DOCK_WIDE, Space, docked, rail, ring_inside, tip, toast};
 use crate::rules::watching::{STILL_WATCHING, Spoilers, close_words, small_asked, small_line};
+use crate::server::tv::Phase;
 use crate::state::tabs::Shape;
 use crate::system::afloat::Spot as Place;
 
@@ -238,7 +240,6 @@ impl Player {
     }
 
     pub fn enlarge(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.fill_again(window, cx);
         nav::yoru(cx).update(cx, |yoru, cx| {
             let id = yoru.window_of(window);
             yoru.desk.enlarge(id);
@@ -296,6 +297,10 @@ impl Player {
         let facts = core.facts();
         if let Some(end) = end {
             return (end.title.clone().into(), end.line.clone().into(), false);
+        }
+        if let Step::Tv(tv) = core.step() {
+            let lost = core.lost_tv();
+            return (facts.title.clone(), headline(tv, lost).into(), lost || tv.phase == Phase::Failed);
         }
         let wrong = match core.step() {
             Step::Broken { .. } | Step::Refused(_) => Some("Playback stopped"),
@@ -434,9 +439,12 @@ impl Player {
             .px(u(4.))
             .flex()
             .items_center()
-            .child(
-                icon_button("small-play", sign, name).on_click(cx.listener(|player, _, _, cx| player.play_pause(cx))),
-            )
+            .child(icon_button("small-play", sign, name).on_click(cx.listener(|player, _, window, cx| {
+                match player.core.read(cx).tv().is_some_and(|tv| tv.phase.over()) {
+                    true => player.enlarge(window, cx),
+                    false => player.play_pause(cx),
+                }
+            })))
             .child(words)
             .child(more)
             .child(

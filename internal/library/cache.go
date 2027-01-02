@@ -1137,8 +1137,15 @@ func (c *Cache) Downloaded(ctx context.Context, infoHash string) int64 {
 	return stats.ProgressBytes
 }
 
+func (c *Cache) EngineChanges() uint64 {
+	if c == nil || c.torrent == nil {
+		return 0
+	}
+	return c.torrent.Changes()
+}
+
 func (c *Cache) Progress(ctx context.Context) (map[string]Progress, error) {
-	if c.torrent == nil {
+	if c == nil || c.torrent == nil {
 		return nil, nil
 	}
 	live, err := c.torrent.List(ctx)

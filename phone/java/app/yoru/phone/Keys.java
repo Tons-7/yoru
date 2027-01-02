@@ -5,8 +5,10 @@ import android.view.KeyEvent;
 
 final class Keys {
     private static final int SHIFT = 1;
-    private static final int CONTROL = 2;
+    static final int CONTROL = 2;
     private static final int ALT = 4;
+    private static final int REPEATED = 8;
+    private static final int RELEASED = 16;
 
     private Keys() {}
 
@@ -15,12 +17,19 @@ final class Keys {
         if (name.isEmpty()) {
             return false;
         }
+        int held = (event.isShiftPressed() ? SHIFT : 0) | (event.isCtrlPressed() ? CONTROL : 0)
+                | (event.isAltPressed() ? ALT : 0);
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
-            int held = (event.isShiftPressed() ? SHIFT : 0) | (event.isCtrlPressed() ? CONTROL : 0)
-                    | (event.isAltPressed() ? ALT : 0);
-            Main.key(name, letter(event), held);
+            Main.key(name, letter(event), held | (event.getRepeatCount() > 0 ? REPEATED : 0));
+        } else if (event.getAction() == KeyEvent.ACTION_UP) {
+            Main.key(name, "", held | RELEASED);
         }
         return true;
+    }
+
+    static void tap(String name, int held) {
+        Main.key(name, "", held);
+        Main.key(name, "", held | RELEASED);
     }
 
     private static String letter(KeyEvent event) {

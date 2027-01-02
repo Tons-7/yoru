@@ -261,12 +261,13 @@ impl Schedule {
         let seen = if self.coming { self.days_seen(days, window) } else { Vec::new() };
         let at = self.lines.key(self.line_at, days);
         let card = self.view.out.cards.get(self.card_at).map(|card| card.id);
+        let mine = self.view.mine;
         self.view = self.feed.read(cx).view();
         self.shape(window);
         let after = self.week();
         let days = after.as_ref().map_or(&[][..], |week| &week.days);
         let by = self.lines.moved_by(&seen, days);
-        if by != 0. {
+        if by != 0. && self.view.mine == mine {
             self.see(self.seen(window) + by, window);
         }
         let first = self.lines.first().unwrap_or(0);
@@ -289,7 +290,8 @@ impl Schedule {
         self.slip = None;
         let week = self.week();
         let days = week.as_ref().map_or(&[][..], |week| &week.days);
-        self.lines = Lines::of(days, &self.open, &self.view.clock);
+        let lines = if self.view.mine { Lines::of_own } else { Lines::of };
+        self.lines = lines(days, &self.open, &self.view.clock);
         let shape = shape_of(space, self.coming, self.weekly);
         let wide = if shape == Shape::ListAndWeek { beside_list(space) } else { space.content };
         let shown = matches!(shape, Shape::Week | Shape::ListAndWeek);
@@ -345,6 +347,10 @@ impl Schedule {
         actions::pref_change(0, key, if on { "true" } else { "false" }, cx).send(cx);
     }
 
+    fn quiet(&self, day: &crate::server::schedule::Day) -> bool {
+        self.view.mine && !day.today && !lines::worth_opening(day)
+    }
+
     fn try_again(&mut self, cx: &mut Context<Self>) {
         if matches!(store::here(cx).read(cx).reach(), Reach::Away) {
             store::try_again(cx);
@@ -385,7 +391,7 @@ impl Schedule {
 
     fn pick_day(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(week) = self.week() else { return };
-        let Some(day) = week.days.get(at) else { return };
+        let Some(day) = week.days.get(at).filter(|day| !self.quiet(day)) else { return };
         let today = week.days.iter().position(|day| day.today).unwrap_or(0);
         if at < today && !self.open.contains(&day.date) {
             self.unfold(&day.date, window, cx);
@@ -411,11 +417,13 @@ impl Schedule {
             return;
         }
         let at = self.shown_day(window);
+        let week = self.week();
+        let open = |at: &usize| week.as_ref().is_some_and(|week| !self.quiet(&week.days[*at]));
         let to = match key {
-            "left" => at.saturating_sub(1),
-            "right" => (at + 1).min(count - 1),
-            "home" => 0,
-            "end" => count - 1,
+            "left" => (0..at.min(count)).rev().find(open).unwrap_or(at),
+            "right" => (at + 1..count).find(open).unwrap_or(at),
+            "home" => (0..count).find(open).unwrap_or(at),
+            "end" => (0..count).rev().find(open).unwrap_or(at),
             "down" | "enter" => {
                 cx.stop_propagation();
                 self.list_focus.focus(window, cx);
@@ -660,16 +668,17 @@ impl Schedule {
             .title_words()
             .text_color(look.text)
             .child("Schedule");
-        let week = self.week().filter(|_| matches!(shape, Shape::List | Shape::ListAndWeek | Shape::Week));
+        let here = matches!(shape, Shape::List | Shape::ListAndWeek | Shape::Week);
+        let week = self.view.coming.whole.clone().filter(|_| here);
         let alerts = week.map(|week| {
             let count = if self.view.alerts_off { 0 } else { coming::alerted(&week.days, &self.view.clock) };
-            let words = if count > 0 { format!("Your alerts · {count}") } else { "Your alerts".into() };
+            let words = if count > 0 { format!("Alerts this week · {count}") } else { "Alerts this week".into() };
             let (at, place) = (self.alerts_at.clone(), self.alerts_at.clone());
             let measured = canvas(move |bounds, _, _| at.set(bounds), |_, _, _, _| {}).absolute().inset_0();
             let open = cx.listener(move |_, _, window, cx| {
                 let own = cx.entity();
                 let panel = cx.new(|cx| AlertsPanel::new(own, cx));
-                layers::panel("Your alerts", panel, At::UnderRight(place.get()), PANEL, window, cx);
+                layers::panel("Your alerts this week", panel, At::UnderRight(place.get()), PANEL, window, cx);
             });
             let button = button("your-alerts", words).icon("bell").opens(false).on_click(open);
             div().relative().flex_none().child(measured).child(button)
@@ -719,7 +728,17 @@ impl Schedule {
             .gap_x(u(16.))
             .gap_y(u(12.))
             .child(div().flex_1().min_w(u(300.)).flex().child(div().min_w_0().child(tabs)))
-            .child(div().flex().flex_none().items_center().gap(u(12.)).child(only).children(beside))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .max_w_full()
+                    .items_center()
+                    .gap(u(if space.content < 400. { 8. } else { 12. }))
+                    .child(only)
+                    .children(beside),
+            )
     }
 
     fn notes(&self, told: &Told, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -741,11 +760,6 @@ impl Schedule {
             let told = notice("alerts-off", Tone::Plain, coming::ALERTS_OFF)
                 .icon("bell-off")
                 .button(button("alerts-on", "Turn alerts on").on_click(on));
-            notes.push(told.into_any_element());
-        }
-        if let Some(words) = self.view.out.line.clone().filter(|_| !self.coming) {
-            let all = cx.listener(|page, _, _, cx| page.only_mine(false, cx));
-            let told = notice("mine-line", Tone::Plain, words).button(button("show-all", "Show all").on_click(all));
             notes.push(told.into_any_element());
         }
         notes
@@ -817,10 +831,11 @@ impl Schedule {
         if shape == Shape::Week {
             return up.child(Self::week_waiting(space.content)).into_any_element();
         }
-        up.w(u(list_width(space, shape)))
-            .child(skeleton("grey-days").block(None, coming::STRIP))
+        let list = list_width(space, shape);
+        let days = if shape == Shape::ListAndWeek { list } else { space.content };
+        up.child(div().w(u(days)).child(skeleton("grey-days").block(None, coming::STRIP)))
             .child(div().h(u(4. + UNDER + lines::HEAD)))
-            .child(skeleton("grey-rows").rows(lines::ROW, (40., 56.), 8))
+            .child(div().w(u(list)).child(skeleton("grey-rows").rows(lines::ROW, (40., 56.), 8)))
             .into_any_element()
     }
 
@@ -889,7 +904,10 @@ impl Schedule {
         let tall = (space.height - top).max(0.);
         let inset = if shape == Shape::ListAndSide { coming::INSET } else { 0. };
         let (width, head, body) = match shape {
-            Shape::ListAndSide => (coming::ASIDE + 2. * inset, None, coming::your_alerts(&week.days, &self.view, cx)),
+            Shape::ListAndSide => {
+                let whole = self.view.coming.whole.as_deref().unwrap_or(week);
+                (coming::ASIDE + 2. * inset, None, coming::your_alerts(&whole.days, &self.view, cx))
+            }
             Shape::ListAndWeek => {
                 let width = beside_list(space);
                 let one = Self::one(window);
@@ -1047,7 +1065,7 @@ impl Render for Schedule {
             (false, State::Shown) => view.out.cards.is_empty() && told.faded,
             (_, State::Failed(_)) => false,
         };
-        let lit = takes_over("main-here", !waits, window, cx);
+        let lit = takes_over(("main-here", usize::from(view.mine)), !waits, window, cx);
         let main = if !self.coming {
             self.out(space, from + BAR + UNDER, window, cx)
         } else {
@@ -1061,7 +1079,7 @@ impl Render for Schedule {
                 _ => self.waiting(space),
             }
         };
-        let last = self.lines.day_top(week.as_ref().map_or(0, |week| week.days.len().saturating_sub(1))).unwrap_or(0.);
+        let last = self.lines.all.last().and_then(|line| self.lines.day_top(line.day)).unwrap_or(0.);
         let room = space.height - self.under_pin() - (self.lines.height - last) - UNDER;
         let least = AFTER + below(cx);
         let after = if self.coming && shape != Shape::Week && shown { room.max(least) } else { least };

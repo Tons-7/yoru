@@ -6,7 +6,8 @@ use gpui_kit::component::input::{InputEvent, InputState};
 
 use super::act;
 use super::bits::{
-    Below, answer, breaks, count, ear, gone, input, item, line, pick, save_as, silent, small, stack, told, typed, write,
+    Below, answer, breaks, count, ear, gone, input, item, line, pick, save_as, saved, silent, small, stack, told,
+    typed, write,
 };
 use super::facts::{Entry, Ground, clock};
 use super::follow::Follow;
@@ -16,7 +17,7 @@ use crate::nav;
 use crate::parts::button::button;
 use crate::parts::card::Tone;
 use crate::parts::controls::field;
-use crate::parts::{icon, layers};
+use crate::parts::{icon, layers, on_phone};
 use crate::rules::activity::size;
 use crate::rules::options;
 use crate::rules::storage::{NewFolder, add_folder, scan_trouble};
@@ -25,6 +26,7 @@ use crate::server::fault::Fault;
 use crate::server::library::{Imported, LocalKind};
 use crate::server::live::Stale;
 use crate::server::system::{Moved, Place as Spot};
+use crate::server::{Client, Reply};
 use crate::state::fetching::{LocalFolders, SetupNow};
 use crate::state::places::{Place, Settings, Tab};
 use crate::state::restart::{self, Cause};
@@ -37,21 +39,27 @@ const PLACES: &str = "folders";
 const MOVE: &str = "data-move";
 const IN_USE: &str = "in-use";
 const ORPHANS: &str = "orphaned-files";
+const ORPHANS_SHOWN: usize = 200;
 
 fn path_words(fault: &Fault) -> String {
     let each = fault.details.paths.iter().map(|(path, why)| format!("{path}: {why}")).collect::<Vec<_>>();
     if each.is_empty() { fault.words.clone() } else { each.join("\n") }
 }
 
-fn save_folders(id: &'static str, paths: Vec<String>, then: impl Fn(&mut App) + 'static, cx: &mut App) {
+fn save_folders(
+    id: &'static str,
+    run: impl Fn(&Client) -> Reply<Vec<String>> + Send + Sync + 'static,
+    then: impl Fn(&mut App) + 'static,
+    cx: &mut App,
+) {
     own::begin(id, cx);
-    Change::new(move |yoru| yoru.set_local_folders(&paths))
+    Change::new(run)
         .makes_old(Stale::after_local_change())
         .then(move |paths, cx| {
             own::done(id, cx);
-            let paths = paths.clone();
+            let (paths, count) = (paths.clone(), paths.len() as i64);
             store::amend::<LocalFolders>(move |_, now| now.roots = paths.clone(), cx);
-            store::amend::<SetupNow>(|_, _| {}, cx);
+            store::amend::<SetupNow>(move |_, now| now.library_folders = count, cx);
             then(cx);
         })
         .otherwise(move |fault, cx| own::blame(id, path_words(fault), cx))
@@ -75,7 +83,9 @@ impl Local {
                     local.add(&path, window, cx);
                 }
                 InputEvent::Change => {
-                    own::done(LOCAL_ADD, cx);
+                    if !own::busy(LOCAL_ADD, cx) {
+                        own::done(LOCAL_ADD, cx);
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -89,6 +99,9 @@ impl Local {
     }
 
     fn add(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if own::busy(LOCAL_ADD, cx) {
+            return;
+        }
         match add_folder(&self.roots(cx), path) {
             NewFolder::Nothing => {}
             NewFolder::AlreadyThere => {
@@ -103,27 +116,31 @@ impl Local {
                         let _ = view.update(cx, |local, cx| write(&local.path, "", window, cx));
                     });
                 };
-                save_folders(LOCAL_ADD, paths, clear, cx);
+                save_folders(LOCAL_ADD, move |yoru| yoru.set_local_folders(&paths), clear, cx);
             }
         }
     }
 
     fn remove(&self, folder: &str, cx: &mut App) {
         let folder = folder.to_string();
-        let paths = self.roots(cx).into_iter().filter(|root| *root != folder).collect();
+        let paths: Vec<_> = self.roots(cx).into_iter().filter(|root| *root != folder).collect();
         let back = move |cx: &mut App| {
             let (folder, key) = (folder.clone(), format!("folder {folder}"));
             let words = format!("Removed {folder}");
             let undone = move |cx: &mut App| {
-                let mut now = store::known(&LocalFolders, cx).map(|now| now.roots.clone()).unwrap_or_default();
-                if !now.contains(&folder) {
-                    now.push(folder);
-                    save_folders(LOCAL, now, |_| {}, cx);
-                }
+                let back = move |yoru: &Client| {
+                    let mut now = yoru.local()?.roots;
+                    if now.contains(&folder) {
+                        return Ok(now);
+                    }
+                    now.push(folder.clone());
+                    yoru.set_local_folders(&now)
+                };
+                save_folders(LOCAL, back, |_| {}, cx);
             };
             undo::offer(words, &key, undone, cx);
         };
-        save_folders(LOCAL, paths, back, cx);
+        save_folders(LOCAL, move |yoru| yoru.set_local_folders(&paths), back, cx);
     }
 }
 
@@ -196,16 +213,18 @@ impl Render for Local {
                 .child(
                     line()
                         .child(div().flex_1().min_w(u(240.)).child(field("folder-path", &self.path, "Folder to add")))
-                        .child(button("folder-browse", "Browse…").off(off.clone()).on_click(cx.listener(
-                            |_, _, window, cx| {
-                                let view = cx.weak_entity();
-                                let took = move |path: PathBuf, window: &mut Window, cx: &mut App| {
-                                    let path = path.to_string_lossy().into_owned();
-                                    let _ = view.update(cx, |local, cx| local.add(&path, window, cx));
-                                };
-                                pick(true, "Add a folder of anime you already have", took, window, cx);
-                            },
-                        )))
+                        .children((!on_phone()).then(|| {
+                            button("folder-browse", "Browse…").off(off.clone()).on_click(cx.listener(
+                                |_, _, window, cx| {
+                                    let view = cx.weak_entity();
+                                    let took = move |path: PathBuf, window: &mut Window, cx: &mut App| {
+                                        let path = path.to_string_lossy().into_owned();
+                                        let _ = view.update(cx, |local, cx| local.add(&path, window, cx));
+                                    };
+                                    pick(true, "Add a folder of anime you already have", took, window, cx);
+                                },
+                            ))
+                        }))
                         .child(
                             button("folder-add", if adding { "Adding…" } else { "Add folder" })
                                 .main()
@@ -391,7 +410,7 @@ fn moved_words(moved: &Moved) -> (Tone, String) {
         (_, true, false) => (Tone::Good, format!("Saved: {data_dir}. Restarting Yoru…")),
         (_, _, copied) => {
             let rest = if *copied { " Your history was copied there." } else { "" };
-            let words = format!("Saved: {data_dir}. Exit Yoru from the tray and open it again to use it.{rest}");
+            let words = format!("Saved: {data_dir}. Exit Yoru and open it again to use it.{rest}");
             (Tone::Wait, words)
         }
     }
@@ -413,7 +432,9 @@ impl gpui::Focusable for Mover {
 
 impl Mover {
     fn open(usual: String, now: String, window: &mut Window, cx: &mut App) {
-        own::done(MOVE, cx);
+        if !own::busy(MOVE, cx) {
+            own::done(MOVE, cx);
+        }
         let kept = own::install(cx);
         let view = cx.new(|cx| {
             let empty = if cfg!(windows) { "D:\\Yoru\\data" } else { "Paste a folder" };
@@ -433,6 +454,12 @@ impl Mover {
         layers::dialog("Move history and settings", view, 560., window, cx);
     }
 
+    fn choose(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.taken = None;
+        write(&self.path, path, window, cx);
+        cx.notify();
+    }
+
     fn go(&mut self, use_existing: bool, cx: &mut Context<Self>) {
         if own::busy(MOVE, cx) {
             return;
@@ -450,11 +477,14 @@ impl Mover {
                 if moved.restart && !moved.same {
                     restart::begin(Cause::Move, cx);
                 }
-                let moved = moved.clone();
-                let _ = view.update(cx, |mover, cx| {
+                let (told, moved) = (moved_words(moved).1, moved.clone());
+                let shown = view.update(cx, |mover, cx| {
                     mover.moved = Some(moved);
                     cx.notify();
                 });
+                if shown.is_err() {
+                    undo::say(told, cx);
+                }
             })
             .otherwise(move |fault, cx| {
                 if fault.status == 409 && fault.details.existing {
@@ -466,6 +496,9 @@ impl Mover {
                     });
                 } else {
                     own::blame(MOVE, fault.words.clone(), cx);
+                    if refused.upgrade().is_none() {
+                        undo::warn(fault.words.clone(), None, cx);
+                    }
                 }
             })
             .send(cx);
@@ -476,7 +509,7 @@ impl Render for Mover {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = own::busy(MOVE, cx);
         let close = |words: &'static str| {
-            button("cancel", words).plain().on_click(|_, window, cx| {
+            button("cancel", words).plain().off(busy.then(|| "Moving…".into())).on_click(|_, window, cx| {
                 layers::close(window, cx);
             })
         };
@@ -501,7 +534,7 @@ impl Render for Mover {
                             let view = cx.weak_entity();
                             let took = move |path: PathBuf, window: &mut Window, cx: &mut App| {
                                 let path = path.to_string_lossy().into_owned();
-                                let _ = view.update(cx, |mover, cx| write(&mover.path, path, window, cx));
+                                let _ = view.update(cx, |mover, cx| mover.choose(path, window, cx));
                             };
                             pick(true, "Choose where Yoru keeps your history and settings", took, window, cx);
                         },
@@ -509,7 +542,7 @@ impl Render for Mover {
             );
         let own_folder = button("data-own", "Use Yoru's own folder")
             .plain()
-            .on_click(cx.listener(|mover, _, window, cx| write(&mover.path, "data", window, cx)));
+            .on_click(cx.listener(|mover, _, window, cx| mover.choose("data".into(), window, cx)));
         let all = all.child(div().flex().child(own_folder));
         if let Some((_, modified)) = &self.taken {
             let day = clock().date(*modified).strftime("%b %-d, %Y").to_string();
@@ -639,7 +672,9 @@ impl Render for Leftovers {
         };
         let count = found.files.len();
         let bytes = found.files.iter().map(|file| file.bytes).sum();
-        let rows = found.files.iter().enumerate().take(200);
+        let rest = count.saturating_sub(ORPHANS_SHOWN);
+        let rest = (rest > 0).then(|| div().py(u(8.)).child(small(format!("and {rest} more"), cx)));
+        let rows = found.files.iter().enumerate().take(ORPHANS_SHOWN);
         let rows: Vec<_> =
             rows.map(|(at, file)| item(("orphan", at), file.name.clone(), size(file.bytes), cx)).collect();
         stack()
@@ -665,7 +700,8 @@ impl Render for Leftovers {
                     .max_h(u(220.))
                     .overflow_y_scroll()
                     .restrict_scroll_to_axis()
-                    .children(rows),
+                    .children(rows)
+                    .children(rest),
             )
             .children(answer(ORPHANS, cx))
     }
@@ -684,9 +720,9 @@ fn imported_words(got: &Imported) -> String {
 fn export(plain: bool, window: &mut Window, cx: &mut App) {
     let name = if plain { "yoru-library.txt" } else { "yoru-library.json" };
     let took = move |path: PathBuf, _: &mut Window, cx: &mut App| {
-        let words = format!("Saved: {}", path.display());
+        let kept = path.clone();
         let run = move |yoru: &crate::server::Client| yoru.export_library(&path, plain);
-        act::ask_yoru("export", run, move |_, cx| own::tell("export", words.clone(), cx), cx);
+        act::ask_yoru("export", run, move |_, cx| own::tell("export", saved(&kept), cx), cx);
     };
     save_as(name, took, window, cx);
 }
@@ -704,9 +740,9 @@ fn back_up(window: &mut Window, cx: &mut App) {
     let handle = window.window_handle();
     let ask = move |_: &(), cx: &mut App| {
         let took = |path: PathBuf, _: &mut Window, cx: &mut App| {
-            let words = format!("Saved: {}", path.display());
+            let kept = path.clone();
             let run = move |yoru: &crate::server::Client| yoru.back_up(&path, |_| true);
-            act::ask_yoru("full-backup", run, move |_, cx| own::tell("full-backup", words.clone(), cx), cx);
+            act::ask_yoru("full-backup", run, move |_, cx| own::tell("full-backup", saved(&kept), cx), cx);
         };
         let _ = handle.update(cx, |_, window, cx| save_as("yoru-backup.db", took, window, cx));
     };
@@ -721,7 +757,6 @@ fn restore(path: PathBuf, window: &mut Window, cx: &mut App) {
         let change = Change::new(move |yoru| yoru.restore(&path)).makes_old(Stale::everything());
         let took = |got: &crate::server::system::Restored, cx: &mut App| {
             if got.restart {
-                own::tell("restore-backup", "Restarting Yoru to finish the restore…", cx);
                 restart::begin(Cause::Restore, cx);
             }
         };

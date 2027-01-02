@@ -157,6 +157,10 @@ func TestDeclinedDeviceStaysOutAndDoesNotAskAgain(t *testing.T) {
 	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(page), "Access declined") {
 		t.Fatalf("declined visit: %d %.80s", res.StatusCode, page)
 	}
+	res = d.get("/api/health", false)
+	if answer, _ := io.ReadAll(res.Body); !strings.Contains(string(answer), `"approval":"denied"`) || !strings.Contains(string(answer), "declined this device") {
+		t.Errorf("declined app: %s", answer)
+	}
 	if list := h.devices(t); len(list) != 1 || list[0]["status"] != "denied" {
 		t.Fatalf("devices = %v", list)
 	}

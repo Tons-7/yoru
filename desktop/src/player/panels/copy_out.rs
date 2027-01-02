@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -9,6 +9,7 @@ use gpui::{App, Context, Entity, Global, SharedString, Window};
 use crate::rules::activity::size;
 use crate::server::{Client, Reply, Trouble};
 use crate::state::{store, undo};
+use crate::system::shell;
 
 const EVERY: Duration = Duration::from_millis(500);
 
@@ -20,9 +21,27 @@ struct Going {
     stop: Arc<AtomicBool>,
 }
 
+static RUNS: Mutex<Option<Runs>> = Mutex::new(None);
+
+struct Runs {
+    name: String,
+    total: i64,
+    bytes: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+}
+
+pub fn runs() -> Option<(String, u8)> {
+    let runs = RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = runs.as_ref().filter(|now| !now.stop.load(Ordering::Relaxed))?;
+    let got = now.bytes.load(Ordering::Relaxed) as f64;
+    let percent = if now.total > 0 { (got / now.total as f64 * 100.).min(100.) } else { 0. };
+    Some((now.name.clone(), percent as u8))
+}
+
 #[derive(Default)]
 pub struct Copying {
     going: Option<Going>,
+    turn: u64,
 }
 
 struct Held(Entity<Copying>);
@@ -61,10 +80,10 @@ fn way(link: &str) -> Option<&str> {
     path.find('/').map(|at| &path[at..])
 }
 
-fn fetch(yoru: &Client, source: &str, to: &Path, bytes: &AtomicU64, stop: &AtomicBool) -> Reply<u64> {
+fn fetch(yoru: &Client, source: &str, (part, to): (&Path, &Path), bytes: &AtomicU64, stop: &AtomicBool) -> Reply<u64> {
     let link = yoru.outside_link(source)?;
     let path = format!("{}?download=1", way(&link.url).unwrap_or_default());
-    yoru.save(&path, to, |got| {
+    yoru.save_by(&path, part, to, |got| {
         bytes.store(got, Ordering::Relaxed);
         !stop.load(Ordering::Relaxed)
     })
@@ -77,8 +96,9 @@ impl Copying {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(going) = &self.going {
+        if let Some(going) = self.going.take() {
             going.stop.store(true, Ordering::Relaxed);
+            undo::say("Stopped saving the copy", cx);
         }
         cx.notify();
     }
@@ -89,29 +109,39 @@ impl Copying {
         }
         let name = to.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let (bytes, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        self.turn += 1;
+        let turn = self.turn;
+        let part = to.with_added_extension(format!("{turn}.part"));
         self.going = Some(Going {
             name: name.clone().into(),
             total,
-            part: to.with_added_extension("part"),
+            part: part.clone(),
             bytes: bytes.clone(),
             stop: stop.clone(),
         });
+        let runs = Runs { name: name.clone(), total, bytes: bytes.clone(), stop: stop.clone() };
+        *RUNS.lock().unwrap_or_else(PoisonError::into_inner) = Some(runs);
         let yoru = store::here(cx).read(cx).yoru().clone();
         let place = to.clone();
-        let done = cx.background_spawn(async move { fetch(&yoru, &source, &place, &bytes, &stop) });
+        let done = cx.background_spawn(async move {
+            let got = fetch(&yoru, &source, (&part, &place), &bytes, &stop);
+            stop.store(true, Ordering::Relaxed);
+            got
+        });
         cx.spawn(async move |copying, cx| {
             let got = done.await;
             copying
                 .update(cx, |copying, cx| {
-                    copying.going = None;
+                    if copying.turn != turn || copying.going.take().is_none() {
+                        return;
+                    }
                     cx.notify();
                     match got {
+                        Ok(_) if shell::save(&to) => {}
                         Ok(_) => {
                             undo::suggest(format!("Saved {name}"), "Show", move |cx| cx.reveal_path(&to), cx);
                         }
-                        Err(fault) if fault.trouble == Trouble::Stopped => {
-                            undo::say("Stopped saving the copy", cx);
-                        }
+                        Err(fault) if fault.trouble == Trouble::Stopped => {}
                         Err(fault) => {
                             undo::warn(format!("The copy wasn't saved. {}", fault.words), None, cx);
                         }
@@ -125,7 +155,7 @@ impl Copying {
                 cx.background_executor().timer(EVERY).await;
                 let going = copying.update(cx, |copying, cx| {
                     cx.notify();
-                    copying.going.is_some()
+                    copying.turn == turn && copying.going.is_some()
                 });
                 if !going.unwrap_or(false) {
                     return;

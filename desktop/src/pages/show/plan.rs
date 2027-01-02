@@ -9,6 +9,8 @@ const LIFT: f32 = 58.;
 const WIDER: f32 = 1.2;
 const TOO_NARROW: f32 = 320.;
 const LINES_UNDER: usize = 3;
+pub const FACTS: f32 = 24.;
+pub const FACTS_APART: f32 = 4.;
 
 fn low(space: Space) -> bool {
     space.class <= Class::M && space.height < VERY_LOW
@@ -41,6 +43,7 @@ pub struct Told {
 pub struct Fits {
     pub genres: bool,
     pub synopsis: usize,
+    pub facts: usize,
 }
 
 fn beside(space: Space) -> f32 {
@@ -79,7 +82,11 @@ impl Plan {
         let free = (space.content - cover.0 - BESIDE).max(0.);
         let top = bottom - cover.1;
         let under = under(space);
-        let beside = free.min(if space.class == Class::XL { 720. } else { 600. });
+        let beside = free.min(match space.class {
+            Class::XL => 720.,
+            Class::L => 600.,
+            _ => room.words,
+        });
         Self {
             cover,
             top,
@@ -112,12 +119,16 @@ impl Plan {
     pub fn fits(&self, told: Told) -> Fits {
         let title = self.title.1 * told.title_lines.clamp(1, self.lines) as f32;
         let others = if told.others { 20. } else { 0. };
-        let facts = 8. + 24.;
+        let facts = 8. + if self.under { 2. * FACTS + FACTS_APART } else { FACTS };
         let used = title + others + facts;
         let genres = told.genres && told.title_lines < 2 && used + 28. <= self.tall;
-        let left = self.tall - used - if genres { 28. } else { 0. } - 8.;
-        let synopsis = ((left / LINE).floor().max(0.) as usize).min(self.most);
-        Fits { genres, synopsis: if self.under { LINES_UNDER } else { synopsis } }
+        let left = self.tall - used - if genres { 28. } else { 0. };
+        if self.under {
+            let more = (left / (FACTS + FACTS_APART)).floor();
+            return Fits { genres, synopsis: LINES_UNDER, facts: (2. + more).clamp(1., 3.) as usize };
+        }
+        let synopsis = (((left - 8.) / LINE).floor().max(0.) as usize).min(self.most);
+        Fits { genres, synopsis, facts: 1 }
     }
 }
 
@@ -148,7 +159,7 @@ mod tests {
         let told = Told { title_lines: 1, others: true, genres: true };
         for (width, height, lines) in [(900., 700., 1), (1360., 860., 2), (1707., 1067., 2), (2560., 1440., 3)] {
             let plan = plan(width, height);
-            assert_eq!(plan.fits(told), Fits { genres: true, synopsis: lines }, "{width}");
+            assert_eq!(plan.fits(told), Fits { genres: true, synopsis: lines, facts: 1 }, "{width}");
             let long = plan.fits(Told { title_lines: 2, ..told });
             assert!(!long.genres && long.synopsis >= 1 && long.synopsis <= lines, "{width}: {long:?}");
         }
@@ -187,6 +198,13 @@ mod tests {
         let phone = plan(393., 805.);
         assert!(phone.under && phone.about_width > phone.title_width + 100.);
         assert_eq!(phone.fits(Told { title_lines: 2, others: true, genres: true }).synopsis, LINES_UNDER);
+        for title_lines in 1..=3 {
+            let plan = if title_lines > 2 { phone.long() } else { phone };
+            let fits = plan.fits(Told { title_lines, others: true, genres: true });
+            let facts = fits.facts as f32 * (FACTS + FACTS_APART) - FACTS_APART;
+            let words = plan.title.1 * title_lines as f32 + 20. + 8. + facts + if fits.genres { 28. } else { 0. };
+            assert!(fits.facts >= 2 && words <= phone.tall, "{title_lines}: {fits:?}");
+        }
         assert!(!plan(873., 393.).under && !plan(900., 700.).under && !plan(1707., 1067.).under);
     }
 
@@ -195,5 +213,6 @@ mod tests {
         let plan = plan(760., 520.);
         assert!(plan.left + plan.title_width <= 760. - 20.);
         assert!(plan.title_width <= plan.free && plan.left + plan.free <= 760. - 20.);
+        assert!(plan.about_width <= Room::show(Space::new(760., 520.)).words);
     }
 }

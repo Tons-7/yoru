@@ -39,6 +39,7 @@ import (
 	"yoru/internal/desktop"
 	"yoru/internal/engine"
 	"yoru/internal/indexer"
+	"yoru/internal/install"
 	"yoru/internal/jobs"
 	"yoru/internal/library"
 	"yoru/internal/mal"
@@ -211,9 +212,25 @@ func main() {
 		fmt.Println(update.Version)
 		return
 	}
+	if len(os.Args) == 4 && os.Args[1] == "--carry" {
+		if err := config.Carry(os.Args[2], os.Args[3]); err != nil {
+			fmt.Fprintln(os.Stderr, "Yoru:", err)
+			os.Exit(1)
+		}
+		exe, err := os.Executable()
+		if err == nil {
+			err = shortcut.Moved(filepath.Join(os.Args[2], config.Name), exe)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Yoru: starting at sign-in still opens the older one:", err)
+		}
+		return
+	}
 	if leaveTheApp() {
 		return
 	}
+	moverWatches := os.Getenv(install.Quiet) != ""
+	os.Unsetenv(install.Quiet)
 	update.WaitFor(os.Args[1:], time.Minute)
 	out := &logSink{earlyDir: config.DefaultDataDir()}
 	log := slog.New(slog.NewTextHandler(out, nil))
@@ -222,12 +239,17 @@ func main() {
 		plain, _ := errors.AsType[told](err)
 		log.Error("fatal", "err", err, "cause", plain.cause)
 		out.keepEarly()
-		if _, back := errors.AsType[steppedBack](err); !back {
+		if _, back := errors.AsType[steppedBack](err); !back && !moverWatches {
 			proc.Alert(cmp.Or(plain.title, "Yoru could not start"), err.Error())
+		}
+		if moverWatches && errors.Is(err, errAnotherYoru) {
+			os.Exit(install.InUse)
 		}
 		os.Exit(1)
 	}
 }
+
+var errAnotherYoru = errors.New("Another Yoru is using the same data folder. If it is still starting, which can take a few minutes after an update, wait for it. Otherwise exit it, then start Yoru again.")
 
 type logSink struct {
 	mu     sync.Mutex
@@ -413,7 +435,7 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 		out.earlyDir = ""
 		unlock, err = lockOrAnswer(ctx, cfg.LockPath(), time.Minute, answers)
 		if errors.Is(err, context.DeadlineExceeded) {
-			return errors.New("Another Yoru is using the same data folder. If it is still starting, which can take a few minutes after an update, wait for it. Otherwise exit it, then start Yoru again.")
+			return errAnotherYoru
 		}
 		if err != nil {
 			return err
@@ -464,7 +486,7 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	}
 	if oneAddressOnly(cfg.Addr) {
 		log.Warn("addr in config.toml names one address of this computer, so Yoru's own window may not open",
-			"addr", cfg.Addr, "fix", "use 127.0.0.1 and turn on Settings > Devices > Allow other devices")
+			"addr", cfg.Addr, "fix", "use 127.0.0.1 and turn on Settings > Phones and TVs > Allow other devices")
 	}
 	warnSlowDisk(log, cfg.BinDir, cfg.CacheDir, cfg.DataDir())
 
@@ -479,6 +501,8 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	ask := func(context.Context, string, string, string, string) (chose, asked bool) { return false, false }
 	if windowWanted() && screenHere(runtime.GOOS) {
 		ask = proc.Ask
+	} else if config.OnPhone {
+		ask = func(context.Context, string, string, string, string) (chose, asked bool) { return true, true }
 	}
 	data, err := openOrRecover(ctx, cfg.DatabasePath(), config.DownloadsFolder(), ask, log)
 	if errors.Is(err, errLeftDamaged) {
@@ -507,6 +531,11 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	if restoreErr != nil {
 		if err := tellRestoreFailed(ctx, st, restoreErr); err != nil {
 			log.Warn("tell that the restore failed", "err", err)
+		}
+	}
+	if config.OnPhone && (data.copied || data.anew) {
+		if err := tellRepaired(ctx, st, data.copied); err != nil {
+			log.Warn("tell that the data was repaired", "err", err)
 		}
 	}
 	finishMove := func() {}
@@ -586,7 +615,7 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	if general, adult := sites.Counts(); general > 0 {
 		log.Info("release sources", "sites", general, "adult", adult, "saved_in_app", saved)
 	} else {
-		log.Warn("no release sites yet; nothing can be searched", "add", "Settings › Downloads › Release sites")
+		log.Warn("no release sites yet; nothing can be searched", "add", "Release sites in Settings")
 	}
 	if stray := cfg.StrayConfig(); stray != "" {
 		log.Warn("config.toml.txt found; Yoru reads only config.toml", "path", stray)
@@ -747,12 +776,15 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	})
 
 	var updater *update.Updater
-	if exe != "" && update.Version != "dev" && runtime.GOOS != "android" {
+	if exe != "" && update.Version != "dev" {
 		updater = update.New(st, exe, filepath.Join(cfg.CacheDir, "update"), log).
 			WithRestart(func() {
 				face.close(true)
 				cancel()
 			})
+		if runtime.GOOS == "android" {
+			updater.OnlyLinks()
+		}
 		if restored {
 			if err := keepRunningVersion(ctx, st); err != nil {
 				log.Warn("remember the running version", "err", err)
@@ -912,7 +944,10 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 		if !windowWanted() || windowClosed() {
 			return true
 		}
-		go leaver.leave(ctx, "app closed")
+		go leaver.leaveBy(ctx, "app closed", func() {
+			face.stay()
+			cancel()
+		})
 		return false
 	}
 
@@ -1051,6 +1086,7 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	go func() {
 		defer close(drained)
 		<-ctx.Done()
+		os.Remove(cfg.RunningPath())
 		wait := 5 * time.Second
 		if ending.Load() {
 			wait = time.Second
@@ -1076,10 +1112,23 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 		api.NetworkFailed()
 	}
 	start.serving = true
+	if err := noteRunning(ctx, runtime.GOOS, cfg.RunningPath()); err != nil {
+		log.Warn("the app can't tell a crash from an exit", "err", err)
+	}
 	if updater != nil {
 		updater.Serving(ctx)
 	}
+	install.FirstStartDone()
+	if err := tellMoved(ctx, st, install.MovedFrom(), cfg); err != nil {
+		log.Warn("tell which folder is still needed", "err", err)
+	}
 	if exe != "" {
+		if why := install.LeftOut(exe); why != "" {
+			log.Warn("only the server was updated", "why", why)
+			if err := tellAppLeftOut(ctx, st, why); err != nil {
+				log.Warn("tell that the app was left out", "err", err)
+			}
+		}
 		update.Cleanup(exe)
 		if !cfg.Temporary() {
 			if moved, err := shortcut.FollowMove(exe); err != nil {
@@ -1100,7 +1149,7 @@ func run(log *slog.Logger, out *logSink) (failed error) {
 	for _, link := range api.PairingURLs() {
 		if u, err := url.Parse(link); err == nil {
 			u.RawQuery = ""
-			log.Info("reachable on this network; pair a device from Settings > Devices", "url", u.String())
+			log.Info("reachable on this network; pair a device from Settings > Phones and TVs", "url", u.String())
 		}
 	}
 

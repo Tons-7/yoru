@@ -3,4 +3,4 @@
 mod fast;
 mod linux;
 
-pub use linux::{current_platform, linux_platform};
+pub use linux::{allow_activation, current_platform, linux_platform, take_activation};

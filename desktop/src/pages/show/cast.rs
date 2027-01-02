@@ -142,6 +142,7 @@ fn portrait(one: &Character, dubbed: bool, ringed: bool, alone: bool, cx: &App) 
         .w_full()
         .rounded(u(CORNER))
         .text_color(look.text)
+        .when(ringed, |card| card.aria_active_descendant())
         .child(art)
         .child(div().pt(u(8.)).label_words().min_h(u(48.)).line_clamp(2).text_ellipsis().child(name.clone()))
         .tooltip(tip(name));
@@ -195,6 +196,9 @@ impl Cast {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rail.focus.is_focused(window) {
+            return;
+        }
         if self.rail.key(event, cx.entity_id(), window, cx) {
             cx.stop_propagation();
             cx.notify();

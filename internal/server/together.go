@@ -106,6 +106,7 @@ type togetherRoom struct {
 const (
 	togetherChatsKept        = 200
 	togetherReactsPerMessage = 20
+	togetherQuoteLength      = 120
 )
 
 type togetherChat struct {
@@ -114,11 +115,35 @@ type togetherChat struct {
 	Member string
 	Text   string
 	Key    string
+	Quick  bool
 	Reacts []togetherReact
+	Reply  *togetherQuote
+}
+
+type togetherQuote struct {
+	ID     int    `json:"id"`
+	From   string `json:"from"`
+	Member string `json:"member"`
+	Text   string `json:"text"`
+}
+
+func (c *togetherChat) quote() *togetherQuote {
+	text := c.Text
+	if utf8.RuneCountInString(text) > togetherQuoteLength {
+		text = string([]rune(text)[:togetherQuoteLength])
+	}
+	return &togetherQuote{ID: c.ID, From: c.From, Member: c.Member, Text: text}
 }
 
 func (c *togetherChat) event() map[string]any {
-	return map[string]any{"type": "chat", "from": c.From, "member": c.Member, "text": c.Text, "id": c.ID}
+	event := map[string]any{"type": "chat", "from": c.From, "member": c.Member, "text": c.Text, "id": c.ID}
+	if c.Quick {
+		event["type"] = "react"
+	}
+	if c.Reply != nil {
+		event["reply"] = c.Reply
+	}
+	return event
 }
 
 type togetherReact struct {
@@ -243,6 +268,22 @@ func (r *togetherRoom) view() map[string]any {
 	}
 	return map[string]any{"type": "room", "code": r.code, "title": r.title, "ask": r.ask, "wait": r.wait,
 		"anyone": r.anyone, "picks": picks, "state": r.state, "members": members, "said": r.said, "now": nowMillis()}
+}
+
+func (r *togetherRoom) keepChat(chat togetherChat) {
+	r.chats = append(r.chats, chat)
+	same, oldest := 0, -1
+	for i, c := range r.chats {
+		if c.Quick != chat.Quick {
+			continue
+		}
+		if same++; oldest < 0 {
+			oldest = i
+		}
+	}
+	if same > togetherChatsKept {
+		r.chats = slices.Delete(r.chats, oldest, oldest+1)
+	}
 }
 
 func (r *togetherRoom) missed(heard int) [][]byte {
@@ -544,6 +585,10 @@ func (s *Server) createTogether(w http.ResponseWriter, req *http.Request) {
 	}
 	if body.InfoHash == "" {
 		send(w, http.StatusBadRequest, map[string]any{"error": "Watch together needs a torrent release, so friends can fetch the same one; this is a file of yours."})
+		return
+	}
+	if !releaseHash.MatchString(body.InfoHash) {
+		send(w, http.StatusBadRequest, map[string]any{"error": "That release can't be read. Choose another one."})
 		return
 	}
 	base, homeOnly := "", false
@@ -884,6 +929,7 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 		Audio    string  `json:"audio"`
 		Pick     int     `json:"pick"`
 		Message  int     `json:"message"`
+		Reply    int     `json:"reply"`
 		Browsing bool    `json:"browsing"`
 
 		Ask    *bool  `json:"ask"`
@@ -968,7 +1014,7 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 			room.sendView()
 		}
 	case "episode":
-		if body.AnimeID == 0 || body.Episode <= 0 || body.InfoHash == "" {
+		if body.AnimeID == 0 || body.Episode <= 0 || !releaseHash.MatchString(body.InfoHash) {
 			send(w, http.StatusBadRequest, map[string]any{"error": "Which episode?"})
 			return
 		}
@@ -999,6 +1045,10 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 	case "release":
 		if !room.canPick(m) {
 			send(w, http.StatusForbidden, map[string]any{"error": "Only the host changes what's playing in this room."})
+			return
+		}
+		if body.InfoHash != "" && !releaseHash.MatchString(body.InfoHash) {
+			send(w, http.StatusBadRequest, map[string]any{"error": "That release can't be read. Choose another one."})
 			return
 		}
 		if body.AnimeID == st.AnimeID && body.Episode == st.Episode && body.InfoHash != "" {
@@ -1054,10 +1104,6 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 		if utf8.RuneCountInString(text) > 500 {
 			text = string([]rune(text)[:500])
 		}
-		if body.Type == "react" {
-			room.send(map[string]any{"type": "react", "from": m.Name, "member": m.ID, "text": text})
-			break
-		}
 		if len(body.Key) > 64 {
 			body.Key = ""
 		}
@@ -1065,11 +1111,11 @@ func (s *Server) togetherAct(w http.ResponseWriter, req *http.Request) {
 			break
 		}
 		room.said++
-		chat := togetherChat{ID: room.said, From: m.Name, Member: m.ID, Text: text, Key: body.Key}
-		room.chats = append(room.chats, chat)
-		if extra := len(room.chats) - togetherChatsKept; extra > 0 {
-			room.chats = slices.Delete(room.chats, 0, extra)
+		chat := togetherChat{ID: room.said, From: m.Name, Member: m.ID, Text: text, Key: body.Key, Quick: body.Type == "react"}
+		if i := slices.IndexFunc(room.chats, func(c togetherChat) bool { return c.ID == body.Reply }); i >= 0 {
+			chat.Reply = room.chats[i].quote()
 		}
+		room.keepChat(chat)
 		room.send(chat.event())
 	case "reaction":
 		emoji := strings.TrimSpace(body.Text)

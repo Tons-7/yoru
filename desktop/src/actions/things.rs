@@ -1,5 +1,4 @@
 use std::rc::Rc;
-use std::sync::OnceLock;
 
 use gpui::{App, Window};
 
@@ -36,6 +35,7 @@ pub struct Show {
     pub next_episode: i64,
     pub next_airing_at: i64,
     pub status: Option<ListStatus>,
+    pub list_known: bool,
     pub progress: i64,
     pub score: Option<i64>,
     pub favourite: Option<bool>,
@@ -138,10 +138,8 @@ impl From<Download> for Thing {
 }
 
 pub fn clock() -> Clock {
-    static DAY_CLOCK: OnceLock<bool> = OnceLock::new();
     let now = jiff::Timestamp::now().as_millisecond();
-    let hour24 = *DAY_CLOCK.get_or_init(|| motion::now().day_clock);
-    Clock { now_millis: now, zone: jiff::tz::TimeZone::system(), hour24 }
+    Clock { now_millis: now, zone: jiff::tz::TimeZone::system(), hour24: motion::day_clock() }
 }
 
 fn word(text: &str) -> Option<String> {
@@ -166,7 +164,9 @@ impl From<&Card> for Show {
             next_episode: card.next_episode,
             next_airing_at: card.next_airing_at,
             status: card.list_status,
+            list_known: true,
             progress: card.progress,
+            favourite: card.favourite,
             alert: card.alert_on,
             mal: card.mal_id,
             ..Self::default()
@@ -187,6 +187,7 @@ impl From<&Shelved> for Show {
             next_episode: item.next_episode.unwrap_or(0),
             next_airing_at: item.next_airing_at.unwrap_or(0),
             status: item.status,
+            list_known: true,
             progress: item.progress,
             score: Some(item.score),
             favourite: Some(item.favourite),
@@ -211,6 +212,7 @@ impl From<&Page> for Show {
             next_episode: next.episode,
             next_airing_at: next.airing_at,
             status: page.list_status,
+            list_known: true,
             progress: page.progress,
             score: Some(page.score),
             favourite: Some(page.bookmark.favourite),
@@ -253,6 +255,7 @@ impl From<&Season> for Show {
             airing: season.status.clone(),
             episodes: season.episodes,
             status: season.list_status,
+            list_known: true,
             progress: season.progress,
             alert: Some(season.alerts),
             ..Self::default()
@@ -278,6 +281,7 @@ impl From<&Watched> for Show {
             next_episode: seen.next_episode.unwrap_or(0),
             next_airing_at: seen.next_airing_at.unwrap_or(0),
             status: seen.list_status,
+            list_known: true,
             progress: seen.progress,
             ..Self::default()
         }
@@ -310,6 +314,11 @@ impl From<&AlertShow> for Show {
             airing: word(&show.status),
             next_episode: show.next_episode,
             next_airing_at: show.next_airing_at,
+            status: show.list_status,
+            list_known: show.list_known,
+            progress: show.progress,
+            score: show.list_known.then_some(show.score),
+            favourite: show.favourite,
             alert: Some(true),
             ..Self::default()
         }
@@ -343,6 +352,7 @@ impl Show {
             progress: self.progress,
             list_status: self.status,
             alert_on: self.alert,
+            favourite: self.favourite,
             mal_id: self.mal,
             next_episode: self.next_episode,
             next_airing_at: self.next_airing_at,
@@ -392,11 +402,14 @@ impl Show {
         }
         if let Some(page) = store::known(&ShowPage(self.id), cx) {
             let page = Self::from(&*page);
-            show.status = page.status;
-            show.progress = page.progress;
-            show.score = page.score;
-            show.favourite = page.favourite;
-            show.alert = page.alert;
+            if !show.list_known || store::is_current(&ShowPage(self.id), cx) {
+                show.list_known = true;
+                show.status = page.status;
+                show.progress = page.progress;
+                show.score = page.score;
+                show.favourite = page.favourite;
+                show.alert = page.alert;
+            }
             show.fill(page);
         }
         if let Some(alerts) = store::known(&AlertShows, cx).filter(|_| show.alert.is_none()) {
@@ -414,6 +427,10 @@ impl Show {
         if self.title.is_empty() {
             self.title = other.title;
         }
+        if !self.list_known && other.list_known {
+            (self.status, self.progress, self.list_known) = (other.status, other.progress, true);
+            self.score = self.score.or(other.score);
+        }
         text(&mut self.cover, other.cover);
         text(&mut self.large, other.large);
         text(&mut self.colour, other.colour);
@@ -421,6 +438,7 @@ impl Show {
         text(&mut self.airing, other.airing);
         self.episodes = self.episodes.or(other.episodes);
         self.mal = self.mal.or(other.mal);
+        self.favourite = self.favourite.or(other.favourite);
         self.resume = self.resume.take().or(other.resume);
         if self.next_episode == 0 {
             (self.next_episode, self.next_airing_at) = (other.next_episode, other.next_airing_at);
@@ -551,7 +569,12 @@ impl Thing {
         match self {
             Self::Show(show) => show.title.clone(),
             Self::Episode(it) if it.show.film() => it.show.title.clone(),
-            Self::Episode(it) if it.place == In::List => format!("Episode {}", it.shown),
+            Self::Episode(it) if it.place == In::List => {
+                let number = format!("Episode {}", it.shown);
+                let title = it.title.trim();
+                let known = !it.spoiler && !title.is_empty() && !title.eq_ignore_ascii_case(&number);
+                if known { format!("{number} · {title}") } else { number }
+            }
             Self::Episode(it) => format!("{} · Ep {}", it.show.title, it.shown),
             Self::Download(it) => it.card.menu_title.clone(),
             Self::Shows(shows) => library::count_of(shows.len() as i64, "show"),

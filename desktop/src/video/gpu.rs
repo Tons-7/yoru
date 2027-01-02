@@ -5,7 +5,9 @@ use anyhow::{Context as _, Error, Result, anyhow};
 use gpui::PlatformSurfaceAttachment;
 use raw_window_handle::RawDisplayHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11RenderTargetView, ID3D11ShaderResourceView,
@@ -17,9 +19,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain2, IDXGISwapChain3,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGIFactory6,
+    IDXGISwapChain2, IDXGISwapChain3,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{IUnknown, Interface};
@@ -63,6 +67,14 @@ pub fn is_lost(gpu: &Gpu, error: &Error) -> bool {
     code == Some(DXGI_ERROR_DEVICE_REMOVED) || code == Some(DXGI_ERROR_DEVICE_RESET) || gpu.check().is_err()
 }
 
+fn strongest() -> Option<IDXGIAdapter> {
+    let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let card: IDXGIAdapter1 =
+        unsafe { factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }.ok()?;
+    let drawn = unsafe { card.GetDesc1() }.ok()?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+    (drawn == 0).then(|| card.cast().ok())?
+}
+
 impl Gpu {
     pub fn check(&self) -> Result<()> {
         unsafe { self.device.GetDeviceRemovedReason()? };
@@ -74,12 +86,19 @@ impl Gpu {
     }
 
     pub fn open() -> Result<Self> {
+        match strongest().map(|card| Self::on(Some(&card))) {
+            Some(Ok(gpu)) => Ok(gpu),
+            _ => Self::on(None),
+        }
+    }
+
+    fn on(card: Option<&IDXGIAdapter>) -> Result<Self> {
         let mut device = None;
         let mut context = None;
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                card,
+                if card.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),

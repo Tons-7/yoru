@@ -52,6 +52,7 @@ fn agent(home: bool) -> ureq::Agent {
         .user_agent("Yoru")
         .accept(KINDS)
         .accept_encoding("identity")
+        .tls_config(crate::server::trusts())
         .max_idle_connections_per_host(8);
     if home { plain.proxy(None).max_redirects(0).build() } else { plain.max_redirects(4).build() }.new_agent()
 }

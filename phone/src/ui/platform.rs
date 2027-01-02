@@ -44,9 +44,9 @@ fn missing<T>(what: &str) -> Result<T> {
     Err(anyhow!("{what} is not there on Android yet"))
 }
 
-fn no_path<T>() -> Receiver<Result<Option<T>>> {
+fn told<T>(answer: Result<T>) -> Receiver<Result<T>> {
     let (send, receive) = oneshot::channel();
-    send.send(missing("choosing a file")).ok();
+    send.send(answer).ok();
     receive
 }
 
@@ -121,12 +121,13 @@ impl Platform for Phone {
         Task::ready(Ok(()))
     }
 
-    fn prompt_for_paths(&self, _: PathPromptOptions) -> Receiver<Result<Option<Vec<PathBuf>>>> {
-        no_path()
+    fn prompt_for_paths(&self, asked: PathPromptOptions) -> Receiver<Result<Option<Vec<PathBuf>>>> {
+        if asked.files { crate::choose_file() } else { told(missing("choosing a folder")) }
     }
 
-    fn prompt_for_new_path(&self, _: &Path, _: Option<&str>) -> Receiver<Result<Option<PathBuf>>> {
-        no_path()
+    fn prompt_for_new_path(&self, _: &Path, name: Option<&str>) -> Receiver<Result<Option<PathBuf>>> {
+        let folder = crate::outgoing().map_err(|error| anyhow!("There's no room to save here: {error}"));
+        told(folder.map(|folder| Some(folder.join(name.unwrap_or("yoru")))))
     }
 
     fn can_select_mixed_files_and_dirs(&self) -> bool {

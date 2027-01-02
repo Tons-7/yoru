@@ -676,7 +676,7 @@ func (w *Watcher) settle(ctx context.Context, f store.Follow, latest int, rep *W
 		}
 	}
 	for ep := max(f.Progress+1, latest-3); ep <= latest; ep++ {
-		if held[ep] || !w.lookDue(f.AnimeID, ep) {
+		if held[ep] || !w.lookDue(f.AnimeID, ep) || w.store.StartsLater(ctx, f.AnimeID, ep) {
 			continue
 		}
 		at, ok := w.store.TakenAt(ctx, f.AnimeID, ep)
@@ -889,6 +889,9 @@ func (w *Watcher) autoDownload(ctx context.Context, animeID int) bool {
 func (w *Watcher) download(ctx context.Context, animeID, episode int, pick *score.Result) bool {
 	if w.queue == nil {
 		return false
+	}
+	if pick == nil && w.store.StartsLater(ctx, animeID, episode) {
+		return true
 	}
 	var err error
 	if pick != nil {

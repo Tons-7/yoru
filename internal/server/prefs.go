@@ -118,6 +118,38 @@ func (s *Server) getPrefs(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, body)
 }
 
+func (s *Server) badPref(key, value string) map[string]any {
+	if isBool(store.Defaults[key]) {
+		if value != "" && value != "true" && value != "false" {
+			return map[string]any{"error": "invalid value for " + key, "allowed": []string{"true", "false"}}
+		}
+		return nil
+	}
+	if valid, ok := allowed[key]; ok {
+		if value != "" && !slices.Contains(valid, value) {
+			return map[string]any{"error": "invalid value for " + key, "allowed": valid}
+		}
+		return nil
+	}
+	switch {
+	case numeric[key] && value != "":
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return map[string]any{"error": "invalid value for " + key + ": a whole number"}
+		}
+		if lim, ok := s.ranges()[key]; ok && !(n == 0 && lim.Off) && (n < lim.Min || n > lim.Max) {
+			return map[string]any{"error": "That value is out of range.", "min": lim.Min, "max": lim.Max}
+		}
+	case key == "display.accent" && value != "" && !hexColour.MatchString(value):
+		return map[string]any{"error": "invalid value for " + key + ": a colour like #5865f2"}
+	case homeLists[key] && value != "" && !rowNames(value):
+		return map[string]any{"error": "invalid value for " + key + ": a list of row names"}
+	case listSettings[key] && len(value) > listSettingMax:
+		return map[string]any{"error": "That list is too long."}
+	}
+	return nil
+}
+
 func (s *Server) setPref(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		AnimeID int    `json:"animeId"`
@@ -136,36 +168,8 @@ func (s *Server) setPref(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusForbidden, map[string]any{"error": "change this from the host machine"})
 		return
 	}
-	if isBool(store.Defaults[body.Key]) {
-		if body.Value != "" && body.Value != "true" && body.Value != "false" {
-			send(w, http.StatusBadRequest, map[string]any{
-				"error": "invalid value for " + body.Key, "allowed": []string{"true", "false"},
-			})
-			return
-		}
-	} else if valid, ok := allowed[body.Key]; ok && body.Value != "" && !slices.Contains(valid, body.Value) {
-		send(w, http.StatusBadRequest, map[string]any{
-			"error": "invalid value for " + body.Key, "allowed": valid,
-		})
-		return
-	} else if numeric[body.Key] && body.Value != "" {
-		n, err := strconv.ParseInt(body.Value, 10, 64)
-		if err != nil {
-			send(w, http.StatusBadRequest, map[string]any{"error": "invalid value for " + body.Key + ": a whole number"})
-			return
-		}
-		if lim, ok := s.ranges()[body.Key]; ok && !(n == 0 && lim.Off) && (n < lim.Min || n > lim.Max) {
-			send(w, http.StatusBadRequest, map[string]any{"error": "That value is out of range.", "min": lim.Min, "max": lim.Max})
-			return
-		}
-	} else if body.Key == "display.accent" && body.Value != "" && !hexColour.MatchString(body.Value) {
-		send(w, http.StatusBadRequest, map[string]any{"error": "invalid value for " + body.Key + ": a colour like #5865f2"})
-		return
-	} else if homeLists[body.Key] && body.Value != "" && !rowNames(body.Value) {
-		send(w, http.StatusBadRequest, map[string]any{"error": "invalid value for " + body.Key + ": a list of row names"})
-		return
-	} else if listSettings[body.Key] && len(body.Value) > listSettingMax {
-		send(w, http.StatusBadRequest, map[string]any{"error": "That list is too long."})
+	if bad := s.badPref(body.Key, body.Value); bad != nil {
+		send(w, http.StatusBadRequest, bad)
 		return
 	}
 
@@ -209,7 +213,7 @@ func (s *Server) setPref(w http.ResponseWriter, r *http.Request) {
 	if s.jobs != nil && (body.Key == "autodownload.enabled" && body.Value == "true" || body.Key == "autodownload.wait_hours") {
 		s.jobs.Trigger("release-watch")
 	}
-	rules := body.Key == "audio.prefer" || strings.HasPrefix(body.Key, "release.") || strings.HasPrefix(body.Key, "quality.")
+	rules := releaseRule(body.Key)
 	if rules {
 		s.prefetch.PrefsChanged()
 	}

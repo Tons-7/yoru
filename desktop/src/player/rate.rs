@@ -8,7 +8,7 @@ use crate::images::picture;
 use crate::look::{self, Look, Words, u};
 use crate::parts::button::button;
 use crate::parts::controls::{stars, switch};
-use crate::parts::layers;
+use crate::parts::{Space, layers};
 use crate::rules::show::score_note;
 use crate::server::live::{Stale, Topic};
 use crate::state::fetching::AccountList;
@@ -16,6 +16,7 @@ use crate::state::store::{Change, Watch, watch};
 
 const WIDTH: f32 = 640.;
 const SMALL: f32 = 304.;
+const AROUND: f32 = 96.;
 
 #[derive(Default, PartialEq)]
 enum Told {
@@ -163,8 +164,9 @@ impl Rate {
 }
 
 impl Render for Rate {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
+        let room = Space::of(window).page - AROUND;
         let (view, quiet) = (cx.entity(), cx.entity());
         let accounts = self.accounts.data(cx);
         let accounts = accounts.as_deref().map(Vec::as_slice).unwrap_or_default();
@@ -192,7 +194,7 @@ impl Render for Rate {
                     .child(picture(self.cover.clone()).size_full()),
             )
             .child(div().body_words().text_color(look.muted).child(self.what.clone()))
-            .child(stars("score", self.score).large().centred().note(note).on_change(move |score, _, cx| {
+            .child(stars("score", self.score).filling(room).centred().note(note).on_change(move |score, _, cx| {
                 view.update(cx, |rate, cx| rate.save(score, cx));
             }))
             .child(

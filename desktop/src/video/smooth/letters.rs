@@ -66,12 +66,12 @@ impl Put {
 }
 
 impl Letters {
-    pub fn new(gpu: &Gpu, size: Size, places: usize) -> Result<Self> {
+    pub fn new(gpu: &Gpu, size: Size, places: usize, hdr: bool) -> Result<Self> {
         let small = working(size);
         let grid = (small.0.div_ceil(CELL), small.1.div_ceil(CELL));
         let leaf = |_| {
             Ok(Leaf {
-                own: Arc::new(Canvas::new(gpu, size)?),
+                own: Arc::new(Canvas::new(gpu, size, hdr)?),
                 small: Sheet::new(gpu, small, size, false)?,
                 ages: Sheet::new(gpu, small, size, false)?,
                 mask: Arc::new(Sheet::new(gpu, small, size, false)?),

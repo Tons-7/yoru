@@ -44,8 +44,8 @@ struct Table {
 impl Table {
     fn new(gpu: Gpu) -> Self {
         let pen = Pen::new(&gpu).unwrap();
-        let letters = Letters::new(&gpu, SIZE, 3).unwrap();
-        let (brush, into) = (Brush::new(&gpu).unwrap(), Canvas::new(&gpu, SIZE).unwrap());
+        let letters = Letters::new(&gpu, SIZE, 3, false).unwrap();
+        let (brush, into) = (Brush::new(&gpu).unwrap(), Canvas::new(&gpu, SIZE, false).unwrap());
         Self { gpu, pen, letters, brush, into, next: 0 }
     }
 
@@ -72,7 +72,7 @@ impl Table {
     }
 
     fn put(&self) -> Vec<u8> {
-        let canvas = Canvas::new(&self.gpu, SIZE).unwrap();
+        let canvas = Canvas::new(&self.gpu, SIZE, false).unwrap();
         let plain = input(&self.gpu, SIZE, &frame(0, Line::None));
         self.brush.work(&self.gpu, |work| work.pass("copy", &[&plain], &canvas.target, SIZE)).unwrap();
         let (from, to) = ((self.next - 2) % 3, (self.next - 1) % 3);

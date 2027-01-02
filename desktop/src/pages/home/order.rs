@@ -19,6 +19,7 @@ pub type MoveTo = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
 pub struct Held {
     list: &'static str,
     at: usize,
+    move_to: MoveTo,
 }
 
 #[derive(Clone)]
@@ -46,6 +47,7 @@ impl Rung {
         let look = look::of(cx);
         let (at, count) = (self.at, self.count);
         let move_to = self.move_to.clone();
+        let held = Held { list: self.list, at, move_to: move_to.clone() };
         let ghost = self.title.clone();
         let ring = ring(look);
         let over = look.control;
@@ -76,7 +78,7 @@ impl Rung {
                     move_to(at, to, window, cx);
                 }
             })
-            .on_drag(Held { list: self.list, at }, move |_, _, _, cx| cx.new(|_| Ghost(ghost.clone())))
+            .on_drag(held, move |_, _, _, cx| cx.new(|_| Ghost(ghost.clone())))
             .child(icon("grip-vertical").size(u(18.)).text_color(look.muted))
             .test_support()
     }
@@ -84,7 +86,6 @@ impl Rung {
     pub fn row(&self, id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
         let look = look::of(cx);
         let (list, at, accent) = (self.list, self.at, look.accent);
-        let move_to = self.move_to.clone();
         div()
             .id(id)
             .w_full()
@@ -100,7 +101,7 @@ impl Rung {
             })
             .on_drop(move |held: &Held, window, cx| {
                 if held.list == list && held.at != at {
-                    move_to(held.at, at, window, cx);
+                    (held.move_to)(held.at, at, window, cx);
                 }
             })
     }

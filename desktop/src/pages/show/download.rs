@@ -12,7 +12,7 @@ use super::bits::{Where, held};
 use super::filler;
 use super::offers::{Offer, Supplied};
 use super::whole::{Whole, clock};
-use crate::actions::open_device_list;
+use crate::actions::{Plan, Set, Show, open_device_list, plan_panel, switch_downloads};
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::button::{button, icon_button};
@@ -22,7 +22,8 @@ use crate::parts::settle::widens;
 use crate::parts::{icon, ring_inside};
 use crate::rules::choosing::{Get, Left, Press, episode_bytes, queued_words};
 use crate::rules::downloads::{Growth, Sections, Tidy, episode_rows};
-use crate::rules::episodes::{Listed, Mark, Scene, Stock};
+use crate::rules::episodes::{Listed, Mark, Scene, Stock, passed_over};
+use crate::rules::show::ThisShow;
 use crate::server::downloads::Remove;
 use crate::server::live::Stale;
 use crate::state::fetching::{AccessNow, DownloadsNow, DriveSpace};
@@ -179,19 +180,19 @@ impl Download {
         let film = self.is_film(cx).then(|| title.clone());
         let words = format!("Couldn't download {title}");
         let failed = words.clone();
-        Change::new(move |yoru| yoru.download_episodes(id, 0, &sent))
+        Change::new(move |yoru| yoru.queue_episodes(id, 0, &sent))
             .in_line("downloads")
             .makes_old(Stale::after_download_change())
             .failing(words)
-            .then(move |queued, cx| {
+            .then(move |told, cx| {
                 done.update(cx, |download, cx| download.settled(cx)).ok();
                 let words = match &film {
-                    Some(title) if *queued > 0 => {
+                    Some(title) if told.queued > 0 => {
                         format!("Queued {title}{}", if paused { ". Downloads are paused." } else { "" })
                     }
-                    _ => queued_words(*queued, asked, paused),
+                    _ => queued_words(told.queued, asked, paused),
                 };
-                said(id, *queued, words, numbers.clone(), cx);
+                said(id, words, told.added.clone(), cx);
             })
             .otherwise(move |fault, cx| {
                 again.update(cx, |download, cx| download.settled(cx)).ok();
@@ -238,8 +239,8 @@ impl Download {
     }
 }
 
-fn said(id: i64, queued: i64, words: String, numbers: Vec<i64>, cx: &mut App) {
-    if queued == 0 {
+fn said(id: i64, words: String, numbers: Vec<i64>, cx: &mut App) {
+    if numbers.is_empty() {
         undo::say(words, cx);
         return;
     }
@@ -290,7 +291,7 @@ impl Render for Download {
             );
         let sign = if here { "circle-check" } else { "download" };
         let main = if self.small {
-            icon_button("download", sign, name).backed()
+            icon_button("download", sign, name).backed().busy(self.sending)
         } else {
             let main = button("download", label).icon(sign).name(name.clone()).tip(name).busy(self.sending);
             if film { main } else { main.after("chevron-down") }
@@ -313,6 +314,16 @@ fn left_to_save(out: &[(i64, bool)], has: impl Fn(i64) -> bool) -> Vec<i64> {
     let all_seen = out.iter().all(|(_, watched)| *watched);
     let wanted = out.iter().filter(|(number, watched)| (all_seen || !watched) && !has(*number));
     wanted.map(|(number, _)| *number).collect()
+}
+
+fn choice(title: &'static str, line: String, control: impl IntoElement, cx: &App) -> gpui::Div {
+    let look = look::of(cx);
+    let words = div()
+        .flex_1()
+        .min_w_0()
+        .child(div().label_words().text_color(look.text).child(title))
+        .child(div().small_words().text_color(look.muted).child(line));
+    div().min_h(u(56.)).px(u(12.)).py(u(6.)).flex().items_center().gap(u(12.)).child(words).child(control)
 }
 
 pub struct Panel {
@@ -428,26 +439,26 @@ impl Panel {
     }
 
     fn no_filler(&self, get: &Get, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let look = look::of(cx);
         let id = self.download.read(cx).id(cx);
         get.can_skip.then(|| {
-            div()
-                .min_h(u(56.))
-                .px(u(12.))
-                .flex()
-                .items_center()
-                .gap(u(12.))
-                .child(
-                    div()
-                        .flex_1()
-                        .child(div().label_words().text_color(look.text).child("No filler"))
-                        .child(div().small_words().text_color(look.muted).child(get.filler_line())),
-                )
-                .child(
-                    switch("no-filler", "No filler", get.no_filler)
-                        .on_change(move |on, _, cx| filler::choose(id, on, cx)),
-                )
+            let made =
+                switch("no-filler", "No filler", get.no_filler).on_change(move |on, _, cx| filler::choose(id, on, cx));
+            choice("No filler", get.filler_line(), made, cx)
         })
+    }
+
+    fn new_ones(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let whole = self.download.read(cx).whole.read(cx);
+        let (page, prefs, id) = (whole.page(cx)?, whole.prefs(cx)?, whole.id);
+        let comes = matches!(page.facts.status.as_str(), "RELEASING" | "HIATUS" | "NOT_YET_RELEASED");
+        let own = ThisShow { follow: &page.notify, status: page.list_status, prefs: Some(&prefs), alerts_off: false };
+        if !comes || whole.film(cx) || own.never_downloads() {
+            return None;
+        }
+        let made = switch("new-ones", "Auto-download new episodes", own.downloads()).on_change(move |on, _, cx| {
+            switch_downloads(id, on, cx);
+        });
+        Some(choice("Auto-download new episodes", own.download_words(), made, cx))
     }
 
     fn waiting(&self, get: &Get, cx: &mut Context<Self>) -> Option<gpui::Div> {
@@ -516,6 +527,12 @@ impl Panel {
         let told = if offers.is_empty() || get.numbers.is_empty() { self.told(&get, cx) } else { None };
         let waiting = self.waiting(&get, cx);
         let switch = self.no_filler(&get, cx);
+        let set = |offer: &Offer| Set {
+            words: offer.words.clone().into(),
+            note: format!("About {}", offer.size).into(),
+            numbers: offer.numbers.clone(),
+        };
+        let sets: Vec<Set> = offers.iter().map(set).collect();
         let rows: Vec<_> = offers.into_iter().map(|offer| self.offer(offer, cx)).collect();
         let choose = self.choose.clone();
         let pick = listed.then(|| {
@@ -526,9 +543,33 @@ impl Panel {
             };
             self.row("choose-episodes", "list", "Choose episodes", "", run, cx)
         });
+        let later = self.later_row(sets, cx);
         let save = self.save_row(film, cx);
         let all = div().flex().flex_col().children(waiting).children(told).children(rows);
-        all.children(pick).children(save).children(switch)
+        all.children(pick).children(later).children(save).children(switch).children(self.new_ones(cx))
+    }
+
+    fn later_row(&self, sets: Vec<Set>, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if sets.is_empty() {
+            return None;
+        }
+        let download = self.download.read(cx);
+        let (id, at) = (download.id(cx), download.at.get());
+        let show = Show::from(&*download.whole.read(cx).page(cx)?);
+        let traffic = download.traffic.data(cx).unwrap_or_default();
+        let planned: usize =
+            traffic.queue.later.iter().filter(|later| later.anime_id == id).map(|later| later.episodes.len()).sum();
+        let note = if planned == 0 { "Pick a day and time".into() } else { format!("{planned} scheduled") };
+        let plan = Plan { sets, ..Plan::of(&show, 0, Vec::new()) };
+        let run = move |panel: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            panel.close(window, cx);
+            let (plan, own) = (plan.clone(), panel.download.downgrade());
+            let back = move |window: &mut Window, cx: &mut App| {
+                own.update(cx, |download, cx| download.open(Step::Choose, window, cx)).ok();
+            };
+            window.defer(cx, move |window, cx| plan_panel(plan, At::Under(at), Some(Rc::new(back)), window, cx));
+        };
+        Some(self.row("download-later", "calendar-clock", "Later…", note, run, cx))
     }
 
     fn to_save(&self, cx: &App) -> Option<Vec<i64>> {
@@ -536,7 +577,9 @@ impl Panel {
         let download = self.download.read(cx);
         let (id, supplied) = (download.id(cx), download.supplied(cx));
         let listed = Listed::of(supplied.episodes(), supplied.now, supplied.unreleased);
-        let out: Vec<(i64, bool)> = listed.out().map(|one| (one.number, one.watched)).collect();
+        let lean = filler::skips(id, cx) && listed.has_both();
+        let wanted = listed.out().filter(|one| !lean || !passed_over(one));
+        let out: Vec<(i64, bool)> = wanted.map(|one| (one.number, one.watched)).collect();
         let has = |number: i64| here.saved.contains(&(id, number)) || here.saving.contains(&(id, number));
         (!out.is_empty()).then(|| left_to_save(&out, has))
     }

@@ -336,12 +336,13 @@ func (s *Store) SupersededFileReady(ctx context.Context, animeID int, epKey stri
 		SELECT
 		  EXISTS (SELECT 1 FROM file_episode x
 		          WHERE x.info_hash = ? AND x.file_index = ?
-		            AND NOT EXISTS (SELECT 1 FROM torrent_file n
+		            AND NOT EXISTS (SELECT 1 FROM episode_file n
 		                            JOIN cache_entry c ON c.info_hash = n.info_hash AND (c.file_index = n.file_index OR c.file_index = ?)
-		                            WHERE n.anime_id = x.anime_id AND n.ep_key = x.ep_key AND n.selected = 1 AND c.complete = 1)),
+		                            WHERE n.anime_id = x.anime_id AND n.ep_key = x.ep_key AND n.selected = 1 AND c.complete = 1
+		                              AND (n.info_hash <> x.info_hash OR n.file_index <> x.file_index))),
 		  EXISTS (SELECT 1 FROM cache_entry WHERE info_hash = ? AND pinned = 1),
 		  EXISTS (SELECT 1 FROM cache_entry WHERE info_hash = ? AND file_index = ? AND (complete = 1 OR bytes_on_disk > 0)),
-		  EXISTS (SELECT 1 FROM torrent_file n
+		  EXISTS (SELECT 1 FROM episode_file n
 		          JOIN cache_entry c ON c.info_hash = n.info_hash AND (c.file_index = n.file_index OR c.file_index = ?)
 		          WHERE n.anime_id = ? AND n.ep_key = ? AND n.selected = 1 AND c.complete = 1
 		            AND (n.info_hash <> ? OR (n.file_index <> ? AND NOT EXISTS (
@@ -361,7 +362,7 @@ func (s *Store) SupersededReady(ctx context.Context, animeID int, epKey, infoHas
 		SELECT
 		  EXISTS (SELECT 1 FROM cache_entry WHERE info_hash = ?1 AND pinned = 1),
 		  EXISTS (SELECT 1 FROM cache_entry WHERE info_hash = ?1 AND (complete = 1 OR (kept = 1 AND bytes_on_disk > 0))),
-		  EXISTS (SELECT 1 FROM torrent_file n
+		  EXISTS (SELECT 1 FROM episode_file n
 		          JOIN cache_entry c ON c.info_hash = n.info_hash AND (c.file_index = n.file_index OR c.file_index = ?2)
 		          WHERE n.anime_id = ?3 AND n.ep_key = ?4 AND n.selected = 1 AND n.info_hash <> ?1 AND c.complete = 1),
 		  EXISTS (SELECT 1 FROM episode_file o
@@ -369,7 +370,7 @@ func (s *Store) SupersededReady(ctx context.Context, animeID int, epKey, infoHas
 		          WHERE o.info_hash = ?1 AND o.selected = 0 AND o.file_index >= 0
 		            AND o.anime_id IS NOT NULL AND o.ep_key IS NOT NULL
 		            AND NOT (o.anime_id = ?3 AND o.ep_key = ?4)
-		            AND NOT EXISTS (SELECT 1 FROM torrent_file n
+		            AND NOT EXISTS (SELECT 1 FROM episode_file n
 		                            JOIN cache_entry c ON c.info_hash = n.info_hash AND (c.file_index = n.file_index OR c.file_index = ?2)
 		                            WHERE n.anime_id = o.anime_id AND n.ep_key = o.ep_key AND n.selected = 1
 		                              AND n.info_hash <> ?1 AND c.complete = 1))`,

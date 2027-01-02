@@ -177,8 +177,21 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub(super) fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
+    fn image(&self) -> Option<&Image> {
+        self.contents.as_ref()?.entries.iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image),
+            _ => None,
+        })
+    }
+
+    pub(super) fn image_mime(&self) -> Option<&'static str> {
+        self.image().map(|image| image.format.mime_type())
+    }
+
+    pub(super) fn send(&self, mime_type: String, fd: OwnedFd) {
+        if let Some(image) = self.image().filter(|image| image.format.mime_type() == mime_type) {
+            self.send_bytes(fd, image.bytes.clone());
+        } else if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
             self.send_bytes(fd, text.as_bytes().to_owned());
         }
     }

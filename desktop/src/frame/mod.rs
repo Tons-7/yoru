@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, ExternalPaths, FocusHandle, Focusable as _, KeyBinding, MouseButton,
-    NavigationDirection, ScrollHandle, Subscription, Task, Window, actions, deferred, div,
+    AnyElement, App, Context, Entity, ExternalPaths, FocusHandle, Focusable as _, KeyBinding, KeyDownEvent,
+    MouseButton, NavigationDirection, ScrollHandle, Subscription, Task, Window, actions, deferred, div,
 };
 
 use self::attention::Attention;
@@ -39,7 +39,7 @@ use crate::pages::{self, Living};
 use crate::parts::caption::show_lights;
 use crate::parts::layers::{self, Layers};
 use crate::parts::toast::{self, Toasts};
-use crate::parts::{docked, flight, is_letter, keep_below, motion, turn_phone};
+use crate::parts::{docked, flight, is_letter, keep_below, motion, on_phone, turn_phone};
 use crate::player::Player;
 use crate::player::media::number_of;
 use crate::player::panels::keys;
@@ -52,8 +52,9 @@ use crate::state::{store, undo};
 use crate::system::motion::minimised;
 
 const MINIMISING: Duration = Duration::from_millis(400);
+const STILL_MINIMISED: Duration = Duration::from_secs(20);
 const GLOWS: Duration = Duration::from_millis(260);
-const REPEATS: Duration = Duration::from_millis(if cfg!(target_os = "macos") { 120 } else { 1100 });
+const REPEATS: Duration = Duration::from_millis(1100);
 
 actions!(
     yoru,
@@ -141,6 +142,7 @@ pub struct Frame {
     focus: FocusHandle,
     rail_focus: FocusHandle,
     bar_focus: FocusHandle,
+    tab_wide: Cell<f32>,
     layers: Entity<Layers>,
     toasts: Entity<Toasts>,
     cover: Entity<Cover>,
@@ -189,15 +191,22 @@ impl Frame {
         let minimised = cx.observe_window_activation(window, |frame, window, cx| {
             frame.looking = Task::ready(());
             if window.is_window_active() {
+                store::looked_at(cx);
                 return Self::put_away(false, window, cx);
             }
             frame.looking = cx.spawn_in(window, async move |_, cx| {
-                cx.background_executor().timer(MINIMISING).await;
-                let look = |window: &mut Window, cx: &mut App| {
-                    let unseen = cfg!(target_os = "linux") && !window.is_visible();
-                    Self::put_away(unseen || number_of(window).is_some_and(minimised), window, cx);
-                };
-                cx.update(look).ok();
+                let mut wait = MINIMISING;
+                loop {
+                    cx.background_executor().timer(wait).await;
+                    let look = |window: &mut Window, cx: &mut App| {
+                        let unseen = cfg!(target_os = "linux") && !window.is_visible();
+                        Self::put_away(unseen || number_of(window).is_some_and(minimised), window, cx);
+                    };
+                    if cx.update(look).is_err() || on_phone() {
+                        return;
+                    }
+                    wait = STILL_MINIMISED;
+                }
             });
         });
         let session = session(cx);
@@ -215,6 +224,7 @@ impl Frame {
             focus: cx.focus_handle(),
             rail_focus: cx.focus_handle(),
             bar_focus: cx.focus_handle(),
+            tab_wide: Cell::new(f32::INFINITY),
             layers: layers::install(window, cx),
             toasts: cx.new(Toasts::new),
             cover: cx.new(|cx| Cover::new(window, cx)),
@@ -244,6 +254,7 @@ impl Frame {
             pressed: None,
             _watching: [seen, lost, minimised, room],
         };
+        pages::settings::keep_readable(window, cx);
         pages::settings::fit(window, cx);
         frame.settle(window, cx);
         if nav::yoru(cx).read(cx).desk.main().id == id {
@@ -393,7 +404,7 @@ impl Frame {
             _ => section.place(),
         };
         let here = self.shown.as_ref().is_some_and(|(_, shown)| *shown == place);
-        if here && how == How::Here {
+        if here && how == How::Here && !nav::yoru(cx).read(cx).desk.covered(self.id) {
             if let Some(page) = self.page()
                 && !page.to_top(window, cx)
             {
@@ -442,7 +453,7 @@ impl Frame {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !layers::close(window, cx) {
+        if !layers::step_back(window, cx) {
             cx.propagate();
         }
     }
@@ -451,6 +462,7 @@ impl Frame {
 impl Render for Frame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         turn_phone(window);
+        pages::settings::keep_readable(window, cx);
         toast::raise(0., cx);
         keep_below(self.room_below(window, cx), cx);
         let look = look::of(cx);
@@ -474,13 +486,18 @@ impl Render for Frame {
             .id("yoru")
             .key_context("Yoru")
             .track_focus(&self.focus)
-            .capture_key_down(|event, window, cx| {
-                let off = is_letter(&event.keystroke) && pages::settings::here("own.letters", cx) == "false";
-                let own = ["Input", "Player", "Layer"];
-                if off && !window.context_stack().iter().any(|part| own.iter().any(|name| part.contains(name))) {
+            .capture_key_down(cx.listener(|frame, event: &KeyDownEvent, window, cx| {
+                if !is_letter(&event.keystroke) {
+                    return;
+                }
+                let around = window.context_stack();
+                let inside = |name: &str| around.iter().any(|part| part.contains(name));
+                if inside("Layer") {
+                    frame.pressed = Some(Instant::now());
+                } else if !inside("Input") && !inside("Player") && pages::settings::here("own.letters", cx) == "false" {
                     cx.stop_propagation();
                 }
-            })
+            }))
             .on_action(cx.listener(|frame, _: &GoHome, window, cx| frame.go(Section::Home, How::Here, window, cx)))
             .on_action(cx.listener(|frame, _: &GoLibrary, window, cx| {
                 frame.go(Section::Library, How::Here, window, cx);
@@ -502,6 +519,7 @@ impl Render for Frame {
                 nav::forward(window, cx);
             }))
             .capture_key_up(cx.listener(|frame, _, _, _| frame.pressed = None))
+            .on_modifiers_changed(cx.listener(|frame, _, _, _| frame.pressed = None))
             .on_action(cx.listener(|frame, _: &OpenSearch, window, cx| {
                 if frame.pressed_anew() {
                     pages::search::turn(window, cx);
@@ -519,11 +537,15 @@ impl Render for Frame {
             }))
             .on_action(cx.listener(|frame, _: &CloseTop, window, cx| frame.escape(window, cx)))
             .on_action(cx.listener(|_, _: &NewTab, window, cx| {
-                nav::tabs(window, cx, |tabs| tabs.blank());
-                window.defer(cx, pages::search::open);
+                if nav::one_more(window, cx, |tabs| tabs.blank()) {
+                    window.defer(cx, pages::search::open);
+                }
             }))
             .on_action(cx.listener(|_, _: &CloseTab, window, cx| {
-                nav::tabs(window, cx, |tabs| tabs.close_open());
+                let last = nav::tabs(window, cx, |tabs| !tabs.close_open() && tabs.list().len() == 1);
+                if cfg!(target_os = "macos") && last == Some(true) {
+                    window.remove_window();
+                }
             }))
             .on_action(cx.listener(|_, _: &NextTab, window, cx| {
                 nav::tabs(window, cx, |tabs| tabs.choose_next());
@@ -532,7 +554,9 @@ impl Render for Frame {
                 nav::tabs(window, cx, |tabs| tabs.choose_previous());
             }))
             .on_action(cx.listener(|_, _: &ReopenTab, window, cx| {
-                nav::tabs(window, cx, |tabs| tabs.reopen());
+                if nav::tabs(window, cx, |tabs| tabs.has_shut()).unwrap_or_default() {
+                    nav::one_more(window, cx, |tabs| tabs.reopen());
+                }
             }))
             .on_action(cx.listener(|frame, _: &SlashSearch, window, cx| {
                 frame.by_letter(|_, window, cx| pages::search::open(window, cx), window, cx);

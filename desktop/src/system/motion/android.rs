@@ -27,8 +27,9 @@ pub fn follow(_: fn() -> Comfort) -> io::Result<(Follower, News<Comfort>)> {
 
 pub fn tell(comfort: Comfort) {
     let Ok(mut told) = TOLD.lock() else { return };
-    let way = told.take().and_then(|(_, way)| way);
-    if let Some(way) = &way {
+    let (before, way) = told.take().unzip();
+    let way = way.flatten();
+    if let Some(way) = way.as_ref().filter(|_| before != Some(comfort)) {
         way.send(comfort);
     }
     *told = Some((comfort, way));

@@ -79,13 +79,20 @@ func AtSignIn(exe string) (bool, error) {
 	return err == nil && string(b) == signInEntry(exe), err
 }
 
-func FollowMove(exe string) (bool, error) {
+func FollowMove(exe string) (bool, error) { return follow(exe, stale) }
+
+func Moved(from, to string) error {
+	_, err := follow(to, func(named string) bool { return named == from })
+	return err
+}
+
+func follow(exe string, left func(string) bool) (bool, error) {
 	path, err := signInFile()
 	if err != nil {
 		return false, err
 	}
 	b, err := os.ReadFile(path)
-	if err != nil || !stale(entryExe(string(b))) {
+	if err != nil || !left(entryExe(string(b))) {
 		return false, nil
 	}
 	return true, os.WriteFile(path, []byte(signInEntry(exe)), 0o644)

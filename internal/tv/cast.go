@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 )
@@ -28,7 +29,6 @@ var (
 	silentFor  = 20 * time.Second
 	asksEvery  = 10 * time.Second
 	backWithin = 40 * time.Second
-	nextWithin = 30 * time.Second
 	opensIn    = 45 * time.Second
 	loadsIn    = 3 * time.Minute
 )
@@ -209,9 +209,11 @@ type castRemote struct {
 	app     string
 	session string
 	media   int
+	before  int
 	on      int
 	loaded  bool
 	waits   *time.Timer
+	spot    float64
 }
 
 func playCast(device Device, items []Item, style json.RawMessage) Remote {
@@ -227,9 +229,9 @@ func playCast(device Device, items []Item, style json.RawMessage) Remote {
 }
 
 func (c *castRemote) run() {
+	defer c.hangUp()
 	if err := c.start(); err != nil {
 		c.fail(err)
-		c.hangUp()
 		return
 	}
 	tick := time.NewTicker(asksEvery)
@@ -238,7 +240,6 @@ func (c *castRemote) run() {
 		link, app, media := c.now()
 		select {
 		case <-c.ctx.Done():
-			c.hangUp()
 			return
 		case <-link.gone:
 			if !c.comeBack() {
@@ -391,10 +392,30 @@ func (c *castRemote) hear(message told) {
 		}
 	case "MEDIA_STATUS":
 		var all []mediaStatus
-		if json.Unmarshal(message.Status, &all) == nil && len(all) > 0 {
+		if json.Unmarshal(message.Status, &all) != nil {
+			return
+		}
+		if len(all) > 0 {
 			c.hearMedia(all[0])
+		} else {
+			c.hearNothing()
 		}
 	}
+}
+
+func (c *castRemote) hearNothing() {
+	c.at.Lock()
+	idle, spot := c.loaded && c.media > 0 && c.waits == nil, c.spot
+	c.at.Unlock()
+	if !idle {
+		return
+	}
+	c.change(func(state *State) {
+		state.At, state.Phase = spot, Left
+		if state.Length > 0 && state.Length-spot < gapAtEnd {
+			state.Phase = Ended
+		}
+	})
 }
 
 func (c *castRemote) hearTV(status tvStatus) {
@@ -429,7 +450,7 @@ func (c *castRemote) hearTV(status tvStatus) {
 
 func (c *castRemote) hearMedia(status mediaStatus) {
 	c.at.Lock()
-	if !c.loaded {
+	if !c.loaded || c.before != 0 && status.MediaSessionID == c.before {
 		c.at.Unlock()
 		return
 	}
@@ -437,6 +458,9 @@ func (c *castRemote) hearMedia(status mediaStatus) {
 	if status.Media != nil {
 		for i, item := range c.items {
 			if item.URL == status.Media.ContentID {
+				if i != c.on {
+					c.spot = 0
+				}
 				c.on, ours = i, true
 			}
 		}
@@ -447,13 +471,16 @@ func (c *castRemote) hearMedia(status mediaStatus) {
 		return
 	}
 	c.media = status.MediaSessionID
+	if status.PlayerState != "IDLE" && (status.CurrentTime > 0 || status.PlayerState == "PLAYING") {
+		c.spot = status.CurrentTime
+	}
 	item, last := c.items[c.on], c.on == len(c.items)-1
 	if c.waits != nil && status.PlayerState != "IDLE" {
 		c.waits.Stop()
 		c.waits = nil
 	}
 	if status.PlayerState == "IDLE" && status.IdleReason == "FINISHED" && !last && c.waits == nil {
-		c.waits = time.AfterFunc(nextWithin, func() { c.change(func(state *State) { state.Phase = Ended }) })
+		c.waits = time.AfterFunc(loadsIn, func() { c.change(func(state *State) { state.Phase = Ended }) })
 	}
 	c.at.Unlock()
 	c.change(func(state *State) {
@@ -477,7 +504,7 @@ func (c *castRemote) hearMedia(status mediaStatus) {
 		case "IDLE":
 			switch status.IdleReason {
 			case "ERROR":
-				state.Phase, state.Problem = Failed, ErrRefused.Error()
+				state.Phase, state.Problem, state.Why = Failed, plain(ErrRefused), "the TV stopped with an error"
 			case "FINISHED":
 				state.At = state.Length
 				if state.Phase = Loading; last {
@@ -519,6 +546,41 @@ func (c *castRemote) Seek(ctx context.Context, to float64) error {
 	return c.tell(ctx, map[string]any{"type": "SEEK", "currentTime": to})
 }
 
+func (c *castRemote) RenewTrack(ctx context.Context, key, url string) error {
+	now := c.State()
+	if now.Key != key || now.Phase != Playing && now.Phase != Paused {
+		return errNotYet
+	}
+	c.at.Lock()
+	link, app := c.link, c.app
+	if c.media == 0 || c.items[c.on].Key != key || c.items[c.on].Track == nil {
+		c.at.Unlock()
+		return errNotYet
+	}
+	items, track := slices.Clone(c.items[c.on:]), *c.items[c.on].Track
+	track.URL = url
+	items[0].At, items[0].Track = now.At, &track
+	c.items, c.on, c.before, c.media = items, 0, c.media, 0
+	load := c.load()
+	c.at.Unlock()
+	load["autoplay"] = now.Phase == Playing
+	if queue, many := load["items"].([]any); many {
+		delete(load, "autoplay")
+		queue[0].(map[string]any)["autoplay"] = now.Phase == Playing
+	}
+	_, err := link.ask(ctx, app, spaceMedia, load)
+	if errors.Is(err, ErrRefused) {
+		c.fail(err)
+	} else if err != nil {
+		c.at.Lock()
+		if c.media == 0 {
+			c.media, c.before = c.before, 0
+		}
+		c.at.Unlock()
+	}
+	return err
+}
+
 func (c *castRemote) SetVolume(ctx context.Context, to float64) error {
 	link, _, _ := c.now()
 	if link == nil {
@@ -533,12 +595,14 @@ func (c *castRemote) Stop(ctx context.Context) error {
 	c.at.Lock()
 	link, session := c.link, c.session
 	c.at.Unlock()
-	var err error
 	if link != nil && session != "" {
-		_, err = link.ask(ctx, receiver, spaceTV, map[string]any{"type": "STOP", "sessionId": session})
+		_, err := link.ask(ctx, receiver, spaceTV, map[string]any{"type": "STOP", "sessionId": session})
+		if err != nil && !errors.Is(err, ErrRefused) && !c.State().Phase.Over() {
+			return err
+		}
 	}
 	c.Leave()
-	return err
+	return nil
 }
 
 func (c *castRemote) Leave() {

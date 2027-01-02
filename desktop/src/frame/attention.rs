@@ -2,18 +2,22 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, FocusHandle, Focusable, SharedString, Subscription, Task, Window, div};
+use gpui::{
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, SharedString, Subscription, Task, Window, div,
+};
 use gpui_kit::TestSupportExt as _;
 
 use super::bar::{Spot, measured};
 use super::chips::{Tone, chip};
 use crate::actions::clock;
+use crate::here::where_yoru_runs;
 use crate::look::{self, Class, Words, u};
 use crate::nav;
 use crate::pages::settings::pc as connect;
 use crate::parts::button::{Button, button};
 use crate::parts::layers::{self, At, Question};
-use crate::parts::{Space, icon};
+use crate::parts::{Space, icon, on_phone};
+use crate::rules::activity::capital;
 use crate::rules::downloads::Sections;
 use crate::rules::{options, storage};
 use crate::server::Trouble;
@@ -23,10 +27,10 @@ use crate::server::live::Reach;
 use crate::server::settings::Account;
 use crate::server::system::{Update, UpdateStage};
 use crate::start;
-use crate::state::fetching::{AccountList, DeviceList, DownloadsNow, DriveSpace, UpdateNow};
+use crate::state::fetching::{AccessNow, AccountList, DeviceList, DownloadsNow, DriveSpace, UpdateNow};
 use crate::state::places::{Downloads, Place, Settings, Tab};
 use crate::state::store::{self, Change, Watch, watch};
-use crate::state::{pc, saved};
+use crate::state::{pc, saved, undo};
 
 const FAR: &str = "Can't reach the Yoru PC.";
 
@@ -34,25 +38,30 @@ const FAR: &str = "Can't reach the Yoru PC.";
 pub enum Need {
     NotConnected(String),
     SignedOut,
+    Older(String),
     Device(Device),
     Restart(String),
     UpdateFailed(String),
     Update(String),
+    App(String, String),
     Loading(Option<i64>),
     Reconnect(String),
     Space(String),
     Offline,
-    SavedCopy(&'static str, String),
+    SavedCopy(String, String),
 }
 
 const RECHECK: Duration = Duration::from_secs(120);
+const ROOM_FOR_TWO: f32 = 1560.;
 
 fn without_catalogue((cause, since): (&str, i64)) -> Need {
     let ago = clock().relative(since);
     match cause {
         "dns" => Need::Offline,
-        "certificate" => Need::SavedCopy(concat!("Check the Wi-Fi sign-in and the clock on ", here!(), "."), ago),
-        _ => Need::SavedCopy("It updates by itself once AniList is back.", ago),
+        "certificate" => {
+            Need::SavedCopy(format!("Check the Wi-Fi sign-in and the clock on {}.", where_yoru_runs()), ago)
+        }
+        _ => Need::SavedCopy("It updates by itself once AniList is back.".into(), ago),
     }
 }
 
@@ -60,9 +69,13 @@ fn without_catalogue((cause, since): (&str, i64)) -> Need {
 struct Known<'a> {
     reach: Option<&'a Reach>,
     on_a_pc: bool,
+    host: bool,
     why: Option<&'static str>,
+    reason: Option<String>,
+    older: Option<String>,
     devices: Option<&'a Devices>,
     update: Option<&'a Update>,
+    own_app: Option<&'static str>,
     accounts: &'a [Account],
     queue: Option<&'a Queue>,
     cache: Option<&'a Cache>,
@@ -78,14 +91,20 @@ impl Known<'_> {
             Some(Reach::Shut(fault)) => return vec![Need::NotConnected(fault.words.clone())],
             Some(Reach::Away) => {
                 let why = self.why.unwrap_or(concat!("Yoru isn't answering on ", here!(), "."));
-                return vec![Need::NotConnected(why.into())];
+                let first = self.reason.as_deref().and_then(|reason| reason.lines().next());
+                return vec![Need::NotConnected([why].into_iter().chain(first).collect::<Vec<_>>().join(" "))];
             }
             _ => {}
+        }
+        if let Some(version) = &self.older {
+            return vec![Need::Older(version.clone())];
         }
         let mut needs = Vec::new();
         let asking = self.devices.into_iter().flat_map(|devices| &devices.devices);
         needs.extend(asking.filter(|one| one.status == DeviceStatus::Pending).cloned().map(Need::Device));
-        needs.extend(self.update.and_then(about_update));
+        let app = self.update.zip(self.own_app).and_then(|(update, own)| options::newer_phone_app(update, own));
+        needs.extend(app.map(|(version, link)| Need::App(version, link)));
+        needs.extend(self.update.filter(|update| self.host && !update.by_link).and_then(about_update));
         let lost = self.accounts.iter().filter(|account| account.reconnect);
         needs.extend(lost.map(|account| Need::Reconnect(account.name.clone())));
         needs.extend(self.no_room());
@@ -95,8 +114,10 @@ impl Known<'_> {
 
     fn no_room(&self) -> Option<Need> {
         let queue = self.queue?;
-        let drive = |name: &str| {
-            if name.is_empty() { "The drive".to_string() } else { name.to_string() }
+        let drive = |name: &str| match crate::here::drive(name) {
+            "" => "The drive".to_string(),
+            path if path.starts_with('/') => "The drive".to_string(),
+            name => capital(name),
         };
         if let Some(short) = &queue.short {
             let free = crate::rules::activity::size(short.free_bytes);
@@ -137,10 +158,12 @@ impl Need {
         match self {
             Self::NotConnected(_) => "Not connected".into(),
             Self::SignedOut => options::SIGNED_OUT.0.into(),
+            Self::Older(_) => "Old Yoru is open".into(),
             Self::Device(_) => "Device waiting".into(),
             Self::Restart(_) => "Restart to update".into(),
             Self::UpdateFailed(_) => "Update failed".into(),
             Self::Update(_) => "Update".into(),
+            Self::App(..) => "Update this app".into(),
             Self::Loading(Some(percent)) => format!("Update {percent}%"),
             Self::Loading(None) => "Updating".into(),
             Self::Reconnect(name) => format!("Reconnect {name}"),
@@ -154,6 +177,9 @@ impl Need {
         match self {
             Self::NotConnected(why) | Self::Space(why) => why.clone(),
             Self::SignedOut => options::SIGNED_OUT.1.into(),
+            Self::Older(version) => {
+                format!("Yoru {version} is still running, so episodes can't play here. Close it to use this version.")
+            }
             Self::Device(device) if device.addr.is_empty() => {
                 format!("{}, through a proxy", device.name)
             }
@@ -162,9 +188,12 @@ impl Need {
             Self::UpdateFailed(why) if why.is_empty() => "The new version didn't download.".into(),
             Self::UpdateFailed(why) => why.clone(),
             Self::Update(version) => format!("Yoru {version} is out."),
+            Self::App(version, _) => format!("Yoru {version} for this device is out."),
             Self::Loading(_) => "The new version is downloading.".into(),
             Self::Reconnect(_) => "Your list stopped syncing.".into(),
-            Self::Offline => concat!(here!(This), " has no internet. What you downloaded still plays.").into(),
+            Self::Offline => {
+                format!("{} has no internet. What you downloaded still plays.", capital(where_yoru_runs()))
+            }
             Self::SavedCopy(what, ago) => {
                 format!("AniList isn't answering, so this is Yoru's saved copy from {ago}. {what}")
             }
@@ -176,8 +205,8 @@ impl Need {
             Self::NotConnected(_) => "cloud-off",
             Self::Device(_) | Self::SignedOut => "smartphone",
             Self::Restart(_) => "rotate-cw",
-            Self::UpdateFailed(_) => "triangle-alert",
-            Self::Update(_) | Self::Loading(_) => "arrow-down-to-line",
+            Self::UpdateFailed(_) | Self::Older(_) => "triangle-alert",
+            Self::Update(_) | Self::App(..) | Self::Loading(_) => "arrow-up",
             Self::Reconnect(_) => "key-round",
             Self::Space(_) => "hard-drive",
             Self::Offline => "wifi-off",
@@ -187,9 +216,9 @@ impl Need {
 
     fn tone(&self) -> Tone {
         match self {
-            Self::NotConnected(_) | Self::SignedOut => Tone::Bad,
+            Self::NotConnected(_) | Self::SignedOut | Self::Older(_) => Tone::Bad,
             Self::Restart(_) => Tone::Good,
-            Self::Device(_) | Self::Update(_) | Self::Loading(_) => Tone::Accent,
+            Self::Device(_) | Self::Update(_) | Self::App(..) | Self::Loading(_) => Tone::Accent,
             _ => Tone::Wait,
         }
     }
@@ -263,6 +292,7 @@ fn go(place: Place, window: &mut Window, cx: &mut App) {
 pub struct Attention {
     devices: Watch<DeviceList>,
     update: Watch<UpdateNow>,
+    access: Watch<AccessNow>,
     accounts: Watch<AccountList>,
     traffic: Watch<DownloadsNow>,
     drive: Watch<DriveSpace>,
@@ -280,6 +310,7 @@ impl Attention {
         Self {
             devices: watch(DeviceList, cx),
             update: watch(UpdateNow, cx),
+            access: watch(AccessNow, cx),
             accounts: watch(AccountList, cx),
             traffic: watch(DownloadsNow, cx),
             drive: watch(DriveSpace, cx),
@@ -356,9 +387,13 @@ impl Attention {
         Known {
             reach: Some(store.reach()),
             on_a_pc: pc::now().is_some(),
+            host: self.access.data(cx).is_some_and(|access| access.host),
             why: start::why_not_connected(cx).or((!store.yoru().is_here()).then_some(FAR)),
+            reason: start::why_not_started(cx),
+            older: start::older_yoru(cx),
             devices: devices.as_deref(),
             update: update.as_deref(),
+            own_app: on_phone().then_some(env!("YORU_APP_VERSION")),
             accounts: accounts.as_deref().map_or(&[], Vec::as_slice),
             queue: traffic.as_deref().map(|traffic| &*traffic.queue),
             cache: cache.as_deref(),
@@ -376,7 +411,10 @@ impl Render for Attention {
         };
         let more = needs.len() - 1;
         let words = if more == 0 { first.short() } else { format!("{} · +{more}", first.short()) };
-        let small = matches!(Space::of(window).class, Class::S | Class::M);
+        let space = Space::of(window);
+        let beside_downloads =
+            || self.traffic.data(cx).is_some_and(|now| now.downloads.busy() || !now.queue.items.is_empty());
+        let small = matches!(space.class, Class::S | Class::M) || space.page < ROOM_FOR_TWO && beside_downloads();
         let (at, here) = (self.at.clone(), cx.entity());
         div().relative().child(measured(&self.at)).child(
             chip("attention", first.sign(), words.clone(), format!("Needs you: {words}"), first.tone(), small, cx)
@@ -429,15 +467,26 @@ fn answers(need: &Need, at: usize, from: &Entity<Attention>, cx: &App) -> Vec<Bu
                 start::start_server(cx);
                 store::try_again(cx);
             });
-            std::iter::once(again).chain(saved().map(Button::main)).collect()
+            let ways = connect::anew().into_iter().chain(connect::alone());
+            let details = start::why_not_started(cx).map(|why| {
+                button(("details", at), "Copy details").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(why.clone()));
+                    undo::copied("Details copied", cx);
+                })
+            });
+            std::iter::once(again).chain(details).chain(saved().map(Button::main)).chain(ways).collect()
         }
         Need::SignedOut => {
             let pair = one("Pair again").main().on_click(|_, window, cx| {
                 layers::close_all(window, cx);
                 connect::open(window, cx);
             });
-            saved().into_iter().chain([pair]).collect()
+            saved().into_iter().chain([pair]).chain(connect::alone()).collect()
         }
+        Need::Older(_) => vec![one("Close it").main().on_click(|_, window, cx| {
+            layers::close_all(window, cx);
+            start::replace_older_yoru(cx);
+        })],
         Need::Device(device) => {
             let (yes, no) = (device.id.clone(), device.id.clone());
             vec![
@@ -448,6 +497,10 @@ fn answers(need: &Need, at: usize, from: &Entity<Attention>, cx: &App) -> Vec<Bu
         Need::Restart(_) => vec![one("Restart").main().on_click(|_, window, cx| ask_to_restart(window, cx))],
         Need::UpdateFailed(_) => vec![one("Try again").on_click(|_, _, cx| load_update(cx))],
         Need::Update(_) => vec![one("Update").main().on_click(|_, _, cx| load_update(cx))],
+        Need::App(_, link) => {
+            let link = link.clone();
+            vec![one("Get it").main().on_click(move |_, _, cx| cx.open_url(&link))]
+        }
         Need::Loading(_) => Vec::new(),
         Need::Reconnect(_) => vec![one("Reconnect").on_click(|_, window, cx| {
             go(Place::Settings(Settings { tab: Some(Tab::Accounts), ..Settings::default() }), window, cx);
@@ -496,7 +549,17 @@ impl Render for Needs {
                             .child(div().label_words().text_color(look.text).child(need.short()))
                             .child(div().small_words().text_color(look.muted).child(SharedString::from(need.long()))),
                     )
-                    .child(div().flex().flex_none().ml_auto().gap(u(8.)).children(answers(need, at, &self.from, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .flex_none()
+                            .justify_end()
+                            .max_w_full()
+                            .ml_auto()
+                            .gap(u(8.))
+                            .children(answers(need, at, &self.from, cx)),
+                    )
             }))
     }
 }
@@ -514,7 +577,15 @@ mod tests {
     }
 
     fn from_update(update: &Update) -> Vec<Need> {
-        Known { update: Some(update), ..Known::default() }.needs()
+        Known { update: Some(update), host: true, ..Known::default() }.needs()
+    }
+
+    #[test]
+    fn a_guest_is_not_asked_to_update_the_pc() {
+        for stage in [UpdateStage::Ready, UpdateStage::Failed, UpdateStage::Idle] {
+            let update = update(stage, false);
+            assert!(Known { update: Some(&update), ..Known::default() }.needs().is_empty());
+        }
     }
 
     #[test]
@@ -540,6 +611,16 @@ mod tests {
         assert!(matches!(known.needs()[..], [Need::NotConnected(_)]));
         let known = Known { reach: Some(&Reach::Away), why: Some("Yoru is starting."), ..Known::default() };
         assert_eq!(known.needs()[0].long(), "Yoru is starting.");
+    }
+
+    #[test]
+    fn an_older_yoru_comes_before_everything_it_says() {
+        let ready = update(UpdateStage::Ready, true);
+        let older = Some("2027.01.01".to_string());
+        let needs = Known { update: Some(&ready), older: older.clone(), ..Known::default() }.needs();
+        assert!(matches!(&needs[..], [Need::Older(version)] if version == "2027.01.01"));
+        let needs = Known { reach: Some(&Reach::Away), older, ..Known::default() }.needs();
+        assert!(matches!(needs[..], [Need::NotConnected(_)]));
     }
 
     #[test]
@@ -573,6 +654,7 @@ mod tests {
             Account { name: "MyAnimeList".into(), connected: true, ..Account::default() },
         ];
         let known = Known {
+            host: true,
             devices: Some(&devices),
             update: Some(&ready),
             accounts: &accounts,

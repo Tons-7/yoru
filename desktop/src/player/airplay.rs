@@ -85,6 +85,7 @@ pub fn runs(cx: &mut App) {
         air.stop();
     }
     let runs = cx.spawn(async move |cx| {
+        let _awake = cx.background_executor().prevent_app_nap("AirPlay");
         let begun = Instant::now();
         let mut lived = false;
         while let Some(word) = cx.update(word) {

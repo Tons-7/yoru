@@ -333,11 +333,13 @@ impl Episodes {
             return row.child(self.trouble(problem, cx));
         }
         let list = cx.entity().downgrade();
+        let tight = self.tight();
         let words = told.note.as_ref().map(|note| {
             div()
                 .id("found")
                 .role(Role::Status)
                 .aria_label(note.text.clone())
+                .when(tight, |words| words.min_w_0().truncate())
                 .whitespace_nowrap()
                 .child(note.text.clone())
                 .test_support()
@@ -348,7 +350,8 @@ impl Episodes {
                 list.show_all(drop, window, cx);
             }))
         });
-        let offers = told.offers.iter().enumerate().map(|(at, (words, numbers))| {
+        let most = if tight { 1 } else { usize::MAX };
+        let offers = told.offers.iter().take(most).enumerate().map(|(at, (words, numbers))| {
             let (list, numbers) = (list.clone(), numbers.clone());
             button(("offer", at), words.clone()).on_click(move |_, window, cx| {
                 list.update(cx, |list, cx| list.pick_these(&numbers, window, cx)).ok();
@@ -360,10 +363,12 @@ impl Episodes {
         let get = (free && count > 0).then(|| {
             let about = size((count as f64 * self.each).round() as i64);
             let to = if told.guest { " to the PC" } else { "" };
-            button("get-found", format!("Download {}{to} · about {about}", grouped(count as i64)))
-                .icon("download")
-                .busy(self.sending.is_some())
-                .on_click(cx.listener(|list, _, window, cx| list.get_found(window, cx)))
+            let words = format!("Download {}{to} · about {about}", grouped(count as i64));
+            let made = match tight {
+                true => icon_button("get-found", "download", words).backed(),
+                false => button("get-found", words).icon("download"),
+            };
+            made.busy(self.sending.is_some()).on_click(cx.listener(|list, _, window, cx| list.get_found(window, cx)))
         });
         let mark = told.through.clone().filter(|_| free && !told.offers.is_empty() && self.grid.width >= ROOM_FOR_MARK);
         let mark = mark.map(|mark| {
@@ -373,7 +378,9 @@ impl Episodes {
         row.children(words)
             .children(all)
             .when(!self.beside, |row| row.children(offers).children(get).children(mark))
-            .when(told.unsearched, |row| row.child(div().text_color(look.quiet).truncate().child(UNSEARCHED)))
+            .when(told.unsearched && (!tight || told.note.is_none()), |row| {
+                row.child(div().text_color(look.quiet).truncate().child(UNSEARCHED))
+            })
     }
 
     fn get_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {

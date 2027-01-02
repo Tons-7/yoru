@@ -3,9 +3,12 @@ use std::sync::Arc;
 use gpui::{App, Window};
 
 use crate::frame::{FullScreen, ReopenTab};
+use crate::here::alone;
 use crate::nav;
+use crate::parts::on_phone;
 use crate::player;
 use crate::rules::finding::{begins, says};
+use crate::rules::keys::FULL_WINDOW;
 use crate::state::fetching::{DownloadsNow, LocalFolders};
 use crate::state::places::Place;
 use crate::state::store::{self, Change};
@@ -55,7 +58,7 @@ fn scan(cx: &mut App) {
 }
 
 fn has_folders(cx: &App) -> bool {
-    store::known(&LocalFolders, cx).is_none_or(|local| !local.roots.is_empty())
+    !alone() && store::known(&LocalFolders, cx).is_none_or(|local| !local.roots.is_empty())
 }
 
 macro_rules! page {
@@ -138,18 +141,25 @@ const DEEDS: [Deed; 17] = [
     ),
     page!("history", "Go to History", "clock", "", "watched seen", Place::History(Default::default())),
     page!("statistics", "Go to Statistics", "chart-column", "", "stats time numbers", Place::Statistics),
-    page!(
-        "local",
-        concat!("Go to Files on ", here!()),
-        "folder",
-        "",
-        "local folders own",
-        Place::Local(Default::default())
-    ),
+    Deed {
+        fits: |_| !alone(),
+        ..page!(
+            "local",
+            if cfg!(target_os = "android") { "Go to Files on the PC" } else { concat!("Go to Files on ", here!()) },
+            "folder",
+            "",
+            "local folders own",
+            Place::Local(Default::default())
+        )
+    },
     page!("notices", "Go to Notifications", "bell", "", "alerts news", Place::Notifications),
     Deed {
         id: "scan",
-        words: concat!("Look for new files on ", here!()),
+        words: if cfg!(target_os = "android") {
+            "Look for new files on the PC"
+        } else {
+            concat!("Look for new files on ", here!())
+        },
         icon: "folder-open",
         keys: "",
         goes: false,
@@ -161,10 +171,10 @@ const DEEDS: [Deed; 17] = [
         id: "full",
         words: "Full screen",
         icon: "maximize",
-        keys: "F11",
+        keys: FULL_WINDOW,
         goes: false,
         more: "fullscreen window",
-        fits: |_| true,
+        fits: |_| !on_phone(),
         run: |window, cx| window.dispatch_action(Box::new(FullScreen), cx),
     },
     Deed {
@@ -174,7 +184,7 @@ const DEEDS: [Deed; 17] = [
         keys: "Ctrl Shift T",
         goes: false,
         more: "undo last",
-        fits: |_| true,
+        fits: |_| !on_phone(),
         run: |window, cx| window.dispatch_action(Box::new(ReopenTab), cx),
     },
 ];

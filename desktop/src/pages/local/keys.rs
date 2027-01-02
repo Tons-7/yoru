@@ -1,6 +1,6 @@
 use gpui::{App, Context, KeyDownEvent, Window};
 
-use super::list::{Line, ROW, forget_words};
+use super::list::{Line, forget_words};
 use super::{LocalFiles, PER_PAGE};
 use crate::nav;
 use crate::parts::layers::{self, At, Question};
@@ -62,7 +62,7 @@ impl LocalFiles {
     pub(super) fn go(&mut self, key: &str, shift: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(last) = self.files.len().checked_sub(1) else { return false };
         let now = self.at.and_then(|id| self.files.iter().position(|file| file.id == id)).unwrap_or(0);
-        let page = ((self.roll.room() / ROW).floor() as usize).max(2) - 1;
+        let page = ((self.roll.room() / self.row_tall()).floor() as usize).max(2) - 1;
         let to = match key {
             "up" => now.saturating_sub(1),
             "down" => (now + 1).min(last),
@@ -92,7 +92,7 @@ impl LocalFiles {
     }
 
     pub(super) fn first_file(&self) -> Option<i64> {
-        let line = self.roll.at(self.roll.scrolled() + ROW / 2.)?;
+        let line = self.roll.at(self.roll.scrolled() + self.row_tall() / 2.)?;
         let file = self.roll.lines[line..].iter().find_map(|line| match line {
             Line::File(at) => self.files.get(*at),
             _ => None,
@@ -176,6 +176,9 @@ impl LocalFiles {
         }
         let ids = self.ids();
         if self.picked.key(&event.keystroke, self.at.as_ref(), &ids) {
+            if all {
+                self.take_all(cx);
+            }
             self.rebuild(cx);
             return cx.stop_propagation();
         }

@@ -151,6 +151,10 @@ impl Seek {
         self.held.is_some()
     }
 
+    pub fn leave(&mut self) {
+        self.over = None;
+    }
+
     pub fn shown_part(&self) -> Option<f64> {
         self.held
     }
@@ -189,6 +193,9 @@ impl Seek {
     }
 
     fn menu(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.toucher.is_held() {
+            return;
+        }
         cx.stop_propagation();
         let (length, live) = {
             let core = self.core.read(cx);

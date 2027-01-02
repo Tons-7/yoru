@@ -12,7 +12,7 @@ use crate::images::picture;
 use crate::look::{self, Class, Look, Words, u};
 use crate::nav::{self, Spot, Top};
 use crate::pages::Page;
-use crate::pages::notices::strip::{Strip, Track, at, even};
+use crate::pages::notices::strip::{Back, Strip, Track, at, even};
 use crate::parts::button::button;
 use crate::parts::card::{CORNER, Tone, badge};
 use crate::parts::controls::{notice, skeleton};
@@ -69,7 +69,7 @@ pub struct People {
     whole: bool,
     told: bool,
     track: Track,
-    back_to: Option<f32>,
+    back_to: Back,
     focus: FocusHandle,
 }
 
@@ -218,7 +218,7 @@ impl People {
             whole: spot.note("about", cx) == "1",
             told: false,
             track,
-            back_to: (back < 0.).then_some(back),
+            back_to: Back::to(back),
             focus: cx.focus_handle(),
         };
         for (part, held) in page.parts.iter().enumerate() {
@@ -388,6 +388,7 @@ impl People {
                         .pt(u(4.))
                         .ml(u(-16.))
                         .flex()
+                        .flex_wrap()
                         .when(cut, |line| {
                             line.child(button("about-more", words).plain().opens(self.whole).on_click(turn))
                         })
@@ -529,16 +530,10 @@ impl People {
             .into_any_element()
     }
 
-    fn follow_scroll(&mut self, cx: &mut Context<Self>) {
-        if let Some(back) = self.back_to
-            && !self.sheet.name.is_empty()
-            && self.track.reaches(back)
-        {
-            self.track.place(back);
-            self.back_to = None;
-        }
+    fn follow_scroll(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.track.come_back(&mut self.back_to, !self.sheet.name.is_empty(), window);
         let offset = self.track.offset();
-        let (spot, waits) = (self.spot, self.back_to.is_some());
+        let (spot, waits) = (self.spot, self.back_to.waits());
         cx.defer(move |cx| {
             spot.top(Top { stage: false, scrolled: offset < 0. }, cx);
             if !waits {
@@ -586,7 +581,7 @@ fn draw(section: &Section, index: usize, grid: Grid, on: Option<bool>, look: &Lo
         .rounded(u(CORNER))
         .text_color(look.text)
         .hover(move |card| card.text_color(over))
-        .when(on == Some(false), |card| card.shadow(ring_card))
+        .when(on == Some(false), |card| card.aria_active_descendant().shadow(ring_card))
         .child(art)
         .child(div().pt(u(8.)).child(div().label_words().line_clamp(lines).text_ellipsis().child(card.name.clone())))
         .tooltip(tip(card.name.clone()));
@@ -610,7 +605,7 @@ fn draw(section: &Section, index: usize, grid: Grid, on: Option<bool>, look: &Lo
                 .small_words()
                 .text_color(look.muted)
                 .hover(move |link| link.text_color(over))
-                .when(on == Some(true), |link| link.shadow(ring_show))
+                .when(on == Some(true), |link| link.aria_active_descendant().shadow(ring_show))
                 .child(div().line_clamp(if more.is_empty() { 3 } else { 2 }).text_ellipsis().child(card.under.clone()))
                 .when(!more.is_empty(), |link| link.child(more));
             Some(clicks(link, show).test_support().into_any_element())
@@ -635,7 +630,7 @@ fn face(id: &'static str, index: usize, card: &Card, grid: Grid, on: bool, look:
         .rounded(u(12.))
         .bg(look.card)
         .when(look.outline > 0., |row| row.border_1().border_color(look.line))
-        .when(on, |row| row.shadow(ring))
+        .when(on, |row| row.aria_active_descendant().shadow(ring))
         .child(
             picture(card.image.clone().map(SharedString::from))
                 .from_top()
@@ -687,7 +682,7 @@ impl Render for People {
         let look = look::of(cx).clone();
         let space = Space::of(window);
         let state = self.learn(cx);
-        self.follow_scroll(cx);
+        self.follow_scroll(window, cx);
         let sheet = self.sheet.clone();
         let waits = matches!(state, State::Loading);
         let lit = takes_over("people-here", !waits, window, cx);

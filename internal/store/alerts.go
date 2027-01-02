@@ -15,20 +15,28 @@ type AlertShow struct {
 	NextAiringAt int64   `json:"nextAiringAt,omitempty"`
 	StartDate    string  `json:"startDate,omitempty"`
 	Because      string  `json:"because"`
+	ListStatus   string  `json:"listStatus,omitempty"`
+	Progress     int     `json:"progress"`
+	Score        int     `json:"score"`
+	ListKnown    bool    `json:"listKnown"`
+	Favourite    bool    `json:"favourite"`
 }
 
 func (s *Store) AlertShows(ctx context.Context) ([]AlertShow, error) {
 	mode := s.TitleMode(ctx, 0)
 	rows, err := s.r.QueryContext(ctx, `
 		SELECT c.id, coalesce(a.title_romaji, ''), a.title_english, a.cover_url, coalesce(a.status, ''),
-		       coalesce(a.next_episode, 0), coalesce(a.next_airing_at, 0), coalesce(a.start_date, ''), `+followColumns("c.id")+`
+		       coalesce(a.next_episode, 0), coalesce(a.next_airing_at, 0), coalesce(a.start_date, ''),
+		       coalesce(l.status, ''), coalesce(l.progress, 0), coalesce(l.score, 0),
+		       EXISTS (SELECT 1 FROM user_anime u WHERE u.anime_id = c.id AND u.favourite = 1), `+followColumns("c.id")+`
 		FROM (
 			SELECT anime_id AS id FROM follow
 			UNION SELECT anime_id FROM list_entry WHERE status IN ('CURRENT', 'REPEATING')
 			UNION SELECT anime_id FROM anime_pref
 			      WHERE key = 'autodownload.enabled' AND value = 'true' OR key = 'autodownload.want' AND value <> ''
 		) c
-		LEFT JOIN anime a ON a.id = c.id`)
+		LEFT JOIN anime a ON a.id = c.id
+		LEFT JOIN list_entry l ON l.anime_id = c.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -36,14 +44,15 @@ func (s *Store) AlertShows(ctx context.Context) ([]AlertShow, error) {
 	out := []AlertShow{}
 	for rows.Next() {
 		var (
-			show                     AlertShow
+			show                     = AlertShow{ListKnown: true}
 			romaji                   string
 			english                  *string
 			followed                 int
 			status, mute, auto, want string
 		)
 		if err := rows.Scan(&show.AnimeID, &romaji, &english, &show.Cover, &show.Status, &show.NextEpisode,
-			&show.NextAiringAt, &show.StartDate, &followed, &status, &mute, &auto, &want); err != nil {
+			&show.NextAiringAt, &show.StartDate, &show.ListStatus, &show.Progress, &show.Score, &show.Favourite,
+			&followed, &status, &mute, &auto, &want); err != nil {
 			return nil, err
 		}
 		state := followState(followed == 1, status, mute, auto, want)

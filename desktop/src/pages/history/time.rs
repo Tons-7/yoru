@@ -22,6 +22,7 @@ pub struct Time {
     picked: Option<usize>,
     open: bool,
     pub narrow: bool,
+    pub flat: bool,
     focus: FocusHandle,
 }
 
@@ -37,7 +38,8 @@ fn walked(key: &str, at: usize, last: usize) -> Option<usize> {
 
 impl Time {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        Self { told: watch(TimeWatched, cx), picked: None, open: false, narrow: false, focus: cx.focus_handle() }
+        let (told, focus) = (watch(TimeWatched, cx), cx.focus_handle());
+        Self { told, picked: None, open: false, narrow: false, flat: false, focus }
     }
 
     pub fn again(&self, cx: &mut Context<Self>) {
@@ -214,11 +216,17 @@ impl Render for Time {
         }
         let words = format!("Last 7 days: {} · {} finished", hours(told.week_seconds), episodes_of(told.episodes));
         let over = look.hover_row;
+        let (flat, open) = (self.flat, self.open && !self.flat);
+        let sign = match (flat, open) {
+            (true, _) => "chevron-right",
+            (_, true) => "chevron-up",
+            _ => "chevron-down",
+        };
         let line = div()
             .id("time-line")
             .role(Role::Button)
             .aria_label(SharedString::from(words.clone()))
-            .aria_expanded(self.open)
+            .when(!flat, |line| line.aria_expanded(open))
             .tab_index(0)
             .h(u(44.))
             .px(u(16.))
@@ -233,15 +241,19 @@ impl Render for Time {
                 let ring = ring(&look);
                 move |line| line.shadow(ring)
             })
-            .on_click(cx.listener(|time, _, _, cx| {
+            .on_click(cx.listener(|time, _, window, cx| {
+                if time.flat {
+                    nav::open(Place::Statistics, window, cx);
+                    return;
+                }
                 time.open = !time.open;
                 cx.notify();
             }))
             .child(div().flex_1().min_w_0().truncate().label_words().text_color(look.text).child(words))
-            .child(icon(if self.open { "chevron-up" } else { "chevron-down" }).size(u(16.)).text_color(look.muted))
+            .child(icon(sign).size(u(16.)).text_color(look.muted))
             .test_support();
-        let whole = self.open.then(|| div().pt(u(8.)).child(self.whole(&told, window, cx)));
-        shell.child(line).child(settle("time-whole", self.open, div().children(whole)))
+        let whole = open.then(|| div().pt(u(8.)).child(self.whole(&told, window, cx)));
+        shell.child(line).child(settle("time-whole", open, div().children(whole)))
     }
 }
 

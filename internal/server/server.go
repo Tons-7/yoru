@@ -126,6 +126,7 @@ type Server struct {
 	pairMu sync.Mutex
 	pairs  map[string]*pairing
 	paired map[string]*pairing
+	carry  carrying
 
 	togetherMu    sync.Mutex
 	rooms         map[string]*togetherRoom
@@ -141,6 +142,7 @@ type Server struct {
 	undos         undoList
 	changing      changeWatch
 
+	starts       leaving
 	tvMu         sync.Mutex
 	tvHolds      map[*transcode.Session]bool
 	tvOpens      map[string]*tvOpen
@@ -264,20 +266,24 @@ func New(d Deps) *Server {
 		tvSeen:       map[string]*tvWatch{},
 		pageReported: map[string]time.Time{},
 		pageOn:       map[string]time.Time{},
-		tvs:          tvSet{find: tv.Find, play: tv.Play, home: tv.Home},
+		tvs:          tvSet{play: tv.Play, home: tv.Home},
 		began:        time.Now(),
-		jimaku:      jimaku.New(),
+		jimaku:       jimaku.New(),
 		jimakuFiles:  map[string]jimakuListing{},
 	}
+	s.tvs.find = func(ctx context.Context) []tv.Device { return tv.Find(ctx, s.converts()) }
+	s.tvs.grow = s.subtitlesGrow
 	s.downloader.WhenArrived(s.watchedArrived)
 	s.store.SkipInUpNext(s.onAPage)
 	if s.playback != nil {
 		s.playback.WithSkipFinder(s.findSkipsSoon).WithStreams(s.streaming)
 	}
 	s.refreshPinned()
+	s.getAppParts(context.Background())
 	if s.jobs != nil && s.deps != nil {
-		s.jobs.Add(jobs.Job{Name: "pinned-tools", Every: 15 * time.Minute, Run: func(context.Context) error {
+		s.jobs.Add(jobs.Job{Name: "pinned-tools", Every: 15 * time.Minute, Run: func(ctx context.Context) error {
 			s.refreshPinned()
+			s.getAppParts(ctx)
 			return nil
 		}})
 	}
@@ -288,6 +294,9 @@ func New(d Deps) *Server {
 func (s *Server) watchedArrived(ctx context.Context, id string) bool {
 	if s.playback.OutsideArriving(ctx, id) {
 		return false
+	}
+	if rec, onTV := s.fileOnTV(id); onTV {
+		return s.torrentWhole(ctx, rec)
 	}
 	if s.streams == nil {
 		return true
@@ -310,10 +319,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/library", s.library)
 	mux.HandleFunc("GET /api/library/counts", s.libraryCounts)
 	mux.HandleFunc("GET /api/library/all", s.wholeLibrary)
-	mux.HandleFunc("POST /api/library/many", s.changeMany)
 	mux.HandleFunc("GET /api/art/{id}", s.art)
 	mux.HandleFunc("GET /api/changes", s.changes)
-	mux.HandleFunc("GET /api/episodes/states", s.episodeStates)
 	mux.HandleFunc("GET /api/library/export", s.exportLibrary)
 	mux.HandleFunc("POST /api/library/import", s.importLibrary)
 	mux.HandleFunc("GET /api/episodes/downloads", s.downloadEpisodeFacts)
@@ -354,7 +361,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/local/forget", s.forgetMissing)
 	mux.HandleFunc("GET /api/local/{id}/stream", s.localStream)
 	mux.HandleFunc("GET /api/network", hostOnly(s.network))
+	mux.HandleFunc("GET /api/old-window", hostOnly(s.oldWindow))
 	mux.HandleFunc("POST /api/stream/external", s.externalLink)
+	mux.HandleFunc("GET /api/stream/external", hostOnly(s.externalNow))
 	mux.HandleFunc("POST /api/stream/{id}/cast", s.castLink)
 	mux.HandleFunc("POST /api/stream/{id}/tv", s.tvWaits)
 	mux.HandleFunc("GET /api/tv", s.listTVs)
@@ -393,12 +402,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/update/download", hostOnly(s.updateDownload))
 	mux.HandleFunc("POST /api/update/restart", hostOnly(s.updateRestart))
 	mux.HandleFunc("GET /api/auth/login", hostOnly(s.authLogin))
+	mux.HandleFunc("POST /api/auth/cancel", hostOnly(s.authCancel))
 	mux.HandleFunc("POST /api/auth/logout", hostOnly(s.authLogout))
 	mux.HandleFunc("POST /api/auth/token", hostOnly(s.authToken))
 	mux.HandleFunc("GET /callback", s.signInOnly(s.authCallback))
+	mux.HandleFunc("POST /callback", s.signInOnly(s.authReturned))
 	mux.HandleFunc("GET /signed-in/{provider}", s.signInOnly(s.signedIn))
 	mux.HandleFunc("POST /api/sync", s.sync)
 	mux.HandleFunc("POST /api/play", s.play)
+	mux.HandleFunc("POST /api/play/left", s.leavePlay)
 	mux.HandleFunc("POST /api/play/automatic", s.playAutomatic)
 	mux.HandleFunc("GET /api/play/stage", s.playStage)
 	mux.HandleFunc("GET /api/play/again", s.lookAgain)
@@ -443,6 +455,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/download", s.download)
 	mux.HandleFunc("POST /api/download/episodes", s.downloadEpisodes)
 	mux.HandleFunc("POST /api/download/release", s.downloadRelease)
+	mux.HandleFunc("POST /api/download/later", s.downloadLater)
+	mux.HandleFunc("DELETE /api/download/later/{anime}", s.dropLater)
 	mux.HandleFunc("GET /api/download/queue", s.downloadQueue)
 	mux.HandleFunc("POST /api/download/queue/now", s.prioritiseQueued)
 	mux.HandleFunc("POST /api/download/queue/pause", s.pauseQueue)
@@ -542,6 +556,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/pair", s.pairApprove)
 	mux.HandleFunc("POST /api/pair/ask", s.pairAsk)
 	mux.HandleFunc("GET /api/pair/wait", s.pairWait)
+	mux.HandleFunc("POST /api/carry/ask", s.carryAsked)
+	mux.HandleFunc("POST /api/carry/key", s.carryMet)
+	mux.HandleFunc("POST /api/carry/wait", s.carryWaited)
+	mux.HandleFunc("POST /api/carry/give", s.carryGiven)
+	mux.HandleFunc("GET /api/carry", hostOnly(s.carryNow))
+	mux.HandleFunc("POST /api/carry", hostOnly(s.carryStart))
+	mux.HandleFunc("DELETE /api/carry", hostOnly(s.carryCancel))
+	mux.HandleFunc("POST /api/carry/apply", hostOnly(s.carryApply))
 	mux.HandleFunc("GET /api/access/https", hostOnly(s.accessHTTPS))
 	mux.HandleFunc("POST /api/access/https", hostOnly(s.setAccessHTTPS))
 	mux.HandleFunc("POST /api/access/https/check", hostOnly(s.checkAccessHTTPS))

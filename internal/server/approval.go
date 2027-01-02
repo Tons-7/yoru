@@ -109,13 +109,25 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusForbidden)
-		w.Write([]byte(waitingPage(status, name)))
+		link := ""
+		if address := s.appAddress(r); address != "" && status == store.DevicePending {
+			link = appLink(address, "")
+		}
+		w.Write([]byte(waitingPage(status, name, link)))
 	default:
-		send(w, http.StatusForbidden, map[string]any{
-			"error": "this device is waiting for the host to accept it", "approval": cmp.Or(status, "needed"),
-		})
+		send(w, http.StatusForbidden, map[string]any{"error": notAdmitted(status), "approval": cmp.Or(status, "needed")})
 	}
 	return false
+}
+
+func notAdmitted(status string) string {
+	switch status {
+	case store.DeviceDenied:
+		return "The host declined this device. They can remove it in Settings to let it ask again."
+	case "full":
+		return "Too many devices are waiting. Ask the host to clear the list."
+	}
+	return "this device is waiting for the host to accept it"
 }
 
 func (s *Server) requestAccess(w http.ResponseWriter, r *http.Request, id, name string) string {
@@ -205,7 +217,7 @@ func deviceName(ua string) string {
 		return ""
 	}
 	system := pick("Android", "Android", "iPhone", "iPhone", "iPad", "iPad", "Windows", "Windows",
-		"Mac OS X", "Mac", "CrOS", "ChromeOS", "Linux", "Linux")
+		"Mac", "Mac", "CrOS", "ChromeOS", "Linux", "Linux")
 	browser := pick("Yoru/", "Yoru app",
 		"Firefox", "Firefox", "Edg", "Edge", "OPR", "Opera", "SamsungBrowser", "Samsung Internet",
 		"Chrome", "Chrome", "Safari", "Safari")
@@ -356,7 +368,12 @@ func (s *Server) removeDevice(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, map[string]any{"removed": true})
 }
 
-func waitingPage(status, name string) string {
+func waitingPage(status, name, link string) string {
+	app := ""
+	if link != "" {
+		app = `<p id="app"><a href="` + html.EscapeString(link) + `">Use the Yoru app instead</a></p>
+<script>if(!navigator.maxTouchPoints)document.getElementById('app').hidden=true</script>`
+	}
 	title, detail := "Waiting for the host", "Ask the person running Yoru to accept this device. This page opens Yoru as soon as they do."
 	changed := `s&&s!=='` + status + `'`
 	switch status {
@@ -374,7 +391,10 @@ html{scrollbar-width:thin;scrollbar-color:#1e212a #0b0c10}
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0c10;color:#d6dbe6;font:16px/1.5 system-ui,sans-serif}
 main{max-width:22rem;padding:2rem;text-align:center}h1{font-size:1.25rem;margin:0 0 .5rem}p{margin:0;color:#8b93a7}
 code{display:inline-block;margin-top:1rem;padding:.25rem .6rem;border-radius:.4rem;background:#151822;color:#d6dbe6}
-</style></head><body><main><h1>` + title + `</h1><p>` + detail + `</p><code>` + html.EscapeString(name) + `</code></main>
+a{display:inline-flex;align-items:center;min-height:44px;margin-top:1rem;color:#d6dbe6}a:focus-visible{outline:2px solid #fff;outline-offset:3px}
+</style></head><body><main><h1>` + title + `</h1><p>` + detail + `</p><code>` + html.EscapeString(name) + `</code>` + app + `</main>
 <script>setInterval(async()=>{try{const r=await fetch('/api/access/me',{cache:'no-store'});if(r.status===401)return location.reload();
-const s=(await r.json()).status;if(` + changed + `)location.reload()}catch{}},3000)</script></body></html>`
+const s=(await r.json()).status;if(!(` + changed + `))return;
+const u=new URL(location.href),t=u.searchParams.get('token');if(s!=='approved'||!t)return location.reload();
+try{localStorage.setItem('yoru.token',t)}catch{}u.searchParams.delete('token');location.replace(u)}catch{}},3000)</script></body></html>`
 }

@@ -4,10 +4,11 @@ use gpui_kit::TestSupportExt as _;
 
 use super::guide::{self, AFTER, Choice, GB, NAMES, PICTURE, SOUND, STEPS, chosen, name};
 use super::{Setup, Told, badge, passed, picks, sign};
+use crate::here::alone;
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::pages::settings::shared::{How, bar, commit, panel, part, piece, row, set};
-use crate::pages::settings::{own, pc};
+use crate::pages::settings::{carry, own, pc};
 use crate::parts::button::button;
 use crate::parts::card::Tone;
 use crate::parts::controls::{notice, segments, setting_group, setting_row};
@@ -34,6 +35,11 @@ fn muted(words: impl Into<SharedString>, cx: &App) -> Div {
 
 fn heading(words: &'static str, cx: &App) -> Div {
     div().label_words().text_color(look::of(cx).text).child(words)
+}
+
+fn wrong(id: &str, cx: &App) -> Option<Div> {
+    let words = own::fault(id, cx)?;
+    Some(div().small_words().text_color(look::of(cx).bad).child(words))
 }
 
 fn titled(words: &'static str, below: AnyElement, cx: &App) -> Div {
@@ -109,9 +115,8 @@ impl Setup {
                 commit("notify.releases", told, &ground, cx);
             }
         });
-        let all =
-            div().flex().flex_col().gap(u(8.)).child(heading(title, cx)).child(made).child(muted(value.about, cx));
-        self.follow.hold(id, all, cx)
+        let all = div().flex().flex_col().gap(u(8.)).child(heading(title, cx)).child(made);
+        self.follow.hold(id, all.children(wrong(id, cx)).child(muted(value.about, cx)), cx)
     }
 
     fn part(&self, it: &Component, setup: &Told, cx: &App) -> crate::parts::controls::SettingRow {
@@ -127,7 +132,7 @@ impl Setup {
         };
         let size = if it.present || it.size.is_empty() { String::new() } else { format!(" {}.", it.size) };
         let id = SharedString::from(format!("pick-{}", it.name));
-        let made = setting_row(id.clone(), title).help(format!("{about}{size}")).below(self.follow.row(id, cx));
+        let made = setting_row(id.clone(), title).help(format!("{about}{size}")).beneath(self.follow.row(id, cx));
         let progress = guide::progress(setup, &it.name);
         if it.present || !it.manual.is_empty() || progress.is_some_and(|it| guide::moving(it.stage)) {
             return match part(&it.name, setup, cx) {
@@ -180,7 +185,8 @@ impl Setup {
     fn welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(setup) = self.told(cx) else { return column().child(muted("Loading…", cx)) };
         let look = look::of(cx).clone();
-        let points = POINTS.map(|(sign, title, about)| {
+        let points = POINTS.into_iter().filter(|(sign, ..)| !alone() || *sign != "smartphone");
+        let points = points.map(|(sign, title, about)| {
             div().flex().items_center().gap(u(14.)).child(badge(sign, look.tint, look.on_tint)).child(
                 div()
                     .flex_1()
@@ -191,25 +197,34 @@ impl Setup {
         });
         column()
             .children(warning(&setup).map(|words| notice("setup-warning", Tone::Wait, words)))
-            .when(on_phone(), |all| {
-                all.child(
-                    setting_group("").row(
-                        setting_row("setup-pc", "Yoru on your PC?")
-                            .help("Use its list and episodes here instead of starting fresh.")
-                            .control(button("setup-pc-open", "Connect").on_click(|_, window, cx| pc::open(window, cx))),
-                    ),
-                )
-            })
+            .when(on_phone(), |all| all.child(heading("Yoru on your PC too?", cx)).child(self.with_the_pc(cx)))
             .children(points)
-            .child(self.parts(&setup, cx))
+            .children((!guide::parts(&setup).is_empty()).then(|| self.parts(&setup, cx)))
+            .when(!on_phone(), |all| all.child(self.rows(&[carry::ROW], window, cx)))
             .child(self.rows(&["restore-backup"], window, cx))
+    }
+
+    fn with_the_pc(&self, cx: &App) -> impl IntoElement + use<> {
+        let watch = setting_row("setup-pc", "Watch from the PC")
+            .help("The PC keeps the list and the episodes, and has to be on.")
+            .beneath(self.follow.row("setup-pc", cx))
+            .control(button("setup-pc-open", "Connect").on_click(|_, window, cx| pc::open(window, cx)));
+        let copy = setting_row("setup-copy", "Copy its setup to this device")
+            .help("Its sites, AniList, settings and list, once. This device then works without the PC.")
+            .beneath(self.follow.row("setup-copy", cx))
+            .control(
+                button("setup-copy-open", "Copy")
+                    .name("Copy the PC's setup to this device")
+                    .on_click(|_, window, cx| carry::open(window, cx)),
+            );
+        setting_group("").rows([watch, copy])
     }
 
     fn sources(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         column()
             .children(self.panel("release-sites", window, cx))
-            .child(heading("Anime you already have", cx))
-            .children(self.panel("local-folders", window, cx))
+            .children((!alone()).then(|| heading("Anime you already have", cx)))
+            .children(if alone() { None } else { self.panel("local-folders", window, cx) })
     }
 
     fn account(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -244,10 +259,11 @@ impl Setup {
                 commit("playback.autonext", if on { "true" } else { "false" }, &ground, cx);
             },
         );
-        let skip = skip.below(self.follow.row("skip-both", cx));
-        let next = next.below(self.follow.row("next-by-itself", cx));
+        let skipping = own::fault("playback.autoskip_op", cx).or_else(|| own::fault("playback.autoskip_ed", cx));
+        let skip = skip.error(skipping).beneath(self.follow.row("skip-both", cx));
+        let next = next.error(own::fault("playback.autonext", cx)).beneath(self.follow.row("next-by-itself", cx));
         column()
-            .child(self.question("audio.prefer", "Sound", &SOUND, cx))
+            .child(self.question("audio.prefer", "Audio", &SOUND, cx))
             .child(self.question("quality.prefer", "Picture", &PICTURE, cx))
             .child(self.question("display.titles", "Show names in", &NAMES, cx))
             .child(setting_group("").rows([skip, next]))
@@ -270,6 +286,7 @@ impl Setup {
             .gap(u(8.))
             .child(heading("Room for watched episodes, in GB", cx))
             .child(made)
+            .children(wrong(id, cx))
             .child(muted(about, cx))
     }
 
@@ -282,8 +299,11 @@ impl Setup {
     }
 
     fn computer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let ids = ["window.on_close", "start-at-sign-in", "start-menu", "notify.enabled", "update.auto"];
-        column().child(self.rows(&ids, window, cx))
+        let ids: &[&str] = match on_phone() {
+            true => &["notify.enabled", "downloads.on_mobile_data"],
+            false => &["window.on_close", "start-at-sign-in", "start-menu", "notify.enabled", "update.auto"],
+        };
+        column().child(self.rows(ids, window, cx))
     }
 
     fn told_card(&self, step: Step, note: guide::Note, cx: &App) -> impl IntoElement + use<> {
@@ -320,7 +340,7 @@ impl Setup {
                     .min_w_0()
                     .child(div().tiny_words().text_color(look.muted).child(name(step)))
                     .child(div().strong_words().text_color(look.text).truncate().child(note.value))
-                    .child(div().small_words().text_color(about_ink).truncate().child(about)),
+                    .child(div().small_words().text_color(about_ink).child(about)),
             )
             .when(warns, |card| card.child(div().label_words().text_color(look.wait).child("Fix")))
             .test_support()
@@ -361,12 +381,25 @@ impl Setup {
         });
         let trouble = told.as_ref().and_then(|setup| guide::player_trouble(setup));
         let trouble = trouble.map(|why| self.follow.hold("trouble-line", notice("setup-player", Tone::Bad, why), cx));
+        let lost: Vec<String> = told.iter().flat_map(|setup| guide::failed_others(setup)).collect();
+        let lost = (!lost.is_empty()).then(|| {
+            let words = if lost.len() == 1 { "A part didn't download." } else { "Some parts didn't download." };
+            let again = button("parts-again", "Try again").on_click(move |_, _, cx| {
+                for name in &lost {
+                    super::fetch(name.clone(), cx);
+                }
+            });
+            self.follow.hold("parts-line", notice("setup-parts", Tone::Wait, words).button(again), cx)
+        });
         column()
             .children(going)
             .children(trouble)
+            .children(lost)
             .child(div().flex().flex_col().gap(u(8.)).children(cards))
-            .child(heading("Watch on your phone or TV too", cx))
-            .child(self.rows(&["allow-devices"], window, cx))
+            .when(!alone(), |all| {
+                let devices = self.rows(&["allow-devices"], window, cx);
+                all.child(heading("Watch on your phone or TV too", cx)).child(devices)
+            })
             .children(wall)
             .children(code)
     }

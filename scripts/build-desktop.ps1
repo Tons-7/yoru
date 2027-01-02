@@ -37,6 +37,8 @@ try {
 
 $built = Join-Path $TargetDir 'release\yoru-desktop.exe'
 if (-not (Test-Path $built)) { Fail "yoru-desktop.exe not found at $built" }
+$inside = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($built))
+if ($inside.IndexOf('VCRUNTIME140', [StringComparison]::OrdinalIgnoreCase) -ge 0) { Fail 'the app needs the Visual C++ runtime, which many PCs lack; desktop/.cargo/config.toml should build it in' }
 if ($Version) {
     $told = (& $built --version | Out-String).Trim()
     if ($told -ne $Version) { Fail "the app says it is version '$told', not $Version" }

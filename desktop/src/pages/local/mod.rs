@@ -10,15 +10,15 @@ use gpui::prelude::*;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, Modifiers, Subscription, Task, Window};
 
 use self::assign::{Assign, Over};
-use self::list::{LAST, Line, MORE, ROW};
+use self::list::{LAST, Line, MORE, ROW, TWO_LINES};
 use super::Page;
-use super::library::roll::{self, Roll};
+use super::library::roll::{self, Roll, Tuck};
 use super::library::views::{self, View};
 use crate::actions::Picked;
 use crate::nav::Spot;
 use crate::parts::glide::Glide;
 use crate::parts::moves::{Moves, Places};
-use crate::parts::{Space, below, layers};
+use crate::parts::{NARROW, Space, below, layers, on_phone};
 use crate::server::library::{LocalFile, LocalKind, Page as Paged};
 use crate::server::live::Stale;
 use crate::state::fetching::{AccessNow, LocalFiles as Files, LocalFolders};
@@ -68,8 +68,10 @@ pub struct LocalFiles {
     waiting: Task<()>,
     restore: Option<f32>,
     scrolled: f32,
+    tuck: Tuck,
     failed: bool,
     asking: bool,
+    taking_all: bool,
     _doubt: Task<()>,
 }
 
@@ -128,8 +130,10 @@ impl LocalFiles {
             waiting: Task::ready(()),
             restore: Some(spot.scroll(cx).offset).filter(|offset| *offset > 0.),
             scrolled: 0.,
+            tuck: Tuck::default(),
             failed: false,
             asking: false,
+            taking_all: false,
             _doubt: doubt,
         }
     }
@@ -170,12 +174,35 @@ impl LocalFiles {
         self.assign.as_ref().filter(|open| open.file == file).map(|open| &open.view)
     }
 
+    fn row_tall(&self) -> f32 {
+        if self.width() < NARROW { TWO_LINES } else { ROW }
+    }
+
+    fn take_all(&mut self, cx: &mut Context<Self>) {
+        let ids = self.ids();
+        self.picked.all(&ids);
+        self.taking_all = self.more_there();
+        self.want_more(cx);
+        self.rebuild(cx);
+    }
+
+    fn take_more(&mut self, cx: &mut Context<Self>) {
+        if !self.picked.on {
+            self.taking_all = false;
+            return;
+        }
+        let ids = self.ids();
+        self.picked.all(&ids);
+        self.taking_all = self.more_there();
+        self.want_more(cx);
+    }
+
     fn want_more(&mut self, cx: &mut Context<Self>) {
         let whole = self.told.last().and_then(|page| page.as_ref()).is_some_and(|page| page.has_more);
         if !whole || self.told.len() != self.pages.len() || self.pages.len() >= MOST_PAGES {
             return;
         }
-        if self.roll.scrolled() + self.roll.room() * 3. > self.roll.end() {
+        if self.taking_all || self.roll.scrolled() + self.roll.room() * 3. > self.roll.end() {
             self.pages.push(watch(self.ask_of(self.pages.len() + 1), cx));
             let (spot, pages) = (self.spot, self.pages.len().to_string());
             cx.defer(move |cx| spot.keep("pages", &pages, cx));
@@ -191,6 +218,8 @@ impl LocalFiles {
 
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.see_scan(cx);
+        let stuck = self.pages.last().is_some_and(|page| matches!(page.look(cx), Look::Failed(_) | Look::Away));
+        self.taking_all &= !stuck;
         self.want_more(cx);
         let told: Told = self.pages.iter().map(|page| page.data(cx)).collect();
         let space = (Space::of(window), f32::from(window.rem_size()));
@@ -207,6 +236,9 @@ impl LocalFiles {
         if !same(&self.told, &told) {
             self.told = told;
             self.learn();
+            if self.taking_all {
+                self.take_more(cx);
+            }
         }
         self.space = Some(space);
         self.stale = false;
@@ -253,10 +285,11 @@ impl LocalFiles {
             lines.push(Line::End);
         }
         let open = self.assign.as_ref().map(|open| (open.file, open.view.read(cx).tall() + 1.));
+        let row = self.row_tall();
         let tall = |line: &Line| match line {
             Line::File(at) => {
                 let id = self.files.get(*at).map(|file| file.id);
-                ROW + open.filter(|(file, _)| Some(*file) == id).map_or(0., |(_, tall)| tall)
+                row + open.filter(|(file, _)| Some(*file) == id).map_or(0., |(_, tall)| tall)
             }
             Line::More => MORE,
             Line::End => LAST + self.below + if self.picked.on { PICKING } else { 0. },
@@ -297,6 +330,7 @@ impl LocalFiles {
         self.at = Some(id);
         let ids = self.ids();
         if self.picked.click(&id, held.control || held.platform, held.shift, &ids) {
+            self.taking_all = false;
             self.rebuild(cx);
         }
         cx.notify();
@@ -400,6 +434,9 @@ impl LocalFiles {
 
     fn tell_scroll(&mut self, cx: &mut Context<Self>) {
         let seen = self.roll.scrolled().max(0.);
+        let last = (self.roll.end() - self.roll.room()).max(0.);
+        let folds = on_phone() && self.loaded() && !self.picked.on;
+        self.tuck = if folds { self.tuck.follow(seen, last) } else { Tuck::open(seen) };
         if self.restore.is_none() && self.loaded() && (self.scrolled - seen).abs() > 0.5 {
             self.scrolled = seen;
             let spot = self.spot;

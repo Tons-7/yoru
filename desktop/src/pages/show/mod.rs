@@ -276,6 +276,10 @@ impl Show {
         (self.aim, self.back) = (None, None);
     }
 
+    fn drop_old_aim(&mut self) {
+        self.aim.take_if(|aim| Instant::now() >= aim.until);
+    }
+
     pub fn sees(&mut self, seen: Seen, offset: f32, cx: &mut Context<Self>) {
         for part in &seen.near {
             self.near(*part, cx);
@@ -283,6 +287,7 @@ impl Show {
         if self.arrived() {
             self.spot.scrolled_to(Scroll { row: 0, offset }, cx);
         }
+        self.drop_old_aim();
         let current = self.aim.as_ref().map(|aim| aim.part).or(seen.current);
         let seen = Seen { current, ..seen };
         if self.seen != seen {
@@ -295,6 +300,7 @@ impl Show {
         if self.back.is_some() {
             return self.put_back(window, cx);
         }
+        self.drop_old_aim();
         if self.aim.is_some() {
             return self.to_aim(window, cx);
         }

@@ -145,7 +145,9 @@ unsafe extern "C" {
     fn yv_read(media: *mut c_void, out: *mut *mut c_void, stream: *mut c_int, why: *mut c_char, room: c_int) -> c_int;
     fn yv_seek(media: *mut c_void, seconds: f64, why: *mut c_char, room: c_int) -> c_int;
     fn yv_packet_at(media: *const c_void, packet: *const c_void) -> f64;
+    fn yv_packet_lasts(media: *const c_void, packet: *const c_void) -> f64;
     fn yv_packet_size(packet: *const c_void) -> c_int;
+    fn yv_packet_key(packet: *const c_void) -> c_int;
     fn yv_packet_free(packet: *mut c_void);
     fn yv_decoder_new(
         out: *mut *mut c_void,
@@ -159,7 +161,8 @@ unsafe extern "C" {
     fn yv_send(decoder: *mut c_void, packet: *const c_void) -> c_int;
     fn yv_receive(decoder: *mut c_void, out: *mut *mut c_void) -> c_int;
     fn yv_flush(decoder: *mut c_void);
-    fn yv_look(decoder: *const c_void, frame: *mut *mut c_void, out: *mut Look) -> c_int;
+    fn yv_hurry(decoder: *mut c_void, hurries: c_int);
+    fn yv_look(decoder: *mut c_void, frame: *mut *mut c_void, out: *mut Look) -> c_int;
     fn yv_frame_at(decoder: *const c_void, frame: *const c_void) -> f64;
     fn yv_frame_free(frame: *mut c_void);
     fn yv_frame_channels(frame: *const c_void) -> c_int;
@@ -354,6 +357,10 @@ impl Media {
         unsafe { yv_packet_at(self.raw.as_ptr(), packet.0.as_ptr()) }
     }
 
+    pub fn end_of(&self, packet: &Packet) -> f64 {
+        self.time_of(packet) + unsafe { yv_packet_lasts(self.raw.as_ptr(), packet.0.as_ptr()) }
+    }
+
     pub fn seek(&mut self, seconds: f64) -> Result<()> {
         let mut why = Words::new();
         match unsafe { yv_seek(self.raw.as_ptr(), seconds, why.0.as_mut_ptr(), WORDS as c_int) } {
@@ -418,6 +425,10 @@ impl Packet {
     pub fn size(&self) -> usize {
         unsafe { yv_packet_size(self.0.as_ptr()) }.max(0) as usize
     }
+
+    pub fn is_key(&self) -> bool {
+        unsafe { yv_packet_key(self.0.as_ptr()) != 0 }
+    }
 }
 
 impl Drop for Packet {
@@ -443,6 +454,10 @@ impl Decoder {
 
     pub fn flush(&mut self) {
         unsafe { yv_flush(self.0.as_ptr()) }
+    }
+
+    pub fn hurry(&mut self, hurries: bool) {
+        unsafe { yv_hurry(self.0.as_ptr(), hurries.into()) }
     }
 
     pub fn time_of(&self, frame: &Frame) -> Option<f64> {

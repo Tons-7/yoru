@@ -48,14 +48,21 @@ func AtSignIn(exe string) (bool, error) {
 	return strings.EqualFold(registered(), signInCommand(exe)), nil
 }
 
-func FollowMove(exe string) (bool, error) {
+func FollowMove(exe string) (bool, error) { return follow(exe, stale) }
+
+func Moved(from, to string) error {
+	_, err := follow(to, func(named string) bool { return strings.EqualFold(named, from) })
+	return err
+}
+
+func follow(exe string, left func(string) bool) (bool, error) {
 	k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
 		return false, nil
 	}
 	defer k.Close()
 	v, _, err := k.GetStringValue(runName)
-	if err != nil || !stale(entryExe(v)) {
+	if err != nil || !left(entryExe(v)) {
 		return false, nil
 	}
 	return true, k.SetStringValue(runName, signInCommand(exe))

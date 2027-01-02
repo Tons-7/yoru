@@ -37,11 +37,7 @@ impl Place {
     fn covers(&self, (width, height): (u32, u32)) -> bool {
         let Bounds { origin, size } = self.bounds.get();
         let ends = (origin.x.0 + size.width.0, origin.y.0 + size.height.0);
-        self.shown.get()
-            && origin.x.0 <= 0
-            && origin.y.0 <= 0
-            && ends.0 >= width as i32
-            && ends.1 >= height as i32
+        self.shown.get() && origin.x.0 <= 0 && origin.y.0 <= 0 && ends.0 >= width as i32 && ends.1 >= height as i32
     }
 }
 
@@ -96,14 +92,19 @@ impl Page {
         Ok(Self { renderer: above.new_sharing_atlas(&glass, config)?, pixels, shown: false, _glass: glass })
     }
 
-    fn show(&mut self, shown: bool, pixels: (u32, u32)) {
+    fn fit(&mut self, pixels: (u32, u32)) {
         if self.pixels != pixels {
             self.renderer.update_drawable_size(size(DevicePixels(pixels.0 as i32), DevicePixels(pixels.1 as i32)));
-        } else if self.shown == shown {
-            return;
+            self.pixels = pixels;
+            self.lay();
         }
-        (self.pixels, self.shown) = (pixels, shown);
-        self.lay();
+    }
+
+    fn show(&mut self, shown: bool) {
+        if self.shown != shown {
+            self.shown = shown;
+            self.lay();
+        }
     }
 
     fn lay(&self) {
@@ -128,6 +129,7 @@ pub struct Under {
     base: Cell<Option<CompositionSurfaceId>>,
     films: RefCell<Vec<Weak<Place>>>,
     page: RefCell<Option<Page>>,
+    torn: Cell<bool>,
 }
 
 impl Under {
@@ -153,7 +155,8 @@ impl Under {
             let handle = film.platform_handle().ok().and_then(|handle| handle.downcast::<RawWindowHandle>().ok());
             let order = at as i32 - count;
             for place in self.films() {
-                let same = handle.is_some() && place.glass.window_handle().ok().map(|own| own.as_raw()) == handle.as_deref().copied();
+                let same = handle.is_some()
+                    && place.glass.window_handle().ok().map(|own| own.as_raw()) == handle.as_deref().copied();
                 if same && place.order.replace(order) != order {
                     place.lay();
                 }
@@ -179,6 +182,7 @@ impl Under {
     }
 
     pub fn split(&self, scene: &ComposedScene, above: &WgpuRenderer, pixels: (u32, u32)) -> Option<Scene> {
+        self.torn.set(false);
         let (base, films) = (self.base.get()?, self.films());
         if films.iter().all(|place| !place.shown.get()) {
             self.page.take();
@@ -205,11 +209,15 @@ impl Under {
             }
         }
         if let Some(page) = &mut *page {
-            if !covered {
-                page.renderer.draw(&below);
-            }
-            page.show(!covered, pixels);
+            page.fit(pixels);
+            let drawn = covered || page.renderer.draw(&below) && !page.renderer.needs_redraw();
+            self.torn.set(!drawn);
+            page.show(!covered);
         }
         Some(top)
+    }
+
+    pub fn is_torn(&self) -> bool {
+        self.torn.take()
     }
 }

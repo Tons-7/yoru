@@ -49,8 +49,13 @@ var signInPages = map[string]bool{
 }
 
 func (s *Server) browserSignsIn(r *http.Request) bool {
-	return s.owner.Needed() && r.Method == http.MethodGet && signInPages[r.URL.Path] &&
-		isLoopback(r.RemoteAddr) && loopbackHost(r.Host) && !relayed(r) && (sameOrigin(r) || topLevelNavigation(r))
+	reads := r.Method == http.MethodGet && signInPages[r.URL.Path] && (sameOrigin(r) || topLevelNavigation(r))
+	returns := r.Method == http.MethodPost && r.URL.Path == "/callback" && ownPage(r)
+	return s.owner.Needed() && (reads || returns) && isLoopback(r.RemoteAddr) && loopbackHost(r.Host) && !relayed(r)
+}
+
+func ownPage(r *http.Request) bool {
+	return sameOrigin(r) && (r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") == "same-origin")
 }
 
 func (s *Server) signInOnly(next http.HandlerFunc) http.HandlerFunc {
@@ -64,14 +69,18 @@ func (s *Server) signInOnly(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) backToApp(provider, why string) string {
-	place := "signed-in/" + provider
+func signedInPlace(provider, why string) string {
 	if why != "" {
-		place += "?why=" + why
+		why = "?why=" + why
 	}
+	return "/signed-in/" + provider + why
+}
+
+func (s *Server) backToApp(provider, why string) string {
 	if !s.owner.Needed() {
-		return "/" + place
+		return signedInPlace(provider, why)
 	}
+	place := strings.TrimPrefix(signedInPlace(provider, why), "/")
 	page := strings.TrimSuffix(s.cfg.RedirectURI(), "callback") + place
 	return "intent://" + place + "#Intent;scheme=yoru;package=" + phoneApp +
 		";S.browser_fallback_url=" + url.QueryEscape(page) + ";end"

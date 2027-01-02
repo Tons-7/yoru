@@ -34,10 +34,14 @@ func DiskFull(err error) bool {
 	return errors.Is(err, windows.ERROR_DISK_FULL) || errors.Is(err, windows.ERROR_HANDLE_DISK_FULL)
 }
 
-func Alert(title, text string) {
+func Alert(title, text string) { box(title, text, windows.MB_ICONERROR) }
+
+func Tell(title, text string) { box(title, text, windows.MB_ICONINFORMATION) }
+
+func box(title, text string, icon uint32) {
 	t, _ := windows.UTF16PtrFromString(title)
 	m, _ := windows.UTF16PtrFromString(text)
-	windows.MessageBox(0, m, t, windows.MB_OK|windows.MB_ICONERROR|windows.MB_SETFOREGROUND|windows.MB_TOPMOST)
+	windows.MessageBox(0, m, t, windows.MB_OK|icon|windows.MB_SETFOREGROUND|windows.MB_TOPMOST)
 }
 
 const idYes = 6

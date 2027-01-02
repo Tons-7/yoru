@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +10,7 @@ const USUAL_PORT: u16 = 4321;
 const LONGEST: usize = 300;
 
 static NOW: OnceLock<Option<Pc>> = OnceLock::new();
+static REFUSED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -16,6 +18,7 @@ pub struct Pc {
     pub base: String,
     pub token: String,
     pub device: String,
+    pub id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +78,50 @@ pub fn address(typed: &str) -> Result<String, Wrong> {
     if fine && port > 0 && typed.len() <= LONGEST { Ok(format!("http://{name}:{port}")) } else { Err(Wrong::Unclear) }
 }
 
+#[derive(Clone, PartialEq)]
+pub struct Invite {
+    pub base: String,
+    pub key: String,
+}
+
+impl Invite {
+    pub fn name(&self) -> &str {
+        self.base.trim_start_matches("http://")
+    }
+}
+
+pub fn scanned(link: &str) -> Option<&str> {
+    let (scheme, rest) = link.trim().split_once("://")?;
+    let (place, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let ours = scheme.eq_ignore_ascii_case("yoru") && place.trim_end_matches('/').eq_ignore_ascii_case("connect");
+    ours.then_some(query)
+}
+
+pub fn invite(query: &str) -> Option<Invite> {
+    let part = |name: &str| {
+        let found = query.split('&').find_map(|part| part.split_once('=').filter(|(key, _)| *key == name));
+        found.map(|(_, text)| super::places::plain(text)).unwrap_or_default()
+    };
+    let base = address(&part("pc")).ok().filter(|base| at_home(base))?;
+    let key = part("key");
+    let fits = key.len() <= LONGEST && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    Some(Invite { base, key: if fits { key } else { String::new() } })
+}
+
+fn at_home(base: &str) -> bool {
+    let host = base.trim_start_matches("http://").rsplit_once(':').map_or("", |(host, _)| host);
+    if let Ok(number) = host.parse::<std::net::Ipv4Addr>() {
+        let [first, second, ..] = number.octets();
+        return number.is_private() || number.is_link_local() || first == 100 && (64..128).contains(&second);
+    }
+    if let Some(number) = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+        let number = number.parse::<std::net::Ipv6Addr>();
+        return number.is_ok_and(|number| number.is_unique_local() || number.is_unicast_link_local());
+    }
+    let named = host != "localhost" && host.bytes().any(|b| b.is_ascii_alphabetic());
+    named && (!host.contains('.') || [".local", ".lan", ".home.arpa"].iter().any(|end| host.ends_with(end)))
+}
+
 fn file() -> Option<PathBuf> {
     super::folder("pc.json")
 }
@@ -103,6 +150,24 @@ pub fn now() -> Option<&'static Pc> {
 
 pub fn keep(pc: &Pc) -> std::io::Result<()> {
     write(&file().ok_or(std::io::ErrorKind::NotFound)?, pc)
+}
+
+fn with_id(kept: Pc, now: &Pc, id: &str) -> Option<Pc> {
+    let same = (&kept.base, &kept.token) == (&now.base, &now.token);
+    (same && kept.id != id).then(|| Pc { id: id.into(), ..kept })
+}
+
+pub fn learned(id: &str) -> std::io::Result<()> {
+    let (Some(file), Some(now)) = (file(), now()) else { return Ok(()) };
+    read(&file).and_then(|kept| with_id(kept, now, id)).map_or(Ok(()), |pc| write(&file, &pc))
+}
+
+pub fn set_refused(refused: bool) {
+    REFUSED.store(refused, Ordering::Relaxed);
+}
+
+pub fn refused() -> bool {
+    REFUSED.load(Ordering::Relaxed)
 }
 
 pub fn forget() -> std::io::Result<()> {
@@ -143,13 +208,62 @@ mod tests {
         }
     }
 
+    fn invited(link: &str) -> Option<(String, String)> {
+        scanned(link).and_then(invite).map(|invite| (invite.base, invite.key))
+    }
+
+    #[test]
+    fn a_scanned_link_names_the_pc_and_its_key() {
+        let whole = |base: &str, key: &str| Some((base.to_string(), key.to_string()));
+        for link in
+            ["yoru://connect?pc=192.168.1.20%3A4430&key=aB3-_x", " YORU://Connect/?key=aB3-_x&pc=192.168.1.20:4430 "]
+        {
+            assert_eq!(invited(link), whole("http://192.168.1.20:4430", "aB3-_x"), "{link}");
+        }
+        assert_eq!(invited("yoru://connect?pc=10.0.0.5%3A80"), whole("http://10.0.0.5:80", ""));
+        assert_eq!(invited("yoru://connect?pc=my-pc.local&key=a%20b"), whole("http://my-pc.local:4321", ""));
+        assert_eq!(invited("yoru://connect?pc=%5Bfd00%3A%3A1%5D%3A4321"), whole("http://[fd00::1]:4321", ""));
+        for other in ["yoru://anime/21", "https://connect?pc=10.0.0.5", "yoru:/connect?pc=10.0.0.5", ""] {
+            assert!(scanned(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_link_only_leads_to_a_pc_at_home() {
+        for pc in [
+            "",
+            "8.8.8.8",
+            "127.0.0.1:4321",
+            "localhost",
+            "localhost.evil.example",
+            "evil.example:4321",
+            "192.168.1.20.evil.example",
+            "2130706433",
+            "https%3A%2F%2F192.168.1.20",
+            "192.168.1.20%40evil.example",
+            "%5B%3A%3A1%5D",
+            "%5B2001%3Adb8%3A%3A1%5D",
+        ] {
+            assert_eq!(invited(&format!("yoru://connect?pc={pc}&key=a")), None, "{pc}");
+        }
+        for pc in ["100.64.0.9", "172.16.3.4:4321", "169.254.3.4", "desktop", "pc.lan"] {
+            assert!(invited(&format!("yoru://connect?pc={pc}")).is_some(), "{pc}");
+        }
+    }
+
     #[test]
     fn a_kept_pc_comes_back_and_a_broken_one_does_not() {
         let folder = std::env::temp_dir().join(format!("yoru-pc-{}", std::process::id()));
         let file = folder.join("pc.json");
-        let pc = Pc { base: "http://192.168.1.20:4321".into(), token: "a".into(), device: "b".into() };
+        let old = r#"{"base":"http://192.168.1.20:4321","token":"a","device":"b"}"#;
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file, old).unwrap();
+        let first = read(&file).unwrap();
+        let pc = with_id(first.clone(), &first, "key").unwrap();
         write(&file, &pc).unwrap();
-        assert!(read(&file).as_ref() == Some(&pc));
+        assert!(read(&file).as_ref() == Some(&pc) && pc.id == "key" && first.id.is_empty());
+        assert!(with_id(pc.clone(), &first, "key").is_none());
+        assert!(with_id(Pc { token: "c".into(), ..pc.clone() }, &first, "new").is_none());
         for broken in [
             Pc { token: String::new(), ..pc.clone() },
             Pc { device: String::new(), ..pc.clone() },

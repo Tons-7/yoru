@@ -64,7 +64,7 @@ impl Button {
         match self {
             Self::Download => "Download",
             Self::UpNext => "Up next",
-            Self::Follow => "Follow",
+            Self::Follow => "Alert me",
             Self::Plan => "Add to Plan to watch",
         }
     }
@@ -293,6 +293,9 @@ mod platform;
 
 #[cfg(target_os = "linux")]
 pub use platform::errand;
+
+#[cfg(target_os = "macos")]
+pub use platform::hear_early;
 
 #[cfg(test)]
 mod tests {

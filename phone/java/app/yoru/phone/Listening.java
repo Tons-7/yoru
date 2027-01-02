@@ -31,6 +31,7 @@ final class Listening {
     };
 
     private boolean shown;
+    private boolean elsewhere;
     private boolean playing;
     private boolean ours;
     private boolean again;
@@ -55,31 +56,32 @@ final class Listening {
         this.shown = shown;
     }
 
-    void tell(boolean open, boolean playing, boolean waiting, long at, long length, float speed, String title,
+    void tell(boolean open, boolean playing, boolean elsewhere, long at, long length, float speed, String title,
             String show, boolean previous, boolean next, byte[] cover) {
-        if (playing != this.playing) {
-            this.playing = playing;
-            if (playing) {
+        this.elsewhere = open && elsewhere;
+        boolean heard = playing && !elsewhere;
+        if (heard != this.playing) {
+            this.playing = heard;
+            if (heard) {
                 app.registerReceiver(unplugged, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
             } else {
                 app.unregisterReceiver(unplugged);
             }
         }
-        if (playing) {
+        if (heard) {
             again = false;
             ask();
-        } else if (!open) {
+        } else if (!open || elsewhere) {
             letGo();
         }
         paint(cover);
         int now = !open ? PlaybackState.STATE_NONE
                 : !playing ? PlaybackState.STATE_PAUSED
-                : waiting ? PlaybackState.STATE_BUFFERING
                 : PlaybackState.STATE_PLAYING;
         session.setPlaybackState(new PlaybackState.Builder()
                 .setActions(CAN | (previous ? PlaybackState.ACTION_SKIP_TO_PREVIOUS : 0)
                         | (next ? PlaybackState.ACTION_SKIP_TO_NEXT : 0))
-                .setState(now, at, playing && !waiting ? speed : 0f)
+                .setState(now, at, playing ? speed : 0f)
                 .build());
         MediaMetadata.Builder about = new MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title)
@@ -145,7 +147,7 @@ final class Listening {
     private final class Buttons extends MediaSession.Callback {
         @Override
         public void onPlay() {
-            if (shown) {
+            if (shown || elsewhere) {
                 Main.run(true);
             }
         }

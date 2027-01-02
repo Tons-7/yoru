@@ -5,13 +5,15 @@ use super::bits::{bad, clock, line, note, plain};
 use super::desk::Desk;
 use super::{keymap, marks};
 use crate::look::{Look, Words as _, u};
+use crate::parts::on_phone;
 use crate::rules::keys::Action;
 use crate::rules::skipping::{has_own_marks, none_words, part_name, source_words};
 use crate::state::store;
 
 pub const HINT: &str = "Skip times couldn't be loaded.";
 const FORGET: &str = "Forget my marks";
-const SURE: &str = "Click again to forget every mark";
+const SURE: &str = "Press again to forget every mark";
+const EDGES: &str = "Marks move onto the music's edges.";
 
 #[derive(Default)]
 pub struct Skips {
@@ -58,11 +60,11 @@ impl Skips {
             .when(!open, |all| all.child(note("The times show here once the episode opens.", look)))
             .when(open && ranges.is_empty() && !failed, |all| all.child(note(none_words(finding), look)));
         let keys = keymap(cx);
-        let hint = format!(
-            "Or press {} and {} as it plays. Marks move onto the music's edges.",
-            keys.hint(Action::MarkStart),
-            keys.hint(Action::MarkEnd)
-        );
+        let (start, end) = (keys.hint(Action::MarkStart), keys.hint(Action::MarkEnd));
+        let hint = match on_phone() {
+            true => EDGES.to_string(),
+            false => format!("Or press {start} and {end} as it plays. {EDGES}"),
+        };
         let act = |run: fn(&Entity<Desk>, &mut gpui::App)| {
             let desk = desk.clone();
             move |_: &mut gpui::Window, cx: &mut gpui::App| run(&desk, cx)

@@ -229,7 +229,7 @@ function ClearDialog({ episodes, onClose, onCleared }: { episodes: number; onClo
           <p className="text-base-400">
             Your list progress here, on AniList and on MyAnimeList stays, and so does your watch time.
           </p>
-          <p className="text-base-400">Finished episodes, genres, studios and seasons in Statistics start over.</p>
+          <p className="text-base-400">In Statistics only the finished episodes start over.</p>
         </div>
         {clear.isError && (
           <p className="mt-3 text-[13px] text-red-300">Couldn't clear it: {clear.error.message}</p>

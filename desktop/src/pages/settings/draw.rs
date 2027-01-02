@@ -13,7 +13,7 @@ use super::folders::{self, Leftovers, Local, Places};
 use super::lists::{self, Custom, Hidden, Jimaku, ListField};
 use super::preview::Trial;
 use super::sites::Sites;
-use super::{about, act, live, pc};
+use super::{about, act, carry, live, pc};
 use crate::look::{self, Words, u};
 use crate::parts::button::{button, icon_button};
 use crate::parts::card::Tone;
@@ -144,6 +144,7 @@ fn is_empty(piece: &AnyView, cx: &App) -> bool {
         .or_else(|| own::<Wall>(piece, cx))
         .or_else(|| own::<Jimaku>(piece, cx))
         .or_else(|| own::<Hidden>(piece, cx))
+        .or_else(|| own::<Trial>(piece, cx))
         .or_else(|| own::<about::Versions>(piece, cx))
         .unwrap_or(false)
 }
@@ -164,6 +165,7 @@ fn control(entry: &Entry, ground: &Entity<Ground>, off: Option<SharedString>, cx
         "paired-devices" => return Some(devices::sign_out(entry, cx).into_any_element()),
         "update" => return about::update_control(entry, ground, cx),
         pc::ROW => return Some(pc::control()),
+        carry::ROW => return Some(carry::control(off.or_else(|| gone(cx))).into_any_element()),
         "setup-guide" => return Some(about::setup_guide()),
         "log" => return Some(about::log_buttons(entry, cx)),
         "converting" => return about::encoder(ground, cx),
@@ -312,7 +314,17 @@ pub fn row(entry: &Entry, ground: &Entity<Ground>, piece: Option<AnyView>, how: 
     }
     let (quiet, piece): (Option<_>, Option<_>) =
         if piece.as_ref().is_some_and(|piece| is_empty(piece, cx)) { (piece, None) } else { (None, piece) };
-    made = made.beneath(belows(entry, ground, piece, cx));
+    let versions =
+        piece.clone().filter(|_| id == "whats-new").and_then(|piece| piece.downcast::<about::Versions>().ok());
+    made = match versions {
+        Some(versions) => {
+            let (open, words) = (versions.read(cx).is_open(cx), versions.read(cx).about(cx));
+            let notes = div().children(open.then(|| versions.clone()));
+            let made = made.help(words).drawer(settle("whats-new-notes", open, notes));
+            made.folds(open, move |_, cx| versions.update(cx, |versions, cx| versions.turn(cx)))
+        }
+        None => made.beneath(belows(entry, ground, piece, cx)),
+    };
     if let Some(quiet) = quiet {
         made = made.beneath(unseen(quiet));
     }

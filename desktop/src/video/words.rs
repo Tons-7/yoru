@@ -49,6 +49,7 @@ pub struct Setting {
     pub film: Option<Tones>,
     pub wish: Wish,
     pub delay: f64,
+    pub fonts: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +63,7 @@ struct Line {
 struct Shown {
     at: f64,
     until: f64,
+    untold: bool,
     words: Arc<Words>,
     size: usize,
 }
@@ -71,6 +73,7 @@ struct Kept {
     lines: Vec<Line>,
     seen: HashSet<(i64, i64, Vec<u8>)>,
     shown: Vec<Shown>,
+    newest: Option<f64>,
     size: usize,
 }
 
@@ -150,14 +153,18 @@ impl Kept {
         }
         let size = pictures.iter().map(|picture| picture.pixels.len()).sum();
         self.size += size;
-        self.shown.insert(place, Shown { at, until, words: Arc::new(Words::Pictures(pictures)), size });
+        let untold = lasts.is_none();
+        self.shown.insert(place, Shown { at, until, untold, words: Arc::new(Words::Pictures(pictures)), size });
+        self.newest = Some(at);
         self.trim(at);
         (at, until)
     }
 
     fn close_open(&mut self) {
-        for shown in self.shown.iter_mut().filter(|shown| shown.until == f64::MAX) {
-            shown.until = shown.at + LOOK_BACK;
+        let newest = self.newest.take();
+        let open = |shown: &&mut Shown| shown.until == f64::MAX || shown.untold && Some(shown.at) == newest;
+        for shown in self.shown.iter_mut().filter(open) {
+            shown.until = shown.until.min(shown.at + LOOK_BACK);
         }
     }
 
@@ -258,7 +265,8 @@ impl Writer {
 
     pub fn adjust(&mut self, setting: Setting) -> Result<()> {
         let before = std::mem::replace(&mut self.setting, setting);
-        let switched = before.picked != self.setting.picked || before.own() != self.setting.own();
+        let own = before.own() != self.setting.own();
+        let switched = own || (before.picked, before.fonts) != (self.setting.picked, self.setting.fonts);
         if self.setting.room != before.room || self.setting.storage != before.storage {
             self.titles.room(self.setting.room, self.setting.storage);
         }
@@ -407,6 +415,16 @@ mod tests {
         assert!(kept.at(3.).is_none());
         kept.picture(2., Some(0.5), picture(9));
         assert_eq!(kept.shown.len(), 3);
+    }
+
+    #[test]
+    fn a_picture_read_last_before_a_jump_ends_before_a_later_known_one() {
+        let mut kept = Kept::default();
+        kept.picture(200., None, picture(1));
+        kept.picture(50., None, picture(1));
+        assert!(kept.at(85.).is_some());
+        kept.close_open();
+        assert!(kept.at(60.).is_some() && kept.at(85.).is_none() && kept.at(205.).is_some());
     }
 
     #[test]

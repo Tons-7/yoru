@@ -3,10 +3,12 @@ use gpui_kit::base::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 
 use crate::pages::people;
 use crate::parts::layers;
+use crate::state::fetching::PrefsOf;
+use crate::state::store;
 
 use super::{
     Bigger, CloseTab, FullScreen, GoBack, GoBrowse, GoDownloads, GoForward, GoHome, GoLibrary, GoSchedule, GoSettings,
-    NewTab, NextTab, OpenSearch, PreviousTab, ReopenTab, ShowKeys, Smaller, UsualSize,
+    NewTab, NextTab, OpenSearch, PreviousTab, Refresh, ReopenTab, ShowKeys, Smaller, UsualSize,
 };
 
 actions!(yoru_menu, [Quit, HideYoru, HideOthers, ShowAll, Minimise, Zoom]);
@@ -19,10 +21,18 @@ fn in_front(cx: &mut App, work: fn(&mut Window)) {
     }
 }
 
+fn keeps_running(cx: &App) -> bool {
+    store::known(&PrefsOf(0), cx).is_some_and(|prefs| prefs.word("window.on_close") == "tray")
+}
+
 fn quit(cx: &mut App) {
+    if keeps_running(cx) {
+        return cx.quit();
+    }
     let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
         return cx.quit();
     };
+    cx.activate(true);
     cx.defer(move |cx| {
         let asked = window.update(cx, |_, window, cx| {
             window.activate_window();
@@ -76,6 +86,7 @@ fn view() -> Menu {
         MenuItem::action("Smaller", Smaller),
         MenuItem::action("Usual Size", UsualSize),
         MenuItem::separator(),
+        MenuItem::action("Refresh", Refresh),
         MenuItem::action("Full Screen", FullScreen),
     ])
 }
@@ -126,6 +137,7 @@ pub fn start(cx: &mut App) {
         KeyBinding::new("cmd-m", Minimise, None),
         KeyBinding::new("cmd-[", GoBack, None),
         KeyBinding::new("cmd-]", GoForward, None),
+        KeyBinding::new("cmd-r", Refresh, None),
         KeyBinding::new("ctrl-cmd-f", FullScreen, None),
     ]);
     cx.set_menus([yoru(), file(), edit(), view(), go(), window(), help()]);

@@ -34,11 +34,11 @@ impl Cards {
         use crate::look::Class::{L, M, S, XL};
         match (self, space.class) {
             (Self::Fixed(width), _) => ((space.content / (f32::from(width) + GAP)).floor() as usize).max(1),
-            (Self::Wide, S) => 2,
+            (Self::Wide, S) => 1 + usize::from(space.content >= 440.),
             (Self::Wide, M) => 3,
             (Self::Wide, L) => 4 + usize::from(space.page >= 1500.),
             (Self::Wide, XL) => 7,
-            (Self::Covers, S) => 3,
+            (Self::Covers, S) => 2 + usize::from(space.content >= 440.),
             (Self::Covers, M) => 4,
             (Self::Covers, L) => 6 + 2 * usize::from(space.page >= 1500.),
             (Self::Covers, XL) => 11,
@@ -474,6 +474,7 @@ mod tests {
     use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 
     use super::*;
+    use crate::parts::rail;
 
     type Drawn = Rc<RefCell<Vec<usize>>>;
 
@@ -627,6 +628,9 @@ mod tests {
     #[test]
     fn a_row_always_shows_half_a_card_more() {
         for (window, cards, whole, width) in [
+            (360. + rail(), Cards::Wide, 1, 202.7),
+            (360. + rail(), Cards::Covers, 2, 115.2),
+            (393. + rail(), Cards::Covers, 2, 128.4),
             (900., Cards::Wide, 3, 206.9),
             (1360., Cards::Wide, 4, 252.4),
             (1707., Cards::Wide, 5, 266.7),

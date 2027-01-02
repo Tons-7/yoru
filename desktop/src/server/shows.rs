@@ -353,6 +353,11 @@ impl Client {
         self.within(60).delete(format!("/api/status/{id}"))
     }
 
+    pub fn undo_add_to_list(&self, id: i64, followed: bool) -> Reply<Listed> {
+        let alert = if followed { "followed" } else { "plain" };
+        self.within(60).delete(format!("/api/status/{id}?undo={alert}"))
+    }
+
     pub fn set_score(&self, id: i64, score: i64) -> Reply<Scored> {
         self.post("/api/score", json!({ "animeId": id, "score": score }))
     }

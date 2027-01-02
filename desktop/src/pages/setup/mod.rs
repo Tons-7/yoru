@@ -18,25 +18,28 @@ use self::guide::{Ending, STEPS, name};
 use super::Page;
 use super::settings::shared::Follow;
 use super::settings::{Ground, own};
+use crate::here::alone;
 use crate::images::picture;
 use crate::look::{self, Class, Words, u};
 use crate::nav::{self, Spot};
 use crate::parts::button::{Button, button};
 use crate::parts::empty::empty;
 use crate::parts::glide::Glide;
-use crate::parts::{BAR, Space, icon, motion, rail, ring};
+use crate::parts::{BAR, Space, icon, keyboard_open, motion, on_phone, rail, ring};
 use crate::rules::home::Period;
 use crate::server::live::Stale;
 use crate::server::system::Setup as Told;
-use crate::state::fetching::{AccessNow, DiscoverRow, LibraryCounts, SetupNow};
+use crate::state::fetching::{AccessNow, DiscoverRow, SetupNow};
 use crate::state::places::{Place, Step, Tab};
 use crate::state::restart::{self, Cause};
-use crate::state::store::{Change, Look, Watch, watch};
+use crate::state::store::{self, Change, Look, Watch, watch};
 
 const WIDE: f32 = 680.;
-const TALL: f32 = 760.;
+const TALL: f32 = 860.;
 const ROUND: f32 = 40.;
 const LEAST: (f32, f32) = (WIDE + 2. * ROUND, 600.);
+const SLIM: f32 = 480.;
+const TYPING: f32 = 640.;
 const PICTURED: f32 = 1000.;
 const SLIDES: f32 = 20.;
 const CIRCLE: f32 = 30.;
@@ -47,7 +50,6 @@ pub struct Setup {
     step: Step,
     back: bool,
     ground: Entity<Ground>,
-    counts: Watch<LibraryCounts>,
     shows: Watch<DiscoverRow>,
     pieces: HashMap<&'static str, AnyView>,
     parts_open: bool,
@@ -70,6 +72,7 @@ fn tabs_of(step: Step) -> Vec<Tab> {
         Step::Sources => &[Tab::Library, Tab::Quality],
         Step::Storage => &[Tab::Storage],
         Step::Done => &[Tab::Devices],
+        Step::Computer if on_phone() => &[Tab::Downloads, Tab::Notifications],
         Step::Account | Step::Watching | Step::Computer => &[],
     };
     [&[Tab::Accounts, Tab::Computer], more].concat()
@@ -103,6 +106,20 @@ fn fetch(name: String, cx: &mut App) {
         .send(cx);
 }
 
+pub fn after_copy(window: &mut Window, cx: &mut App) {
+    let yoru = nav::yoru(cx);
+    let yoru = yoru.read(cx);
+    let Place::Setup(step) = yoru.tabs(yoru.window_of(window)).entry().place else { return };
+    if step == Step::Welcome
+        && let Some(setup) = store::known(&SetupNow, cx)
+    {
+        fetch_wanted(&setup, cx);
+    }
+    if step != Step::Done {
+        nav::open(Place::Setup(Step::Done), window, cx);
+    }
+}
+
 pub fn part_name(part: &str) -> Option<&'static str> {
     guide::named(part).map(|named| named.title)
 }
@@ -114,6 +131,7 @@ fn sign(step: Step) -> &'static str {
         Step::Account => "user",
         Step::Watching => "play",
         Step::Storage => "hard-drive",
+        Step::Computer if on_phone() => "smartphone",
         Step::Computer => "monitor",
         Step::Done => "check",
     }
@@ -161,7 +179,6 @@ impl Setup {
             step,
             back: false,
             ground,
-            counts: watch(LibraryCounts, cx),
             shows: watch(DiscoverRow(Period::Today.sort().into(), Period::Today.ask()), cx),
             pieces: HashMap::new(),
             parts_open: false,
@@ -189,6 +206,10 @@ impl Setup {
             Step::Welcome => {
                 ("Welcome to Yoru", "Five short steps and you're watching. Settings can change all of it later.")
             }
+            Step::Sources if alone() => (
+                "Where episodes come from",
+                "Yoru searches the sites you add here. It comes with none, so add at least one.",
+            ),
             Step::Sources => (
                 "Where episodes come from",
                 "Yoru searches the sites you add here. It comes with none, so add at least one, or a folder of your own.",
@@ -197,9 +218,11 @@ impl Setup {
                 ("Your list and your name", "Connect your anime list and Yoru keeps it up to date as you watch.")
             }
             Step::Watching => ("How you watch", "For every show. Each show can still have its own sound and skipping."),
-            Step::Storage => {
-                ("Room for episodes", "Episodes stay after you watch them, so watching one again starts at once.")
-            }
+            Step::Storage => ("Room for episodes", "Choose how much room watched episodes may take, and when they go."),
+            Step::Computer if on_phone() => (
+                concat!("Yoru on ", here!()),
+                "Choose whether Yoru tells you about new episodes, and whether it downloads on mobile data.",
+            ),
             Step::Computer => (
                 concat!("Yoru on ", here!()),
                 "Yoru has to run for alerts, downloads and your other devices. Choose how it stays around.",
@@ -303,14 +326,10 @@ impl Setup {
             nav::open(Place::Setup(guide::after(step)), window, cx);
             return;
         }
-        let empty = self.counts.data(cx).is_some_and(|counts| counts.total == 0);
         nav::open(Place::Home, window, cx);
-        if empty {
-            window.defer(cx, super::search::open);
-        }
     }
 
-    fn foot(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn foot(&self, slim: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let step = self.step;
         let done = self.note(step, cx).done;
         let ending = (step == Step::Done).then(|| self.ground.read(cx).with(cx, guide::ending));
@@ -357,15 +376,18 @@ impl Setup {
             _ => None,
         };
         let back = guide::before(step).map(|before| link("setup-back", "Back", Place::Setup(before)));
-        div()
+        let row = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(u(8.))
             .children(back.map(|back| div().ml(u(-16.)).child(back)))
-            .child(div().flex_1())
-            .children(rest)
-            .child(next)
+            .child(div().flex_1());
+        if slim {
+            let row = row.children(rest.map(|rest| div().mr(u(-16.)).child(rest)));
+            return div().flex().flex_col().flex_none().gap(u(4.)).child(next.wide()).child(row);
+        }
+        row.children(rest).child(next)
     }
 
     fn wall(&self, width: f32, height: f32, cx: &App) -> impl IntoElement + use<> {
@@ -475,7 +497,9 @@ impl Render for Setup {
         let tall = (space.height - BAR - 32.).min(TALL);
         let open = matches!(self.step, Step::Welcome | Step::Done);
         let (title, lead) = self.words(cx);
-        let circles = STEPS.contains(&self.step).then(|| self.circles(cx));
+        let typing = on_phone() && keyboard_open() && space.height < TYPING;
+        let flat = space.flat();
+        let circles = (STEPS.contains(&self.step) && !typing && !flat).then(|| self.circles(cx));
         let more = self.scroll.max_offset().y + self.scroll.offset().y > gpui::px(2.);
         let fade = linear_gradient(0., linear_color_stop(look.page, 0.), linear_color_stop(look.page.opacity(0.), 1.));
         let come = motion::grown(("setup-step", self.step as usize), true, window, cx).min(1.);
@@ -503,33 +527,36 @@ impl Render for Setup {
             .child(
                 middle.child(
                     guide
-                        .child(
-                            div()
-                                .id("setup-title")
-                                .role(Role::Heading)
-                                .pt(u(20.))
-                                .when(open, |it| it.text_center())
-                                .show_words(if open && card { Class::L } else { Class::M })
-                                .text_color(look.text)
-                                .opacity(come)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .pt(u(6.))
-                                .when(open, |it| it.text_center())
-                                .body_words()
-                                .text_color(look.body)
-                                .opacity(come)
-                                .child(lead),
-                        )
+                        .when(!typing, |guide| {
+                            guide
+                                .child(
+                                    div()
+                                        .id("setup-title")
+                                        .role(Role::Heading)
+                                        .pt(u(if flat { 4. } else { 20. }))
+                                        .when(open, |it| it.text_center())
+                                        .show_words(if open && card { Class::L } else { Class::M })
+                                        .text_color(look.text)
+                                        .opacity(come)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .pt(u(6.))
+                                        .when(open, |it| it.text_center())
+                                        .body_words()
+                                        .text_color(look.body)
+                                        .opacity(come)
+                                        .child(lead),
+                                )
+                        })
                         .child(
                             div()
                                 .relative()
                                 .flex_1()
                                 .min_h_0()
                                 .mx(u(-8.))
-                                .my(u(16.))
+                                .when(!typing, |it| it.my(u(if flat { 8. } else { 16. })))
                                 .child(
                                     div()
                                         .id("setup-scroll")
@@ -548,7 +575,7 @@ impl Render for Setup {
                                 })
                                 .child(Scrollbar::vertical(&self.scroll)),
                         )
-                        .child(self.foot(cx)),
+                        .children((!typing).then(|| self.foot(width < SLIM, cx))),
                 ),
             )
             .test_support()

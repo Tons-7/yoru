@@ -73,7 +73,10 @@ pub fn size(row: Row, view: &View, space: Space) -> Size {
     let kind = if wide(row) { Cards::Wide } else { Cards::Covers };
     let stated = matches!(&view.body, Body::Cards(faces) if faces.iter().any(|face| face.state.is_some()));
     let (whole, card, lead) = if row == Row::TopTen {
-        let whole = (kind.whole(space) * 2).div_ceil(3).max(2);
+        let whole = match kind.whole(space) {
+            2 => 1,
+            whole => (whole * 2).div_ceil(3).max(2),
+        };
         let step = (space.content - GAP * whole as f32) / (whole as f32 + 0.5);
         let card = step / (1. + LEAD);
         (whole, card, step - card)
@@ -86,7 +89,7 @@ pub fn size(row: Row, view: &View, space: Space) -> Size {
 }
 
 fn starts(connected: bool, space: Space) -> (usize, f32) {
-    let count = if connected { 2 } else { 3 };
+    let count = 3 - usize::from(connected) - usize::from(on_phone());
     let across = if space.columns(START.0, GAP) >= count { count } else { 1 };
     (count / across, space.column(across, GAP))
 }
@@ -96,6 +99,7 @@ pub fn tall(row: Row, view: &View, space: Space) -> f32 {
         Body::Nothing => 0.,
         Body::Folded => HEAD,
         Body::NoneToday => HEAD + LINE,
+        Body::CaughtUp(..) if space.narrow() => 2. * LINE,
         Body::CaughtUp(..) => LINE,
         Body::Start(connected) => {
             let lines = starts(*connected, space).0 as f32;
@@ -341,7 +345,9 @@ impl Strip {
         let start = matches!(self.view.body, Body::Start(_));
         let opens = self.home.upgrade().is_some_and(|home| home.read(cx).opens(row, cx));
         let open = self.tell(move |home, window, cx| home.open_row(row, window, cx));
-        let note = self.view.note.clone();
+        let period = (row == Row::TopTen && self.view.body != Body::Folded && space.content < PERIODS_FROM)
+            .then(|| SharedString::from(self.view.period.label()));
+        let note = period.unwrap_or_else(|| self.view.note.clone());
         let ghost = title.clone();
         let name = div()
             .id("title")
@@ -415,6 +421,7 @@ impl Strip {
             .flex()
             .flex_none()
             .items_center()
+            .mr(u(-12.))
             .children(self.own_button().filter(|_| !folded))
             .when(folded, |it| {
                 it.child(
@@ -576,32 +583,30 @@ impl Strip {
     ) -> impl IntoElement + use<> {
         let look = look::of(cx).clone();
         let edit = self.tell(|home, window, cx| home.edit_list(window, cx));
+        let narrow = space.narrow();
+        let told = div().min_w_0().strong_words().text_color(look.text);
+        let told = if narrow { told.line_clamp(2).text_ellipsis() } else { told.truncate() };
+        let line = || div().h(u(LINE)).flex().items_center().gap(u(12.));
+        let said =
+            line().min_w_0().child(icon("circle-check").size(u(20.)).text_color(look.good)).child(told.child(words));
+        let go = show.map(|show| {
+            button("next-show", "Go to show").plain().on_click(move |event, window, cx| {
+                crate::nav::open_as(crate::state::places::Place::Show(show), crate::nav::how(event, cx), window, cx);
+            })
+        });
+        let edit = button("edit-list", "Line up episodes")
+            .plain()
+            .icon("list-video")
+            .tip(LINE_UP)
+            .on_click(move |_, window, cx| edit(window, cx));
         div()
             .pl(u(space.left()))
             .pr(u(space.class.side()))
-            .h(u(LINE))
             .flex()
-            .items_center()
-            .gap(u(12.))
-            .child(icon("circle-check").size(u(20.)).text_color(look.good))
-            .child(div().min_w_0().strong_words().text_color(look.text).truncate().child(words))
-            .children(show.map(|show| {
-                button("next-show", "Go to show").plain().on_click(move |event, window, cx| {
-                    crate::nav::open_as(
-                        crate::state::places::Place::Show(show),
-                        crate::nav::how(event, cx),
-                        window,
-                        cx,
-                    );
-                })
-            }))
-            .child(
-                button("edit-list", "Line up episodes")
-                    .plain()
-                    .icon("list-video")
-                    .tip(LINE_UP)
-                    .on_click(move |_, window, cx| edit(window, cx)),
-            )
+            .when(narrow, |all| all.flex_col())
+            .when(!narrow, |all| all.gap(u(12.)))
+            .child(said)
+            .child(line().flex_none().children(go).child(edit))
     }
 
     fn start_here(&self, connected: bool, space: Space, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -612,7 +617,11 @@ impl Strip {
             ("folder", "folder-open", "Add a folder of anime you have", "Plays straight from disk.", Way::Folder),
             ("popular", "flame", "See what's popular", "Pick a show and press Play.", Way::Popular),
         ];
-        let ways = ways.into_iter().filter(|(.., way)| !(connected && *way == Way::Account));
+        let ways = ways.into_iter().filter(|(.., way)| match way {
+            Way::Account => !connected,
+            Way::Folder => !on_phone(),
+            Way::Popular => true,
+        });
         let cards: Vec<_> = ways
             .map(|(id, sign, title, line, way)| {
                 let go = self.tell(move |home, window, cx| home.start(way, window, cx));

@@ -88,7 +88,7 @@ impl Row {
 }
 
 fn season_page(season: SeasonName) -> Opens {
-    let mut query = Query::sorted("popular");
+    let mut query = Query::default();
     query.wanted.season = season.season;
     query.wanted.year = season.year;
     Opens::Browse(query.into())
@@ -232,7 +232,7 @@ impl Layout {
     pub fn note(&self, row: Row) -> Option<&'static str> {
         match (self.shown(row), self.folded(row)) {
             (false, _) => Some("Off on every device"),
-            (_, true) => Some("Folded on this device"),
+            (_, true) => Some("Folded"),
             _ => None,
         }
     }
@@ -450,7 +450,7 @@ pub fn plain_text(html: &str) -> String {
         }
     }
     text.push_str(rest);
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    super::show::decoded(&text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn up_next_summary(items: &[Next]) -> String {
@@ -549,12 +549,12 @@ pub struct Removal {
     pub words: String,
 }
 
-pub fn removal(items: &[Next], anime_id: i64, episode: Option<i64>, title: &str) -> Removal {
+pub fn removal(items: &[Next], anime_id: i64, episode: Option<i64>, title: &str, film: bool) -> Removal {
     let show = items.iter().filter(|it| it.anime_id == anime_id);
     let count = show.clone().count();
     let episodes: Vec<_> = show.map(|it| it.episode).filter(|n| episode.is_none_or(|only| only == *n)).collect();
     let place = queue_cards(items).iter().position(|card| card.first.anime_id == anime_id);
-    let what = episode.map(|episode| format!("episode {episode} of ")).unwrap_or_default();
+    let what = episode.filter(|_| !film).map(|episode| format!("episode {episode} of ")).unwrap_or_default();
     Removal {
         back_to: place.filter(|_| episodes.len() == count),
         episodes,
@@ -562,16 +562,13 @@ pub fn removal(items: &[Next], anime_id: i64, episode: Option<i64>, title: &str)
     }
 }
 
-pub fn lined_up_words(added: bool, episodes: &[i64], title: &str) -> String {
+pub fn lined_up_words(added: bool, episodes: &[i64], title: &str, film: bool) -> String {
     let what = match episodes {
-        [only] => format!("episode {only}"),
-        _ => format!("{} episodes", episodes.len()),
+        _ if film => title.to_string(),
+        [only] => format!("episode {only} of {title}"),
+        _ => format!("{} episodes of {title}", episodes.len()),
     };
-    if added {
-        format!("Added {what} of {title} to Up next")
-    } else {
-        format!("Removed {what} of {title} from Up next")
-    }
+    if added { format!("Added {what} to Up next") } else { format!("Removed {what} from Up next") }
 }
 
 fn by_show(items: &[Next], order: &[i64]) -> Vec<Next> {
@@ -775,10 +772,7 @@ mod tests {
         assert!(layout.move_to(Row::Upcoming, 0) && !layout.move_to(Row::Upcoming, 8));
         assert_eq!(layout.order[..2], [Row::Upcoming, Row::UpNext]);
         layout.fold(Row::Airing, true);
-        assert_eq!(
-            (layout.saved_folds().as_str(), layout.note(Row::Airing)),
-            (r#"["airing"]"#, Some("Folded on this device"))
-        );
+        assert_eq!((layout.saved_folds().as_str(), layout.note(Row::Airing)), (r#"["airing"]"#, Some("Folded")));
         layout.show(Row::Airing, false);
         assert_eq!(
             (layout.saved_hidden().as_str(), layout.note(Row::Airing)),
@@ -824,12 +818,13 @@ mod tests {
     #[test]
     fn a_removal_knows_the_way_back() {
         let items = [waiting(1, 1), waiting(2, 4), waiting(2, 5)];
-        let one = removal(&items, 2, Some(4), "T");
+        assert_eq!(removal(&items, 1, Some(1), "T", true).words, "Removed T from Up next");
+        let one = removal(&items, 2, Some(4), "T", false);
         assert_eq!(
             (one.episodes, one.back_to, one.words.as_str()),
             (vec![4], None, "Removed episode 4 of T from Up next")
         );
-        let all = removal(&items, 2, None, "T");
+        let all = removal(&items, 2, None, "T", false);
         assert_eq!((all.episodes, all.back_to, all.words.as_str()), (vec![4, 5], Some(1), "Removed T from Up next"));
     }
 
@@ -840,7 +835,8 @@ mod tests {
         assert_eq!(told(queue_with(&items, waiting(1, 2))), [(1, 2), (1, 3), (2, 1)]);
         assert_eq!(told(queue_with(&items, waiting(2, 1))), [(1, 3), (2, 1)]);
         assert_eq!(told(queue_moved(&items, 1, 9)), [(2, 1), (1, 3)]);
-        assert_eq!(lined_up_words(true, &[1, 2], "T"), "Added 2 episodes of T to Up next");
+        assert_eq!(lined_up_words(true, &[1, 2], "T", false), "Added 2 episodes of T to Up next");
+        assert_eq!(lined_up_words(true, &[1], "T", true), "Added T to Up next");
     }
 
     #[test]
@@ -856,5 +852,6 @@ mod tests {
     #[test]
     fn descriptions_lose_their_marks() {
         assert_eq!(plain_text("One<br><br>\nTwo <i>three</i> <3"), "One Two three <3");
+        assert_eq!(plain_text("Tom &amp; Mia<br>R&D &lt;3"), "Tom & Mia R&D <3");
     }
 }

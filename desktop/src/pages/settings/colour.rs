@@ -11,15 +11,16 @@ use gpui::{
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 
-use super::act;
-use super::bits::{ear, gone, input, line, stack, write};
+use super::bits::{ear, gone, input, line, small, stack, write};
 use super::facts::Ground;
+use super::{act, own};
 use crate::look::{self, Class, Taste, Words, u};
 use crate::parts::button::button;
 use crate::parts::controls::field;
 use crate::parts::settle::arrives;
+use crate::parts::touch::{Touch, Toucher};
 use crate::parts::{Space, TARGET, icon, layers, ring, tip};
-use crate::rules::theme::{Colour, Hsv, Palette, SWATCHES, Theme};
+use crate::rules::theme::{Colour, Hsv, Palette, SWATCHES, Theme, Wallpaper};
 use crate::skin;
 use crate::state::fetching::PrefsOf;
 use crate::state::store;
@@ -30,7 +31,20 @@ const ACCENT: &str = "display.accent";
 const REST: Duration = Duration::from_millis(400);
 
 fn worn(cx: &App) -> Taste {
-    skin::taste(store::known(&PrefsOf(0), cx).as_deref(), &motion::now())
+    skin::worn(store::known(&PrefsOf(0), cx).as_deref(), &motion::now(), cx)
+}
+
+fn choose(theme: Theme, ground: &Entity<Ground>, window: &mut Window, cx: &mut App) {
+    let wallpaper = theme == Theme::Wallpaper;
+    if let Err(why) = own::set(own::WALLPAPER, if wallpaper { "1" } else { "" }, cx) {
+        return own::blame(THEME, why, cx);
+    }
+    if !wallpaper {
+        act::set(THEME, theme.id(), ground, window, cx);
+    }
+    if theme == Theme::Custom {
+        Picker::open(window, cx);
+    }
 }
 
 fn saved_accent(cx: &App) -> Option<Colour> {
@@ -52,13 +66,18 @@ impl Render for Themes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
         let across = if matches!(Space::of(window).class, Class::S | Class::M) { 2 } else { 4 };
+        let tight = Space::of(window).content < 440.;
         let value = self.ground.read(cx).entry(THEME, cx).map(|entry| entry.value).unwrap_or_default();
-        let now = Theme::of(&value);
         let (off, accent, taste) = (gone(cx), saved_accent(cx), worn(cx));
+        let now = if taste.theme == Theme::Wallpaper { taste.theme } else { Theme::of(&value) };
+        let wallpaper = motion::now().wallpaper.map(Wallpaper::of);
         let tiles: Vec<_> = Theme::ALL
             .into_iter()
+            .chain(wallpaper.map(|_| Theme::Wallpaper))
             .map(|theme| {
                 let (on, ground, ring) = (theme == now, self.ground.clone(), ring(&look));
+                let off = off.clone().filter(|_| theme != Theme::Wallpaper);
+                let own = wallpaper.filter(|_| theme == Theme::Wallpaper);
                 let unset = theme == Theme::Custom && accent.is_none();
                 let over = look.edge;
                 div()
@@ -71,8 +90,10 @@ impl Render for Themes {
                     .min_h(u(64.))
                     .px(u(12.))
                     .flex()
-                    .items_center()
-                    .gap(u(12.))
+                    .map(|all| match tight {
+                        true => all.flex_col().items_start().py(u(12.)).gap(u(8.)),
+                        false => all.items_center().gap(u(12.)),
+                    })
                     .rounded(u(12.))
                     .border_1()
                     .border_color(if on { look.accent_text } else { look.line })
@@ -80,17 +101,15 @@ impl Render for Themes {
                     .focus_visible(move |all| all.shadow(ring))
                     .when_some(off.clone(), |all, why| all.opacity(0.4).aria_disabled(true).tooltip(tip(why)))
                     .when(off.is_none(), |all| {
-                        all.cursor_pointer().hover(move |all| all.border_color(over)).on_click(move |_, window, cx| {
-                            act::set(THEME, theme.id(), &ground, window, cx);
-                            if theme == Theme::Custom {
-                                Picker::open(window, cx);
-                            }
-                        })
+                        all.cursor_pointer()
+                            .hover(move |all| all.border_color(over))
+                            .on_click(move |_, window, cx| choose(theme, &ground, window, cx))
                     })
                     .child(
-                        match unset {
-                            true => sample_box().child(rainbow()),
-                            false => sample(&Palette::of(theme, accent, taste.pure_black, taste.strong)),
+                        match own {
+                            Some(own) => sample(&Palette::matched(&own, taste.pure_black, taste.strong)),
+                            None if unset => sample_box().child(rainbow()),
+                            None => sample(&Palette::of(theme, accent, taste.pure_black, taste.strong)),
                         }
                         .when(on && across == 2, |all| {
                             let sign = icon("check").size(u(20.)).text_color(gpui::white());
@@ -98,7 +117,14 @@ impl Render for Themes {
                             all.child(shade.flex().items_center().justify_center().child(sign))
                         }),
                     )
-                    .child(div().flex_1().min_w_0().label_words().text_color(look.text).child(theme.name()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .when(!tight, |name| name.flex_1())
+                            .label_words()
+                            .text_color(look.text)
+                            .child(theme.name()),
+                    )
                     .when(on && across != 2, |all| {
                         all.child(icon("check").size(u(16.)).flex_none().text_color(look.accent_text))
                     })
@@ -120,6 +146,11 @@ impl Render for Themes {
             .gap(u(8.))
             .children(tiles)
             .children(change)
+            .when(now == Theme::Wallpaper, |all| {
+                all.child(
+                    div().col_span_full().child(small("Only on this device. Your other devices keep theirs.", cx)),
+                )
+            })
     }
 }
 
@@ -173,6 +204,8 @@ pub struct Picker {
     shade: FocusHandle,
     hue: FocusHandle,
     pulled: [Rc<Cell<bool>>; 2],
+    spots: [Rc<Cell<Bounds<Pixels>>>; 2],
+    touchers: [Toucher; 2],
     _typing: Subscription,
 }
 
@@ -218,6 +251,8 @@ impl Picker {
                 shade: cx.focus_handle(),
                 hue: cx.focus_handle(),
                 pulled: Default::default(),
+                spots: Default::default(),
+                touchers: Default::default(),
                 _typing: typing,
             }
         });
@@ -268,20 +303,28 @@ impl Picker {
 
     fn area(&self, which: usize, cx: &mut Context<Self>, on: fn(Hsv, f64, f64) -> Hsv) -> impl IntoElement + use<> {
         let (held, view) = (self.pulled[which].clone(), cx.entity());
-        canvas(
+        let (spot, touched) = (self.spots[which].clone(), cx.entity());
+        let touches = self.touchers[which].area({
+            let spot = spot.clone();
+            move |touch, window, cx| {
+                let (at, done) = match touch {
+                    Touch::Down(at) | Touch::Move(at) => (at, false),
+                    Touch::Up(at) => (at, true),
+                    Touch::Lost => return touched.update(cx, |picker, cx| picker.save(cx)),
+                };
+                let (x, y) = parts(spot.get(), at);
+                touched.update(cx, |picker, cx| picker.move_to(on(picker.hsv, x, y), done, window, cx));
+            }
+        });
+        let mouse = canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |bounds: Bounds<Pixels>, hitbox, window, _| {
                 let id = hitbox.id;
-                let place = move |at: gpui::Point<Pixels>| {
-                    let part = |at: Pixels, from: Pixels, whole: Pixels| {
-                        f64::from(f32::from(at - from) / f32::from(whole).max(1.)).clamp(0., 1.)
-                    };
-                    (part(at.x, bounds.left(), bounds.size.width), part(at.y, bounds.top(), bounds.size.height))
-                };
+                spot.set(bounds);
                 let go = {
                     let view = view.clone();
                     move |at, done, window: &mut Window, cx: &mut App| {
-                        let (x, y) = place(at);
+                        let (x, y) = parts(bounds, at);
                         view.update(cx, |picker, cx| picker.move_to(on(picker.hsv, x, y), done, window, cx));
                     }
                 };
@@ -313,8 +356,16 @@ impl Picker {
             },
         )
         .absolute()
-        .inset_0()
+        .inset_0();
+        div().absolute().inset_0().child(mouse).child(touches)
     }
+}
+
+fn parts(bounds: Bounds<Pixels>, at: gpui::Point<Pixels>) -> (f64, f64) {
+    let part = |at: Pixels, from: Pixels, whole: Pixels| {
+        f64::from(f32::from(at - from) / f32::from(whole).max(1.)).clamp(0., 1.)
+    };
+    (part(at.x, bounds.left(), bounds.size.width), part(at.y, bounds.top(), bounds.size.height))
 }
 
 fn handle(size: f32, colour: Hsla) -> gpui::Div {

@@ -163,7 +163,7 @@ impl Progress {
         self.saved = position;
         self.finished = last;
         let (anime_id, episode, duration) = (self.anime_id, self.episode, self.duration);
-        Some(At { anime_id, episode, position, duration, played, paused, last, still })
+        Some(At { anime_id, episode, position, duration, played, paused, last, still, friends: 0 })
     }
 }
 
@@ -607,7 +607,7 @@ pub struct Card<'a> {
 const PLAY_NOW: &str = "Play now";
 pub const LOOK_AGAIN: &str = "Look again";
 const NO_RELEASE: &str = "No release found yet.";
-const SLEEP_STOPPED: &str = "The sleep timer stopped auto next.";
+const SLEEP_STOPPED: &str = "The sleep timer stopped the next episode.";
 const HOST_PICKS: &str = "The host picks what plays next.";
 const FILLER_LEFT: &str = "Only filler is left in this one.";
 
@@ -813,7 +813,9 @@ fn stage_words(stage: &Stage, so_far: &str) -> Option<(usize, String)> {
     };
     let (step, words) = match stage.step {
         Step::Files => (1, "Found a release. Asking the people sharing it for its list of files."),
-        Step::Checking => (1, "Checking the part already on this computer."),
+        Step::Checking => {
+            return Some((1, format!("Checking the part already on {}.", crate::here::where_yoru_runs())));
+        }
         Step::Data if stage.peers != 0 => return Some((1, connected())),
         Step::Data if stage.asked => (1, "Looking for people sharing this release. No one has answered yet."),
         Step::Data => (1, "Connecting to the people sharing this release."),

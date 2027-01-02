@@ -65,6 +65,7 @@ func (s *Server) progress(w http.ResponseWriter, r *http.Request) {
 		Paused   bool    `json:"paused"`
 		Final    bool    `json:"final"`
 		Still    bool    `json:"still"`
+		Friends  int     `json:"friends"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -104,7 +105,7 @@ func (s *Server) progress(w http.ResponseWriter, r *http.Request) {
 		s.maybeReadyNext(ctx, body.AnimeID, body.Episode, body.Position, body.Duration)
 	}
 	host := fromHost(r)
-	s.presence.Report(ctx, body.AnimeID, body.Episode, body.Position, body.Duration, body.Paused, body.Final, host)
+	s.presence.ReportRoom(ctx, body.AnimeID, body.Episode, body.Friends, body.Position, body.Duration, body.Paused, body.Final, host)
 	if !host {
 		s.noteWatching(r, body.AnimeID, body.Episode, body.Final || body.Paused)
 	}
@@ -315,7 +316,7 @@ func (s *Server) setWatched(w http.ResponseWriter, r *http.Request) {
 		}
 		answer["undo"] = before
 	}
-	var unmarked undoShow
+	var unmarked undoStep
 	if !watched && body.Undoable {
 		if unmarked.before, err = s.store.Keep(ctx, body.AnimeID); err != nil {
 			s.fail(w, "set watched", err)
@@ -340,7 +341,7 @@ func (s *Server) setWatched(w http.ResponseWriter, r *http.Request) {
 		if unmarked.after, err = s.store.Keep(ctx, body.AnimeID); err != nil {
 			s.log.Warn("no undo for unmarking", "anime", body.AnimeID, "err", err)
 		} else {
-			answer["kept"] = s.undos.keep(undoStep{shows: []undoShow{unmarked}})
+			answer["kept"] = s.undos.keep(unmarked)
 		}
 	}
 	s.pushSoon(body.AnimeID)
@@ -376,31 +377,37 @@ func (s *Server) undoWatched(w http.ResponseWriter, r *http.Request, animeID, ep
 	if before.Listed {
 		s.pushSoon(animeID)
 	} else {
-		prefs, err := s.store.AnimePrefs(ctx, animeID)
-		if err != nil {
-			s.fail(w, "undo watched", err)
-			return
-		}
-		if err := s.takeOffList(ctx, animeID); err != nil {
+		if err := s.takeOffListAgain(ctx, animeID, before.Followed); err != nil {
 			s.log.Warn("undo watched", "anime", animeID, "err", err)
 			send(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
 		}
-		for _, key := range []string{"autodownload.enabled", "autodownload.want"} {
-			if prefs[key] == "" {
-				continue
-			}
-			if err := s.store.SetAnimePref(ctx, animeID, key, prefs[key]); err != nil {
-				s.log.Warn("automatic downloads after undo", "anime", animeID, "err", err)
-			}
-		}
-		if before.Followed {
-			if err := s.store.SetFollow(ctx, animeID, true); err != nil {
-				s.log.Warn("follow after undo", "anime", animeID, "err", err)
-			}
-		}
 	}
 	send(w, http.StatusOK, map[string]any{"animeId": animeID, "episode": episode, "watched": before.Watched})
+}
+
+func (s *Server) takeOffListAgain(ctx context.Context, animeID int, followed bool) error {
+	prefs, err := s.store.AnimePrefs(ctx, animeID)
+	if err != nil {
+		return err
+	}
+	if err := s.takeOffList(ctx, animeID); err != nil {
+		return err
+	}
+	for _, key := range []string{"autodownload.enabled", "autodownload.want"} {
+		if prefs[key] == "" {
+			continue
+		}
+		if err := s.store.SetAnimePref(ctx, animeID, key, prefs[key]); err != nil {
+			s.log.Warn("automatic downloads after undo", "anime", animeID, "err", err)
+		}
+	}
+	if followed {
+		if err := s.store.SetFollow(ctx, animeID, true); err != nil {
+			s.log.Warn("follow after undo", "anime", animeID, "err", err)
+		}
+	}
+	return nil
 }
 
 func (s *Server) pushSoon(animeID int) {
@@ -523,7 +530,13 @@ func (s *Server) removeStatus(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusBadRequest, map[string]any{"error": "anime id is required"})
 		return
 	}
-	if err := s.takeOffList(r.Context(), animeID); err != nil {
+	take := s.takeOffList
+	if undo := r.URL.Query().Get("undo"); undo != "" {
+		take = func(ctx context.Context, animeID int) error {
+			return s.takeOffListAgain(ctx, animeID, undo == "followed")
+		}
+	}
+	if err := take(r.Context(), animeID); err != nil {
 		s.log.Warn("remove from list", "anime", animeID, "err", err)
 		send(w, http.StatusBadGateway, map[string]any{"error": removeReason(r.Context(), err)})
 		return

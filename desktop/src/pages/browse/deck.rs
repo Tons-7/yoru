@@ -24,7 +24,7 @@ use crate::parts::layers::{self, At};
 use crate::parts::touch::{Touch, Toucher};
 use crate::player::trailer::{Clip, plays_here};
 use crate::rules::deck::{
-    HEAD, PILE, Source, Table, Thrown, dealt, pages, peek, planned, shuffle, table, thrown, told, turned,
+    HEAD, PILE, Pages, Source, Table, Thrown, dealt, peek, planned, shuffle, table, thrown, told, turned,
 };
 use crate::rules::library::status_label;
 use crate::rules::search::{PER_PAGE, Query};
@@ -35,6 +35,7 @@ use crate::server::{Client, Reply};
 use crate::state::fetching::ShowPage;
 use crate::state::places::{Place, Watch as Playing};
 use crate::state::store::{self, Watch, watch};
+use crate::state::undo;
 
 const MIDDLE: &str = "deck-card";
 const LIGHT: f32 = 0.42;
@@ -99,6 +100,7 @@ struct Wheel {
 struct Dealt {
     cards: Vec<Card>,
     rest: Vec<i64>,
+    pages: Pages,
     more: bool,
 }
 
@@ -119,6 +121,8 @@ pub struct Deck {
     at: usize,
     seen: HashSet<i64>,
     rest: Vec<i64>,
+    pages: Pages,
+    refused: Option<i64>,
     begun: bool,
     more: bool,
     stays: bool,
@@ -138,10 +142,6 @@ pub struct Deck {
 fn seed() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     (since.as_nanos() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
-
-fn chance(seed: u64) -> f64 {
-    (seed ^ (seed >> 32)) as u32 as f64 / f64::from(u32::MAX)
 }
 
 fn art_room(table: Table) -> (f32, f32) {
@@ -170,15 +170,25 @@ fn settled(since: Instant) -> f32 {
     1. - (1. - part).powf(2.4)
 }
 
-fn any(yoru: &Client, wanted: &Wanted, seen: &HashSet<i64>, seed: u64) -> Reply<Dealt> {
+fn any(yoru: &Client, wanted: &Wanted, seen: &HashSet<i64>, mut pages: Pages, seed: u64) -> Reply<Dealt> {
     let mut found = Vec::new();
-    for page in pages(chance(seed)) {
-        found = dealt(yoru.browse(wanted, page, PER_PAGE)?.value.items, seen, wanted, seed);
-        if !found.is_empty() {
-            break;
-        }
+    let mut turn = seed >> 20;
+    while found.is_empty()
+        && let Some(page) = pages.pick(turn)
+    {
+        let told = yoru.browse(wanted, page, PER_PAGE)?.value;
+        pages.note(page, told.items.is_empty(), told.has_more);
+        let (now, others) = dealt(told.items, seen, wanted, seed);
+        found = now;
+        pages.others.extend(others);
+        turn = turn.wrapping_add(7919);
     }
-    Ok(Dealt { more: !found.is_empty(), cards: found, rest: Vec::new() })
+    if found.is_empty() {
+        found = std::mem::take(&mut pages.others);
+        found.retain(|card| !seen.contains(&card.id));
+    }
+    let more = pages.pick(0).is_some() || !pages.others.is_empty();
+    Ok(Dealt { more, cards: found, pages, rest: Vec::new() })
 }
 
 fn from_plan(yoru: &Client, held: (Vec<i64>, bool), seen: &HashSet<i64>, seed: u64) -> Reply<Dealt> {
@@ -195,7 +205,7 @@ fn from_plan(yoru: &Client, held: (Vec<i64>, bool), seen: &HashSet<i64>, seed: u
                 Err(why) if why.away() && cards.is_empty() => return Err(why),
                 Err(why) if why.away() => {
                     rest.extend_from_slice(&some[at..]);
-                    return Ok(Dealt { cards, rest, more: true });
+                    return Ok(Dealt { cards, rest, more: true, ..Dealt::default() });
                 }
                 Err(why) => fault = Some(why),
             }
@@ -203,14 +213,21 @@ fn from_plan(yoru: &Client, held: (Vec<i64>, bool), seen: &HashSet<i64>, seed: u
     }
     match fault {
         Some(fault) if cards.is_empty() => Err(fault),
-        _ => Ok(Dealt { cards, more: !rest.is_empty(), rest }),
+        _ => Ok(Dealt { cards, more: !rest.is_empty(), rest, ..Dealt::default() }),
     }
 }
 
-fn deal(yoru: &Client, source: Source, wanted: &Wanted, seen: &HashSet<i64>, held: (Vec<i64>, bool)) -> Reply<Dealt> {
+fn deal(
+    yoru: &Client,
+    source: Source,
+    wanted: &Wanted,
+    seen: &HashSet<i64>,
+    held: (Vec<i64>, bool),
+    pages: Pages,
+) -> Reply<Dealt> {
     let seed = seed();
     match source {
-        Source::Any => any(yoru, wanted, seen, seed).or_else(|fault| {
+        Source::Any => any(yoru, wanted, seen, pages.clone(), seed).or_else(|fault| {
             let narrow = !wanted.tags.is_empty() || !wanted.statuses.is_empty() || !wanted.season.is_empty();
             if narrow || wanted.studio > 0 || wanted.formats.len() > 1 {
                 return Err(fault);
@@ -220,7 +237,7 @@ fn deal(yoru: &Client, source: Source, wanted: &Wanted, seen: &HashSet<i64>, hel
                 Ok(page) if !seen.contains(&page.id) => page.id,
                 _ => return Err(fault),
             };
-            Ok(Dealt { cards: vec![yoru.card(id)?.value], rest: Vec::new(), more: true })
+            Ok(Dealt { cards: vec![yoru.card(id)?.value], rest: Vec::new(), pages, more: true })
         }),
         Source::ForYou => {
             let mut cards = yoru.picked_for_you()?.value;
@@ -271,6 +288,8 @@ impl Deck {
             at: 0,
             seen: HashSet::new(),
             rest: Vec::new(),
+            pages: Pages::default(),
+            refused: None,
             begun: false,
             more: true,
             stays: false,
@@ -290,6 +309,7 @@ impl Deck {
 
     fn come_back(&mut self, cx: &mut Context<Self>) {
         (self.turn, self.pull, self.back) = (None, None, None);
+        self.drop_refused();
         if self.cards.is_empty() {
             return self.choose(self.source, cx);
         }
@@ -304,11 +324,22 @@ impl Deck {
         (self.turn, self.pull, self.back, self.fault) = (None, None, None, None);
         (self.begun, self.more) = (false, true);
         (self.page, self.resting, self.dealing) = (None, None, None);
+        (self.pages, self.refused) = (Pages::default(), None);
         self.cards.clear();
         self.seen.clear();
         self.rest.clear();
         self.refill(cx);
         cx.notify();
+    }
+
+    fn drop_refused(&mut self) {
+        let gone = self.refused.take().and_then(|id| self.cards.iter().position(|card| card.id == id));
+        let Some(gone) = gone else { return };
+        self.cards.remove(gone);
+        if self.at > gone || self.at >= self.cards.len() {
+            self.at = self.at.saturating_sub(1);
+        }
+        self.turn = None;
     }
 
     fn refill(&mut self, cx: &mut Context<Self>) {
@@ -317,9 +348,9 @@ impl Deck {
         }
         let yoru = store::here(cx).read(cx).yoru().clone();
         let (source, wanted, seen) = (self.source, self.query.for_grid(), self.seen.clone());
-        let held = (std::mem::take(&mut self.rest), self.begun);
+        let (held, pages) = ((std::mem::take(&mut self.rest), self.begun), self.pages.clone());
         let (tell, told) = oneshot::channel();
-        let work = move || drop(tell.send(deal(&yoru, source, &wanted, &seen, held)));
+        let work = move || drop(tell.send(deal(&yoru, source, &wanted, &seen, held, pages)));
         if let Err(error) = std::thread::Builder::new().name("deck".into()).spawn(work) {
             eprintln!("no thread for the deck: {error}");
         }
@@ -334,15 +365,27 @@ impl Deck {
                     Ok(Err(fault)) => deck.fault = Some(fault.words.into()),
                     Err(_) => deck.fault = Some("Something went wrong. Try again.".into()),
                 }
+                deck.say_why_it_stops(cx);
                 cx.notify();
             })
             .ok();
         }));
     }
 
+    fn say_why_it_stops(&self, cx: &mut Context<Self>) {
+        let Some(fault) = self.fault.clone().filter(|_| !self.cards.is_empty() && self.after().is_none()) else {
+            return;
+        };
+        let deck = cx.weak_entity();
+        let again = move |cx: &mut App| {
+            deck.update(cx, |deck, cx| deck.refill(cx)).ok();
+        };
+        undo::warn(format!("Couldn't get more cards: {fault}"), Some(Box::new(again)), cx);
+    }
+
     fn take(&mut self, dealt: Dealt, cx: &mut Context<Self>) {
         let first = self.cards.is_empty();
-        (self.begun, self.more, self.rest) = (true, dealt.more, dealt.rest);
+        (self.begun, self.more, self.rest, self.pages) = (true, dealt.more, dealt.rest, dealt.pages);
         for card in dealt.cards {
             if self.seen.insert(card.id) {
                 self.cards.push(card);
@@ -382,6 +425,7 @@ impl Deck {
     }
 
     fn next(&mut self, right: bool, from: f32, cx: &mut Context<Self>) {
+        self.drop_refused();
         self.refill(cx);
         let Some(next) = self.after() else {
             self.back = (from != 0.).then(|| (from, Instant::now()));
@@ -396,6 +440,7 @@ impl Deck {
     }
 
     fn before(&mut self, from: f32, cx: &mut Context<Self>) {
+        self.drop_refused();
         if self.at == 0 {
             self.back = (from != 0.).then(|| (from, Instant::now()));
             return cx.notify();
@@ -412,6 +457,7 @@ impl Deck {
             return;
         }
         (self.turn, self.back) = (None, None);
+        self.drop_refused();
         self.pull = Some(Pull { start: at, across: 0., before: (0., Instant::now()), speed: 0. });
         cx.notify();
     }
@@ -474,7 +520,8 @@ impl Deck {
             "right" | "down" => self.next(false, 0., cx),
             "left" | "up" | "backspace" => self.before(0., cx),
             "enter" if self.focus.is_focused(window) => self.play(window, cx),
-            "p" => self.list(None, window, cx),
+            "p" => self.play(window, cx),
+            "l" => self.list(None, window, cx),
             "d" => self.details(window, cx),
             "t" => self.trailer(window, cx),
             "n" => self.not_for_me(window, cx),
@@ -548,14 +595,20 @@ impl Deck {
         let Some(show) = self.show(cx).filter(|show| show.status.is_none()) else {
             return self.next(false, 0., cx);
         };
-        let gone = self.at;
-        self.next(false, 0., cx);
+        self.drop_refused();
+        if self.after().is_some() {
+            self.next(false, 0., cx);
+            self.refused = Some(show.id);
+        } else {
+            self.refused = Some(show.id);
+            self.drop_refused();
+            self.refill(cx);
+            self.rest_here(cx);
+        }
+        cx.notify();
         window.defer(cx, move |window, cx| {
             actions::run(Action::NotInterested, &Thing::Show(show.suggested()), window, cx);
         });
-        if self.at == gone {
-            cx.notify();
-        }
     }
 
     fn lights(&self, look: &Look) -> Div {
@@ -1140,6 +1193,7 @@ impl Deck {
         let still = cx.reduce_motion();
         if self.turn.is_some_and(|turn| still || settled(turn.since) >= 1.) {
             self.turn = None;
+            self.drop_refused();
         }
         if self.back.is_some_and(|(_, since)| still || settled(since) >= 1.) {
             self.back = None;
@@ -1202,7 +1256,10 @@ impl Deck {
         let back = icon_button("deck-back", "arrow-left", "The card before").usual().off(first);
         let back = back.on_click(cx.listener(|deck, _, _, cx| deck.before(0., cx)));
         let no = cx.listener(|deck, _: &gpui::ClickEvent, window, cx| deck.not_for_me(window, cx));
-        let on = cx.listener(|deck, _: &gpui::ClickEvent, _, cx| deck.next(false, 0., cx));
+        let only =
+            (!waits && !self.more && self.after().is_none()).then(|| SharedString::from("This is the only card"));
+        let next = icon_button("deck-next", "arrow-right", "Next card").usual().busy(waits).off(only);
+        let next = next.on_click(cx.listener(|deck, _, _, cx| deck.next(false, 0., cx)));
         if table.low {
             let side = div().absolute().w(u(44.)).flex().flex_col().gap(u(8.)).occlude();
             let middle = table.top + table.tall / 2. - 22.;
@@ -1215,7 +1272,7 @@ impl Deck {
                     .flex_col()
                     .gap(u(8.))
                     .occlude()
-                    .child(icon_button("deck-next", "arrow-right", "Next card").usual().busy(waits).on_click(on))
+                    .child(next)
                     .child(icon_button("deck-no", "thumbs-down", "Not for me").usual().on_click(no)),
             );
         }
@@ -1223,8 +1280,8 @@ impl Deck {
             let spot =
                 |left: f32| div().absolute().top(u(table.top + table.tall / 2. - 22.)).left(u(left - 22.)).occlude();
             let (left, right) = (table.left, table.left + table.wide);
-            let next = icon_button("deck-next", "arrow-right", "Next card").usual().pill().busy(waits).on_click(on);
-            return div().children((self.at > 0).then(|| spot(left).child(back.pill()))).child(spot(right).child(next));
+            let back = (self.at > 0).then(|| spot(left).child(back.pill()));
+            return div().children(back).child(spot(right).child(next.pill()));
         }
         div()
             .absolute()
@@ -1243,7 +1300,7 @@ impl Deck {
                     .gap(u(8.))
                     .child(back)
                     .child(button("deck-no", "Not for me").icon("thumbs-down").on_click(no))
-                    .child(icon_button("deck-next", "arrow-right", "Next card").usual().busy(waits).on_click(on)),
+                    .child(next),
             )
     }
 
@@ -1418,6 +1475,27 @@ mod tests {
             send(deck, 130., TouchPhase::Moved);
             send(deck, 0., TouchPhase::Cancelled);
             assert_eq!((deck.at, deck.back.is_some()), (1, true));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_refused_card_does_not_come_back(cx: &mut TestAppContext) {
+        let deck = cx.update(|cx| cx.new(|cx| Deck::bare(Query::default(), cx)));
+        deck.update(cx, |deck, cx| {
+            deck.more = false;
+            deck.cards = (1..4).map(|id| Card { id, ..Card::default() }).collect();
+            let ids = |deck: &Deck| deck.cards.iter().map(|card| card.id).collect::<Vec<_>>();
+            deck.next(false, 0., cx);
+            deck.next(false, 0., cx);
+            deck.refused = Some(2);
+            deck.next(false, 0., cx);
+            assert_eq!((ids(deck), deck.at), (vec![1, 3], 0));
+            deck.refused = Some(1);
+            deck.drop_refused();
+            assert_eq!((ids(deck), deck.at, deck.after()), (vec![3], 0, None));
+            deck.refused = Some(3);
+            deck.drop_refused();
+            assert!(deck.cards.is_empty() && deck.at == 0);
         });
     }
 

@@ -96,6 +96,9 @@ fn leave(cx: &mut App) {
     Change::new(|yoru| yoru.exit())
         .then(|_, cx| cx.quit())
         .otherwise(move |fault, cx| {
+            if fault.away() {
+                return cx.quit();
+            }
             let words = if fault.words.is_empty() { FAILED.into() } else { format!("{FAILED}: {}", fault.words) };
             undo::warn(words, held.borrow_mut().take(), cx);
         })
@@ -144,6 +147,9 @@ impl Exit {
         Change::new(|yoru| yoru.exit())
             .then(|_, cx| cx.quit())
             .otherwise(move |fault, cx| {
+                if fault.away() {
+                    return cx.quit();
+                }
                 let words = if fault.words.is_empty() { FAILED.to_string() } else { fault.words.clone() };
                 let _ = view.update(cx, |exit, cx| {
                     (exit.exiting, exit.failed) = (false, words.into());

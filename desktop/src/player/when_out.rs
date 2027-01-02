@@ -129,6 +129,7 @@ impl Player {
 
     fn want(&mut self, show: i64, episode: i64, cx: &mut Context<Self>) {
         self.answer(|answers| (answers.want, answers.words) = (Sent::Going, None), cx);
+        crate::actions::keep_listed(show, cx);
         let (good, bad) = (cx.weak_entity(), cx.weak_entity());
         Change::new(move |yoru| yoru.want_episode(show, episode))
             .makes_old(Stale::show(show, &[Topic::Show, Topic::Alert]))

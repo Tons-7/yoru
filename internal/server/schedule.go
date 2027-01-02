@@ -149,17 +149,32 @@ func markMissing(days []scheduleDay, failed [][2]int64, zone *time.Location, sta
 	}
 }
 
-const scheduleDayFetches = 4
+const (
+	scheduleFetches   = 4
+	scheduleBlockDays = 4
+)
+
+func scheduleBlocks(start, end int64) [][2]int64 {
+	const day = 24 * 3600
+	const block = scheduleBlockDays * day
+	var spans [][2]int64
+	for from := start - start/day%scheduleBlockDays*day; from < end; from += block {
+		spans = append(spans, [2]int64{from, from + block})
+	}
+	return spans
+}
 
 func (s *Server) scheduleDays(ctx context.Context, start, end int64) ([]anilist.ScheduleEntry, [][2]int64, error) {
-	const day = 24 * 3600
-	var spans [][2]int64
-	for from := start; from < end; from += day {
-		spans = append(spans, [2]int64{from, min(from+day, end)})
-	}
+	entries, failed, err := s.scheduleIn(ctx, scheduleBlocks(start, end))
+	return slices.DeleteFunc(entries, func(e anilist.ScheduleEntry) bool {
+		return int64(e.AiringAt) < start || int64(e.AiringAt) >= end
+	}), failed, err
+}
+
+func (s *Server) scheduleIn(ctx context.Context, spans [][2]int64) ([]anilist.ScheduleEntry, [][2]int64, error) {
 	parts := make([][]anilist.ScheduleEntry, len(spans))
 	errs := make([]error, len(spans))
-	slots := make(chan struct{}, scheduleDayFetches)
+	slots := make(chan struct{}, scheduleFetches)
 	var wg sync.WaitGroup
 	for i, span := range spans {
 		wg.Go(func() {

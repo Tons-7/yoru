@@ -454,8 +454,20 @@ impl Film {
         true
     }
 
+    pub fn is_hdr(&self) -> bool {
+        self.shine.is_some()
+    }
+
     pub fn is_bright(&self) -> bool {
         self.shine.is_some() && self.screen.is_some()
+    }
+
+    pub fn screen(&self) -> Option<Bright> {
+        self.screen
+    }
+
+    fn plainly(&self) -> &Brush {
+        self.light.as_ref().filter(|_| self.is_bright()).map_or(&self.fit, |light| &light.wide)
     }
 
     pub fn paper(&mut self, gpu: &Gpu, target: &Target, room: (u32, u32)) -> Result<Target> {
@@ -527,8 +539,7 @@ impl Film {
         let Some(page) = &self.page else {
             return blacken(gpu, target);
         };
-        let brush = self.light.as_ref().filter(|_| self.is_bright()).map_or(&self.fit, |light| &light.wide);
-        self.lay_out(gpu, brush, (&page.group, page.target.size), target, self.spread(room), true);
+        self.lay_out(gpu, self.plainly(), (&page.group, page.target.size), target, self.spread(room), true);
     }
 
     pub fn picture(&self) -> Option<(&View, (u32, u32))> {
@@ -545,7 +556,7 @@ impl Film {
             *other = Some((view.clone(), self.group_of(gpu, view)));
         }
         if let Some((_, group)) = &*other {
-            self.lay_out(gpu, &self.fit, (group, size), target, self.spread(room), true);
+            self.lay_out(gpu, self.plainly(), (group, size), target, self.spread(room), true);
         }
     }
 
@@ -553,7 +564,7 @@ impl Film {
         if let Some(page) = &self.page {
             let size = page.target.size;
             let area = (0., 0., size.0 as f32, size.1 as f32);
-            self.lay_out(gpu, &self.fit, (&page.group, size), target, area, size == target.size);
+            self.lay_out(gpu, self.plainly(), (&page.group, size), target, area, size == target.size);
         }
     }
 

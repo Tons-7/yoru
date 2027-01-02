@@ -7,10 +7,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"yoru/internal/anilist"
 	"yoru/internal/config"
 	"yoru/internal/library"
 	"yoru/internal/store"
@@ -18,9 +21,10 @@ import (
 )
 
 func TestAniListCallbackInstallsTheTokenOnlyOnceSaved(t *testing.T) {
-	viewerFails := true
+	viewerFails, exchange := true, http.StatusOK
 	h := newHarness(t, config.Config{Addr: "127.0.0.1:4321"}, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
+			w.WriteHeader(exchange)
 			io.WriteString(w, `{"access_token":"fresh","expires_in":3600}`)
 			return
 		}
@@ -43,9 +47,16 @@ func TestAniListCallbackInstallsTheTokenOnlyOnceSaved(t *testing.T) {
 		return res.Header.Get("Location")
 	}
 
-	if to := callback(); to != "/settings?tab=Accounts&failed=anilist&why=refused" {
+	if to := callback(); to != "/settings?tab=Accounts&failed=anilist&why=away" {
 		t.Fatalf("sent to %q, want the viewer failure", to)
 	}
+	for status, why := range map[int]string{http.StatusUnauthorized: "refused", http.StatusBadGateway: "away"} {
+		exchange = status
+		if to := callback(); to != "/settings?tab=Accounts&failed=anilist&why="+why {
+			t.Errorf("a code answered with %d sent to %q, want %s", status, to, why)
+		}
+	}
+	exchange = http.StatusOK
 	if h.server.anilist.Authenticated() {
 		t.Fatal("a half-finished login left its token on the live client")
 	}
@@ -81,11 +92,173 @@ func TestAniListCallbackInstallsTheTokenOnlyOnceSaved(t *testing.T) {
 	}
 }
 
+func TestAniListComesStraightBack(t *testing.T) {
+	refuses, away := false, false
+	h := newHarness(t, config.Config{Addr: "127.0.0.1:4321"}, func(w http.ResponseWriter, r *http.Request) {
+		if away {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"errors":[{"message":"temporarily disabled","status":403}]}`)
+			return
+		}
+		if refuses {
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"errors":[{"message":"Invalid token","status":401}]}`)
+			return
+		}
+		io.WriteString(w, `{"data":{"Viewer":{"id":7,"name":"tony","mediaListOptions":{"scoreFormat":"POINT_100"}}}}`)
+	})
+	ctx := t.Context()
+	if trackerByName(t, h, "anilist")["straight"] != true {
+		t.Fatal("the app isn't told that AniList comes straight back")
+	}
+	state := "none"
+	begin := func(from string) {
+		t.Helper()
+		res, _ := h.do(t, "GET", "/api/auth/login?from="+from)
+		to := res.Header.Get("Location")
+		if res.StatusCode != http.StatusFound || !strings.Contains(to, "response_type=token") || !strings.Contains(to, "client_id="+anilist.YoruReturnClientID) {
+			t.Fatalf("the sign-in went to %q (%d)", to, res.StatusCode)
+		}
+		asked, err := url.Parse(to)
+		if err != nil || len(asked.Query().Get("state")) < 32 {
+			t.Fatalf("the sign-in went to %q without its own mark", to)
+		}
+		state = asked.Query().Get("state")
+	}
+	given := func(token, state string, sure bool) map[string]any {
+		t.Helper()
+		code, body := h.call(t, "POST", "/callback", fmt.Sprintf(`{"token":%q,"state":%q,"sure":%t}`, token, state, sure))
+		if code != http.StatusOK {
+			t.Fatalf("coming back: %d %v", code, body)
+		}
+		return body
+	}
+	back := func(token string) any {
+		t.Helper()
+		return given(token, state, false)["next"]
+	}
+
+	if to := back(jwt); to != "/settings?tab=Accounts&failed=anilist&why=expired" {
+		t.Errorf("a token nobody asked for went to %v", to)
+	}
+	if h.server.anilist.Authenticated() {
+		t.Fatal("a token nobody asked for signed in")
+	}
+
+	begin("app")
+	page := h.raw("127.0.0.1:1", "/callback")
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "access_token") || page.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("the page AniList comes back to: %d", page.Code)
+	}
+	if to := back(""); to != "/signed-in/anilist?why=declined" {
+		t.Errorf("a declined sign-in went to %v", to)
+	}
+	begin("app")
+	refuses = true
+	if to := back(jwt); to != "/signed-in/anilist?why=refused" {
+		t.Errorf("a refused token went to %v", to)
+	}
+	refuses, away = false, true
+	begin("app")
+	if to := back(jwt); to != "/signed-in/anilist?why=away" {
+		t.Errorf("with AniList away it went to %v", to)
+	}
+	away = false
+	h.store.SetSetting(ctx, askedSetting, strconv.FormatInt(time.Now().Add(-askedFor-time.Second).Unix(), 10))
+	if to := back(jwt); to != "/settings?tab=Accounts&failed=anilist&why=expired" {
+		t.Errorf("a sign-in begun long ago went to %v", to)
+	}
+
+	begin("app")
+	if to := given(jwt, "guess", true)["next"]; to != "/signed-in/anilist?why=expired" {
+		t.Errorf("another page's answer went to %v", to)
+	}
+	begin("app")
+	refuses = true
+	if to := given(jwt, "", false)["next"]; to != "/signed-in/anilist?why=refused" {
+		t.Errorf("a refused token without a mark went to %v", to)
+	}
+	refuses = false
+	begin("app")
+	if got := given(jwt, "", false); got["ask"] != "tony" || got["next"] != nil || h.server.anilist.Authenticated() {
+		t.Errorf("an answer without a mark wasn't asked about: %v", got)
+	}
+	if to := given("", "", false)["next"]; to != "/signed-in/anilist?why=declined" {
+		t.Errorf("saying no went to %v", to)
+	}
+	if h.server.anilist.Authenticated() {
+		t.Fatal("signed in without a yes")
+	}
+	begin("app")
+	given(jwt, "", false)
+	if to := given(jwt, "", true)["next"]; to != "/signed-in/anilist" || !h.server.anilist.Authenticated() {
+		t.Errorf("saying yes went to %v", to)
+	}
+
+	begin("setup")
+	if to := back(jwt); to != "/setup?step=account" {
+		t.Errorf("a sign-in from setup went to %v", to)
+	}
+	if name, _ := h.store.Setting(ctx, "anilist.user_name"); name != "tony" || !h.server.anilist.Authenticated() {
+		t.Errorf("signed in as %q", name)
+	}
+	if to := back(jwt); to != "/settings?tab=Accounts&failed=anilist&why=expired" {
+		t.Errorf("the same answer counted twice: %v", to)
+	}
+
+	begin("app")
+	if code, _ := h.call(t, "POST", "/api/auth/cancel", ""); code != http.StatusOK {
+		t.Errorf("cancelling answered %d", code)
+	}
+	if to := back(jwt); to != "/signed-in/anilist?why=expired" {
+		t.Errorf("a cancelled sign-in went to %v", to)
+	}
+}
+
+func TestAnotherSiteCannotStartASignIn(t *testing.T) {
+	h := newHarness(t, config.Config{Addr: "127.0.0.1:4321"}, nil)
+	opened := func(site string) int {
+		header := map[string]string{"Accept": "text/html", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+		if site != "" {
+			header["Sec-Fetch-Site"] = site
+		}
+		return h.aside("GET", "/api/auth/login?from=app", header).Code
+	}
+	for _, site := range []string{"cross-site", "same-site"} {
+		if code := opened(site); code != http.StatusForbidden || h.server.askedAniList(t.Context()) {
+			t.Errorf("a %s page began a sign-in: %d", site, code)
+		}
+		if page := h.raw("127.0.0.1:1", "/callback"); strings.Contains(page.Body.String(), "access_token") {
+			t.Errorf("a %s page got the page that hands over a token", site)
+		}
+	}
+	for _, site := range []string{"none", "same-origin", ""} {
+		if code := opened(site); code != http.StatusFound || !h.server.askedAniList(t.Context()) {
+			t.Errorf("a sign-in from %q answered %d", site, code)
+		}
+		h.store.SetSetting(t.Context(), askedSetting, "")
+	}
+}
+
+func TestAniListShowsACodeWhereItCannotComeBack(t *testing.T) {
+	h := newHarness(t, config.Config{Addr: "127.0.0.1:4396"}, nil)
+	entry := trackerByName(t, h, "anilist")
+	if entry["straight"] == true || entry["tokenUrl"] == nil {
+		t.Errorf("on another port: %v", entry)
+	}
+	own := config.Config{Addr: "127.0.0.1:4321"}
+	own.AniList.ClientID = "1234"
+	if entry := trackerByName(t, newHarness(t, own, nil), "anilist"); entry["straight"] == true {
+		t.Errorf("with an own client: %v", entry)
+	}
+}
+
 func TestTheSignedInPageOnlyLeadsBackToYoru(t *testing.T) {
 	h := newHarness(t, config.Config{Addr: "127.0.0.1:4321"}, nil)
 	for path, link := range map[string]string{
 		"/signed-in/anilist":         `href="yoru://signed-in/anilist"`,
 		"/signed-in/mal?why=expired": `href="yoru://signed-in/mal?why=expired"`,
+		"/signed-in/mal?why=away":    `href="yoru://signed-in/mal?why=away"`,
 		"/signed-in/other":           "",
 		"/signed-in/mal?why=%22%3E":  "",
 	} {

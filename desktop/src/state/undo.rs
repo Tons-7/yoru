@@ -160,6 +160,13 @@ pub fn finish_all(cx: &mut App) {
     ids.into_iter().for_each(|id| dismiss(id, cx));
 }
 
+pub fn send_waiting(cx: &mut App) -> bool {
+    let waits = |notice: &&Notice| matches!(notice.then, Then::Later(_));
+    let ids: Vec<u64> = notices(cx).read(cx).list.iter().filter(waits).map(|notice| notice.id).collect();
+    ids.iter().for_each(|id| dismiss(*id, cx));
+    !ids.is_empty()
+}
+
 pub fn hold(id: u64, cx: &mut App) {
     notices(cx).update(cx, |all, cx| all.hold(id, true, cx));
 }
@@ -238,5 +245,38 @@ impl Notices {
     fn remove(&mut self, id: u64, cx: &mut Context<Self>) {
         self.list.retain(|notice| notice.id != id);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::server::{Client, Place};
+    use crate::state::store;
+
+    #[gpui_kit::test]
+    fn leaving_sends_what_waits_for_undo_and_keeps_the_rest(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let sent = Arc::new(AtomicBool::new(false));
+        cx.update(|cx| {
+            store::start(Client::new(Place::at("http://127.0.0.1:9")), None, cx);
+            let heard = sent.clone();
+            let change = Change::<()>::new(move |_| {
+                heard.store(true, Ordering::Release);
+                Ok(())
+            });
+            later(change, "Removed", "library:1", cx);
+            let kept = offer("Cleared", "feed", |_| {}, cx);
+            store::put_away(cx);
+            assert!(sent.load(Ordering::Acquire) && here(cx).read(cx).hidden());
+            let all = notices(cx);
+            let left = all.read(cx).list().iter().filter(|notice| !notice.leaving).map(|notice| notice.id);
+            assert_eq!(left.collect::<Vec<_>>(), [kept]);
+        });
     }
 }

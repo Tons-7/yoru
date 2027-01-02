@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"yoru/internal/config"
 	"yoru/internal/torrent"
 )
 
@@ -75,11 +76,16 @@ func namingDrive(err error, dir string, episode int) error {
 	if !ok || !out.disk {
 		return err
 	}
-	drive := filepath.VolumeName(dir)
-	if free, _, ferr := freeSpace(dir); ferr != nil || free >= fullBelow || drive == "" {
+	if free, _, ferr := freeSpace(dir); ferr != nil || free >= fullBelow {
 		return err
 	}
-	out.message = fmt.Sprintf("drive %s on the PC is full, so episode %d can't be loaded: free some space on it, then try again", drive, episode)
+	where := "the drive with the episodes"
+	if config.OnPhone {
+		where = "this device's storage"
+	} else if drive := filepath.VolumeName(dir); drive != "" {
+		where = "drive " + drive + " on the PC"
+	}
+	out.message = fmt.Sprintf("%s is full, so episode %d can't be loaded: free some space, then try again", where, episode)
 	return out
 }
 

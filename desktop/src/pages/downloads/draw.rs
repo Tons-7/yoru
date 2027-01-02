@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ClickEvent, Context, DragMoveEvent, Role, SharedString, Window, canvas, div};
+use gpui::{AnyElement, App, ClickEvent, Context, DragMoveEvent, Focusable, Role, SharedString, Window, canvas, div};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::v_virtual_list;
 use gpui_kit::component::live_region::LiveRegion;
@@ -16,13 +16,14 @@ use crate::frame::CloseTop;
 use crate::here::on_the_pc;
 use crate::look::{self, Class, Words, u};
 use crate::nav;
+use crate::pages::library::roll::Tuck;
 use crate::parts::button::{button, icon_button};
 use crate::parts::card::Tone;
 use crate::parts::controls::{Choice, Notice as Told, field, notice, segments, select, skeleton};
 use crate::parts::empty::{BROKEN, empty};
 use crate::parts::layers::At;
-use crate::parts::settle::{arrives, slot};
-use crate::parts::{BAR, Space};
+use crate::parts::settle::{arrives, settle, slot};
+use crate::parts::{BAR, Space, on_phone};
 use crate::rules::activity::downloads_line;
 use crate::rules::downloads::{Moment, Notice, NoticeKind, Sort, USE_MOBILE, View, empty_hint, pause_all_hint};
 use crate::state::places::{Place, Schedule, Settings, When};
@@ -36,7 +37,23 @@ const DRIFT: f32 = 24.;
 const ASIDE: f32 = 16.;
 const RISES: f32 = 12.;
 const SHIELD: f32 = 112.;
+const TOP_ROOM: f32 = 280.;
 const MORE: &str = "page-more";
+pub const CHANGE: &str = "Change";
+pub const DOWNLOAD_ANYWAY: &str = "Download anyway";
+
+pub fn answer(words: &str, window: &mut Window, cx: &mut App) {
+    match words {
+        "Free space" => free::open(window, cx),
+        "Network setting" => menus::network(window, cx),
+        DOWNLOAD_ANYWAY => acts::download_anyway(cx),
+        USE_MOBILE => acts::use_mobile_data(cx),
+        _ => {
+            let settings = Settings { text: "download queue".into(), ..Settings::default() };
+            nav::open(Place::Settings(settings), window, cx);
+        }
+    }
+}
 
 impl Downloads {
     fn has_search(&self) -> bool {
@@ -106,7 +123,7 @@ impl Downloads {
             },
             |_, (), _, _| {},
         );
-        let more = div().relative().flex_none().child(see.absolute().inset_0()).child(
+        let more = div().relative().flex_none().mr(u(-12.)).child(see.absolute().inset_0()).child(
             icon_button("page-more", "ellipsis", "More for downloads").opens(false).on_click(cx.listener(
                 |page, _, window, cx| {
                     let own = page.places.borrow().get(MORE).copied().unwrap_or_default();
@@ -160,20 +177,11 @@ impl Downloads {
     fn told_why(&self, told: Notice, cx: &mut Context<Self>) -> Told {
         let tone = if told.kind == NoticeKind::NoRoom { Tone::Bad } else { Tone::Wait };
         let buttons = told.buttons.iter().filter(|_| told.kind != NoticeKind::Paused).map(|words| {
-            let (words, plain) = (*words, *words == "Change");
+            let (words, plain) = (*words, *words == CHANGE);
             let made = button(SharedString::from(format!("notice-{words}")), words);
             let made = if plain { made.plain() } else { made };
             made.on_click(cx.listener(move |page, _, window, cx| {
-                match words {
-                    "Free space" => free::open(window, cx),
-                    "Network setting" => menus::network(window, cx),
-                    "Download anyway" => acts::download_anyway(cx),
-                    USE_MOBILE => acts::use_mobile_data(cx),
-                    _ => {
-                        let settings = Settings { text: "download queue".into(), ..Settings::default() };
-                        nav::open(Place::Settings(settings), window, cx);
-                    }
-                }
+                answer(words, window, cx);
                 page.rebuild(cx);
             }))
         });
@@ -382,6 +390,10 @@ impl Downloads {
             .into_any_element()
     }
 
+    fn tucked(&self) -> bool {
+        self.tuck.on && !self.picked.on && self.words.is_empty()
+    }
+
     fn inside(&self, cx: &mut Context<Self>) -> AnyElement {
         let middle = |it: AnyElement| div().flex_1().min_h_0().w_full().child(it).into_any_element();
         if self.told.traffic.is_none() {
@@ -426,14 +438,14 @@ impl Downloads {
         };
         let away = self.room.read(cx).away(cx).is_some();
         let said = away || self.notice().is_some_and(|told| told.kind == NoticeKind::NoRoom);
-        let slim = (!beside && !said).then(|| self.room.read(cx).slim(self.narrow(), cx)).flatten();
+        let slim = (!beside && !said && !self.tucked()).then(|| self.room.read(cx).slim(self.narrow(), cx)).flatten();
         div()
             .flex_1()
             .min_h_0()
             .w_full()
             .flex()
             .flex_col()
-            .children(slim.map(|slim| div().flex_none().py(u(8.)).child(slim)))
+            .child(div().flex_none().child(slot("slim", slim.map(|slim| div().py(u(8.)).child(slim)))))
             .child(div().flex_1().min_h_0().flex().gap(u(self.gap())).child(main).children(room))
             .into_any_element()
     }
@@ -456,8 +468,6 @@ impl Render for Downloads {
             self.at = self.first_stop();
         }
         let space = Space::of(window);
-        let look = look::of(cx);
-        let page = look.page;
         let roomy = matches!(space.class, Class::L | Class::XL);
         let loaded = self.told.traffic.is_some();
         let away = self.room.read(cx).away(cx);
@@ -469,11 +479,26 @@ impl Render for Downloads {
         let search = (!roomy && loaded && self.has_search()).then(|| self.search(None, cx));
         let bar = self.picking_bar(window, cx);
         let spoken = LiveRegion::new("downloads-spoken", self.spoken.clone());
+        let (seen, last) = self.columns[0].gone_down(f32::from(window.rem_size()) / 16.);
+        let typing = !on_phone() && self.query.focus_handle(cx).is_focused(window);
+        self.tuck = if space.low() && !self.two_columns() && !typing {
+            let long = last >= TOP_ROOM;
+            self.tuck.follow(seen, if self.tuck.on || !long { last } else { f32::MAX })
+        } else {
+            Tuck::open(seen)
+        };
+        let tucked = self.tucked();
+        let top = div().when(!tucked, |top| {
+            top.child(self.head(space, cx))
+                .children(self.sides(cx))
+                .child(slot("told", told.map(|told| div().pb(u(8.)).child(told))))
+                .child(slot("stale", stale.map(|stale| div().pb(u(8.)).child(stale))))
+                .child(slot("search", search.map(|search| div().pb(u(8.)).child(search))))
+        });
         div()
             .id("downloads-page")
             .absolute()
             .inset_0()
-            .bg(page)
             .track_focus(&self.focus)
             .on_action(cx.listener(|page, _: &CloseTop, window, cx| page.escape(window, cx)))
             .on_key_down(cx.listener(Self::key))
@@ -485,14 +510,12 @@ impl Render for Downloads {
                     .pr(u(space.class.side()))
                     .flex()
                     .flex_col()
-                    .child(self.head(space, cx))
-                    .children(self.sides(cx))
                     .child(
                         div()
+                            .relative()
                             .flex_none()
-                            .child(slot("told", told.map(|told| div().pb(u(8.)).child(told))))
-                            .child(slot("stale", stale.map(|stale| div().pb(u(8.)).child(stale))))
-                            .child(slot("search", search.map(|search| div().pb(u(8.)).child(search)))),
+                            .children((!self.two_columns()).then(|| self.columns[0].glide.wheel()))
+                            .child(settle("top", tucked, top)),
                     )
                     .child(self.inside(cx)),
             )

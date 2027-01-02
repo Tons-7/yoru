@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -13,10 +14,33 @@ import (
 	"yoru/internal/config"
 )
 
-func TestScheduleFetchesEachDayOnceAndKeepsMidnightEpisodes(t *testing.T) {
-	start := midnightIn(time.Now().Add(-48*time.Hour), time.UTC).Unix()
+func scheduleBlockStart() int64 {
 	const day = 24 * 3600
-	airings := []int64{start, start + 3600, start + day, start + day + 7200, start + 2*day, start + 3*day - 1}
+	today := time.Now().Unix() / day
+	return (today - today%scheduleBlockDays) * day
+}
+
+func TestScheduleBlocksStayTheSameFromDayToDay(t *testing.T) {
+	const day = 24 * 3600
+	first := scheduleBlockStart()
+	for late := range int64(scheduleBlockDays) {
+		start := first + late*day
+		blocks := scheduleBlocks(start, start+7*day)
+		if blocks[0] != [2]int64{first, first + scheduleBlockDays*day} {
+			t.Errorf("%d days later the first block is %v, want it to start at %d", late, blocks[0], first)
+		}
+		if last := blocks[len(blocks)-1]; last[1] < start+7*day || len(blocks) > 3 {
+			t.Errorf("%d days later a week is %v", late, blocks)
+		}
+	}
+}
+
+func TestScheduleAsksAniListOnceForSeveralDaysAndKeepsMidnightEpisodes(t *testing.T) {
+	const day = 24 * 3600
+	start := scheduleBlockStart() + day
+	outside := []int64{start - 1, start + 7*day}
+	wanted := []int64{start, start + 3600, start + day, start + 3*day - 1, start + 3*day, start + 7*day - 1}
+	airings := append(outside, wanted...)
 	var asked atomic.Int32
 	h := newHarness(t, config.Config{}, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -40,7 +64,7 @@ func TestScheduleFetchesEachDayOnceAndKeepsMidnightEpisodes(t *testing.T) {
 		io.WriteString(w, `{"data":{"Page":{"pageInfo":{"hasNextPage":false},"airingSchedules":[`+strings.Join(found, ",")+`]}}}`)
 	})
 
-	code, body := h.call(t, "GET", "/api/schedule?tz=0&days=3&start="+strconv.FormatInt(start, 10), "")
+	code, body := h.call(t, "GET", "/api/schedule?tz=0&days=7&start="+strconv.FormatInt(start, 10), "")
 	if code != http.StatusOK {
 		t.Fatalf("schedule answered %d: %v", code, body)
 	}
@@ -48,15 +72,10 @@ func TestScheduleFetchesEachDayOnceAndKeepsMidnightEpisodes(t *testing.T) {
 	for _, it := range body["items"].([]any) {
 		got = append(got, int64(it.(map[string]any)["airingAt"].(float64)))
 	}
-	if len(got) != len(airings) {
-		t.Fatalf("got %d episodes %v, want all %d once each", len(got), got, len(airings))
+	if !slices.Equal(got, wanted) {
+		t.Fatalf("got %v, want each of the week's episodes once, in order: %v", got, wanted)
 	}
-	for i := range got {
-		if got[i] != airings[i] {
-			t.Fatalf("episodes out of order or missing: %v, want %v", got, airings)
-		}
-	}
-	if n := asked.Load(); n != 3 {
-		t.Errorf("AniList was asked %d times, want once per day (3)", n)
+	if n := asked.Load(); n != 2 {
+		t.Errorf("AniList was asked %d times for a week, want 2", n)
 	}
 }

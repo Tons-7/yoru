@@ -3,6 +3,7 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"yoru/internal/config"
@@ -32,6 +33,17 @@ func TestTheAppsOwnPartsAreFoundWhole(t *testing.T) {
 		}
 	}
 	check("nothing there", false, false, false)
+	missing := func(when string, want ...string) {
+		t.Helper()
+		if got := h.server.missingParts(t.Context()); !slices.Equal(got, want) {
+			t.Errorf("%s: gets %v, want %v", when, got, want)
+		}
+	}
+	missing("smooth motion off")
+	if err := h.store.SetSetting(t.Context(), "playback.smooth", "true"); err != nil {
+		t.Fatal(err)
+	}
+	missing("smooth motion was on before the update", "motion")
 	put(outside, deps.PlayerFiles[1:])
 	check("one library missing", false, false, false)
 	put(outside, deps.PlayerFiles)
@@ -39,4 +51,5 @@ func TestTheAppsOwnPartsAreFoundWhole(t *testing.T) {
 	put(bin, deps.PlayerFiles)
 	put(filepath.Join(bin, deps.MotionDir), deps.MotionFiles)
 	check("installed by Yoru", true, false, true)
+	missing("everything there")
 }

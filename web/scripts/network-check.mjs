@@ -302,6 +302,8 @@ const place = (page) => page.evaluate(() => document.querySelector('video')?.cur
   await page.screenshot({ path: `${SHOTS}/network-new-tab.png`, fullPage: true })
   await page.getByRole('button', { name: 'Seen them' }).click()
   check(await until(async () => !(await tab.locator('[aria-label="not seen yet"]').isVisible().catch(() => false))), 'Seen them clears the mark')
+  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: /Accounts/ }).click()
+  check(await until(async () => !(await tab.isVisible().catch(() => false))), 'and the tab goes once it is left')
 
   await page.unroute('**/api/update/since')
   await page.route('**/api/update/since', (r) => r.fulfill({ json: { current: '2026.12.26', updatedFrom: '2026.12.21' } }))

@@ -133,7 +133,7 @@ pub fn play_label(episode: i64, started: bool, film: bool) -> String {
 pub fn format_name(format: Option<&str>) -> String {
     match format.unwrap_or_default() {
         "TV_SHORT" => "TV short".into(),
-        "MOVIE" => "Movie".into(),
+        "MOVIE" => "Film".into(),
         "SPECIAL" => "Special".into(),
         "MUSIC" => "Music".into(),
         other => other.replace('_', " "),
@@ -512,9 +512,11 @@ pub fn status_after(item: &Shelved, target: i64) -> Option<ListStatus> {
     }
 }
 
-pub fn marked_words(before: i64, episode: i64, title: &str) -> String {
+pub fn marked_words(before: i64, episode: i64, title: &str, film: bool) -> String {
     let from = before + 1;
-    if from < episode {
+    if film {
+        format!("Marked {title} watched")
+    } else if from < episode {
         format!("Marked episodes {from} to {episode} of {title} watched")
     } else {
         format!("Marked episode {episode} of {title} watched")
@@ -573,7 +575,7 @@ pub enum Tracker<'a> {
 fn nothing_with(status: ListStatus) -> (&'static str, &'static str) {
     match status {
         ListStatus::Current => ("Nothing you're watching", "Shows you start go here."),
-        ListStatus::Planning => ("Nothing planned", "Tap the bookmark on a show and pick Planning."),
+        ListStatus::Planning => ("Nothing planned", "Press the bookmark on a show and pick Planning."),
         ListStatus::Repeating => ("Nothing you're rewatching", "Pick Rewatching on a finished show to watch it again."),
         ListStatus::Paused => ("Nothing on hold", "Shows you pause go here."),
         ListStatus::Completed => ("Nothing completed yet", "Shows you finish go here."),
@@ -608,7 +610,7 @@ pub fn empty(shelf: &Shelf, counts: Option<&Counts>, tracker: Tracker) -> Empty 
             "Favourites only is on, so the rest of this status is hidden.",
             &[Step::AllOfStatus(status)],
         ),
-        (_, _, true, None) => say("No favourites yet", "Tap the heart on a show to keep it here.", &[Step::Browse]),
+        (_, _, true, None) => say("No favourites yet", "Press the heart on a show to keep it here.", &[Step::Browse]),
         (_, _, _, Some(status)) => {
             let (title, hint) = nothing_with(status);
             let count = |of| counts.map_or(0, |counts| count_for(counts, of, false));

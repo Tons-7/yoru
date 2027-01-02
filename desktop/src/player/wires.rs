@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use futures::channel::oneshot;
-use gpui::{App, Context, SharedString, Window};
+use gpui::{App, AppContext as _, AsyncApp, ClipboardItem, Context, Image, ImageFormat, SharedString, Window};
 
 use super::core::{Core, Room, converted};
 use super::{FIRST, LONG_NOTICE, Player};
 use crate::actions::{Choose, Show, choose_release};
+use crate::nav;
 use crate::player::panels::desk::Tune;
 use crate::player::panels::{Cannot, Did, Do, Facts, Moment, Playing, Track, Tracks, Words, room};
 use crate::rules::options::encoder_name;
@@ -16,6 +17,7 @@ use crate::server::stream::{Plan, Stream, Track as Sent};
 use crate::state::places::Watch as Place;
 use crate::state::store::{Change, here};
 use crate::state::undo;
+use crate::system::shell;
 use crate::video::sharper::{self, Level, Mode, Stage as Sharp};
 use crate::video::smooth::{self, Rate, Stage as Motion};
 use crate::video::voice::{Boost, Settings};
@@ -25,7 +27,9 @@ const PICTURES: [&str; 4] = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"
 const NO_LIST: &str = "Only episodes have releases";
 pub const HOST_CHANGES: &str = "The host changes what's playing.";
 const NO_SCREENSHOT: &str = "Couldn't take a screenshot";
+pub const NOT_ON_A_TV: &str = "Not while it plays on a TV";
 const NOT_IN_A_ROOM: &str = "Leave the room to cast";
+const NOT_AWAY: &str = "A TV can be used only from the same network as Yoru";
 const SAVED_HERE: &str = "Plays from this device's own copy";
 const METHOD: &str = "Played as it is, by Yoru's own player";
 const TITLE_MOST: usize = 60;
@@ -34,7 +38,7 @@ const JIMAKU: i32 = 1_000_000;
 const RATES: [(&str, Rate); 4] =
     [("auto", Rate::Auto), ("low", Rate::Lowest), ("mid", Rate::Middle), ("high", Rate::Highest)];
 
-const LANGUAGES: [(&str, &[&str]); 14] = [
+const LANGUAGES: [(&str, &[&str]); 65] = [
     ("English", &["en", "eng", "english"]),
     ("Spanish", &["es", "spa", "spanish"]),
     ("Portuguese", &["pt", "por", "portuguese"]),
@@ -49,6 +53,57 @@ const LANGUAGES: [(&str, &[&str]); 14] = [
     ("Vietnamese", &["vi", "vie", "vietnamese"]),
     ("Thai", &["th", "tha", "thai"]),
     ("Japanese", &["ja", "jpn", "jap", "japanese"]),
+    ("Polish", &["pl", "pol", "polish"]),
+    ("Turkish", &["tr", "tur", "turkish"]),
+    ("Hindi", &["hi", "hin", "hindi"]),
+    ("Tamil", &["ta", "tam", "tamil"]),
+    ("Telugu", &["te", "tel", "telugu"]),
+    ("Bengali", &["bn", "ben", "bengali"]),
+    ("Malayalam", &["ml", "mal", "malayalam"]),
+    ("Kannada", &["kn", "kan", "kannada"]),
+    ("Marathi", &["mr", "mar", "marathi"]),
+    ("Gujarati", &["gu", "guj", "gujarati"]),
+    ("Punjabi", &["pa", "pan", "punjabi"]),
+    ("Urdu", &["ur", "urd", "urdu"]),
+    ("Dutch", &["nl", "nld", "dut", "dutch"]),
+    ("Swedish", &["sv", "swe", "swedish"]),
+    ("Norwegian", &["no", "nor", "nb", "nob", "nn", "nno", "norwegian"]),
+    ("Danish", &["da", "dan", "danish"]),
+    ("Finnish", &["fi", "fin", "finnish"]),
+    ("Icelandic", &["is", "isl", "ice", "icelandic"]),
+    ("Czech", &["cs", "ces", "cze", "czech"]),
+    ("Slovak", &["sk", "slk", "slo", "slovak"]),
+    ("Slovenian", &["sl", "slv", "slovenian"]),
+    ("Hungarian", &["hu", "hun", "hungarian"]),
+    ("Romanian", &["ro", "ron", "rum", "romanian"]),
+    ("Bulgarian", &["bg", "bul", "bulgarian"]),
+    ("Serbian", &["sr", "srp", "serbian"]),
+    ("Croatian", &["hr", "hrv", "croatian"]),
+    ("Bosnian", &["bs", "bos", "bosnian"]),
+    ("Macedonian", &["mk", "mkd", "mac", "macedonian"]),
+    ("Albanian", &["sq", "sqi", "alb", "albanian"]),
+    ("Greek", &["el", "ell", "gre", "greek"]),
+    ("Ukrainian", &["uk", "ukr", "ukrainian"]),
+    ("Belarusian", &["be", "bel", "belarusian"]),
+    ("Lithuanian", &["lt", "lit", "lithuanian"]),
+    ("Latvian", &["lv", "lav", "latvian"]),
+    ("Estonian", &["et", "est", "estonian"]),
+    ("Catalan", &["ca", "cat", "catalan"]),
+    ("Basque", &["eu", "eus", "baq", "basque"]),
+    ("Galician", &["gl", "glg", "galician"]),
+    ("Welsh", &["cy", "cym", "wel", "welsh"]),
+    ("Hebrew", &["he", "heb", "iw", "hebrew"]),
+    ("Persian", &["fa", "fas", "per", "persian"]),
+    ("Malay", &["ms", "msa", "may", "zsm", "malay"]),
+    ("Filipino", &["fil", "tl", "tgl", "filipino", "tagalog"]),
+    ("Khmer", &["km", "khm", "khmer"]),
+    ("Burmese", &["my", "mya", "bur", "burmese"]),
+    ("Mongolian", &["mn", "mon", "mongolian"]),
+    ("Georgian", &["ka", "kat", "geo", "georgian"]),
+    ("Armenian", &["hy", "hye", "arm", "armenian"]),
+    ("Kazakh", &["kk", "kaz", "kazakh"]),
+    ("Cantonese", &["yue", "cantonese"]),
+    ("Latin", &["la", "lat", "latin"]),
 ];
 
 pub fn language(tag: &str) -> Option<String> {
@@ -63,6 +118,7 @@ pub fn language(tag: &str) -> Option<String> {
 pub fn track_name(tag: &str, title: &str, at: usize, shared: bool) -> String {
     let title: String = title.trim().chars().take(TITLE_MOST).collect();
     match language(tag) {
+        Some(name) if !title.is_empty() && name == name.to_uppercase() => title,
         Some(name) if title.is_empty() || !shared => name,
         Some(name) => format!("{name} · {title}"),
         None if title.is_empty() => format!("Track {at}"),
@@ -173,6 +229,7 @@ fn sharper_words(status: &sharper::Status, mode: &str) -> SharedString {
     match &status.stage {
         Sharp::Off => "".into(),
         Sharp::Starting => "Starting".into(),
+        Sharp::Bright => "Not used while the picture is shown in HDR".into(),
         Sharp::On => format!("On · {level} · mode {mode}").into(),
         Sharp::Slow => concat!("Off, too slow on ", here!()).into(),
         Sharp::Failed(_) => "Stopped, it couldn't run here".into(),
@@ -241,6 +298,18 @@ fn tracks(status: &Status, chosen: Audio, shown: Option<i32>, made: Option<&Stre
         unshown: made.map(converted::unshown).unwrap_or_default(),
         ..Tracks::default()
     }
+}
+
+async fn copied(file: &std::path::Path, cx: &mut AsyncApp) -> bool {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty());
+    if !cfg!(target_os = "linux") || !wayland {
+        return false;
+    }
+    let file = file.to_path_buf();
+    let Ok(bytes) = cx.background_spawn(async move { std::fs::read(file) }).await else { return false };
+    let picture = Image::from_bytes(ImageFormat::Png, bytes);
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_image(&picture)));
+    true
 }
 
 fn codec_name(codec: &str) -> String {
@@ -397,20 +466,42 @@ fn moment(status: &Status, seeking: bool) -> Moment {
         ahead: (status.read_to - status.seconds).max(0.),
         playing: status.playing,
         waiting: status.waiting,
+        ready: status.ready,
         seeking,
         ended: status.ended,
     }
 }
 
 impl Player {
+    fn forget_room(&mut self, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, _| core.forget_room());
+        if let Some(place) = &mut self.plays {
+            place.room = None;
+        }
+        nav::yoru(cx).update(cx, |yoru, cx| {
+            yoru.desk.forget_room();
+            cx.notify();
+        });
+    }
+
     pub fn feed(&mut self, window: &Window, cx: &mut Context<Self>) {
         let session = room::session(cx);
         let session = session.read(cx);
         let room = Room { on: session.inside(), host: session.can_pick(), leads: session.hosting() };
+        let present = |room: &crate::server::rooms::Room| room.members.iter().filter(|one| one.connected).count();
+        let friends = session.room().filter(|_| room.on).map_or(0, present).saturating_sub(1);
         let desk = self.desk.read(cx);
         let (marking, tune) = (desk.mark.is_some(), desk.tune(cx));
         let wish = motion(&tune, hertz(window, cx));
+        let had_link = std::mem::replace(&mut self.had_link, session.link().is_some());
+        if session.link().is_none() && (had_link || self.core.read(cx).room().on && !room.on) {
+            let player = cx.weak_entity();
+            cx.defer(move |cx| {
+                player.update(cx, |player, cx| player.forget_room(cx)).ok();
+            });
+        }
         self.core.update(cx, |core, cx| {
+            core.friends = friends;
             if core.room() != room {
                 core.set_room(room, cx);
             }
@@ -432,10 +523,11 @@ impl Player {
         if moment.length <= 0. {
             moment.position = core.starts_at();
         }
-        let tracks = Tracks {
-            one_voice: core.saved_quality().is_some(),
-            ..tracks(&status, core.chosen_audio(cx), core.titles(), core.made())
-        };
+        let (casts, on_tv) = (core.tv().is_some(), core.tracks_on_tv());
+        let made = if casts { on_tv.as_ref() } else { core.made() };
+        let told = tracks(&status, core.chosen_audio(cx), core.titles(), made);
+        let ready = told.ready && (!casts || on_tv.is_some());
+        let tracks = Tracks { one_voice: core.saved_quality().is_some(), ready, ..told };
         let facts = facts(core, &status, wish, &tune.mode);
         let keeping = core.screen().map(|screen| {
             let sharper = screen.sharper();
@@ -448,15 +540,18 @@ impl Player {
         });
         let (sleep, delay, live) = (core.sleep(cx), core.delay(), core.place().is_some());
         let host = room.guest().then(|| SharedString::from(HOST_CHANGES));
+        let far = casts.then(|| SharedString::from(NOT_ON_A_TV));
         let cannot = Cannot {
-            speed: None,
-            sharper: None,
-            smooth: None,
-            sound: None,
+            speed: far.clone(),
+            sharper: far.clone(),
+            smooth: far.clone(),
+            sound: far.clone(),
             files: None,
-            screenshot: None,
-            own_window: None,
-            release: (!live).then(|| SharedString::from(NO_LIST)).or(host.clone()),
+            screenshot: far.clone(),
+            fill: far.clone(),
+            soften: far.clone(),
+            own_window: far.clone(),
+            release: (!live).then(|| SharedString::from(NO_LIST)).or(host.clone()).or(far),
             next: host.clone().or_else(|| facts_now.next.is_none().then(|| self.no_next(cx))),
             previous: host.or(facts_now.previous.is_none().then(|| FIRST.into())),
             ..Cannot::nothing_yet()
@@ -567,6 +662,9 @@ impl Player {
         if crate::hidden() {
             return self.say("No screenshots in a hidden run", cx);
         }
+        if self.core.read(cx).tv().is_some() {
+            return self.say(NOT_ON_A_TV, cx);
+        }
         let (tell, told) = oneshot::channel();
         let core = self.core.read(cx);
         let (title, line) = (core.facts().title.to_string(), core.facts().line.to_string());
@@ -575,7 +673,8 @@ impl Player {
         });
         cx.spawn(async move |player, cx| {
             let words = match told.await {
-                Ok(Ok(saved)) if saved.copied => "Screenshot saved and copied",
+                Ok(Ok(saved)) if shell::save(&saved.path) => return,
+                Ok(Ok(saved)) if saved.copied || copied(&saved.path, cx).await => "Screenshot saved and copied",
                 Ok(Ok(_)) => "Screenshot saved",
                 Ok(Err(why)) => {
                     eprintln!("screenshot: {why:#}");
@@ -597,6 +696,7 @@ impl Player {
         match (core.room().on, core.plays_saved()) {
             (true, _) => Some(NOT_IN_A_ROOM),
             (_, true) => Some(SAVED_HERE),
+            _ if core.away(cx) => Some(NOT_AWAY),
             _ => None,
         }
     }
@@ -693,7 +793,13 @@ mod tests {
         assert_eq!(track_name("eng", "Signs", 2, true), "English · Signs");
         assert_eq!(track_name("und", "Commentary", 2, true), "Commentary");
         assert_eq!(track_name("", " ", 3, false), "Track 3");
-        assert_eq!(track_name("pol", "", 1, false), "POL");
+        assert_eq!(track_name("pol", "", 1, false), "Polish");
+        assert_eq!(
+            (track_name("qxx", "", 1, false), track_name("qxx", "Elvish", 1, false)),
+            ("QXX".into(), "Elvish".into())
+        );
+        let tags: Vec<_> = LANGUAGES.iter().flat_map(|(_, tags)| *tags).collect();
+        assert_eq!(tags.iter().collect::<std::collections::HashSet<_>>().len(), tags.len());
     }
 
     #[test]

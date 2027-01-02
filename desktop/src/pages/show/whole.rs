@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{Context, Task};
@@ -18,8 +18,7 @@ const TICK: Duration = Duration::from_secs(30);
 const SLOW: Duration = Duration::from_secs(5);
 
 pub fn clock() -> Clock {
-    static DAY_CLOCK: OnceLock<bool> = OnceLock::new();
-    let hour24 = *DAY_CLOCK.get_or_init(|| motion::now().day_clock);
+    let hour24 = motion::day_clock();
     Clock { now_millis: jiff::Timestamp::now().as_millisecond(), zone: jiff::tz::TimeZone::system(), hour24 }
 }
 
@@ -180,6 +179,9 @@ impl Whole {
         self.prefs.again(cx);
         if let Some(extra) = &self.extra {
             extra.again(cx);
+        }
+        if let Some(following) = &self.following {
+            following.again(cx);
         }
     }
 

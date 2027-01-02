@@ -33,7 +33,7 @@ const tabs = page.getByRole('navigation', { name: 'Settings sections' }).getByRo
 await tabs.first().waitFor({ timeout: 15_000 })
 const names = await tabs.allInnerTexts()
 check(names.join('|') ===
-  'Playback|Language and display|Sound and picture|Accounts|Library|Notifications|Downloads|Storage|Devices|This computer|About',
+  'Playback|Language and display|Sound and picture|Accounts|Library|Notifications|Downloads|Storage|Phones and TVs|This computer|About',
   'eleven tabs, in order', names.join(' | '))
 check(await until(() => visible('Auto next episode')), 'Playback opens first, with the automatic options')
 check(!(await visible('Download ahead while watching')), 'download ahead is not under Playback')

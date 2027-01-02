@@ -298,6 +298,10 @@ impl Glide {
     }
 
     pub fn wheel(&self) -> impl IntoElement + use<> {
+        self.wheel_of(None)
+    }
+
+    pub fn wheel_of(&self, view: Option<EntityId>) -> impl IntoElement + use<> {
         let (glide, held) = (self.clone(), self.clone());
         canvas(
             move |bounds, window, _| {
@@ -305,7 +309,7 @@ impl Glide {
                 window.insert_hitbox(bounds, kind)
             },
             move |_, hitbox, window, _| {
-                let view = window.current_view();
+                let view = view.unwrap_or_else(|| window.current_view());
                 if glide.axis == Axis::Horizontal {
                     glide.hands(&hitbox, view, window);
                 }
@@ -320,7 +324,10 @@ impl Glide {
                     };
                     let line = f32::from(window.line_height()).max(20.);
                     let by = glide.along(px(lines.x * line * SIDEWAYS), px(lines.y * line));
-                    if by == 0. {
+                    let from = glide.trip.borrow().as_ref().map(|trip| trip.to).unwrap_or_else(|| glide.offset());
+                    let to = (from + by).clamp(glide.furthest().min(0.), 0.);
+                    let ends = glide.axis == Axis::Vertical && (to - from).abs() < 0.5;
+                    if by == 0. || ends {
                         return;
                     }
                     cx.stop_propagation();

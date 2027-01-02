@@ -18,10 +18,10 @@ use super::searched;
 use super::things::Show;
 use crate::look::{self, Look, Words, u};
 use crate::nav;
-use crate::parts::button::{button, spinner};
+use crate::parts::button::{button, icon_button, spinner};
 use crate::parts::controls::{field, notice, skeleton};
 use crate::parts::settle::folds;
-use crate::parts::{card, icon, layers};
+use crate::parts::{card, icon, layers, on_phone};
 use crate::rules::storage::{
     ReleaseRow, Tone, found_words, nothing_words, pick_only_closes, picker_heading, read_search, release_row,
     search_button, searching_words, some_too_large,
@@ -125,7 +125,9 @@ impl Choose {
 fn fetch(choose: &Choose, hash: &str, title: &str, cx: &mut App) {
     let pick = Pick { anime_id: choose.show.id, episode: choose.episode };
     let take = TakeRelease { season: choose.season, ..TakeRelease::of(pick, hash, title) };
-    let words = format!("Downloading the release you picked for episode {} of {}", choose.episode, choose.show.title);
+    let (film, title_of) = (choose.show.film(), &choose.show.title);
+    let whose = if film { title_of.clone() } else { format!("episode {} of {title_of}", choose.episode) };
+    let words = format!("Downloading the release you picked for {whose}");
     Change::new(move |yoru: &Client| yoru.download_release(&take))
         .in_line("downloads")
         .makes_old(Stale::after_download_change())
@@ -159,7 +161,7 @@ struct Picker {
     typed: Entity<InputState>,
     asked: Search,
     answer: Option<Reply<Releases>>,
-    usual: Option<Releases>,
+    usual: Option<(Releases, Instant)>,
     rows: Vec<ReleaseRow>,
     best: Option<usize>,
     uses: Vec<FocusHandle>,
@@ -169,6 +171,7 @@ struct Picker {
     seen: Option<usize>,
     search: Option<Task<()>>,
     since: Instant,
+    begun: Instant,
 }
 
 impl Focusable for Picker {
@@ -206,6 +209,7 @@ impl Picker {
             seen: None,
             search: None,
             since: Instant::now(),
+            begun: Instant::now(),
         };
         picker.look_up(false, cx);
         picker
@@ -222,7 +226,7 @@ impl Picker {
             Search::Usual => searched::search(self.choose.asked(), fresh, ask, cx),
             _ => searched::Search { told: ask().shared(), at: Instant::now() },
         };
-        self.since = search.at;
+        self.begun = search.at;
         if let Some(reply) = search.answer() {
             return self.told(reply, cx);
         }
@@ -241,8 +245,9 @@ impl Picker {
             undo::say(fault.words.clone(), cx);
             return cx.notify();
         }
+        self.since = self.begun;
         if let (Search::Usual, Ok(found)) = (&self.asked, &reply) {
-            self.usual = Some(found.clone());
+            self.usual = Some((found.clone(), self.since));
         }
         self.show(Some(reply), cx);
     }
@@ -286,7 +291,8 @@ impl Picker {
         self.search = None;
         let known = self.usual.clone();
         let missing = known.is_none();
-        self.show(known.map(Ok), cx);
+        self.since = known.as_ref().map_or(self.since, |(_, since)| *since);
+        self.show(known.map(|(found, _)| Ok(found)), cx);
         if missing {
             self.look_up(false, cx);
         }
@@ -380,12 +386,18 @@ impl Picker {
         let typed = self.typed.read(cx).value();
         let (words, works) = search_button(&typed, &self.asked);
         let off = (!works || self.search.is_some()).then(SharedString::default);
-        let search = button("search", words).off(off).on_click(cx.listener(|picker, _, _, cx| picker.press_search(cx)));
+        let search = if on_phone() {
+            let sign = if typed.trim().is_empty() { "refresh-cw" } else { "search" };
+            icon_button("search", sign, words).backed()
+        } else {
+            button("search", words)
+        };
+        let search = search.off(off).on_click(cx.listener(|picker, _, _, cx| picker.press_search(cx)));
         let back = cx.listener(|picker, _: &ClickEvent, window, cx| {
             let choose = picker.choose.clone();
             picker.close_and(window, cx, move |window, cx| choose.back_to_automatic(window, cx));
         });
-        let heading = picker_heading(self.choose.episode, self.choose.download);
+        let heading = picker_heading(self.choose.episode, self.choose.show.film(), self.choose.download);
         div()
             .flex()
             .flex_none()

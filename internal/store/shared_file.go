@@ -13,10 +13,8 @@ import (
 
 const mostInOneFile = 8
 
-const heldForAnother = `EXISTS (SELECT 1 FROM file_episode x
-		WHERE x.info_hash = f.info_hash AND x.file_index = f.file_index
-		  AND NOT EXISTS (SELECT 1 FROM torrent_file o
-		                  WHERE o.anime_id = x.anime_id AND o.ep_key = x.ep_key AND o.selected = 1))`
+const heldForAnother = `EXISTS (SELECT 1 FROM episode_file x
+		WHERE x.info_hash = f.info_hash AND x.file_index = f.file_index AND x.ep_key <> f.ep_key AND x.selected = 1)`
 
 func besideInFile(ctx context.Context, tx *sql.Tx, animeID int, epKey, path string) ([]string, error) {
 	rel := parse.Parse(parse.BaseName(path))
@@ -136,9 +134,10 @@ func (s *Store) NoteSharedFiles(ctx context.Context) (int, error) {
 
 func (s *Store) alsoInFiles(ctx context.Context) (map[FileRef][]string, error) {
 	rows, err := s.r.QueryContext(ctx, `
-		SELECT x.info_hash, x.file_index, x.ep_key FROM file_episode x
-		WHERE NOT EXISTS (SELECT 1 FROM torrent_file o
-		                  WHERE o.anime_id = x.anime_id AND o.ep_key = x.ep_key AND o.selected = 1)
+		SELECT x.info_hash, x.file_index, x.ep_key FROM episode_file x
+		WHERE x.selected = 1 AND EXISTS (SELECT 1 FROM file_episode e
+		                                 WHERE e.info_hash = x.info_hash AND e.file_index = x.file_index
+		                                   AND e.anime_id = x.anime_id AND e.ep_key = x.ep_key)
 		ORDER BY x.info_hash, x.file_index, CAST(x.ep_key AS INTEGER)`)
 	if err != nil {
 		return nil, err

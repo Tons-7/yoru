@@ -735,10 +735,10 @@ function CantSave({ why }: { why: string }) {
     : secure
       ? "Open Yoru by its secure address on this device, and save from there. Alerts and player choices made here don't move along."
       : !urls.some((u) => u.startsWith('https:'))
-        ? 'Set up HTTPS on the PC under Settings › Devices, then open Yoru by that address here.'
+        ? 'Set up HTTPS on the PC under Settings › Phones and TVs, then open Yoru by that address here.'
         : away
           ? "The secure address doesn't open from here. Save while you are at home."
-          : "The secure address doesn't open on this network. Settings › Devices on the PC says what to do."
+          : "The secure address doesn't open on this network. Settings › Phones and TVs on the PC says what to do."
   return (
     <div className="surface space-y-2 p-4 text-sm">
       <p className="text-base-100">{why}</p>

@@ -16,7 +16,7 @@ import (
 const site = "https://jimaku.cc"
 
 var (
-	ErrKey  = errors.New("Jimaku turned the API key down; check it under Settings › Language and display")
+	ErrKey  = errors.New("Jimaku turned the API key down; check the Jimaku key in Settings")
 	ErrBusy = errors.New("Jimaku asks to wait a moment before asking again")
 
 	ErrBlocked = errors.New("A block page answered instead of Jimaku. Try again later, or on another network")

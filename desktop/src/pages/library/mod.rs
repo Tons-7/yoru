@@ -25,7 +25,7 @@ use self::columns::{Col, Columns};
 use self::facts::{Extra, Extras, InOrder};
 use self::moves::Stop;
 use self::pull::Pull;
-use self::roll::Roll;
+use self::roll::{Roll, Tuck};
 use self::sift::{Line, Sift};
 use self::views::View;
 use super::Page;
@@ -35,7 +35,7 @@ use crate::nav::{self, Spot};
 use crate::parts::card::{cover_height, season_height};
 use crate::parts::glide::Glide;
 use crate::parts::moves::{Moves, Places};
-use crate::parts::{Space, below, layers};
+use crate::parts::{Space, below, layers, on_phone};
 use crate::rules::finding::{Finder, Fit};
 use crate::rules::library::{in_sections, season_of};
 use crate::server::library::{Counts, Shelf, Shelved};
@@ -151,6 +151,7 @@ pub struct Library {
     pull: Option<Pull>,
     restore: Option<f32>,
     scrolled: f32,
+    tuck: Tuck,
     sizing: Option<(Col, f32, f32)>,
     spoken: SharedString,
     by_keys: bool,
@@ -245,6 +246,7 @@ impl Library {
             pull: None,
             restore: Some(spot.scroll(cx).offset).filter(|offset| *offset > 0.),
             scrolled: 0.,
+            tuck: Tuck::default(),
             sizing: None,
             spoken: SharedString::default(),
             by_keys: false,
@@ -682,11 +684,18 @@ impl Library {
         self.list.again(cx);
         self.order.again(cx);
         self.choices.again(cx);
+        if let Some(extras) = &self.extras {
+            extras.again(cx);
+        }
         cx.notify();
     }
 
-    fn tell_scroll(&mut self, cx: &mut Context<Self>) {
+    fn tell_scroll(&mut self, window: &Window, cx: &mut Context<Self>) {
         let seen = self.roll.scrolled().max(0.);
+        let last = (self.roll.end() - self.roll.room()).max(0.);
+        let low = self.space.is_some_and(|(space, _)| space.low());
+        let typing = !on_phone() && self.query.focus_handle(cx).is_focused(window);
+        self.tuck = if low && !typing { self.tuck.follow(seen, last) } else { Tuck::open(seen) };
         if self.restore.is_none() && self.told.list.is_some() && (self.scrolled - seen).abs() > 0.5 {
             self.scrolled = seen;
             let spot = self.spot;

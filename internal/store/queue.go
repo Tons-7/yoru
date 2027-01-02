@@ -58,6 +58,9 @@ func (s *Store) EnqueueRelease(ctx context.Context, animeID, season, episode int
 		animeID, strconv.Itoa(episode), infoHash); err != nil {
 		return err
 	}
+	if _, err := s.w.ExecContext(ctx, startsNow, animeID, episode); err != nil {
+		return err
+	}
 	return s.EndWait(ctx, animeID, episode)
 }
 
@@ -73,28 +76,37 @@ func (s *Store) DropArrivedFailures(ctx context.Context) error {
 }
 
 func (s *Store) Enqueue(ctx context.Context, animeID, season int, episodes []int) (int, error) {
+	added, err := s.EnqueueNew(ctx, animeID, season, episodes)
+	return len(added), err
+}
+
+func (s *Store) EnqueueNew(ctx context.Context, animeID, season int, episodes []int) ([]int, error) {
 	if animeID == 0 || len(episodes) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	if err := s.EnsureAnime(ctx, animeID); err != nil {
-		return 0, err
+		return nil, err
 	}
 
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer tx.Rollback()
 
 	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO download_queue (anime_id, ep_key, episode, season, state, queued_at)
-		VALUES (?,?,?,?,'pending',?)
+		INSERT INTO download_queue (anime_id, ep_key, episode, season, state, queued_at, info_hash, release_name)
+		SELECT ?1, ?2, ?3, ?4, 'pending', ?5, l.info_hash, l.release_name
+		FROM (SELECT 1) LEFT JOIN download_later l ON l.anime_id = ?1 AND l.episode = ?3
+		WHERE true
 		ON CONFLICT(anime_id, ep_key) DO UPDATE SET
 		    state = CASE WHEN download_queue.state IN ('failed','done')
 		                 THEN 'pending' ELSE download_queue.state END,
+		    release_name = CASE WHEN excluded.info_hash IS NULL THEN download_queue.release_name ELSE excluded.release_name END,
+		    info_hash = coalesce(excluded.info_hash, download_queue.info_hash),
 		    error = NULL, attempts = 0, retry_at = NULL`)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer stmt.Close()
 	there, err := tx.PrepareContext(ctx, `
@@ -104,33 +116,36 @@ func (s *Store) Enqueue(ctx context.Context, animeID, season int, episodes []int
 		               WHERE f.anime_id = ?1 AND f.ep_key = ?2 AND f.selected = 1 AND c.complete = 1)
 		    OR EXISTS (SELECT 1 FROM local_file WHERE anime_id = ?1 AND episode = CAST(?2 AS INTEGER) AND missing = 0)`)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer there.Close()
 
 	now := time.Now().Unix()
 	var last sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `SELECT max(queued_at) FROM download_queue`).Scan(&last); err != nil {
-		return 0, err
+		return nil, err
 	}
 	now = max(now, last.Int64+1)
-	var added int
+	added := []int{}
 	for _, episode := range episodes {
 		if episode <= 0 {
 			continue
 		}
 		var had bool
 		if err := there.QueryRowContext(ctx, animeID, strconv.Itoa(episode), WholeTorrent).Scan(&had); err != nil {
-			return 0, err
+			return nil, err
 		}
 		if _, err := stmt.ExecContext(ctx, animeID, strconv.Itoa(episode), episode, season, now); err != nil {
-			return 0, err
+			return nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM release_wait WHERE anime_id = ? AND episode = ?`, animeID, episode); err != nil {
-			return 0, err
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, startsNow, animeID, episode); err != nil {
+			return nil, err
 		}
 		if !had {
-			added++
+			added = append(added, episode)
 		}
 	}
 	return added, tx.Commit()

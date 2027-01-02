@@ -241,6 +241,7 @@ impl Player {
         let view = cx.weak_entity();
         slider("volume", "Volume", shown, 0. ..=100.)
             .step(5.)
+            .keeps_focus()
             .bare()
             .over_picture()
             .width(width)
@@ -308,13 +309,29 @@ impl Player {
     }
 
     fn room_buttons(&self, room: Room, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let (docked, inside) = (self.panels.read(cx).dock_open(cx), self.panels.read(cx).in_room(cx));
-        let says = Says::of(room.wide, docked);
-        if !inside || room.wide < SAYS_FROM {
+        let says = Says::of(room.wide, self.panels.read(cx).dock_open(cx));
+        if room.wide < SAYS_FROM {
             return Vec::new();
         }
+        let scale = room.scale();
+        let Some(chat) = self.chat_button(scale, window, cx) else { return Vec::new() };
+        let say = (says != Says::Nothing).then(|| {
+            control("say-something", "pencil", SAY)
+                .tip(with_key(SAY, keymap(cx).hint(Action::Say)))
+                .words((says == Says::Words).then(|| SAY.into()))
+                .scale(scale)
+                .on_click(cx.listener(|player, _, window, cx| player.act(Action::Say, window, cx)))
+                .into_any_element()
+        });
+        say.into_iter().chain([chat]).collect()
+    }
+
+    pub fn chat_button(&self, scale: f32, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (docked, inside) = (self.panels.read(cx).dock_open(cx), self.panels.read(cx).in_room(cx));
+        if !inside {
+            return None;
+        }
         let look = look::of(cx).clone();
-        let (keys, scale) = (keymap(cx), room.scale());
         let session = panels::room::session(cx);
         let unread = panels::chat::unread_words(session.read(cx));
         let risen = motion::here("unread-here", unread.is_some(), motion::QUICK, window, cx);
@@ -325,7 +342,7 @@ impl Player {
             None => "Show chat".to_string(),
         };
         let chat = control("room-chat", "message-circle", name.clone())
-            .tip(with_key(&name, keys.hint(Action::Chat)))
+            .tip(with_key(&name, keymap(cx).hint(Action::Chat)))
             .on(shown)
             .scale(scale)
             .on_click(cx.listener(|player, _, window, cx| player.act(Action::Chat, window, cx)));
@@ -349,16 +366,7 @@ impl Player {
                 .opacity(risen)
                 .child(new)
         });
-        let say = (says != Says::Nothing).then(|| {
-            control("say-something", "pencil", SAY)
-                .tip(with_key(SAY, keys.hint(Action::Say)))
-                .words((says == Says::Words).then(|| SAY.into()))
-                .scale(scale)
-                .on_click(cx.listener(|player, _, window, cx| player.act(Action::Say, window, cx)))
-                .into_any_element()
-        });
-        let chat = div().relative().flex_none().child(chat).children(badge).into_any_element();
-        say.into_iter().chain([chat]).collect()
+        Some(div().relative().flex_none().child(chat).children(badge).into_any_element())
     }
 
     pub fn bottom_bar(&self, room: Room, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -450,9 +458,10 @@ impl Player {
                 .scale(scale)
                 .on_click(cx.listener(|player, _, window, cx| player.own_window(window, cx)))
         });
-        let (sign, words) = match filled(window, cx) {
-            false => ("maximize", "Full screen"),
-            true => ("minimize", "Back to the page, the episode goes on in the corner"),
+        let (sign, words) = match (window.is_fullscreen(), filled(window, cx)) {
+            (true, _) => ("minimize", "Leave full screen"),
+            (_, false) => ("maximize", "Full screen"),
+            (_, true) => ("minimize", "Back to the page, the episode goes on in the corner"),
         };
         let full = control("full-screen", sign, words)
             .tip(hint(words, Action::FullScreen))
@@ -568,8 +577,8 @@ impl Player {
         let now = crate::server::now_millis();
         let (sleep, sleeps) = (core.sleep(cx), self.sleeps(cx));
         let mut items = Vec::new();
-        if live && fit != Fit::Large {
-            if !guest && !facts.lone {
+        if live && (fit != Fit::Large || on_phone()) {
+            if !guest && !facts.lone && !on_phone() {
                 items.push(
                     act("Previous episode", |player, _, cx| player.previous(cx))
                         .icon("skip-back")

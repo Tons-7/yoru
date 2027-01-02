@@ -21,16 +21,18 @@ use crate::parts::button::button;
 use crate::parts::controls::{skeleton, switch};
 use crate::parts::layers::At;
 use crate::parts::settle::settle;
-use crate::parts::{Space, TARGET, icon, ring, ring_inside, tip};
+use crate::parts::{Space, TARGET, icon, on_phone, ring, ring_inside, tip};
 use crate::rules::alerts::{self, NO_SHOWS, WATCHING_TOO};
+use crate::rules::options::alerts_reach;
 use crate::rules::schedule::Clock;
 use crate::server::schedule::{AlertShow, Alerts};
 use crate::state::fetching::{AlertShows, PrefsOf};
-use crate::state::places::Place;
+use crate::state::places::{Place, Settings, Tab};
 use crate::state::store::{Look as Got, Watch, watch};
 
 const ROW: f32 = 64.;
 const SENT_FOR: Duration = Duration::from_secs(3);
+const ON_CLOSE: &str = "window.on_close";
 const LOST: &str = "Couldn't load the shows that alert you.";
 const ONCE_OUT: &str = "The alert comes once an episode is out.";
 
@@ -207,10 +209,9 @@ impl Side {
         }
         let on = own::alerts(cx);
         let stuck = on && blocked(cx);
-        let hint = match on {
-            true => concat!("New episodes reach ", here!(), ", even with Yoru closed."),
-            false => concat!(here!(This), " doesn't get alerts yet."),
-        };
+        let stays = self.prefs.data(cx).is_some_and(|prefs| prefs.word(ON_CLOSE) == "tray");
+        let hint = if on { alerts_reach(stays) } else { concat!(here!(This), " doesn't get alerts yet.") };
+        let stop = on && !stuck && !stays && !on_phone() && self.prefs.data(cx).is_some();
         let ink = look.bad;
         let why = stuck.then(|| {
             let sign = icon("triangle-alert").flex_none().size(u(16.)).text_color(ink);
@@ -247,7 +248,21 @@ impl Side {
             .child(line)
             .children(why)
             .children(settings.map(|settings| div().pt(u(8.)).flex().child(settings)))
-            .when(tests, |all| all.child(div().pt(u(4.)).ml(u(-16.)).flex().child(test)))
+            .when(tests || stop, |all| {
+                let keep = button("keep-running", "Keep Yoru running").plain().on_click(|_, window, cx| {
+                    let place = Settings { tab: Some(Tab::Computer), row: ON_CLOSE.into(), ..Settings::default() };
+                    nav::open(Place::Settings(place), window, cx);
+                });
+                all.child(
+                    div()
+                        .pt(u(4.))
+                        .ml(u(-16.))
+                        .flex()
+                        .flex_wrap()
+                        .when(tests, |line| line.child(test))
+                        .when(stop, |line| line.child(keep)),
+                )
+            })
             .when(!self.wrong.is_empty(), |all| {
                 let words = self.wrong.clone();
                 all.child(
@@ -322,7 +337,7 @@ impl Side {
             .rounded(u(12.))
             .cursor_pointer()
             .hover(move |row| row.bg(over))
-            .when(lit && index == self.at, |row| row.shadow(ring))
+            .when(lit && index == self.at, |row| row.aria_active_descendant().shadow(ring))
             .on_click(move |event, window, cx| {
                 nav::open_as(place.clone(), nav::how(event, cx), window, cx);
             })

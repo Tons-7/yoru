@@ -43,7 +43,6 @@ pub struct Step {
     session: Entity<Session>,
     step: InStep,
     follower: Follower,
-    arrivals: u64,
     together: bool,
     state: Option<RoomState>,
     was: Moment,
@@ -51,14 +50,16 @@ pub struct Step {
     going: Option<Pick>,
     given: String,
     audio: Option<Audio>,
+    heeded: Option<(Pick, Option<Audio>, bool)>,
     asking: Option<u64>,
     landing: Option<Instant>,
+    returning: Option<Instant>,
     told: Asked,
     _clock: Task<()>,
 }
 
 fn loaded(moment: &Moment) -> bool {
-    moment.length > 0. && !moment.waiting && !moment.seeking
+    moment.length > 0. && moment.ready && !moment.waiting && !moment.seeking
 }
 
 pub fn heard(chosen: Audio, tracks: &Tracks) -> Option<Audio> {
@@ -98,7 +99,6 @@ impl Step {
             session,
             step: InStep::default(),
             follower: Follower::default(),
-            arrivals: 0,
             together: false,
             state: None,
             was: Moment::default(),
@@ -106,8 +106,10 @@ impl Step {
             going: None,
             given: String::new(),
             audio: None,
+            heeded: None,
             asking: None,
             landing: None,
+            returning: None,
             told: Asked::default(),
             _clock: clock,
         }
@@ -133,7 +135,7 @@ impl Step {
             paused: !moment.playing,
             ended: moment.ended,
             seeking: moment.seeking,
-            loaded: loaded(&moment),
+            loaded: loaded(&moment) && !desk.jumped,
         }
     }
 
@@ -155,6 +157,10 @@ impl Step {
 
     fn order(&self, order: Do, cx: &mut Context<Self>) {
         self.desk.update(cx, |_, cx| cx.emit(order));
+    }
+
+    fn jumps(&self, cx: &mut Context<Self>) {
+        self.desk.update(cx, |desk, _| desk.jumped = true);
     }
 
     fn quietly(&self, act: Option<Act>, cx: &mut Context<Self>) {
@@ -182,6 +188,7 @@ impl Step {
                 rules::Do::Seek(to) => {
                     self.landing = Some(Instant::now() + LANDS_IN);
                     self.told.place = Some((to, Instant::now()));
+                    self.jumps(cx);
                     self.order(Do::Seek(to), cx);
                 }
                 rules::Do::Play => {
@@ -200,12 +207,9 @@ impl Step {
     }
 
     fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let arrivals = self.session.read(cx).arrivals();
-        if self.arrivals != arrivals {
-            self.arrivals = arrivals;
-            if self.session.read(cx).seated() {
-                self.follower.invited();
-            }
+        if self.session.read(cx).just_came() {
+            self.session.update(cx, |session, _| session.welcomed());
+            self.follower.invited();
         }
         let page = self.desk.read(cx).playing.pick();
         if page.anime_id == 0 {
@@ -269,6 +273,12 @@ impl Step {
     }
 
     fn stray(&mut self, place: &Place, window: &mut Window, cx: &mut Context<Self>) {
+        if *place == Place::Strayed && self.returning.is_some_and(|until| Instant::now() < until) {
+            return;
+        }
+        if *place == Place::Together {
+            self.returning = None;
+        }
         if *place != Place::Strayed {
             if let Some(id) = self.asking.take() {
                 window.defer(cx, move |window, cx| {
@@ -314,6 +324,7 @@ impl Step {
         let from = Some(session.position());
         self.follower.invited();
         self.going = Some(pick.clone());
+        self.returning = Some(Instant::now() + LANDS_IN);
         self.given = release.clone();
         self.order(Do::Open { pick, release, from }, cx);
     }
@@ -354,7 +365,8 @@ impl Step {
             let all = self.step.sought(&side, &self.mine(cx), false);
             self.carry_out(all, cx);
         }
-        let act = self.step.loading(loaded(&now), now.seeking);
+        let moves = now.seeking || self.desk.read(cx).jumped;
+        let act = self.step.loading(loaded(&now), moves);
         self.quietly(act, cx);
         let says = self.session.read(cx).board().and_then(|board| board.me()).map(|me| me.ready);
         let act = self.step.room_says_ready(says, &self.mine(cx));
@@ -392,6 +404,7 @@ impl Step {
             }
             Did::Sought(to) => {
                 self.asked = true;
+                self.jumps(cx);
                 let there = Mine { position: to, loaded: false, ..mine };
                 let all = self.step.sought(&side, &there, true);
                 self.carry_out(all, cx);
@@ -410,6 +423,9 @@ impl Step {
             self.landing = landing;
             return;
         }
+        if !mine.loaded {
+            return;
+        }
         let pull = self.step.drift(&side, &mine);
         self.carry_out(pull, cx);
     }
@@ -424,13 +440,19 @@ impl Step {
 
     fn hear_audio(&mut self, spot: &Spot, cx: &mut Context<Self>) {
         if !spot.in_room {
-            self.audio = None;
+            (self.audio, self.heeded) = (None, None);
             return;
         }
         let room = self.session.read(cx).room().and_then(|room| room.state.audio);
+        let known = self.desk.read(cx).prefs_known(cx);
+        let now = Some((spot.page.clone(), room, known));
+        if self.heeded == now {
+            return;
+        }
+        self.heeded = now;
         let chosen = self.chosen(cx);
         let heard = heard(chosen, &self.desk.read(cx).tracks);
-        if let Some(audio) = audio_to_take(room, heard, chosen, spot.can_pick, true)
+        if let Some(audio) = audio_to_take(room, heard, chosen, spot.can_pick, known)
             && self.audio != Some(audio)
         {
             self.audio = Some(audio);
@@ -445,7 +467,8 @@ mod tests {
 
     #[test]
     fn an_episode_counts_as_loaded_once_it_can_go_on() {
-        let open = Moment { length: 1400., ..Moment::default() };
+        let open = Moment { length: 1400., ready: true, ..Moment::default() };
+        assert!(!loaded(&Moment { ready: false, ..open }));
         assert!(loaded(&open));
         assert!(!loaded(&Moment::default()));
         assert!(!loaded(&Moment { waiting: true, ..open }) && !loaded(&Moment { seeking: true, ..open }));

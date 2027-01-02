@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -20,6 +21,7 @@ import (
 
 	"yoru/internal/config"
 	"yoru/internal/db"
+	"yoru/internal/install"
 	"yoru/internal/proc"
 	"yoru/internal/store"
 	"yoru/internal/torrent"
@@ -173,6 +175,29 @@ func TestTheDataFolderIsNamedWhenItCannotBeUsed(t *testing.T) {
 	started := time.Now()
 	if _, err := lockSoon(t.Context(), filepath.Join(path, "yoru.lock"), time.Minute); !errors.Is(err, proc.ErrHeld) || time.Since(started) > 10*time.Second {
 		t.Errorf("held by a running Yoru: %v after %v", err, time.Since(started))
+	}
+}
+
+func TestTheMarkOfARunningServerIsNotLeftByOneThatIsLeaving(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "yoru.running")
+	there := func() string {
+		text, _ := os.ReadFile(path)
+		return string(text)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	for _, system := range []string{"windows", "android"} {
+		if err := noteRunning(ctx, system, path); err != nil || there() != "" {
+			t.Errorf("%s left %q, %v", system, there(), err)
+		}
+	}
+	for _, system := range []string{"linux", "darwin"} {
+		if err := noteRunning(ctx, system, path); err != nil || there() != strconv.Itoa(os.Getpid()) {
+			t.Errorf("%s noted %q, %v", system, there(), err)
+		}
+	}
+	cancel()
+	if err := noteRunning(ctx, "linux", path); err != nil || there() != "" {
+		t.Errorf("a leaving server left %q, %v", there(), err)
 	}
 }
 
@@ -339,6 +364,30 @@ func TestAFailedRestoreIsTold(t *testing.T) {
 	}
 	if strings.Contains(all[1].Body, "denied") || !strings.Contains(all[1].Body, "again") || !strings.Contains(all[0].Body, "damaged") {
 		t.Errorf("told %q and %q", all[1].Body, all[0].Body)
+	}
+}
+
+func TestTheFolderThatIsStillNeededIsToldOnce(t *testing.T) {
+	old, elsewhere := t.TempDir(), t.TempDir()
+	t.Setenv("LOCALAPPDATA", elsewhere)
+	if err := os.MkdirAll(config.DefaultDataDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := install.NoteMoved(old); err != nil {
+		t.Fatal(err)
+	}
+	if got := install.MovedFrom(); got != old || install.MovedFrom() != "" {
+		t.Errorf("moved from %q", got)
+	}
+	st, ctx := openStore(t), t.Context()
+	for _, cache := range []string{filepath.Join(old, "cache"), filepath.Join(elsewhere, "cache")} {
+		if err := tellMoved(ctx, st, old, config.Config{CacheDir: cache}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, err := st.Notifications(ctx, true, 10)
+	if err != nil || len(all) != 1 || all[0].Body != "Your episodes stay in "+old+", so keep that folder." {
+		t.Errorf("told %+v, %v", all, err)
 	}
 }
 

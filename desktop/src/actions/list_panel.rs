@@ -216,6 +216,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) {
         let (good, bad, title) = (cx.entity().downgrade(), cx.entity().downgrade(), self.show.title.clone());
+        send::keep_listed(self.show.id, cx);
         change
             .then(move |got, cx| {
                 done(got, cx);

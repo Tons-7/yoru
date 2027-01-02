@@ -40,6 +40,7 @@ use crate::rules::episodes::{
 use crate::rules::show::{Lead, Watching};
 use crate::server::downloads::Remove;
 use crate::state::fetching::{AccessNow, DownloadsNow, EpisodeList, PrefsOf, ShowPage, Traffic, UpNext};
+use crate::state::saved;
 use crate::state::store::{self, Look, Watch};
 
 pub use self::kept::{is_revealed, reveal};
@@ -190,6 +191,7 @@ pub struct Episodes {
     size: Size,
     picks: Choosing,
     left: Option<Choosing>,
+    bar_tall: Rc<Cell<f32>>,
     bar_ask: Option<BarAsk>,
     problem: Option<Problem>,
     sending: Option<Sending>,
@@ -269,7 +271,8 @@ impl Episodes {
 
     fn make(show: i64, window: &mut Window, cx: &mut Context<Self>) -> Self {
         kept::start(cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search or 12-24"));
+        let hint = if Space::of(window).content < 350. { "Search" } else { "Title, 12 or 12-24" };
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         let heard = cx.subscribe_in(&search, window, |list, search, event: &InputEvent, window, cx| match event {
             InputEvent::Change => {
                 let typed = search.read(cx).value().to_string();
@@ -286,6 +289,9 @@ impl Episodes {
                 }
             }
         });
+        if let Some(saved) = saved::own(cx) {
+            cx.observe(&saved, |list, _, cx| list.redraw(cx)).detach();
+        }
         let scroll = ScrollHandle::new();
         Self {
             show,
@@ -318,6 +324,7 @@ impl Episodes {
             size: Size::Usual,
             picks: Choosing::default(),
             left: None,
+            bar_tall: Rc::default(),
             bar_ask: None,
             problem: None,
             sending: None,
@@ -844,7 +851,7 @@ impl Render for Episodes {
 impl Episodes {
     fn body(&self, late: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let nothing = if self.grid.count == 0 { NOTHING } else { 0. };
-        let room = if self.picks.on { BAR_ROOM } else { 0. };
+        let room = if self.picks.on { self.bar_room() } else { 0. };
         let height = self.grid.height() + late + self.lift() + nothing + room;
         let (before, after) = (cx.entity(), cx.entity());
         let lens = canvas(

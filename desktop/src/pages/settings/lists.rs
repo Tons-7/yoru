@@ -60,6 +60,9 @@ impl ListField {
         let untouched =
             options::list_text(&options::list_saved(&self.input.read(cx).value())) == options::list_text(&self.kept);
         self.kept = entry.value;
+        if own::fault(self.id, cx).is_some() {
+            return cx.notify();
+        }
         if untouched || !self.input.focus_handle(cx).is_focused(window) {
             write(&self.input, options::list_text(&self.kept), window, cx);
         }

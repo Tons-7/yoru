@@ -109,7 +109,7 @@ const TABS = [
   { id: 'Notifications', label: 'Notifications', summary: 'New episode alerts', tile: 'bg-[#c9a23a]' },
   { id: 'Downloads', label: 'Downloads', summary: 'Sites, quality, auto-download, speed', tile: 'bg-[#2f7d5b]' },
   { id: 'Storage', label: 'Storage', summary: 'Space, clean-up, folders', tile: 'bg-[#4b7fa8]' },
-  { id: 'Devices', label: 'Devices', summary: 'Phones, TVs, pairing, install', tile: 'bg-[#5d6475]' },
+  { id: 'Devices', label: 'Phones and TVs', summary: 'Pairing, install, network access', tile: 'bg-[#5d6475]' },
   { id: 'Computer', label: 'This computer', summary: 'Window, startup, sleep', tile: 'bg-[#5d6475]' },
   { id: 'About', label: 'About', summary: 'Version, updates, programs', tile: 'bg-[#3b4152]' },
 ] as const
@@ -136,7 +136,7 @@ export function Settings() {
   const renamed = wanted ? RENAMED[wanted] : undefined
   const fresh = useNewSettings()
   const news = fresh.rows.length
-  const hasNew = news > 0
+  const hasNew = news > 0 && (fresh.unseen || wanted === 'New')
   const asked: Tab | undefined = isTab(wanted) ? wanted : (renamed ?? (connected ? 'Accounts' : undefined))
   const tab: Tab = asked && (asked !== 'New' || hasNew) ? asked : 'Playback'
   const [text, setText] = useState(params.get('q') ?? '')
@@ -3311,7 +3311,7 @@ const ALERT_HINT: Record<PushState, string> = {
   off: 'A new episode shows on this device, even with Yoru closed.',
   denied: 'Blocked by the browser: allow notifications for this site, then turn this on.',
   insecure:
-    'Shows while Yoru is open. With Yoru closed, alerts need its HTTPS address (Settings › Devices › Install as an app).',
+    'Shows while Yoru is open. With Yoru closed, alerts need its HTTPS address (Settings › Phones and TVs › Install as an app).',
   install: 'On an iPhone, add Yoru to the Home Screen first (Share, Add to Home Screen), then turn this on there.',
   unsupported: 'Shows while Yoru is open; this browser cannot get alerts with Yoru closed.',
 }
@@ -3478,7 +3478,9 @@ function DevicesAccess() {
               className="size-40 rounded-lg bg-white p-2"
             />
             <div className="min-w-0 flex-1">
-              <p className="mb-1 text-xs text-base-500">Scan, or open this on the device:</p>
+              <p className="mb-1 text-xs text-base-500">
+                Scan with the phone's camera to open the Yoru app or the browser. Or open this on the device:
+              </p>
               {access.data.urls.map((url) => (
                 <div key={url} className="flex items-center gap-2">
                   <code className="min-w-0 truncate text-xs text-accent-300">{url}</code>
@@ -3487,7 +3489,7 @@ function DevicesAccess() {
               ))}
               {host && !access.data.urls.some((url) => url.startsWith('https:')) && (
                 <p className="mt-2 text-xs text-base-400">
-                  If this computer's address changes, phones must scan again. A DuckDNS name below avoids that.
+                  If this computer's address changes, phones must scan again. A DuckDNS name below avoids that in the browser.
                 </p>
               )}
             </div>
@@ -3806,9 +3808,16 @@ function PairDevice({ address, elsewhere }: { address: string; elsewhere: boolea
   const [code, setCode] = useState('')
   const pair = useMutation({
     meta: { inline: true },
-    mutationFn: (typed: string) => api.post<{ paired: string }>('/api/pair', { code: typed }),
-    onSuccess: () => setCode(''),
+    mutationFn: (typed: string) => api.post<{ paired: string; carry?: string }>('/api/pair', { code: typed }),
+    onSuccess: (got) => {
+      if (!got.carry) setCode('')
+    },
   })
+  const told =
+    pair.data &&
+    (pair.data.carry
+      ? 'This code copies a setup. Type it in the Yoru app on the computer Yoru runs on.'
+      : `Paired ${pair.data.paired}.`)
   const complete = code.replace(/[\s-]/g, '').length === 6
   if (elsewhere) {
     return (
@@ -3824,9 +3833,7 @@ function PairDevice({ address, elsewhere }: { address: string; elsewhere: boolea
   return (
     <Row
       label="Pair a device"
-      hint={
-        pair.data ? `Paired ${pair.data.paired}.` : `On a TV or console, open ${address}: it shows a code to type here.`
-      }
+      hint={told ?? `Type the code the Yoru app shows. A TV or console shows one at ${address}.`}
       error={pair.error?.message}
       keywords="pair code tv console remote link quick connect"
     >
@@ -3838,7 +3845,7 @@ function PairDevice({ address, elsewhere }: { address: string; elsewhere: boolea
         }}
       >
         <span role="status" className="sr-only">
-          {pair.data ? `Paired ${pair.data.paired}.` : ''}
+          {told ?? ''}
         </span>
         <input
           value={code}

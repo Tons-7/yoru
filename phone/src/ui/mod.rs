@@ -1,25 +1,14 @@
-#[cfg(not(feature = "app"))]
-mod controls;
 mod dispatcher;
 mod fonts;
 mod gpu;
 mod letters;
-#[cfg(not(feature = "app"))]
-mod look;
 mod platform;
-mod rules;
-#[cfg(not(feature = "app"))]
-#[path = "trial.rs"]
-mod shown;
-#[cfg(feature = "app")]
-#[path = "yoru.rs"]
-mod shown;
 mod under;
 mod window;
+mod yoru;
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,14 +24,15 @@ use dispatcher::Dispatcher;
 use gpu::Glass;
 use letters::Letters;
 use platform::Phone;
-use rules::{Fingers, Pinch, Pinched, Step};
-use shown::Inside;
 use window::Pane;
+use yoru::Inside;
+
+use crate::fingers::{Fingers, Pinch, Pinched, Step};
 
 const SYSTEM_FONT: &str = "Roboto";
 const HOLD: Duration = Duration::from_millis(420);
-
-pub const IS_APP: bool = cfg!(feature = "app");
+const REPEATED: i32 = 8;
+const RELEASED: i32 = 16;
 
 struct Ui {
     app: ApplicationHandle,
@@ -62,15 +52,19 @@ fn ui() -> Option<Rc<Ui>> {
     UI.with_borrow(Clone::clone)
 }
 
+pub fn is_here() -> bool {
+    ui().is_some()
+}
+
 impl Ui {
-    fn new(fonts: &Path) -> Result<Self> {
+    fn new() -> Result<Self> {
         let text: Arc<dyn PlatformTextSystem> = Arc::new(Letters::new(SYSTEM_FONT));
-        fonts::load((!shown::OWN_FONTS).then_some(fonts), &*text)?;
+        fonts::load(&*text)?;
         let pane = Rc::new(Pane::default());
         let executor = ForegroundExecutor::new(Arc::new(Dispatcher::new()?));
         let phone = Rc::new(Phone { pane: pane.clone(), executor, text });
         let inside = Rc::new(Inside::default());
-        let app = Application::with_platform(phone).with_assets(shown::ASSETS).run_embedded({
+        let app = Application::with_platform(phone).with_assets(yoru_desktop::phone::Assets).run_embedded({
             let inside = inside.clone();
             move |cx| inside.begin(cx)
         });
@@ -84,7 +78,7 @@ impl Ui {
         }
         let (open, stands, pane) = (self.open.clone(), self.stands.clone(), self.pane.clone());
         self.with(|inside, cx| {
-            let opened = inside.open(pane.clone(), cx);
+            let opened = inside.open(cx);
             cx.spawn(async move |_| {
                 match opened.await {
                     Ok(_) => stands.set(true),
@@ -114,9 +108,9 @@ fn sampled(time_ms: i64) -> Option<Instant> {
     Instant::now().checked_sub(Duration::from_millis(age.clamp(0, 1000) as u64))
 }
 
-pub fn begin(fonts: PathBuf) -> Result<()> {
+pub fn begin() -> Result<()> {
     if ui().is_none() {
-        UI.set(Some(Rc::new(Ui::new(&fonts)?)));
+        UI.set(Some(Rc::new(Ui::new()?)));
     }
     Ok(())
 }
@@ -126,12 +120,10 @@ pub fn attach(window: NativeWindow, width: u32, height: u32, density: f32) {
     let scale = if density > 0. { density } else { 1. };
     ui.pane.attach(Glass(window), (width.max(1), height.max(1)), scale);
     ui.open();
-    ui.with(Inside::look);
 }
 
 pub fn detach() {
     let Some(ui) = ui() else { return };
-    ui.with(Inside::rest);
     ui.pane.detach();
 }
 
@@ -183,13 +175,18 @@ pub fn touch(action: i32, pointer: i32, x: f32, y: f32, time_ms: i64) {
     }
 }
 
-pub fn insets(left: f32, top: f32, right: f32, bottom: f32) {
-    if let Some(ui) = ui() {
-        ui.pane.set_edges([left, top, right, bottom]);
-    }
+pub fn scroll(x: f32, y: f32, across: f32, down: f32) {
+    let Some(ui) = ui() else { return };
+    let scale = ui.pane.scale();
+    ui.pane.scroll(point(px(x / scale), px(y / scale)), point(px(across / scale), px(down / scale)));
 }
 
-#[cfg(feature = "app")]
+pub fn right_press(x: f32, y: f32) {
+    let Some(ui) = ui() else { return };
+    let scale = ui.pane.scale();
+    ui.pane.right_press(point(px(x / scale), px(y / scale)));
+}
+
 pub fn keyboard(open: bool) {
     if let Some(ui) = ui() {
         ui.with(|inside, cx| inside.keyboard(open, cx));
@@ -197,19 +194,18 @@ pub fn keyboard(open: bool) {
     }
 }
 
-#[cfg(not(feature = "app"))]
-pub fn keyboard(_: bool) {}
-
-pub fn frame(_nanos: i64) {
+pub fn frame() {
     let Some(ui) = ui() else { return };
-    if !ui.pane.frame() && ui.pane.ready() {
-        ui.with(Inside::look);
+    ui.pane.frame();
+    if ui.pane.ready() && ui.pane.is_writing() {
+        let secret = ui.with(Inside::secret);
+        ui.pane.follow_the_field(secret);
     }
 }
 
 pub fn press(key: i32) {
     if let Some(ui) = ui() {
-        ui.with(|inside, cx| inside.press(key, cx));
+        ui.inside.press(key);
     }
 }
 
@@ -254,14 +250,30 @@ pub fn key(name: String, letter: String, held: i32) {
     let Some(ui) = ui() else { return };
     let modifiers =
         Modifiers { shift: held & 1 != 0, control: held & 2 != 0, alt: held & 4 != 0, ..Modifiers::default() };
-    ui.pane.key(Keystroke { modifiers, key: name, key_char: Some(letter).filter(|letter| !letter.is_empty()) });
+    let stroke = Keystroke { modifiers, key: name, key_char: Some(letter).filter(|letter| !letter.is_empty()) };
+    if held & RELEASED != 0 {
+        ui.pane.key_up(stroke);
+    } else {
+        ui.pane.key(stroke, held & REPEATED != 0);
+    }
 }
 
 pub fn back() -> bool {
     ui().is_some_and(|ui| ui.with(Inside::back))
 }
 
-#[cfg(feature = "app")]
+pub fn restored() {
+    if let Some(ui) = ui().filter(|ui| !ui.open.get()) {
+        ui.with(Inside::restored);
+    }
+}
+
+pub fn select(place: Range<usize>) {
+    if let Some(ui) = ui() {
+        ui.pane.select(place);
+    }
+}
+
 pub fn link(link: String) {
     if let Some(ui) = ui() {
         ui.with(|inside, cx| inside.link(link, cx));
@@ -284,7 +296,6 @@ pub fn stopped() {
     }
 }
 
-#[cfg(feature = "app")]
 pub fn network_changed() {
     if let Some(ui) = ui() {
         ui.with(Inside::network_changed);

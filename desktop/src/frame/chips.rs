@@ -162,6 +162,7 @@ impl Moving {
     }
 
     pub fn new(cx: &mut Context<Self>) -> Self {
+        downloads::keep_log(cx);
         Self {
             traffic: watch(DownloadsNow, cx),
             prefs: watch(PrefsOf(0), cx),
@@ -319,10 +320,8 @@ impl Render for SettingsDot {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (since, prefs, access) = (self.since.data(cx), self.prefs.data(cx), self.access.data(cx));
         let fresh = since.zip(prefs).is_some_and(|(since, prefs)| {
-            let seen = prefs.word("settings.new_seen");
-            let from = options::news_since(&since.updated_from, seen);
             let facts = Facts { prefs: Some(&prefs), access: access.as_deref(), ..Facts::default() };
-            from.is_some_and(|from| !options::news(from, &facts).is_empty())
+            options::has_unseen(&since, &facts)
         });
         if fresh { dot(look::of(cx).accent) } else { div() }
     }

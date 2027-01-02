@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"yoru/internal/jobs"
 	"yoru/internal/proc"
 	"yoru/internal/store"
+	"yoru/internal/torrent"
 	"yoru/internal/update"
 )
 
@@ -145,8 +148,54 @@ func tellRestoreFailed(ctx context.Context, st *store.Store, cause error) error 
 	return err
 }
 
+func tellRepaired(ctx context.Context, st *store.Store, copied bool) error {
+	body := "Yoru's data was damaged and there was no good copy, so Yoru started empty. Sign in again to get your list back."
+	if copied {
+		body = "Yoru's data was damaged, so the last good copy is in use. Anything newer is missing."
+	}
+	_, err := st.AddNotification(ctx, store.Notification{Kind: "restore", Title: "Yoru's data was repaired", Body: body})
+	return err
+}
+
+func tellMoved(ctx context.Context, st *store.Store, folder string, cfg config.Config) error {
+	if folder == "" {
+		return nil
+	}
+	stays := ""
+	switch episodes, history := torrent.Within(folder, cfg.CacheDir), torrent.Within(folder, cfg.DataDir()); {
+	case episodes && history:
+		stays = "Your episodes and history stay"
+	case episodes:
+		stays = "Your episodes stay"
+	case history:
+		stays = "Your history stays"
+	default:
+		return nil
+	}
+	_, err := st.AddNotification(ctx, store.Notification{Kind: store.NotifyUpdate, Title: "Yoru is now in Applications",
+		Body: stays + " in " + folder + ", so keep that folder."})
+	return err
+}
+
+func tellAppLeftOut(ctx context.Context, st *store.Store, why string) error {
+	_, err := st.AddNotification(ctx, store.Notification{Kind: store.NotifyUpdate, Title: "Yoru's new app couldn't be added",
+		Body: "Yoru " + update.Version + " runs in your browser for now. Download it again from Yoru's page to get the app. (" + why + ")"})
+	return err
+}
+
 func keepRunningVersion(ctx context.Context, st *store.Store) error {
 	return st.SetSetting(ctx, "update.version", update.Version)
+}
+
+func noteRunning(ctx context.Context, system, path string) error {
+	if system != "darwin" && system != "linux" {
+		return nil
+	}
+	err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o644)
+	if ctx.Err() != nil {
+		os.Remove(path)
+	}
+	return err
 }
 
 func lockSoon(ctx context.Context, path string, wait time.Duration) (func(), error) {

@@ -27,6 +27,7 @@ use self::going::Going;
 use self::ground::Ground;
 use self::plan::{ACROSS, Plan, covers};
 use super::Page;
+use super::library::roll::Tuck;
 use super::settings::own;
 use crate::frame::glow::glow;
 use crate::look::{self, u};
@@ -72,6 +73,7 @@ pub struct Browse {
     spot: Spot,
     query: Query,
     pending: Option<Query>,
+    sifted_from: Option<(usize, f32)>,
     feed: Entity<Feed>,
     view: Rc<View>,
     ground: Ground,
@@ -98,6 +100,7 @@ pub struct Browse {
     glide: Glide,
     restore: Option<f32>,
     told: f32,
+    tuck: Tuck,
     top: Option<Top>,
     stops: Option<usize>,
     spoken: SharedString,
@@ -188,6 +191,7 @@ impl Browse {
             spot,
             query,
             pending: None,
+            sifted_from: None,
             view: feed.read(cx).view(),
             feed,
             ground,
@@ -214,6 +218,7 @@ impl Browse {
             scroll,
             restore,
             told: 0.,
+            tuck: Tuck::default(),
             top: None,
             stops,
             spoken: SharedString::default(),
@@ -421,7 +426,11 @@ impl Browse {
         if !layers::any(window, cx) {
             return self.go(query, stops, window, cx);
         }
-        self.pending = Some(query);
+        if self.pending.replace(query).is_none() {
+            self.sifted_from = Some((self.feed.read(cx).pages().max(1), self.restore.unwrap_or(self.seen(window))));
+            self.restore = None;
+            self.see(0., window);
+        }
         self.stops = stops;
         self.show(1, cx);
         self.closing = cx.spawn_in(window, async move |page, cx| {
@@ -445,7 +454,9 @@ impl Browse {
         let Some(query) = self.pending.take() else { return };
         let stops = self.stops.take();
         self.go(query, stops, window, cx);
-        self.show(1, cx);
+        let (pages, place) = self.sifted_from.take().unwrap_or((1, 0.));
+        self.restore = Some(place);
+        self.show(pages, cx);
     }
 
     fn sort(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -501,8 +512,8 @@ impl Browse {
             && let Some(step) = plan::step(&press.key, page)
         {
             cx.stop_propagation();
-            let columns = self.plan.columns;
-            if press.key == "up" && self.at < columns {
+            let top = |at: usize| self.plan.place(at).map(|(_, top, _)| top);
+            if press.key == "up" && top(self.at) == top(0) {
                 self.glide_to(0., window, cx);
                 return self.focus_field(window, cx);
             }
@@ -790,7 +801,8 @@ impl Render for Browse {
             self.grow(cx);
         }
         let page = cx.weak_entity();
-        let stuck = laid.line_tall > 0. && laid.line_top < seen + BAR && seen > 0.;
+        self.tuck = if on_phone() { self.tuck.follow(seen, f32::MAX) } else { Tuck::open(seen) };
+        let stuck = laid.line_tall > 0. && laid.line_top < seen + BAR && seen > 0. && !self.tuck.on;
         let line = div()
             .tab_group()
             .tab_index(1)
@@ -839,7 +851,11 @@ impl Render for Browse {
             .pr(u(space.class.side()))
             .flex()
             .flex_col()
-            .children(count.map(|count| div().pb(u(8.)).child(count)))
+            .when(count.is_some() || space.narrow(), |body| {
+                let line = div().pb(u(8.)).flex().items_center().gap(u(8.));
+                let line = line.child(div().flex_1().min_w_0().children(count));
+                body.child(line.children(space.narrow().then(|| self.surprise_button(cx))))
+            })
             .child(
                 settle("notes", notes.len() as u64, {
                     let some = !notes.is_empty();

@@ -191,7 +191,7 @@ func TestScheduleSaysWhenThereIsNoSiteToSearch(t *testing.T) {
 }
 
 func TestScheduleLeavesOutAdultShowsNotOnTheList(t *testing.T) {
-	at := strconv.FormatInt(time.Now().Unix(), 10)
+	at := strconv.FormatInt(time.Now().Add(-time.Hour).Unix(), 10)
 	entry := func(id int, adult bool) string {
 		n := strconv.Itoa(id)
 		return `{"id":` + n + `,"episode":1,"airingAt":` + at + `,"mediaId":` + n +

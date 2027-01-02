@@ -29,6 +29,8 @@ mod light_math;
 mod monitor;
 mod monitor_facts;
 #[cfg(test)]
+mod motion_cases;
+#[cfg(test)]
 mod pairs;
 mod piece;
 mod pointer;
@@ -54,6 +56,7 @@ pub mod voice;
 mod words;
 
 use std::cell::{Cell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -61,7 +64,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use gpui::{Bounds, DevicePixels, PlatformSurfaceAttachment, Window, WindowCompositionSurface};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
@@ -71,7 +74,7 @@ pub use brighter::Status as Brightening;
 use caption::Captions;
 pub use choose::{Voice, Wanted, WithDub, name as titles_name, titles as titles_for};
 pub use facts::{Chapter, FileFacts};
-use film::{Film, is_hdr};
+use film::{Bright, Film, is_hdr};
 use flow::{Flow, Shot, Tick};
 pub use flow::{Source, Stage, Status};
 use gpu::{Chain, Content, Gpu, Target, attach, is_lost};
@@ -84,14 +87,21 @@ use smooth::{Drawer, Files, Next, Shown, Smooth};
 pub use snapshot::Saved;
 pub use soften::Status as Softening;
 pub use subtitle_look::{Look as SubtitleLook, Wish};
+pub use titles::{give_japanese_font, wants_japanese_font};
 pub use words::Own;
 use words::Words;
+
+use crate::parts::on_phone;
 
 const LAYS_AGAIN: bool = cfg!(all(windows, feature = "cross"));
 const LOOK_AGAIN: Duration = Duration::from_millis(8);
 const SHORTEST: Duration = Duration::from_micros(500);
 const CARD_AGAIN: Duration = Duration::from_secs(1);
 const CARD_TRIES: u32 = 10;
+const CARD_RESETS: u32 = 3;
+const CARD_CALM: Duration = Duration::from_secs(30);
+const RESTS: Duration = Duration::from_millis(40);
+const PAINTER_ENDS: Duration = Duration::from_secs(3);
 const MOST_BAD: u32 = 48;
 
 const HIGHEST_LIFT: f64 = 0.5;
@@ -100,6 +110,11 @@ const TALLEST_SD: u32 = 576;
 const CROPPED: f32 = 1.02;
 
 type Area = (f32, f32, f32, f32);
+
+pub fn about_file(file: &std::path::Path) -> Result<FileFacts> {
+    let media = av::Media::open(&file.to_string_lossy(), "", Arc::default())?;
+    Ok(media.facts(&media.tracks()))
+}
 
 struct Shared {
     size: Mutex<(u32, u32)>,
@@ -163,6 +178,7 @@ pub struct Screen {
     delay: Cell<f64>,
     own: RefCell<Vec<Own>>,
     tried: Cell<(u32, Option<Instant>)>,
+    resets: Cell<(u32, u64)>,
 }
 
 fn lift(covered: u32, room: u32, area: (f32, f32, f32, f32)) -> f64 {
@@ -216,6 +232,10 @@ fn motion_files() -> Files {
     whole.or(places.last()).cloned().unwrap_or_else(|| files(PathBuf::new()))
 }
 
+pub fn has_player() -> bool {
+    library::ready().is_ok()
+}
+
 pub fn motion_missing() -> bool {
     motion_files().missing().is_some()
 }
@@ -226,13 +246,15 @@ impl Drawer for Frames {
     type Shot = Shot;
 
     fn size(&self, shot: &Shot) -> Result<(u32, u32), String> {
-        if is_hdr(&shot.look) {
-            return Err("this film is HDR".into());
-        }
         Ok((shot.look.shown_width.max(0) as u32, shot.look.shown_height.max(0) as u32))
     }
 
-    fn draw(&mut self, gpu: &Gpu, shot: &Shot, target: &Target, _: (u32, u32)) -> Result<f64> {
+    fn is_hdr(&self, shot: &Shot) -> bool {
+        is_hdr(&shot.look)
+    }
+
+    fn draw(&mut self, gpu: &Gpu, shot: &Shot, target: &Target, bright: Option<Bright>) -> Result<f64> {
+        self.0.set_screen(gpu, bright);
         self.0.load(gpu, shot)?;
         self.0.write(gpu, target);
         Ok(self.0.shape())
@@ -279,10 +301,21 @@ fn shoot(
     snapshot::start(gpu, size, picture, titles)
 }
 
+fn downloads() -> Result<PathBuf> {
+    let folder = if on_phone() {
+        crate::state::folder("screenshots")
+    } else {
+        dirs::download_dir().or_else(|| Some(dirs::home_dir()?.join("Downloads")))
+    };
+    let folder = folder.context("there is no Downloads folder")?;
+    std::fs::create_dir_all(&folder).context("making the Downloads folder")?;
+    Ok(folder)
+}
+
 fn keep(shot: Result<snapshot::Pending>, wanted: Vec<Screenshot>, at: f64) {
     std::thread::spawn(move || {
         let done = shot.and_then(snapshot::Pending::finish);
-        let folder = dirs::download_dir().ok_or_else(|| anyhow!("there is no Downloads folder"));
+        let folder = downloads();
         for Screenshot { title, episode, answer } in wanted {
             answer(match (&done, &folder) {
                 (Ok(picture), Ok(folder)) => snapshot::keep(picture, folder, &snapshot::name(&title, &episode, at)),
@@ -305,7 +338,7 @@ fn paint(
     let mut said = Words::none();
     let mut wish = Wish::default();
     let mut shown = Shown::default();
-    let mut sharper = Sharper::new();
+    let mut sharper = Sharper::lasting();
     let mut brighter = Brighter::new();
     let mut brush = None;
     let (mut bad, mut ready, mut moved, mut owed, mut turned) = (0, false, false, false, false);
@@ -335,6 +368,7 @@ fn paint(
             speed: flow.tune().speed,
             sharper: sharper.can_lower(),
             letters: flow.may_have_letters(),
+            bright: film.screen(),
             ..motion
         });
         let size = *shared.size.lock().expect("video size");
@@ -347,7 +381,10 @@ fn paint(
             wish = wished;
         }
         let Tick { shot, words, moment } = flow.tick();
-        let next = shown.next(smooth, moment, shot.map(|shot| (shot.look.at, shot)));
+        let mut next = shown.next(smooth, moment, shot.map(|shot| (shot.look.at, shot)));
+        if shown.made().is_some_and(|made| !made.fits(film.is_hdr(), film.screen())) {
+            next = shown.give_up_made();
+        }
         if let Next::Load(shot) = &next {
             deep = is_hdr(&shot.look);
             match film.load(gpu, shot) {
@@ -379,7 +416,14 @@ fn paint(
         let wanted = std::mem::take(&mut *shared.wanted.lock().expect("screenshots"));
         if !wanted.is_empty() {
             let bright = film.is_bright() && film.set_screen(gpu, None);
-            let shot = shoot(gpu, &film, &captions, &said, shown.made(), chain.size());
+            if bright
+                && shown.made().is_some()
+                && let Some(Err(error)) = shown.source().map(|shot| film.load(gpu, shot))
+            {
+                eprintln!("the screenshot shows an earlier picture: {error:#}");
+            }
+            let made = shown.made().filter(|_| !bright);
+            let shot = shoot(gpu, &film, &captions, &said, made, chain.size());
             if bright {
                 film.set_screen(gpu, monitor.and_then(|monitor| monitor.bright()));
             }
@@ -392,19 +436,26 @@ fn paint(
         if empty || !fresh && words.is_none() {
             gpu.check()?;
             let wait = [flow.next_due(), smooth.wait(moment)].into_iter().flatten().min();
-            std::thread::sleep(wait.unwrap_or(LOOK_AGAIN).clamp(SHORTEST, LOOK_AGAIN));
+            let rests = wait.is_none() && !moving && flow.rests();
+            std::thread::sleep(if rests { RESTS } else { wait.unwrap_or(LOOK_AGAIN).clamp(SHORTEST, LOOK_AGAIN) });
             continue;
         }
         drop(next);
         turned |= size != chain.size();
         chain.resize(gpu, size)?;
+        if owed && chain.target(gpu)?.is_none() {
+            ready = false;
+            smooth.unseen();
+            std::thread::sleep(RESTS);
+            continue;
+        }
         let area = film.area(chain.size());
         let made = shown.made().map(|made| (made.view(), made.size));
         if fresh {
             let spread = film.spread(chain.size());
             match made.or_else(|| film.picture()).filter(|_| !film.is_bright() && !moving) {
                 Some(picture) => sharper.run(gpu, picture, (spread.2 as u32, spread.3 as u32)),
-                None => sharper.skip(),
+                None => sharper.skip(film.is_bright()),
             }
             *shared.sharp.lock().expect("sharper picture") = sharper.status();
             let finished = sharper.made().map(|(view, size)| (view, *size)).or(made).or_else(|| film.picture());
@@ -472,7 +523,8 @@ impl Engine {
             let (shared, flow, smooth, stop) = (shared.clone(), flow.clone(), smooth.clone(), stop.clone());
             let room = Room { chain, watch: Watch::new(window, display) };
             move || {
-                let Err(error) = paint(&gpu, room, &flow, &smooth, &shared, &stop) else { return };
+                let painted = catch_unwind(AssertUnwindSafe(|| paint(&gpu, room, &flow, &smooth, &shared, &stop)));
+                let Err(error) = painted.unwrap_or_else(|_| Err(anyhow!("drawing the video stopped"))) else { return };
                 if is_lost(&gpu, &error) {
                     shared.lost.store(true, Ordering::Release);
                 } else {
@@ -490,8 +542,16 @@ impl Drop for Engine {
         self.stop.store(true, Ordering::Release);
         self.flow.set_playing(false);
         let (mut painter, flow, smooth) = (self.painter.take(), self.flow.clone(), self.smooth.clone());
+        let until = Instant::now() + PAINTER_ENDS;
+        while cfg!(target_os = "linux")
+            && painter.as_ref().is_some_and(|painter| !painter.is_finished())
+            && Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let ends = |painter: &std::thread::JoinHandle<()>| !cfg!(target_os = "linux") || painter.is_finished();
         if cfg!(not(windows))
-            && let Some(painter) = painter.take()
+            && let Some(painter) = painter.take_if(|painter| ends(painter))
         {
             let _ = painter.join();
         }
@@ -558,21 +618,41 @@ impl Screen {
             delay: Cell::new(0.),
             own: RefCell::new(Vec::new()),
             tried: Cell::new((0, None)),
+            resets: Cell::new((0, 0)),
         })
+    }
+
+    fn give_up(&self, why: String) {
+        self.shared.lost.store(false, Ordering::Release);
+        self.set_playing(false);
+        self.shared.give_up(why);
     }
 
     fn revive(&self) {
         let (tries, last) = self.tried.get();
-        if !self.shared.lost.load(Ordering::Acquire) || last.is_some_and(|last| last.elapsed() < CARD_AGAIN) {
+        if last.is_some_and(|last| last.elapsed() < CARD_AGAIN) {
             return;
+        }
+        let (resets, shown) = self.resets.get();
+        let calm = last.is_none_or(|last| last.elapsed() > CARD_CALM) && self.shown() > shown;
+        if !self.shared.lost.load(Ordering::Acquire) {
+            if calm && resets > 0 {
+                self.resets.set((0, self.shown()));
+            }
+            return;
+        }
+        let resets = if calm { 0 } else { resets };
+        if resets >= CARD_RESETS {
+            return self.give_up("The graphics card keeps stopping on this video.".into());
         }
         self.tried.set((tries + 1, Some(Instant::now())));
         match self.restart() {
-            Ok(()) => self.tried.set((0, Some(Instant::now()))),
+            Ok(()) => {
+                self.tried.set((0, Some(Instant::now())));
+                self.resets.set((resets + 1, self.shown()));
+            }
             Err(error) if tries + 1 >= CARD_TRIES => {
-                self.shared.lost.store(false, Ordering::Release);
-                self.set_playing(false);
-                self.shared.give_up(format!("The graphics card stopped working: {error:#}"));
+                self.give_up(format!("The graphics card stopped working: {error:#}"));
             }
             Err(error) => eprintln!("the graphics card isn't back yet: {error:#}"),
         }
@@ -744,6 +824,10 @@ impl Screen {
 
     pub fn set_titles(&self, track: Option<i32>) {
         self.engine.borrow().flow.set_titles(track);
+    }
+
+    pub fn fonts_came(&self) {
+        self.engine.borrow().flow.fonts_came();
     }
 
     pub fn set_sound(&self, track: i32) {

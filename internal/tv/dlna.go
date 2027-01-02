@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,8 +32,9 @@ var (
 	looksAt   = time.Second
 	missesMax = 8
 	startsIn  = 45 * time.Second
+	answersIn = 6 * time.Second
+	opensFile = 30 * time.Second
 	home      = &http.Client{
-		Timeout:       6 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 )
@@ -84,7 +86,9 @@ func describeDLNA(ctx context.Context, where *url.URL) (Device, bool) {
 	if err != nil {
 		return Device{}, false
 	}
-	res, err := home.Do(req)
+	ctx, done := context.WithTimeout(ctx, answersIn)
+	defer done()
+	res, err := home.Do(req.WithContext(ctx))
 	if err != nil {
 		return Device{}, false
 	}
@@ -146,6 +150,12 @@ func command(ctx context.Context, control, service, action string, fields ...fie
 		fmt.Fprintf(&body, "<%s>%s</%s>", one.name, escaped(one.value), one.name)
 	}
 	fmt.Fprintf(&body, "</u:%s></s:Body></s:Envelope>", action)
+	wait := answersIn
+	if action == "SetAVTransportURI" || action == "Play" {
+		wait = opensFile
+	}
+	ctx, done := context.WithTimeout(ctx, wait)
+	defer done()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, control, strings.NewReader(body.String()))
 	if err != nil {
 		return nil, err
@@ -223,7 +233,11 @@ func card(item Item) string {
 		fmt.Fprintf(&b, `<sec:CaptionInfo sec:type="srt">%s</sec:CaptionInfo><sec:CaptionInfoEx sec:type="srt">%s</sec:CaptionInfoEx>`, at, at)
 		fmt.Fprintf(&b, `<res protocolInfo="http-get:*:text/srt:*">%s</res>`, at)
 	}
-	fmt.Fprintf(&b, `<res protocolInfo="http-get:*:%s:%s">%s</res></item></DIDL-Lite>`, escaped(item.Type), anyPlace, escaped(item.URL))
+	long := ""
+	if item.Length > 0 {
+		long = ` duration="` + clock(item.Length) + `.000"`
+	}
+	fmt.Fprintf(&b, `<res protocolInfo="http-get:*:%s:%s"%s>%s</res></item></DIDL-Lite>`, escaped(item.Type), anyPlace, long, escaped(item.URL))
 	return b.String()
 }
 
@@ -233,6 +247,7 @@ type dlnaRemote struct {
 	items  []Item
 	ctx    context.Context
 	cancel context.CancelFunc
+	stops  atomic.Bool
 }
 
 func playDLNA(device Device, items []Item) Remote {
@@ -256,9 +271,12 @@ func (d *dlnaRemote) start(item Item) error {
 		return err
 	}
 	d.change(func(state *State) {
-		state.Phase, state.Key, state.At, state.Length = Loading, item.Key, item.At, 0
+		state.Phase, state.Key, state.At, state.Length = Loading, item.Key, item.At, item.Length
 	})
 	_, err := d.move(d.ctx, "Play", field{"Speed", "1"})
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
 	return err
 }
 
@@ -333,7 +351,7 @@ func (d *dlnaRemote) follow(item Item) (finished bool) {
 				state.Phase = Loading
 			}
 		})
-		if phase != "STOPPED" && phase != "NO_MEDIA_PRESENT" {
+		if phase != "STOPPED" && phase != "NO_MEDIA_PRESENT" || d.stops.Load() {
 			continue
 		}
 		if !moved {
@@ -391,9 +409,13 @@ func (d *dlnaRemote) SetVolume(ctx context.Context, to float64) error {
 }
 
 func (d *dlnaRemote) Stop(ctx context.Context) error {
+	d.stops.Store(true)
+	if _, err := d.move(ctx, "Stop"); err != nil && !errors.Is(err, ErrRefused) {
+		d.stops.Store(false)
+		return err
+	}
 	d.Leave()
-	_, err := d.move(ctx, "Stop")
-	return err
+	return nil
 }
 
 func (d *dlnaRemote) Leave() {

@@ -62,7 +62,7 @@ func (s *Server) malCallback(w http.ResponseWriter, r *http.Request) {
 	token, err := s.mal.Exchange(ctx, code, verifier, s.cfg.MALRedirectURI())
 	if err != nil {
 		s.log.Error("mal token exchange", "err", err)
-		s.connectFailed(w, r, "mal", connectRefused)
+		s.connectFailed(w, r, "mal", malNotConnected(err))
 		return
 	}
 
@@ -75,7 +75,7 @@ func (s *Server) malCallback(w http.ResponseWriter, r *http.Request) {
 			"mal.refresh.token": prev.Refresh,
 			"mal.expires_at":    strconv.FormatInt(prev.Expires.Unix(), 10),
 		})
-		s.connectFailed(w, r, "mal", connectRefused)
+		s.connectFailed(w, r, "mal", malNotConnected(err))
 		return
 	}
 
@@ -108,6 +108,13 @@ func (s *Server) malCallback(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	http.Redirect(w, r, s.afterConnect(ctx, "mal"), http.StatusFound)
+}
+
+func malNotConnected(err error) string {
+	if mal.Unreachable(err) {
+		return connectAway
+	}
+	return connectRefused
 }
 
 func (s *Server) saveMALToken(ctx context.Context, t mal.Token, name, picture string) error {

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
@@ -10,6 +10,7 @@ use zbus::object_server::{InterfaceRef, SignalEmitter};
 use zbus::{Connection, ObjectPath, OwnedObjectPath, Variant, fdo, interface};
 
 use super::super::notify::file_link;
+use super::super::surface::Lit;
 use super::super::{Post, bus, identity};
 use super::{Beat, JUMP, Now, Press, Progress};
 
@@ -17,6 +18,8 @@ const PLAYERS: &str = "org.mpris.MediaPlayer2";
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const COVER: &str = "yoru-cover-";
 const MICROS: f64 = 1e6;
+
+static ONE_AT_A_TIME: LazyLock<futures::lock::Mutex<()>> = LazyLock::new(Default::default);
 
 #[derive(Default)]
 struct Playing {
@@ -312,6 +315,7 @@ async fn serve(bus: Connection, mut orders: UnboundedReceiver<Order>, post: Post
     let shared = Shared::default();
     let folder = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
     let objects = bus.object_server();
+    let _turn = ONE_AT_A_TIME.lock().await;
     objects.at(PATH, Yoru).await?;
     objects.at(PATH, Keys { shared: shared.clone(), post }).await?;
     let keys = objects.interface::<_, Keys>(PATH).await?;
@@ -452,6 +456,7 @@ impl Drop for Taskbar {
 pub struct Awake {
     orders: UnboundedSender<bool>,
     held: bool,
+    lit: Option<Lit>,
 }
 
 enum Hold {
@@ -510,12 +515,25 @@ impl Awake {
             }
             Ok(())
         })?;
-        Ok(Self { orders, held: false })
+        Ok(Self { orders, held: false, lit: None })
+    }
+
+    pub fn over(&mut self, window: &gpui::Window) {
+        if let Some(mut old) = self.lit.take() {
+            old.hold(false);
+        }
+        self.lit = Lit::over(window);
+        if let Some(lit) = &mut self.lit {
+            lit.hold(self.held);
+        }
     }
 
     pub fn hold(&mut self, on: bool) -> Result<()> {
         if on != self.held {
             self.held = on;
+            if let Some(lit) = &mut self.lit {
+                lit.hold(on);
+            }
             self.orders.unbounded_send(on).context("no session bus")?;
         }
         Ok(())
@@ -554,7 +572,7 @@ mod tests {
         let mut controls = Controls::new(0, post).unwrap();
         let png: Arc<[u8]> = b"\x89PNG\r\n\x1a\n"[..].into();
         let now =
-            Now { episode: "The Day".into(), show: "Frieren".into(), cover: Some(png), next: true, previous: false };
+            Now { episode: "The Day".into(), show: "Frieren".into(), cover: Some(png), next: true, ..Now::default() };
         controls.show(&now).unwrap();
         controls.beat(Beat { playing: true, position: 60., length: 1440., speed: 1. }).unwrap();
 

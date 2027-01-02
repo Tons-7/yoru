@@ -5,15 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"yoru/internal/store"
+	"yoru/internal/transcode"
 	"yoru/internal/tv"
 )
 
@@ -33,18 +37,30 @@ type tvSet struct {
 	find func(context.Context) []tv.Device
 	play func(tv.Device, []tv.Item, json.RawMessage) tv.Remote
 	home func() (net.IP, bool)
+	grow func(ctx context.Context, key, sub string) bool
+
+	files map[string]store.TorrentRecord
+	holds int
 }
 
 type tvAsk struct {
 	AnimeID int      `json:"animeId"`
 	Episode int      `json:"episode"`
 	From    *float64 `json:"at"`
+	Length  float64  `json:"length"`
 	Sub     string   `json:"sub"`
+	Track   *int     `json:"track"`
+	Sound   *int     `json:"sound"`
+	Delay   float64  `json:"delay"`
 	Look    string   `json:"look"`
 	Scale   float64  `json:"scale"`
 	Next    bool     `json:"next"`
 
 	at float64
+}
+
+func (a tvAsk) pick() string {
+	return tvPick{Lang: a.Sub, Track: a.Track, Sound: a.Sound, Delay: a.Delay}.String()
 }
 
 type tvPlay struct {
@@ -54,10 +70,32 @@ type tvPlay struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu     sync.Mutex
-	remote tv.Remote
-	last   tv.State
-	more   bool
+	mu       sync.Mutex
+	remote   tv.Remote
+	before   *tvPlay
+	replaced bool
+	last     tv.State
+	more     bool
+	growing  string
+	checked  string
+	tracks   map[string]string
+	picks    map[string]string
+	free     func()
+	source   string
+}
+
+func (p *tvPlay) whole(ctx context.Context, s *Server) bool {
+	source, key := "", ""
+	p.set(func() { source, key = p.source, p.last.Key })
+	animeID, episode, ok := parseSessionID(key)
+	if !ok || source == "" {
+		return false
+	}
+	if !isTorrentSource(source) {
+		return true
+	}
+	rec, found, err := s.torrentBehind(ctx, animeID, episode, source)
+	return err == nil && found && s.torrentWhole(ctx, rec)
 }
 
 type tvShown struct {
@@ -73,7 +111,15 @@ type tvShown struct {
 	Length   float64  `json:"length"`
 	Volume   float64  `json:"volume"`
 	Problem  string   `json:"problem,omitempty"`
+	Cannot   string   `json:"cannot,omitempty"`
 	Original bool     `json:"original,omitempty"`
+	Growing  bool     `json:"growing,omitempty"`
+
+	Sounds []transcode.Stream `json:"sounds,omitempty"`
+	Words  []transcode.Stream `json:"words,omitempty"`
+	Sound  *int               `json:"sound,omitempty"`
+	Word   *int               `json:"word,omitempty"`
+	Delay  float64            `json:"delay,omitempty"`
 }
 
 func (t *tvSet) look(ctx context.Context) []tv.Device {
@@ -109,6 +155,12 @@ func (t *tvSet) device(ctx context.Context, id string) (tv.Device, bool) {
 	return device, known
 }
 
+func (t *tvSet) forget(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.seen, id)
+}
+
 func (t *tvSet) playing(id string) *tvPlay {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -117,15 +169,57 @@ func (t *tvSet) playing(id string) *tvPlay {
 
 func (t *tvSet) put(play *tvPlay) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.on == nil {
 		t.on = map[string]*tvPlay{}
 	}
-	before := t.on[play.device.ID]
-	t.on[play.device.ID] = play
-	t.mu.Unlock()
-	if before != nil {
-		before.leave()
+	if old := t.on[play.device.ID]; old != nil {
+		play.before = old.handOver()
 	}
+	t.on[play.device.ID] = play
+}
+
+func (p *tvPlay) handOver() *tvPlay {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.remote != nil && !p.remote.State().Phase.Over() {
+		p.replaced = true
+		return p
+	}
+	p.cancel()
+	before := p.before
+	p.before = nil
+	return before
+}
+
+func (p *tvPlay) start(begin func() tv.Remote) tv.Remote {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ctx.Err() != nil {
+		return nil
+	}
+	if p.before != nil {
+		p.before.leave()
+		p.before = nil
+	}
+	p.remote = begin()
+	return p.remote
+}
+
+func (p *tvPlay) end() tv.Remote {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.remote == nil {
+		p.cancel()
+		p.before, p.last.Phase = nil, tv.Left
+	}
+	return p.remote
+}
+
+func (p *tvPlay) stillOn() *tvPlay {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.before
 }
 
 func (p *tvPlay) state() tv.State {
@@ -155,18 +249,26 @@ func (p *tvPlay) now() tv.Remote {
 
 func (p *tvPlay) leave() {
 	p.cancel()
+	if before := p.stillOn(); before != nil {
+		before.leave()
+	}
 	if remote := p.now(); remote != nil {
 		remote.Leave()
 	}
 }
 
 func (p *tvPlay) fail(err error) {
+	var before *tvPlay
 	p.set(func() {
+		before, p.before = p.before, nil
 		p.remote, p.last.Phase, p.last.Problem = nil, tv.Failed, err.Error()
 		if p.ctx.Err() != nil {
 			p.last.Phase, p.last.Problem = tv.Left, ""
 		}
 	})
+	if before != nil && before.do(context.Background(), "stop", 0) != nil {
+		before.leave()
+	}
 }
 
 func (s *Server) tvReached(w http.ResponseWriter, r *http.Request) bool {
@@ -179,9 +281,80 @@ func (s *Server) tvReached(w http.ResponseWriter, r *http.Request) bool {
 
 func (s *Server) reachable() bool { return s.rebind == nil || s.bound() }
 
+func (s *Server) converts() bool { return s.streams != nil && s.streams.Installed() }
+
+func (s *Server) cannotReach(device tv.Device) string {
+	switch {
+	case device.Kind == tv.DLNA || s.converts():
+		return ""
+	case runtime.GOOS == "android":
+		return "This TV needs Yoru on a computer."
+	}
+	return "This TV needs ffmpeg, which isn't installed on Yoru's computer yet."
+}
+
+func (p *tvPlay) letGo() {
+	p.mu.Lock()
+	free := p.free
+	p.free = nil
+	p.mu.Unlock()
+	if free != nil {
+		free()
+	}
+}
+
+func (s *Server) fileOnTV(id string) (store.TorrentRecord, bool) {
+	s.tvs.mu.Lock()
+	defer s.tvs.mu.Unlock()
+	rec, ok := s.tvs.files[id]
+	return rec, ok
+}
+
+func (s *Server) holdForTV(ctx context.Context, animeID, episode int, source string) (free func()) {
+	left := func() { s.leaveLater(animeID, episode) }
+	if !isTorrentSource(source) {
+		return func() {}
+	}
+	rec, found, err := s.torrentBehind(ctx, animeID, episode, source)
+	if err != nil || !found {
+		return left
+	}
+	if s.streaming(animeID, episode) || s.playback.InWindow(animeID, episode) {
+		err = s.store.PinBeside(ctx, rec.InfoHash, rec.FileIndex)
+	} else {
+		err = s.store.PinPlaying(ctx, animeID, epKey(episode), rec.InfoHash, rec.FileIndex)
+	}
+	if err != nil {
+		s.log.Warn("pin the episode on the TV", "anime", animeID, "episode", episode, "err", err)
+	}
+	prefs, err := s.store.Prefs(ctx, 0)
+	if s.torrentWhole(ctx, rec) || err == nil && prefs.String("downloads.while_watching") == "continue" {
+		return left
+	}
+	s.tvs.mu.Lock()
+	s.tvs.holds++
+	id := fmt.Sprintf("%s-tv%d", sessionID(animeID, episode), s.tvs.holds)
+	if s.tvs.files == nil {
+		s.tvs.files = map[string]store.TorrentRecord{}
+	}
+	s.tvs.files[id] = rec
+	s.tvs.mu.Unlock()
+	s.downloader.Hold(id)
+	if !s.downloader.LetsOthersGoOn(id) {
+		s.playback.Yield(ctx, animeID, episode)
+	}
+	return func() {
+		s.tvs.mu.Lock()
+		delete(s.tvs.files, id)
+		s.tvs.mu.Unlock()
+		s.downloader.Release(id)
+		left()
+	}
+}
+
 func (s *Server) shownTV(ctx context.Context, device tv.Device) tvShown {
 	out := tvShown{ID: device.ID, Name: device.Name, Model: device.Model, Kind: device.Kind, Volume: -1,
-		Original: device.Kind == tv.DLNA}
+		Original: device.Kind == tv.DLNA, Cannot: s.cannotReach(device)}
 	play := s.tvs.playing(device.ID)
 	if play == nil {
 		return out
@@ -191,7 +364,61 @@ func (s *Server) shownTV(ctx context.Context, device tv.Device) tvShown {
 	if animeID, episode, ok := parseSessionID(state.Key); ok {
 		out.AnimeID, out.Episode, out.Title = animeID, episode, s.store.ShownTitle(ctx, animeID)
 	}
+	picked, lang := false, ""
+	play.set(func() {
+		out.Growing = play.growing != "" && play.growing == state.Key
+		lang, picked = play.picks[state.Key]
+	})
+	if picked && !state.Phase.Over() {
+		s.showTracks(ctx, &out, lang)
+	}
 	return out
+}
+
+func (s *Server) showTracks(ctx context.Context, out *tvShown, lang string) {
+	session := s.openedForTV(sessionID(out.AnimeID, out.Episode), lang)
+	if session == nil || session.Info == nil {
+		return
+	}
+	out.Sounds = session.Info.Audio
+	if at := session.AudioTrack(); at < len(out.Sounds) {
+		out.Sound = &out.Sounds[at].Index
+	}
+	text := textTracks(session)
+	out.Words, out.Delay = append(text, pictureTracks(session)...), readTVPick(lang).Delay
+	track, found := readTVPick(lang).in(out.Words)
+	if !found {
+		track, found = s.tvTrack(ctx, session, text, out.AnimeID, lang)
+	}
+	if !found {
+		track, found = s.tvTrack(ctx, session, pictureTracks(session), out.AnimeID, lang)
+	}
+	if found {
+		out.Word = &track
+	}
+}
+
+func (s *Server) openedForTV(key, lang string) *transcode.Session {
+	animeID, episode, ok := parseSessionID(key)
+	if !ok || s.streams == nil {
+		return nil
+	}
+	s.tvMu.Lock()
+	opened := s.tvOpens[tvKey(animeID, episode, lang, "")]
+	s.tvMu.Unlock()
+	if opened == nil {
+		return nil
+	}
+	select {
+	case <-opened.done:
+	default:
+		return nil
+	}
+	session, live := s.streams.Get(opened.id)
+	if !live {
+		return nil
+	}
+	return session
 }
 
 func (s *Server) listTVs(w http.ResponseWriter, r *http.Request) {
@@ -220,6 +447,17 @@ func (s *Server) tellAirPlay(w http.ResponseWriter, r *http.Request) {
 	if page, ok := play.now().(*tv.Page); ok {
 		send(w, http.StatusOK, page.Tell(told))
 		return
+	}
+	if before := play.stillOn(); before != nil {
+		if page, ok := before.now().(*tv.Page); ok {
+			orders := page.Tell(told)
+			orders.Over = false
+			if told.Key != orders.Key {
+				orders.URL = ""
+			}
+			send(w, http.StatusOK, orders)
+			return
+		}
 	}
 	send(w, http.StatusOK, tv.Orders{Over: play.state().Phase.Over()})
 }
@@ -266,6 +504,11 @@ func (s *Server) playOnTV(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusNotFound, map[string]any{"error": errTVGone.Error()})
 		return
 	}
+	if cannot := s.cannotReach(device); cannot != "" {
+		send(w, http.StatusConflict, map[string]any{"error": cannot})
+		return
+	}
+	ask.Sub, _, _ = strings.Cut(ask.Sub, "~")
 	ctx, cancel := context.WithCancel(context.Background())
 	play := &tvPlay{device: device, held: s.newGrant(r, "", time.Now().Add(externalFor)), host: fromHost(r), ctx: ctx, cancel: cancel,
 		last: tv.State{Phase: tv.Connecting, Key: sessionID(ask.AnimeID, ask.Episode), At: ask.at, Volume: -1}}
@@ -298,15 +541,23 @@ func (s *Server) driveTV(w http.ResponseWriter, r *http.Request) {
 func (p *tvPlay) do(ctx context.Context, what string, to float64) error {
 	ctx, cancel := context.WithTimeout(ctx, tvAsks)
 	defer cancel()
-	remote := p.now()
 	if what == "stop" {
-		p.cancel()
-		if remote != nil {
-			return remote.Stop(ctx)
+		if before := p.stillOn(); before != nil {
+			if err := before.do(ctx, what, to); err != nil {
+				return err
+			}
 		}
-		p.set(func() { p.last.Phase = tv.Left })
+		remote := p.end()
+		if remote == nil {
+			return nil
+		}
+		if err := remote.Stop(ctx); err != nil {
+			return err
+		}
+		p.cancel()
 		return nil
 	}
+	remote := p.now()
 	if remote == nil {
 		return errors.New("the episode is still opening")
 	}
@@ -327,6 +578,7 @@ func (p *tvPlay) do(ctx context.Context, what string, to float64) error {
 
 func (s *Server) runTV(play *tvPlay, ask tvAsk) {
 	defer play.cancel()
+	defer play.letGo()
 	var rest []string
 	if ask.Next && play.device.Kind == tv.DLNA {
 		for _, item := range s.castQueue(play.ctx, ask.AnimeID, ask.Episode, "", play.held, "", "") {
@@ -337,22 +589,31 @@ func (s *Server) runTV(play *tvPlay, ask tvAsk) {
 		items, err := s.tvItems(play, ask)
 		if err != nil {
 			s.log.Warn("play on the TV", "tv", play.device.Name, "anime", ask.AnimeID, "episode", ask.Episode, "err", err)
+			if errors.Is(err, errTVGone) {
+				s.tvs.forget(play.device.ID)
+			}
 			play.fail(err)
 			return
 		}
-		remote := s.tvs.play(play.device, items, castStyle(ask.Look, ask.Scale))
-		play.set(func() { play.remote, play.more = remote, len(rest) > 0 })
-		if play.ctx.Err() != nil {
-			remote.Leave()
+		play.set(func() { play.more = len(rest) > 0 })
+		remote := play.start(func() tv.Remote { return s.tvs.play(play.device, items, castStyle(ask.Look, ask.Scale)) })
+		if remote == nil {
+			play.fail(play.ctx.Err())
 			return
 		}
 		s.log.Info("playing on the TV", "tv", play.device.Name, "kind", play.device.Kind, "anime", ask.AnimeID, "episode", ask.Episode)
 		end := s.followTV(play, remote)
-		if end != tv.Ended || len(rest) == 0 || play.ctx.Err() != nil {
+		if end == tv.Failed {
+			s.tvs.forget(play.device.ID)
+		}
+		play.letGo()
+		replaced := false
+		play.set(func() { replaced = play.replaced })
+		if end != tv.Ended || len(rest) == 0 || replaced || play.ctx.Err() != nil {
 			return
 		}
 		ask.AnimeID, ask.Episode, _ = parseSessionID(rest[0])
-		ask.at = 0
+		ask.at, ask.Length, ask.Track, ask.Sound, ask.Delay = 0, 0, nil, nil, 0
 		play.set(func() {
 			play.last = tv.State{Phase: tv.Connecting, Key: rest[0], Volume: remote.State().Volume}
 			play.remote = nil
@@ -369,23 +630,31 @@ func (s *Server) tvItems(play *tvPlay, ask tvAsk) ([]tv.Item, error) {
 	if play.device.Kind == tv.DLNA {
 		return s.originalItem(play, ask, base)
 	}
-	if _, err := s.queuedSession(play.ctx, ask.AnimeID, ask.Episode, ask.Sub, ""); err != nil {
+	if _, err := s.queuedSession(play.ctx, ask.AnimeID, ask.Episode, ask.pick(), ""); err != nil {
 		return nil, err
 	}
-	episodes := []queuedCast{s.castEpisode(play.ctx, ask.AnimeID, ask.Episode, base, play.held, ask.Sub, "")}
+	episodes := []queuedCast{s.castEpisode(play.ctx, ask.AnimeID, ask.Episode, base, play.held, ask.pick(), "")}
 	if ask.Next {
 		episodes = append(episodes, s.castQueue(play.ctx, ask.AnimeID, ask.Episode, base, play.held, ask.Sub, "")...)
 	}
-	items := make([]tv.Item, len(episodes))
+	items, tracks, picks := make([]tv.Item, len(episodes)), map[string]string{}, map[string]string{}
 	for i, one := range episodes {
+		picks[one.Key] = ask.Sub
 		items[i] = tv.Item{Key: one.Key, URL: one.URL, Type: hlsType, Title: one.Title, Subtitle: one.Subtitle, Artwork: one.Artwork}
 		if play.device.Kind == tv.AirPlay {
 			items[i].URL = strings.TrimSuffix(one.URL, "playlist.m3u8") + "master.m3u8"
 		}
 		if len(one.Subtitles) > 0 {
 			items[i].Track = &tv.Track{URL: one.Subtitles[0].URL, Language: one.Subtitles[0].Language}
+			tracks[one.Key] = one.Subtitles[0].URL
 		}
 	}
+	growing := ""
+	picks[items[0].Key] = ask.pick()
+	if play.device.Kind == tv.Cast && tracks[items[0].Key] != "" && s.tvs.grow(play.ctx, items[0].Key, ask.pick()) {
+		growing = items[0].Key
+	}
+	play.set(func() { play.tracks, play.picks, play.growing, play.checked = tracks, picks, growing, items[0].Key })
 	items[0].At = ask.at
 	return items, nil
 }
@@ -400,6 +669,8 @@ func (s *Server) originalItem(play *tvPlay, ask tvAsk, base string) ([]tv.Item, 
 		&started); err != nil {
 		return nil, err
 	}
+	free := s.holdForTV(ctx, ask.AnimeID, ask.Episode, started.StreamURL)
+	play.set(func() { play.free, play.source = free, started.StreamURL })
 	name, err := s.sourceName(ctx, started.StreamURL)
 	if err != nil {
 		return nil, err
@@ -408,7 +679,24 @@ func (s *Server) originalItem(play *tvPlay, ask tvAsk, base string) ([]tv.Item, 
 	held.Source = started.StreamURL
 	about := s.castEpisode(ctx, ask.AnimeID, ask.Episode, base, play.held, "", "")
 	return []tv.Item{{Key: about.Key, URL: base + "/x/" + s.signGrant(held) + "/" + url.PathEscape(name), Type: videoType(name),
-		Title: about.Title, Subtitle: about.Subtitle, Artwork: about.Artwork, At: ask.at}}, nil
+		Title: about.Title, Subtitle: about.Subtitle, Artwork: about.Artwork, At: ask.at, Length: s.lengthForTV(ctx, ask)}}, nil
+}
+
+func (s *Server) lengthForTV(ctx context.Context, ask tvAsk) float64 {
+	if ask.Length > 0 {
+		return ask.Length
+	}
+	path, ok := s.episodeOnDisk(ctx, ask.AnimeID, ask.Episode)
+	if !ok || !s.converts() {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	info, err := transcode.NewProber(s.cfg.Tool("ffprobe")).Probe(ctx, path)
+	if err != nil {
+		return 0
+	}
+	return info.Duration
 }
 
 func videoType(name string) string {
@@ -441,6 +729,43 @@ func (s *Server) seenByTV(device tv.Device) (string, error) {
 	return "http://" + net.JoinHostPort(here, s.port()), nil
 }
 
+func (s *Server) subtitlesGrow(ctx context.Context, key, sub string) bool {
+	session := s.openedForTV(key, sub)
+	return session != nil && !session.Burned() && !s.sourceComplete(ctx, session)
+}
+
+func (s *Server) renewSubtitles(play *tvPlay, remote tv.Remote) {
+	renewer, can := remote.(tv.Renewer)
+	now := remote.State()
+	growing, checked, track, sub := "", "", "", ""
+	play.set(func() {
+		growing, checked, track, sub = play.growing, play.checked, play.tracks[now.Key], play.picks[now.Key]
+	})
+	if !can || track == "" || now.Phase != tv.Playing && now.Phase != tv.Paused || checked == now.Key && growing != now.Key {
+		return
+	}
+	grows := s.tvs.grow(play.ctx, now.Key, sub)
+	play.set(func() {
+		if play.checked = now.Key; grows {
+			play.growing = now.Key
+		}
+	})
+	if grows {
+		return
+	}
+	if growing != now.Key {
+		return
+	}
+	ctx, cancel := context.WithTimeout(play.ctx, time.Minute)
+	defer cancel()
+	if err := renewer.RenewTrack(ctx, now.Key, track+"?v=2"); err != nil {
+		s.log.Info("the TV keeps the subtitles it has", "tv", play.device.Name, "err", err)
+		return
+	}
+	s.log.Info("the TV has the whole subtitles now", "tv", play.device.Name)
+	play.set(func() { play.growing = "" })
+}
+
 type tvMark struct {
 	tv.State
 	saved time.Time
@@ -459,7 +784,8 @@ func (s *Server) followTV(play *tvPlay, remote tv.Remote) tv.Phase {
 		case <-tick.C:
 		}
 		now := remote.State()
-		if now.Key != mark.Key {
+		next := now.Key != mark.Key
+		if next {
 			done := mark.State
 			done.At, done.Phase = done.Length, tv.Ended
 			s.saveTV(play, &mark, done)
@@ -477,9 +803,10 @@ func (s *Server) followTV(play *tvPlay, remote tv.Remote) tv.Phase {
 				s.streams.TVLeft(now.Key)
 				s.streams.TVLeft(began)
 			}
-			s.log.Info("the TV is done", "tv", play.device.Name, "how", now.Phase, "problem", now.Problem)
+			s.log.Info("the TV is done", "tv", play.device.Name, "how", now.Phase, "why", now.Why)
 			return now.Phase
 		}
+		s.renewSubtitles(play, remote)
 	}
 }
 
@@ -511,9 +838,14 @@ func (s *Server) saveTV(play *tvPlay, mark *tvMark, now tv.State) {
 		return
 	}
 	mark.saved, mark.State = when, now
-	if !now.Phase.Over() {
-		s.maybeReadyNext(ctx, animeID, episode, now.At, now.Length)
+	if now.Phase.Over() {
+		return
 	}
+	if play.device.Kind == tv.DLNA {
+		s.readyNext(ctx, animeID, episode, now.At, now.Length, func() bool { return play.whole(ctx, s) })
+		return
+	}
+	s.maybeReadyNext(ctx, animeID, episode, now.At, now.Length)
 }
 
 func castStyle(look string, scale float64) json.RawMessage {

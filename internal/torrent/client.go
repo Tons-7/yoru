@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -38,7 +39,11 @@ type Client struct {
 	badMagnets map[string]time.Time
 	badReasons map[string]error
 	secret     string
+
+	changes atomic.Uint64
 }
+
+func (c *Client) Changes() uint64 { return c.changes.Load() }
 
 type Engine interface {
 	Ensure(context.Context) error
@@ -815,6 +820,9 @@ func (c *Client) do(req *http.Request, out any) error {
 }
 
 func (c *Client) send(client *http.Client, req *http.Request, out any) error {
+	if req.Method != http.MethodGet {
+		defer c.changes.Add(1)
+	}
 	if c.engine != nil {
 		if err := c.engine.Ensure(req.Context()); err != nil {
 			return err

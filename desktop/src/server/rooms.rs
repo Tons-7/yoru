@@ -1,3 +1,5 @@
+use std::sync::{Mutex, PoisonError};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -136,7 +138,7 @@ pub enum Act {
     Audio(Audio),
     Suggest { anime_id: i64, episode: i64, title: String },
     Unsuggest(i64),
-    Chat { text: String, key: String },
+    Chat { text: String, key: String, reply: Option<i64> },
     React(String),
     Reaction { message: i64, emoji: String },
     Ask(bool),
@@ -167,7 +169,13 @@ impl Act {
                 json!({ "type": "suggest", "animeId": anime_id, "episode": episode, "title": title })
             }
             Self::Unsuggest(pick) => json!({ "type": "unsuggest", "pick": pick }),
-            Self::Chat { text, key } => json!({ "type": "chat", "text": text, "key": key }),
+            Self::Chat { text, key, reply } => {
+                let mut body = json!({ "type": "chat", "text": text, "key": key });
+                if let Some(reply) = reply {
+                    body["reply"] = (*reply).into();
+                }
+                body
+            }
             Self::React(emoji) => json!({ "type": "react", "text": emoji }),
             Self::Reaction { message, emoji } => json!({ "type": "reaction", "message": message, "text": emoji }),
             Self::Ask(on) => json!({ "type": "settings", "ask": on }),
@@ -181,11 +189,19 @@ impl Act {
 
 fn not_reached(words: &'static str) -> impl Fn(Fault) -> Fault {
     move |fault| {
-        if fault.away() || fault.trouble == Trouble::Cut { Fault { words: words.into(), ..fault } } else { fault }
+        if fault.nobody_there() || fault.trouble == Trouble::Cut {
+            Fault { words: words.into(), ..fault }
+        } else {
+            fault
+        }
     }
 }
 
 impl RoomLink {
+    pub fn same_room(&self, other: &Self) -> bool {
+        (&self.code, &self.key) == (&other.code, &other.key)
+    }
+
     pub fn read(text: &str) -> Option<Self> {
         text.match_indices("/together/").find_map(|(at, mark)| {
             let start = ["https://", "http://"].iter().filter_map(|s| text[..at].rfind(s)).max()?;
@@ -212,7 +228,10 @@ impl RoomLink {
     }
 
     fn client(&self) -> Client {
-        Client::new(Place::at(&self.base)).within(ACT_WAIT).once()
+        static LAST: Mutex<Option<Client>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        let client = last.take().filter(|client| client.base() == self.base);
+        last.insert(client.unwrap_or_else(|| Client::new(Place::at(&self.base)).within(ACT_WAIT).once())).clone()
     }
 
     pub(crate) fn socket(&self, seat: &Seat, said: Option<i64>) -> String {
@@ -228,7 +247,7 @@ impl RoomLink {
         let mut turn = 1;
         loop {
             match self.room() {
-                Err(fault) if fault.away() && turn < FIND_TRIES => {
+                Err(fault) if fault.nobody_there() && turn < FIND_TRIES => {
                     std::thread::sleep(FIND_GAP);
                     turn += 1;
                 }
@@ -289,6 +308,14 @@ mod tests {
     }
 
     #[test]
+    fn a_room_keeps_its_name_at_a_new_address() {
+        let link = |text| RoomLink::read(text).unwrap();
+        let first = link("https://a.example/together/ab12cd?k=x");
+        assert!(first.same_room(&link("https://b.example/together/ab12cd?k=x")));
+        assert!(!first.same_room(&link("https://a.example/together/ab12cd?k=y")));
+    }
+
+    #[test]
     fn other_links_are_not_rooms() {
         for text in [
             "",
@@ -301,6 +328,13 @@ mod tests {
         ] {
             assert_eq!(RoomLink::read(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_message_names_what_it_answers_only_when_it_does() {
+        let chat = |reply| Act::Chat { text: "hi".into(), key: "k".into(), reply }.body();
+        assert_eq!(chat(Some(4)), json!({ "type": "chat", "text": "hi", "key": "k", "reply": 4 }));
+        assert_eq!(chat(None), json!({ "type": "chat", "text": "hi", "key": "k" }));
     }
 
     #[test]

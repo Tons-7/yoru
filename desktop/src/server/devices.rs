@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::carry::Way;
 use super::shows::Done;
 use super::{Client, Raw, Reply, Route};
 
@@ -55,6 +56,8 @@ shapes! {
     Devices { mode: Approval, devices: Vec<Device>, idle_minutes: i64 }
 
     Rotated { token: String, urls: Vec<String> }
+
+    Paired { paired: String, carry: Way, allowed: bool }
 
     Https {
         domain: String,
@@ -162,13 +165,8 @@ impl Client {
         self.poke("/api/access/rotate")
     }
 
-    pub fn pair_device(&self, code: &str) -> Reply<String> {
-        #[derive(Deserialize)]
-        struct Told {
-            #[serde(default)]
-            paired: String,
-        }
-        Ok(self.post::<Told>("/api/pair", json!({ "code": code }))?.paired)
+    pub fn pair_device(&self, code: &str, confirm: bool) -> Reply<Paired> {
+        self.post("/api/pair", json!({ "code": code, "confirm": confirm }))
     }
 
     pub fn https(&self) -> Reply<Https> {

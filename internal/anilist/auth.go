@@ -20,10 +20,18 @@ func WithOAuthBase(base string) Option {
 	return func(c *Client) { c.oauthBase = base }
 }
 
-const YoruClientID = "55278"
+const (
+	YoruClientID       = "55278"
+	YoruReturnClientID = "48216"
+	YoruReturnURI      = "http://localhost:4321/callback"
+)
 
-func (c *Client) AuthorizeTokenURL(clientID string) string {
-	return c.oauthBase + "/authorize?" + url.Values{"client_id": {clientID}, "response_type": {"token"}}.Encode()
+func (c *Client) AuthorizeTokenURL(clientID, state string) string {
+	q := url.Values{"client_id": {clientID}, "response_type": {"token"}}
+	if state != "" {
+		q.Set("state", state)
+	}
+	return c.oauthBase + "/authorize?" + q.Encode()
 }
 
 func PastedToken(pasted string) (Token, bool) {
@@ -91,16 +99,20 @@ func (c *Client) Exchange(ctx context.Context, clientID, clientSecret, redirectU
 
 	res, err := c.http.Do(req)
 	if err != nil {
-		return Token{}, err
+		return Token{}, fmt.Errorf("%w: %w", ErrUnreachable, err)
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	if err != nil {
-		return Token{}, err
+		return Token{}, fmt.Errorf("%w: %w", ErrUnreachable, err)
 	}
 
 	if res.StatusCode != http.StatusOK {
-		return Token{}, fmt.Errorf("anilist token exchange (HTTP %d): %s", res.StatusCode, exchangeError(raw))
+		err := fmt.Errorf("anilist token exchange (HTTP %d): %s", res.StatusCode, exchangeError(raw))
+		if res.StatusCode >= 500 || res.StatusCode == http.StatusTooManyRequests {
+			err = fmt.Errorf("%w: %w", ErrUnreachable, err)
+		}
+		return Token{}, err
 	}
 
 	var token Token

@@ -291,9 +291,10 @@ func (s *Server) forgetMissing(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) assignLocalFile(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID      int `json:"id"`
-		AnimeID int `json:"animeId"`
-		Episode int `json:"episode"`
+		ID         int      `json:"id"`
+		AnimeID    int      `json:"animeId"`
+		Episode    int      `json:"episode"`
+		Confidence *float64 `json:"confidence"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -309,7 +310,13 @@ func (s *Server) assignLocalFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.store.AssignLocalFile(r.Context(), body.ID, body.AnimeID, body.Episode); err != nil {
+	var err error
+	if body.Confidence == nil {
+		err = s.store.AssignLocalFile(r.Context(), body.ID, body.AnimeID, body.Episode)
+	} else {
+		err = s.store.PutBackLocalMatch(r.Context(), body.ID, body.AnimeID, body.Episode, *body.Confidence)
+	}
+	if err != nil {
 		s.fail(w, "assign local file", err)
 		return
 	}

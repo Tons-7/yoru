@@ -5,6 +5,7 @@ use crate::parts::on_phone;
 use crate::rules::downloads::{Act as Pc, Choice as PcChoice, Growth, Row, episode_rows};
 use crate::rules::episodes::Act as Listed;
 use crate::rules::home::Act as Out;
+use crate::rules::keys::as_labelled_here;
 use crate::rules::library::{is_film, play_label, progress};
 use crate::server::shows::ListStatus;
 use crate::state::fetching::{DownloadsNow, UpNext};
@@ -21,6 +22,7 @@ pub enum Action {
     UpNext,
     Rest,
     Download,
+    Later,
     Release,
     Status,
     Score,
@@ -60,7 +62,7 @@ const fn line(action: Action, id: &'static str, name: &'static str, icon: &'stat
     Line { action, id, name, icon, key }
 }
 
-pub const TABLE: [Line; 33] = [
+pub const TABLE: [Line; 34] = [
     line(Action::Play, "play", "Play", "play", "P"),
     line(Action::FromStart, "from-start", "From the start", "rotate-ccw", ""),
     line(Action::Open, "open", "Go to show", "arrow-right", ""),
@@ -70,6 +72,7 @@ pub const TABLE: [Line; 33] = [
     line(Action::UpNext, "up-next", "Add to Up next", "list-plus", "U"),
     line(Action::Rest, "rest", "Add the rest to Up next", "list-video", ""),
     line(Action::Download, "download", "Download", "download", "Shift+D"),
+    line(Action::Later, "download-later", "Download later", "calendar-clock", ""),
     line(Action::Release, "release", "Choose release", "package", ""),
     line(Action::Status, "status", "List", "bookmark", "L"),
     line(Action::Score, "score", "Score", "star", "R"),
@@ -95,6 +98,8 @@ pub const TABLE: [Line; 33] = [
     line(Action::Remove, "remove", "Remove", "trash", "Delete"),
     line(Action::RemoveShow, "remove-show", "Remove the whole show", "trash", ""),
 ];
+
+pub const LATER: &str = "Download later…";
 
 pub fn line_of(action: Action) -> &'static Line {
     TABLE.iter().find(|line| line.action == action).unwrap_or(&TABLE[0])
@@ -132,6 +137,7 @@ const SHOW: &[&[Action]] = &[
         Action::Watched,
         Action::UpNext,
         Action::Download,
+        Action::Later,
         Action::Status,
         Action::Score,
         Action::Favourite,
@@ -144,7 +150,7 @@ const SHOW: &[&[Action]] = &[
 
 const EPISODE: &[&[Action]] = &[
     &[Action::Play, Action::FromStart, Action::Info],
-    &[Action::Watched, Action::UpNext, Action::Download, Action::Keep, Action::Release],
+    &[Action::Watched, Action::UpNext, Action::Download, Action::Later, Action::Keep, Action::Release],
     &[Action::ShowInFolder, Action::Secret, Action::Discuss, Action::CopyLink, Action::Select, Action::Remove],
 ];
 
@@ -156,6 +162,7 @@ const WIDE: &[&[Action]] = &[
         Action::Rest,
         Action::ToTop,
         Action::Download,
+        Action::Later,
         Action::Release,
         Action::Info,
         Action::CopyLink,
@@ -190,7 +197,7 @@ const LOADED: &[&[Action]] = &[
 
 const SHOWS: &[&[Action]] = &[&[Action::Status, Action::UpNext, Action::Favourite], &[Action::Remove]];
 
-const EPISODES: &[&[Action]] = &[&[Action::Download, Action::UpNext, Action::Watched, Action::Play]];
+const EPISODES: &[&[Action]] = &[&[Action::Download, Action::Later, Action::UpNext, Action::Watched, Action::Play]];
 
 const LOADS: &[&[Action]] = &[&[Action::Keep, Action::Pause], &[Action::Remove]];
 
@@ -256,6 +263,7 @@ fn of_show(action: Action, show: &Show, cx: &App) -> Option<Offer> {
             Some(say(if listed { "Remove from Up next" } else { "Add to Up next" })?.note(note))
         }
         Action::Download => next.and_then(|_| say("Download")),
+        Action::Later if film => next.and_then(|_| say(LATER)),
         Action::Status => say(if show.status.is_some() { "List" } else { "Add to list" }),
         Action::Score => say("Score"),
         Action::Favourite => Some(Offer { ticked: Some(show.favourite == Some(true)), ..say("Favourite")? }),
@@ -292,6 +300,7 @@ fn of_listed(action: Action, it: &Episode, cx: &App) -> Option<Offer> {
         Action::Watched => choice(&|act| *act == Listed::Mark),
         Action::UpNext => choice(&|act| matches!(act, Listed::LineUp(_))),
         Action::Download => choice(&|act| *act == Listed::Download),
+        Action::Later => choice(&|act| *act == Listed::Download).filter(Offer::works).and_then(|_| say(LATER)),
         Action::Release if it.out => say("Choose release"),
         Action::Secret => choice(&|act| matches!(act, Listed::Reveal(_))).filter(|_| it.reveal.is_some()),
         Action::Discuss => choice(&|act| matches!(act, Listed::Discuss(_))),
@@ -299,7 +308,9 @@ fn of_listed(action: Action, it: &Episode, cx: &App) -> Option<Offer> {
         Action::Select if it.select.is_some() => choice(&|act| *act == Listed::Select),
         Action::Keep => row().and_then(|row| say(if row.kept { "Stop keeping" } else { "Keep" })),
         Action::ShowInFolder => row().and_then(|_| say("Show in folder")),
-        Action::Remove => row().filter(|row| !row.pinned).and_then(|_| say("Remove from the PC")),
+        Action::Remove => {
+            row().filter(|row| !row.pinned).and_then(|_| say(format!("Remove from {}", crate::here::the_pc())))
+        }
         _ => None,
     }
 }
@@ -352,6 +363,7 @@ fn of_wide(action: Action, it: &Episode, cx: &App) -> Option<Offer> {
         Action::Download if it.out && !it.here && it.place != In::History => {
             Some(say("Download")?.note(if film { String::new() } else { format!("Episode {}", it.shown) }))
         }
+        Action::Later if it.out && !it.here && it.place != In::History => say(LATER),
         Action::Release if it.out && it.place != In::History => say("Choose release"),
         Action::CopyLink => say("Copy link"),
         Action::Remove => match it.place {
@@ -373,7 +385,8 @@ pub fn choice_of(action: Action, it: &Download) -> Option<&PcChoice> {
         Action::Release => act == Pc::ChangeRelease,
         Action::Pause => matches!(act, Pc::Pause | Pc::Resume),
         Action::Now => act == Pc::DownloadNow,
-        Action::ToTop | Action::Up => act == Pc::MoveUp,
+        Action::ToTop => act == Pc::MoveToTop,
+        Action::Up => act == Pc::MoveUp,
         Action::Down => act == Pc::MoveDown,
         Action::ToBottom => act == Pc::MoveToBottom,
         Action::Keep => matches!(act, Pc::Keep | Pc::StopKeeping),
@@ -401,8 +414,7 @@ fn of_download(action: Action, it: &Download) -> Option<Offer> {
         _ => {}
     }
     let choice = choice_of(action, it)?;
-    let words = if action == Action::ToTop { "Move to top".to_string() } else { choice.label.clone() };
-    let offer = say(words)?.note(choice.note.clone());
+    let offer = say(choice.label.clone())?.note(choice.note.clone());
     Some(if choice.disabled { offer.off("") } else { offer })
 }
 
@@ -433,7 +445,7 @@ pub fn heard(thing: &Thing, press: &Keystroke) -> Option<Action> {
     let held = &press.modifiers;
     let (ctrl, shift, alt) = (held.control || held.platform, held.shift, held.alt);
     let cover = matches!(thing, Thing::Show(_));
-    Some(match (press.key.as_str(), ctrl, shift, alt) {
+    Some(match (as_labelled_here(&press.key), ctrl, shift, alt) {
         ("enter", false, false, false) if cover => Action::Open,
         ("enter" | "p", false, false, false) => Action::Play,
         ("enter", true, _, false) => Action::OpenAside,
@@ -530,6 +542,36 @@ mod tests {
         assert_eq!(of_download(Action::Pause, &it), None);
         assert_eq!(of_download(Action::Open, &it).unwrap().words, "Go to show");
         assert_eq!(of_download(Action::Select, &it), None);
+    }
+
+    #[gpui_kit::test]
+    fn what_can_be_downloaded_can_be_downloaded_later(cx: &mut gpui::TestAppContext) {
+        use crate::rules::episodes::Choice;
+        use crate::server::{Client, Place};
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            store::start(Client::new(Place::at("http://127.0.0.1:9")), None, cx);
+            let later = |thing: &Thing, cx: &App| {
+                assert!(order(thing).iter().any(|group| group.contains(&Action::Later)));
+                offer(Action::Later, thing, cx).map(|offer| offer.words)
+            };
+            let listed = |enabled: bool| {
+                let (label, note) = ("Download".into(), String::new());
+                let choices = vec![Choice { act: Listed::Download, label, note, enabled, divider: false }];
+                Thing::from(Episode { choices, ..Episode::new(show(1, 12), 2) })
+            };
+            let some = Some(LATER.to_string());
+            assert_eq!(later(&listed(true), cx), some);
+            assert_eq!(later(&listed(false), cx), None);
+            assert_eq!(later(&Thing::from(Episode::new(show(1, 12), 2)), cx), None);
+            let wide = Episode { place: In::Released, ..Episode::new(show(1, 12), 2) };
+            assert_eq!(later(&Thing::from(wide.clone()), cx), some);
+            assert_eq!(later(&Thing::from(Episode { here: true, ..wide }), cx), None);
+            assert_eq!(later(&Thing::from(show(1, 12)), cx), None);
+            let film = |progress: i64| Thing::from(Show { format: Some("MOVIE".into()), ..show(progress, 1) });
+            assert_eq!((later(&film(0), cx), later(&film(1), cx)), (some, None));
+        });
     }
 
     #[test]

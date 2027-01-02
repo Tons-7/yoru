@@ -4,9 +4,12 @@ use gpui::{App, Context, Entity, FocusHandle, Focusable, SharedString, Window, d
 use super::acts;
 use super::room::{Room, bar, more_in_settings};
 use crate::actions::remove_downloads;
+use crate::here::{files_go, the_pc};
 use crate::look::{self, Words, u};
 use crate::parts::button::button;
 use crate::parts::layers;
+use crate::rules::downloads::{Row, episodes_in};
+use crate::rules::library::count_of;
 use crate::rules::storage::{FreeKind, FreeRow, free_rows};
 
 struct FreeUp {
@@ -30,23 +33,26 @@ impl Focusable for FreeUp {
 }
 
 fn free(row: &FreeRow, window: &mut Window, cx: &mut App) {
-    match row.kind {
-        FreeKind::NotKept => {
-            layers::close(window, cx);
-            remove_downloads(&row.rows, cx);
-        }
-        FreeKind::Unfinished => {
-            let question = layers::Question {
-                title: row.asks.clone().into(),
-                words: "What has arrived so far goes. What is kept or playing stays.".into(),
-                yes: "Clear".into(),
-                no: "Cancel".into(),
-                red: true,
-            };
-            layers::ask(question, |_, cx| acts::clear_all(cx), window, cx);
-        }
-        FreeKind::Show => remove_downloads(&row.rows, cx),
+    let question = |words: String, yes: &'static str| layers::Question {
+        title: row.asks.clone().into(),
+        words: words.into(),
+        yes: yes.into(),
+        no: "Cancel".into(),
+        red: true,
+    };
+    if row.kind == FreeKind::Unfinished {
+        let words = "What has arrived so far goes. What is downloading, kept or playing stays.";
+        return layers::ask(question(words.into(), "Clear"), |_, cx| acts::clear_all(cx), window, cx);
     }
+    let rows = row.rows.clone();
+    let yes = if row.kind == FreeKind::Show { "Remove" } else { "Clear" };
+    let kept: Vec<Row> = row.rows.iter().filter(|row| row.kept).cloned().collect();
+    let whose = if row.kind == FreeKind::Show { format!("{}. ", row.title) } else { String::new() };
+    let words = match episodes_in(&kept) {
+        0 => format!("{whose}{}.", files_go()),
+        kept => format!("{whose}{}, {} too.", files_go(), count_of(kept as i64, "kept episode")),
+    };
+    layers::ask(question(words, yes), move |_, cx| remove_downloads(&rows, cx), window, cx);
 }
 
 impl FreeUp {
@@ -108,7 +114,7 @@ impl Render for FreeUp {
                 div()
                     .small_words()
                     .text_color(look.muted)
-                    .child("What you remove here is gone from the PC. Your progress stays."),
+                    .child(format!("What you remove here is gone from {}. Your progress stays.", the_pc())),
             )
             .child(div().flex().flex_col().children(rows))
             .child(div().ml(u(-16.)).flex().child(more_in_settings()))

@@ -2,6 +2,7 @@ use std::rc::Rc;
 
 use gpui::App;
 
+use crate::actions::offer_unmarked;
 use crate::rules::choosing::{lined_up_words, queued_words};
 use crate::server::library::Next;
 use crate::server::live::Stale;
@@ -32,10 +33,19 @@ pub fn mark(show: i64, episode: i64, watched: bool, failed: Failed, cx: &mut App
     };
     let run = Change::new(move |yoru| match watched {
         true => yoru.mark_watched(show, episode, true),
-        false => yoru.mark_unwatched(show, episode, 0),
+        false => yoru.unmark(show, episode),
     });
+    let later = store::known(&EpisodeList(show), cx)
+        .is_some_and(|list| list.items.iter().any(|own| own.watched && own.number > episode));
     shown(run)
         .then(move |told, cx| {
+            if !watched {
+                let words = match later {
+                    true => format!("Marked episode {episode} and later not watched"),
+                    false => format!("Marked episode {episode} not watched"),
+                };
+                return offer_unmarked(show, episode, &told.kept, words, cx);
+            }
             let Some(before) = told.undo.clone() else { return };
             let words = match before.progress + 1 {
                 first if first < episode => format!("Marked episodes {first} to {episode} watched"),
@@ -50,7 +60,7 @@ pub fn mark(show: i64, episode: i64, watched: bool, failed: Failed, cx: &mut App
             };
             undo::offer(words, &format!("watched:{show}-{episode}"), back, cx);
         })
-        .otherwise(move |fault, cx| failed(format!("Couldn't mark: {}", fault.words), cx))
+        .otherwise(move |fault, cx| failed(fault.words.clone(), cx))
         .send(cx);
 }
 

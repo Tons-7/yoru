@@ -312,7 +312,7 @@ func TestAKnockThatIsOverLeavesTheHostsScreen(t *testing.T) {
 func TestAnUnusedRoomEndsByItself(t *testing.T) {
 	t.Setenv("YORU_TOGETHER_LOCAL", "on")
 	h := newHarness(t, config.Config{}, nil)
-	code, made := h.call(t, "POST", "/api/together", `{"animeId":7,"episode":1,"infoHash":"h","title":"Show"}`)
+	code, made := h.call(t, "POST", "/api/together", `{"animeId":7,"episode":1,"infoHash":"`+madeHash("h")+`","title":"Show"}`)
 	if code != http.StatusOK {
 		t.Fatalf("opening a room answered %d %v", code, made)
 	}

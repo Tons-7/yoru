@@ -67,6 +67,10 @@ impl Ask for Extras {
         Some(Topic::Library)
     }
 
+    fn again(&self, _: Option<&Self::Got>, _: &Moment) -> Option<Duration> {
+        Some(freshness::LIBRARY)
+    }
+
     fn rest(&self) -> Duration {
         HOUR
     }

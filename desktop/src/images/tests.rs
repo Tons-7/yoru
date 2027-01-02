@@ -147,13 +147,13 @@ impl Lab {
         let news = self.next(Duration::from_secs(10)).expect("an answer");
         match news.answer {
             Answer::Ready(ready) => (news.id, ready.colour),
-            Answer::Missing => panic!("{} is missing", news.want.url),
+            Answer::Missing { .. } => panic!("{} is missing", news.want.url),
         }
     }
 
     fn missing(&mut self) {
         let news = self.next(Duration::from_secs(10)).expect("an answer");
-        assert!(matches!(news.answer, Answer::Missing), "{}", news.want.url);
+        assert!(matches!(news.answer, Answer::Missing { .. }), "{}", news.want.url);
     }
 
     fn done(&self) {

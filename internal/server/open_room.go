@@ -12,7 +12,13 @@ func roomToOpen(r *http.Request) string {
 	if r.Method != http.MethodGet || r.URL.Path != "/open" || !fromHost(r) {
 		return ""
 	}
-	if to := r.Header.Get("Sec-Fetch-Dest"); to != "" && to != "document" {
+	switch r.Header.Get("Sec-Fetch-Dest") {
+	case "", "document":
+	case "empty":
+		if r.Header.Get("Sec-Fetch-Site") != "same-origin" {
+			return ""
+		}
+	default:
 		return ""
 	}
 	link := r.URL.Query().Get("url")

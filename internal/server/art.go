@@ -31,7 +31,8 @@ const (
 	artMost       = 12 << 20
 	artPixels     = 40_000_000
 	artOffered    = 4000
-	artFailed     = 10 * time.Minute
+	artRefused    = 10 * time.Minute
+	artUnanswered = 5 * time.Second
 	artWait       = 40 * time.Second
 	artSweepEvery = 64
 )
@@ -64,9 +65,11 @@ type artCache struct {
 	flight  singleflight.Group
 	mu      sync.Mutex
 	offered map[int][]store.ArtSource
-	failed  map[string]time.Time
+	paused  map[string]time.Time
 	written int
 }
+
+var errNoArt = errors.New("no picture")
 
 func (a *artCache) offer(id int, sources []store.ArtSource) {
 	a.mu.Lock()
@@ -86,16 +89,20 @@ func (a *artCache) offeredFor(id int) []store.ArtSource {
 func (a *artCache) justFailed(link string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return time.Since(a.failed[link]) < artFailed
+	return time.Now().Before(a.paused[link])
 }
 
-func (a *artCache) fail(link string) {
+func (a *artCache) fail(link string, why error) {
+	pause := artUnanswered
+	if errors.Is(why, errNoArt) {
+		pause = artRefused
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.failed == nil || len(a.failed) >= artOffered {
-		a.failed = map[string]time.Time{}
+	if a.paused == nil || len(a.paused) >= artOffered {
+		a.paused = map[string]time.Time{}
 	}
-	a.failed[link] = time.Now()
+	a.paused[link] = time.Now().Add(pause)
 }
 
 func (s *Server) keyArts(ctx context.Context, media []anilist.Media) map[int]string {
@@ -233,7 +240,7 @@ func (s *Server) artFile(source store.ArtSource, width int) (string, error) {
 			err = s.keepArt(dir, whole, body)
 		}
 		if err != nil {
-			s.arts.fail(link)
+			s.arts.fail(link, err)
 		}
 		return nil, err
 	})
@@ -278,7 +285,7 @@ func touched(path string) bool {
 
 func loadArt(ctx context.Context, link string) ([]byte, error) {
 	if !store.ArtHost(link) {
-		return nil, errors.New("not a known picture host")
+		return nil, fmt.Errorf("%w: not a known host", errNoArt)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil {
@@ -290,7 +297,7 @@ func loadArt(ctx context.Context, link string) ([]byte, error) {
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", res.StatusCode)
+		return nil, fmt.Errorf("%w: HTTP %d", errNoArt, res.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, artMost+1))
 	if err != nil {
@@ -298,7 +305,7 @@ func loadArt(ctx context.Context, link string) ([]byte, error) {
 	}
 	kind := http.DetectContentType(body)
 	if len(body) > artMost || !strings.HasPrefix(kind, "image/") {
-		return nil, fmt.Errorf("not a fitting picture: %s, %d bytes", kind, len(body))
+		return nil, fmt.Errorf("%w: %s, %d bytes", errNoArt, kind, len(body))
 	}
 	return body, nil
 }

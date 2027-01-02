@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -68,6 +70,7 @@ func (s *Server) castQueue(ctx context.Context, animeID, episode int, base strin
 func (s *Server) castEpisode(ctx context.Context, animeID, episode int, base string, held grant, subLang, quality string) queuedCast {
 	held.Source, held.Quality = fmt.Sprintf("%s%s:%s", castEpisodePrefix, sessionID(animeID, episode), subLang), quality
 	root := base + "/c/" + s.signGrant(held) + "/"
+	subLang = readTVPick(subLang).Lang
 	item := queuedCast{
 		Key: sessionID(animeID, episode), URL: root + "playlist.m3u8", Title: s.store.ShownTitle(ctx, animeID),
 		Subtitle: "Episode " + strconv.Itoa(episode), Artwork: s.store.BannerOf(ctx, animeID), Subtitles: []castTrack{},
@@ -90,6 +93,67 @@ func parseCastEpisode(source string) (animeID, episode int, lang string, ok bool
 	id, lang, _ := strings.Cut(rest, ":")
 	animeID, episode, ok = parseSessionID(id)
 	return animeID, episode, lang, ok
+}
+
+type tvPick struct {
+	Lang  string
+	Track *int
+	Sound *int
+	Delay float64
+}
+
+func (p tvPick) String() string {
+	extra := url.Values{}
+	if p.Track != nil {
+		extra.Set("track", strconv.Itoa(*p.Track))
+	}
+	if p.Sound != nil {
+		extra.Set("sound", strconv.Itoa(*p.Sound))
+	}
+	if p.Delay != 0 {
+		extra.Set("delay", strconv.FormatFloat(p.Delay, 'f', -1, 64))
+	}
+	if len(extra) == 0 {
+		return p.Lang
+	}
+	return p.Lang + "~" + extra.Encode()
+}
+
+func readTVPick(text string) tvPick {
+	lang, rest, more := strings.Cut(text, "~")
+	pick := tvPick{Lang: lang}
+	if !more {
+		return pick
+	}
+	extra, err := url.ParseQuery(rest)
+	if err != nil {
+		return pick
+	}
+	number := func(name string) *int {
+		n, err := strconv.Atoi(extra.Get(name))
+		if err != nil || n < 0 {
+			return nil
+		}
+		return &n
+	}
+	pick.Track, pick.Sound = number("track"), number("sound")
+	if delay, err := strconv.ParseFloat(extra.Get("delay"), 64); err == nil && !math.IsNaN(delay) && !math.IsInf(delay, 0) {
+		pick.Delay = delay
+	}
+	return pick
+}
+
+func (p tvPick) in(tracks []transcode.Stream) (int, bool) {
+	if p.Track == nil {
+		return 0, false
+	}
+	at := slices.IndexFunc(tracks, func(sub transcode.Stream) bool { return sub.Index == *p.Track })
+	if at < 0 {
+		return 0, false
+	}
+	named := tracks[at].Language
+	known := p.Lang != languageAsSet && p.Lang != unnamedLanguage && named != "" && named != unnamedLanguage
+	return *p.Track, !known || sameLanguage(named, p.Lang)
 }
 
 type tvOpen struct {
@@ -141,12 +205,13 @@ func (s *Server) openForTV(o *tvOpen, animeID, episode int, lang, quality string
 	var started struct {
 		StreamURL string `json:"streamUrl"`
 	}
+	pick := readTVPick(lang)
 	if o.err = within(ctx, s.play, http.MethodPost, "/api/play", map[string]any{"animeId": animeID, "episode": episode},
 		&started); o.err != nil {
 		return
 	}
 	if started.StreamURL == "" {
-		o.err = errors.New("nothing to play for the TV")
+		o.err = errors.New("Yoru found nothing to play for this episode.")
 		return
 	}
 	q := url.Values{"id": {strconv.Itoa(animeID)}, "episode": {strconv.Itoa(episode)}, "source": {started.StreamURL},
@@ -155,6 +220,9 @@ func (s *Server) openForTV(o *tvOpen, animeID, episode int, lang, quality string
 		for _, name := range []string{"voice", "night", "headphones", "mono", "boost"} {
 			q.Set(name, prefs.String("playback."+name))
 		}
+	}
+	if pick.Sound != nil {
+		q.Set("track", strconv.Itoa(*pick.Sound))
 	}
 	var opened struct {
 		ID string `json:"id"`
@@ -178,10 +246,14 @@ func (s *Server) openForTV(o *tvOpen, animeID, episode int, lang, quality string
 }
 
 func (s *Server) drawnForTV(ctx context.Context, session *transcode.Session, animeID int, lang, quality string) *transcode.Session {
-	if lang == "" {
+	pick := readTVPick(lang)
+	if pick.Lang == "" {
 		return nil
 	}
-	track, found := s.tvTrack(ctx, session, textTracks(session), animeID, lang)
+	track, found := 0, false
+	if _, picture := pick.in(pictureTracks(session)); !picture {
+		track, found = s.tvTrack(ctx, session, textTracks(session), animeID, lang)
+	}
 	if found {
 		if prefs, err := s.store.Prefs(ctx, animeID); err != nil || !prefs.Bool("cast.burn_subtitles") {
 			return nil
@@ -189,7 +261,7 @@ func (s *Server) drawnForTV(ctx context.Context, session *transcode.Session, ani
 	} else if track, found = s.tvTrack(ctx, session, pictureTracks(session), animeID, lang); !found {
 		return nil
 	}
-	drawn, err := s.burnedSession(ctx, session, track, 0, s.streamWant(ctx, animeID, quality))
+	drawn, err := s.burnedSession(ctx, session, track, pick.Delay, s.streamWant(ctx, animeID, quality))
 	if err != nil {
 		s.log.Info("the TV's next episode goes without subtitles drawn in", "session", session.ID, "err", err)
 		return nil

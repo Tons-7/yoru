@@ -75,6 +75,8 @@ fn of(action: Action, whole: &Entity<Whole>, thing: &Thing, words: &'static str,
 
 fn small(whole: &Entity<Whole>, download: &Entity<Download>, page: &Page, at: At, cx: &App) -> Vec<Item> {
     let (score, get) = (whole.clone(), download.clone());
+    let there = whole.read(cx).episodes(cx).map(|_| download.read(cx).summary(cx));
+    let still = there.filter(|words| words != "Download").unwrap_or_default().replace("Download ", "");
     vec![
         Item::run(if page.score > 0 { "Your score" } else { "Rate" }, move |window, cx| {
             acts::list(&score, Focus::Score, at, window, cx);
@@ -91,7 +93,7 @@ fn small(whole: &Entity<Whole>, download: &Entity<Download>, page: &Page, at: At
             });
         })
         .icon("download")
-        .note(download.read(cx).summary(cx).replace("Download ", "")),
+        .note(still),
     ]
 }
 
@@ -174,7 +176,7 @@ fn items(
     cx: &App,
 ) -> Vec<Item> {
     let Some(page) = whole.read(cx).page(cx) else { return Vec::new() };
-    let film = whole.read(cx).known(cx).film;
+    let film = whole.read(cx).film(cx);
     let mut own = if class == Class::S { small(whole, download, &page, at, cx) } else { Vec::new() };
     let has_button = matches!(whole.read(cx).main(cx), Main::Wait { unseen: true, .. });
     let alert = !has_button && (page.notify.on || acts::can_alert(&page, page.list_status));

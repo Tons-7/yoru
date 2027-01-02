@@ -78,12 +78,22 @@ impl Media {
                 }
             }
         });
+        let mut awake = number.and_then(|_| told("staying awake", Awake::new("Playing an episode")));
+        if let Some(awake) = &mut awake {
+            awake.over(window);
+        }
         Self {
             controls: number.and_then(|number| told("media controls", Controls::new(number, tell))),
             taskbar: number.and_then(|number| told("taskbar", Taskbar::new(number))),
-            awake: number.and_then(|_| told("staying awake", Awake::new("Playing an episode"))),
+            awake,
             cover: Cover { url: SharedString::default(), bytes: None, coming: Task::ready(()) },
             _presses: presses,
+        }
+    }
+
+    pub fn shows_in(&mut self, window: &Window) {
+        if let Some(awake) = &mut self.awake {
+            awake.over(window);
         }
     }
 
@@ -113,6 +123,7 @@ impl Media {
                 cover: self.cover.bytes.clone(),
                 next: facts.next.is_some() && !core.room().guest(),
                 previous: facts.previous.is_some() && !core.room().guest(),
+                elsewhere: !moves_here(core.step()),
             };
             let beat =
                 Beat { playing: status.playing, position: status.seconds, length: status.length, speed: core.speed() };

@@ -70,6 +70,13 @@ export interface LineReact {
   by: Reactor[]
 }
 
+export interface RoomQuote {
+  id: number
+  from: string
+  member: string
+  text: string
+}
+
 export interface RoomLine {
   id: number
   kind: 'chat' | 'react' | 'event'
@@ -78,6 +85,7 @@ export interface RoomLine {
   text: string
   ref?: number
   reacts?: LineReact[]
+  reply?: RoomQuote
 }
 
 const EMOJI = String.raw`(?:\p{RI}\p{RI}|[#*0-9]\uFE0F?\u20E3|(?![©®™])\p{ExtPict}(?:\uFE0F|\p{EMod})?[\u{E0020}-\u{E007F}]*(?:\u200D\p{ExtPict}(?:\uFE0F|\p{EMod})?)*)`
@@ -237,6 +245,17 @@ export function useDraft(): string {
   return useSyncExternalStore(hearDraft, () => draft)
 }
 
+let replying: RoomQuote | null = null
+
+export function setReplying(next: RoomQuote | null | ((was: RoomQuote | null) => RoomQuote | null)) {
+  replying = typeof next === 'function' ? next(replying) : next
+  draftHeard.forEach((tell) => tell())
+}
+
+export function useReplying(): RoomQuote | null {
+  return useSyncExternalStore(hearDraft, () => replying)
+}
+
 export type RoomStatus = 'connecting' | 'pending' | 'in' | 'refused' | 'unseated' | 'ended'
 
 interface Change {
@@ -317,7 +336,14 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
     setInvite(undefined)
     setUnreachable(false)
   }
-  useEffect(() => () => setDraft(''), [scope])
+  useEffect(
+    () => () => {
+      setDraft('')
+      setReplying(null)
+    },
+    [scope],
+  )
+  useEffect(() => setReplying((was) => (was && lines.some((l) => l.ref === was.id) ? was : null)), [lines])
 
   useEffect(() => {
     if (!link || !seat) return
@@ -399,12 +425,13 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
             text: event.text as string,
             ref: typeof event.id === 'number' ? event.id : undefined,
             reacts: event.reacts as LineReact[] | undefined,
+            reply: event.reply as RoomQuote | undefined,
           })
           break
         case 'reacts': {
           const ref = event.id
           const reacts = (event.reacts as LineReact[] | null) ?? []
-          setLines((was) => was.map((l) => (l.ref === ref && l.kind === 'chat' ? { ...l, reacts } : l)))
+          setLines((was) => was.map((l) => (l.ref === ref ? { ...l, reacts } : l)))
           break
         }
         case 'link': {
@@ -538,12 +565,12 @@ export function useRoom(link: TogetherLink | null, seat: Seat | null) {
       if (line.ref === undefined || !seat) return
       const ref = line.ref
       const flip = (l: RoomLine) =>
-        l.ref === ref && l.kind === 'chat' ? { ...l, reacts: toggleReact(l.reacts ?? [], emoji, { member: seat.member, name: myName }) } : l
+        l.ref === ref ? { ...l, reacts: toggleReact(l.reacts ?? [], emoji, { member: seat.member, name: myName }) } : l
       const mine = (l: RoomLine) => !!l.reacts?.some((x) => x.emoji === emoji && x.by.some((b) => b.member === seat.member))
       const had = mine(line)
       setLines((was) => was.map(flip))
       void act('reaction', { message: ref, text: emoji }).catch((err: unknown) => {
-        setLines((was) => was.map((l) => (l.ref === ref && l.kind === 'chat' && mine(l) !== had ? flip(l) : l)))
+        setLines((was) => was.map((l) => (l.ref === ref && mine(l) !== had ? flip(l) : l)))
         toast(err instanceof Error && err.message ? err.message : NOT_REACHED)
       })
     },

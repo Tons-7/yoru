@@ -16,6 +16,7 @@ pub struct Now {
     pub cover: Option<Arc<[u8]>>,
     pub next: bool,
     pub previous: bool,
+    pub elsewhere: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -357,6 +358,11 @@ mod platform {
             let _ = self.hold(false);
         }
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Awake {
+    pub fn over(&mut self, _: &gpui::Window) {}
 }
 
 #[cfg(target_os = "macos")]

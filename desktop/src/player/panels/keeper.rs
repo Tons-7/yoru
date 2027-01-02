@@ -1,7 +1,11 @@
+use std::path::PathBuf;
+
 use gpui::{Context, Entity, Task};
 
 use super::desk::{Desk, Playing, Words};
-use super::work::ask;
+use super::own_file;
+use super::work::{ask, away};
+use crate::server::stream::Jimaku;
 use crate::state::store::Change;
 use crate::state::{saved, undo};
 
@@ -15,6 +19,8 @@ pub struct Keeper {
     file: Option<(String, String)>,
     kept: bool,
     reading: Task<()>,
+    loading: bool,
+    fetching: Task<()>,
 }
 
 fn comes_back(picked: Option<((i64, i64), Words)>, episode: (i64, i64)) -> bool {
@@ -28,8 +34,16 @@ fn shows_in(playing: &Playing) -> String {
 impl Keeper {
     pub fn new(desk: Entity<Desk>, cx: &mut Context<Self>) -> Self {
         cx.observe(&desk, |keeper, _, cx| keeper.settle(cx)).detach();
-        let mut keeper =
-            Self { desk, episode: (0, 0), shown_in: String::new(), file: None, kept: false, reading: Task::ready(()) };
+        let mut keeper = Self {
+            desk,
+            episode: (0, 0),
+            shown_in: String::new(),
+            file: None,
+            kept: false,
+            reading: Task::ready(()),
+            loading: false,
+            fetching: Task::ready(()),
+        };
         keeper.settle(cx);
         keeper
     }
@@ -42,6 +56,53 @@ impl Keeper {
         self.kept
     }
 
+    pub fn at(&self) -> (i64, i64) {
+        self.episode
+    }
+
+    pub fn loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn take_jimaku(&mut self, file: &Jimaku, cx: &mut Context<Self>) {
+        let (words, name, url) = (Words::Jimaku(file.index), file.name.clone(), file.url.clone());
+        let before = self.desk.read(cx).picked;
+        self.loading = true;
+        self.fetching = ask(
+            cx,
+            move |yoru| yoru.text(&url),
+            move |keeper, got, cx| {
+                keeper.loading = false;
+                cx.notify();
+                match got {
+                    Ok(ass) if keeper.desk.read(cx).picked == before => {
+                        keeper.desk.update(cx, |desk, cx| desk.show_script(words, name, ass, cx));
+                    }
+                    Ok(_) => {}
+                    Err(fault) => drop(undo::warn(format!("Couldn't load {name}: {}", fault.words), None, cx)),
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    pub fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.fetching = away(
+            cx,
+            move || own_file::read(&path),
+            |keeper, got, cx| {
+                keeper.loading = false;
+                cx.notify();
+                match got {
+                    Ok((name, ass)) => keeper.take(name, ass, cx),
+                    Err(words) => drop(undo::warn(words, None, cx)),
+                }
+            },
+        );
+        cx.notify();
+    }
+
     fn settle(&mut self, cx: &mut Context<Self>) {
         let playing = &self.desk.read(cx).playing;
         let now = (playing.show, playing.episode);
@@ -49,6 +110,7 @@ impl Keeper {
             self.episode = now;
             self.shown_in.clear();
             (self.file, self.kept) = (None, false);
+            (self.loading, self.fetching) = (false, Task::ready(()));
             self.reading = match now {
                 (0, _) => Task::ready(()),
                 (show, episode) => {

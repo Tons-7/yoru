@@ -1,19 +1,23 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, Axis, Context, Entity, Role, ScrollHandle, SharedString, Window, div};
+use gpui::{App, Axis, Context, Entity, Role, ScrollHandle, SharedString, Window, canvas, div, px};
 use gpui_kit::TestSupportExt as _;
 
 use super::play;
 use super::whole::Whole;
 use crate::frame::glow::glow;
 use crate::images::picture;
-use crate::look::{self, Class, Words, u};
+use crate::look::{self, Words, u};
 use crate::parts::controls::faded_ends;
 use crate::parts::glide::Glide;
 use crate::parts::{Space, TARGET, rail, ring_inside};
 
 pub const TALL: f32 = TARGET;
+const AROUND: f32 = 40.;
+const LEAST_NAME: f32 = 120.;
+const MOST_NAME: f32 = 420.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
@@ -93,6 +97,23 @@ pub struct Jump {
     go: Go,
     scroll: ScrollHandle,
     glide: Glide,
+    turned: bool,
+    name_wide: Rc<Cell<f32>>,
+    name_room: Rc<Cell<f32>>,
+}
+
+fn brought(left: f32, right: f32, wide: f32, now: f32) -> Option<f32> {
+    if left + now < AROUND {
+        (now < 0.).then(|| (AROUND - left).min(0.))
+    } else if right + now > wide - AROUND {
+        Some(wide - AROUND - right)
+    } else {
+        None
+    }
+}
+
+fn room_for_name(name: f32, tabs: f32, need: f32) -> f32 {
+    (name + tabs - need).clamp(LEAST_NAME, MOST_NAME)
 }
 
 impl Jump {
@@ -100,14 +121,53 @@ impl Jump {
         cx.observe(&whole, |_, _, cx| cx.notify()).detach();
         let scroll = ScrollHandle::new();
         let glide = Glide::new(scroll.clone(), Axis::Horizontal);
-        Self { whole, stops: Vec::new(), current: None, go, scroll, glide }
+        let (name_wide, name_room) = (Rc::default(), Rc::new(Cell::new(LEAST_NAME)));
+        Self { whole, stops: Vec::new(), current: None, go, scroll, glide, turned: false, name_wide, name_room }
     }
 
     pub fn show(&mut self, stops: Vec<Stop>, current: Option<Part>, cx: &mut Context<Self>) {
         if self.stops != stops || self.current != current {
+            self.turned |= self.current != current;
             (self.stops, self.current) = (stops, current);
             cx.notify();
         }
+    }
+
+    fn bring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.scroll.bounds();
+        let at = self.stops.iter().position(|stop| Some(stop.part) == self.current);
+        let Some(own) = at.and_then(|at| self.scroll.bounds_for_item(at)).filter(|_| view.size.width > px(0.)) else {
+            return;
+        };
+        self.turned = false;
+        let (left, right) = (f32::from(own.left() - view.left()), f32::from(own.right() - view.left()));
+        let now = f32::from(self.scroll.offset().x);
+        if let Some(to) = brought(left, right, view.size.width.into(), now) {
+            self.glide.go(to, cx.entity_id(), window, cx);
+        }
+    }
+
+    fn measure(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (scroll, name, room) = (self.scroll.clone(), self.name_wide.clone(), self.name_room.clone());
+        let (one, last) = (f32::from(window.rem_size()) / 16., self.stops.len().saturating_sub(1));
+        let view = cx.weak_entity();
+        canvas(
+            move |_, window, _| {
+                let (Some(first), Some(last)) = (scroll.bounds_for_item(0), scroll.bounds_for_item(last)) else {
+                    return;
+                };
+                let need = f32::from(last.right() - first.left()) / one;
+                let now = room_for_name(name.get() / one, f32::from(scroll.bounds().size.width) / one, need + 1.);
+                if name.get() > 0. && (room.replace(now) - now).abs() > 1. {
+                    window.on_next_frame(move |_, cx| {
+                        view.update(cx, |_, cx| cx.notify()).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
     }
 
     fn stop(&self, stop: &Stop, cx: &App) -> impl IntoElement + use<> {
@@ -149,15 +209,11 @@ impl Jump {
             .test_support()
     }
 
-    fn head(&self, space: Space, cx: &mut Context<Self>) -> gpui::Div {
+    fn head(&self, cx: &mut Context<Self>) -> gpui::Div {
         let look = look::of(cx).clone();
         let known = self.whole.read(cx).known(cx);
-        let widest = match space.class {
-            Class::S | Class::M => 120.,
-            Class::L if space.page >= 1500. => 360.,
-            Class::L => 220.,
-            Class::XL => 420.,
-        };
+        let wide = self.name_wide.clone();
+        let measure = canvas(move |bounds, _, _| wide.set(bounds.size.width.into()), |_, _, _, _| {});
         div()
             .flex()
             .flex_none()
@@ -173,7 +229,9 @@ impl Jump {
             )
             .child(
                 div()
-                    .max_w(u(widest))
+                    .relative()
+                    .child(measure.absolute().inset_0())
+                    .max_w(u(self.name_room.get()))
                     .strong_words()
                     .text_color(look.text)
                     .truncate()
@@ -187,7 +245,11 @@ impl Render for Jump {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
         let space = Space::of(window);
-        let head = (!space.narrow()).then(|| self.head(space, cx));
+        if self.turned {
+            self.bring(window, cx);
+        }
+        let head = (!space.narrow()).then(|| self.head(cx));
+        let measure = (!space.narrow()).then(|| self.measure(window, cx));
         let play = space.narrow().then(|| div().flex_none().child(play::small(&self.whole, cx)));
         let stops: Vec<_> = self.stops.iter().map(|stop| self.stop(stop, cx)).collect();
         div()
@@ -225,6 +287,7 @@ impl Render for Jump {
                     .child(faded_ends(&self.scroll, look.page))
                     .child(self.glide.wheel()),
             )
+            .children(measure)
             .children(play)
     }
 }
@@ -239,6 +302,23 @@ mod tests {
     fn seen(scrolled: f32, stuck: bool, at_end: bool) -> Seen {
         let tops = TOPS.map(|(part, top)| (part, top - scrolled));
         Seen::of(&tops, Sight { line: 100., bottom: 860., at_end, stuck })
+    }
+
+    #[test]
+    fn the_strip_moves_only_as_far_as_the_stop_needs() {
+        assert_eq!(brought(0., 80., 300., 0.), None);
+        assert_eq!(brought(100., 180., 300., 0.), None);
+        assert_eq!(brought(250., 330., 300., 0.), Some(-70.));
+        assert_eq!(brought(0., 80., 300., -70.), Some(0.));
+        assert_eq!(brought(90., 170., 300., -70.), Some(-50.));
+    }
+
+    #[test]
+    fn the_name_takes_what_the_tabs_leave() {
+        assert_eq!(room_for_name(120., 500., 300.), 320.);
+        assert_eq!(room_for_name(320., 300., 300.), 320.);
+        assert_eq!(room_for_name(120., 200., 300.), LEAST_NAME);
+        assert_eq!(room_for_name(60., 1500., 300.), MOST_NAME);
     }
 
     #[test]

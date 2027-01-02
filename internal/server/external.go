@@ -201,6 +201,22 @@ func (s *Server) linkSources() (reading []string) {
 	return reading
 }
 
+func (s *Server) externalNow(w http.ResponseWriter, _ *http.Request) {
+	s.linkMu.Lock()
+	defer s.linkMu.Unlock()
+	phase := "over"
+	for _, l := range s.links {
+		if time.Since(time.Unix(l.sentAt.Load(), 0)) < linkLinger {
+			phase = "playing"
+			break
+		}
+		if l.open > 0 {
+			phase = "paused"
+		}
+	}
+	send(w, http.StatusOK, map[string]any{"phase": phase})
+}
+
 func (s *Server) leaveLater(animeID, episode int) {
 	id := sessionID(animeID, episode)
 	s.linkMu.Lock()
@@ -260,6 +276,7 @@ func (s *Server) externalStream(w http.ResponseWriter, r *http.Request) {
 			changed = info.ModTime()
 		}
 		save(w.Header())
+		w.Header().Set("Content-Type", videoType(file))
 		http.ServeContent(w, r, filepath.Base(file), changed, f)
 		return
 	}
@@ -279,6 +296,9 @@ func (s *Server) externalStream(w http.ResponseWriter, r *http.Request) {
 		},
 		ModifyResponse: func(res *http.Response) error {
 			save(res.Header)
+			if res.StatusCode < http.StatusMultipleChoices {
+				res.Header.Set("Content-Type", videoType(r.PathValue("name")))
+			}
 			return nil
 		},
 	}

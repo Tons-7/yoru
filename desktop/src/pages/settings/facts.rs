@@ -443,13 +443,17 @@ fn shown(facts: &Facts, own: &Own, which: &Which, waits: &dyn Fn(&str) -> Option
         .collect();
     let mut items: HashMap<&str, Item> =
         sections.into_iter().flat_map(|section| section.items).map(|item| (item.row.id, item)).collect();
-    let mut found: HashMap<&str, Item> = match which {
-        Which::All => HashMap::new(),
-        Which::Saying(typed, _) => {
-            let sections = options::search(typed, facts);
-            sections.into_iter().flat_map(|section| section.items).map(|item| (item.row.id, item)).collect()
-        }
+    let said = match which {
+        Which::All => Vec::new(),
+        Which::Saying(typed, _) => options::search(typed, facts),
     };
+    let elsewhere: Vec<&str> = said
+        .iter()
+        .filter(|section| section.only_there.is_some())
+        .flat_map(|section| section.group.rows.iter().map(|row| row.id))
+        .collect();
+    let mut found: HashMap<&str, Item> =
+        said.into_iter().flat_map(|section| section.items).map(|item| (item.row.id, item)).collect();
     let mut all = Vec::new();
     let alone = alone();
     for group in &GROUPS {
@@ -463,7 +467,8 @@ fn shown(facts: &Facts, own: &Own, which: &Which, waits: &dyn Fn(&str) -> Option
         let mut rows = Vec::new();
         for named in group.rows {
             let misplaced = if on_phone() { NEVER_ON_A_PHONE.contains(&named.id) } else { named.id == pc::ROW };
-            if misplaced || alone && NOT_ON_A_PHONE.contains(&named.id) {
+            let open = named.id == "allow-devices" && facts.access.is_some_and(|access| access.reachable);
+            if misplaced || alone && !open && NOT_ON_A_PHONE.contains(&named.id) {
                 continue;
             }
             let mut entry = match own_row(named.id) {
@@ -489,7 +494,8 @@ fn shown(facts: &Facts, own: &Own, which: &Which, waits: &dyn Fn(&str) -> Option
             rows.push(entry);
         }
         let only_there = group.rows.iter().find_map(|named| away.get(named.id));
-        let only_there = only_there.filter(|_| whole).map(|told| SharedString::from(*told));
+        let meant = whole || group.rows.iter().any(|named| elsewhere.contains(&named.id));
+        let only_there = only_there.filter(|_| meant).map(|told| SharedString::from(*told));
         let phones = group.rows.iter().any(|named| named.id == "streaming-quality") && rows.is_empty() && whole;
         let only_there = only_there.or(phones.then(|| table::PHONES_PLAY.into()));
         if !rows.is_empty() || only_there.is_some() {
@@ -556,7 +562,8 @@ fn entry(item: Item, named: &Named, group: &'static Group, facts: &Facts, plain:
     };
     let apart = device || keys_of(row).iter().any(differs);
     let keys = row.id == "keyboard-shortcuts" && facts.keys.is_some_and(|keys| *keys != Keymap::default());
-    let changed = keys || apart && default.as_ref().is_some_and(|default| *default != item.value);
+    let wallpaper = row.id == "display.theme" && own.kept().get(super::own::WALLPAPER).is_some_and(|on| on == "1");
+    let changed = keys || wallpaper || apart && default.as_ref().is_some_and(|default| *default != item.value);
     let mut choices = item.choices;
     if row.id == "playback.player"
         && let Some(first) = choices.first_mut()
@@ -596,7 +603,8 @@ fn own_entry(row: &'static OwnRow, named: &Named, group: &'static Group, own: &O
     let choices: Vec<Choice> =
         row.choices.iter().map(|(value, label)| Choice { value: (*value).into(), label: (*label).into() }).collect();
     let kept = own.kept().get(row.key).filter(|kept| row.takes(kept));
-    let value = kept.cloned().unwrap_or_else(|| row.default.into());
+    let usual = row.usual();
+    let value = kept.cloned().unwrap_or_else(|| usual.into());
     let title = if named.name.is_empty() { row.title } else { named.name };
     Entry {
         id: row.id,
@@ -605,11 +613,11 @@ fn own_entry(row: &'static OwnRow, named: &Named, group: &'static Group, own: &O
         kind: row.kind,
         title: title.into(),
         about: if row.id == pc::ROW { pc::about() } else { row.about.into() },
-        default_words: words_for(row.kind, row.default, &choices),
-        changed: value != row.default,
+        default_words: words_for(row.kind, usual, &choices),
+        changed: value != usual,
         value,
         choices,
-        default: Some(row.default.into()),
+        default: Some(usual.into()),
         amount: None,
         example: "",
         this_pc: row.id != pc::ROW,
@@ -678,6 +686,18 @@ mod tests {
         assert_eq!(notes(true, true), Some(true));
         assert_eq!(notes(false, true), Some(false));
         assert_eq!(notes(true, false), Some(false));
+    }
+
+    #[test]
+    fn what_only_the_pc_can_set_is_found_with_the_words_that_say_so() {
+        let (prefs, access) = (prefs(&[]), Access::default());
+        let facts = Facts { prefs: Some(&prefs), access: Some(&access), ..Facts::default() };
+        let told = |typed: &str| {
+            let all = shown(&facts, &Own::default(), &Which::Saying(typed, &[typed.to_string()]), &|_| None);
+            all.iter().any(|part| part.only_there.is_some() && part.rows.is_empty())
+        };
+        assert!(told("firewall"));
+        assert!(!told("zzzz"));
     }
 
     #[test]

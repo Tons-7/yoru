@@ -7,6 +7,7 @@ use gpui::{App, SharedString, Window};
 
 use super::things::{Episodes, Show, Thing, clock};
 use super::{Action, Offer, info, pc, send, set_mark, table};
+use crate::here::{files_go, the_pc};
 use crate::nav;
 use crate::parts::layers::{self, At, Question};
 use crate::parts::menu::Item;
@@ -45,6 +46,7 @@ pub fn of_episodes(action: Action, some: &Episodes) -> Option<Offer> {
     match action {
         _ if some.numbers.is_empty() => None,
         Action::Download => say("Download"),
+        Action::Later => say(table::LATER),
         Action::UpNext => say("Add to Up next"),
         Action::Watched => say(some.mark.as_ref()?.label.clone()),
         Action::Play if some.numbers.len() == 1 => say("Play"),
@@ -168,20 +170,16 @@ pub fn half_words(ok: usize, done: &str, failed: usize, why: Option<&str>) -> St
     format!("{ok} {done}, {failed} couldn't be changed.{why}")
 }
 
-fn told(
-    ok: usize,
-    done: &str,
+fn tell_failed(
     failed: Vec<Show>,
     why: Option<String>,
     again: impl FnOnce(Vec<Show>, &mut App) + 'static,
     cx: &mut App,
-) -> bool {
-    if failed.is_empty() {
-        return true;
+) {
+    if !failed.is_empty() {
+        let words = half_words(0, "", failed.len(), why.as_deref());
+        undo::warn(words, Some(Box::new(move |cx| again(failed, cx))), cx);
     }
-    let words = half_words(ok, done, failed.len(), why.as_deref());
-    undo::warn(words, Some(Box::new(move |cx| again(failed, cx))), cx);
-    false
 }
 
 fn pick_status(shows: &[Show], to: ListStatus, window: &mut Window, cx: &mut App) {
@@ -202,7 +200,8 @@ fn pick_status(shows: &[Show], to: ListStatus, window: &mut Window, cx: &mut App
 
 fn set_status(shows: Vec<Show>, to: ListStatus, cx: &mut App) {
     let finish = move |ok: Vec<(Show, i64)>, failed: Vec<Show>, why: Option<String>, cx: &mut App| {
-        if !told(ok.len(), "moved", failed, why, move |left, cx| set_status(left, to, cx), cx) {
+        tell_failed(failed, why, move |left, cx| set_status(left, to, cx), cx);
+        if ok.is_empty() {
             return;
         }
         let words = format!("Moved {} to {}", count_of(ok.len() as i64, "show"), status_label(Some(to)));
@@ -217,6 +216,7 @@ fn set_status(shows: Vec<Show>, to: ListStatus, cx: &mut App) {
         };
         undo::offer(words, "many", back, cx);
     };
+    shows.iter().for_each(|show| send::keep_listed(show.id, cx));
     each("Moving", shows, move |show| send::status_change(show.id, to), send::told_list, finish, cx);
 }
 
@@ -229,7 +229,8 @@ fn quiet(ok: Vec<(Show, i64)>, failed: Vec<Show>, why: Option<String>, cx: &mut 
 fn set_favourite(shows: Vec<Show>, on: bool, cx: &mut App) {
     let shows: Vec<Show> = shows.into_iter().filter(|show| show.favourite != Some(on)).collect();
     let finish = move |ok: Vec<(Show, i64)>, failed: Vec<Show>, why: Option<String>, cx: &mut App| {
-        if !told(ok.len(), "changed", failed, why, move |left, cx| set_favourite(left, on, cx), cx) {
+        tell_failed(failed, why, move |left, cx| set_favourite(left, on, cx), cx);
+        if ok.is_empty() {
             return;
         }
         let count = count_of(ok.len() as i64, "show");
@@ -250,7 +251,8 @@ fn line_up(shows: Vec<Show>, cx: &mut App) {
     let next = |show: &Show| table::next_out(show).unwrap_or(1);
     let shows: Vec<Show> = shows.into_iter().filter(|show| table::next_out(show).is_some()).collect();
     let finish = move |ok: Vec<(Show, i64)>, failed: Vec<Show>, why: Option<String>, cx: &mut App| {
-        if !told(ok.len(), "added", failed, why, line_up, cx) {
+        tell_failed(failed, why, line_up, cx);
+        if ok.is_empty() {
             return;
         }
         let new: Vec<Show> = ok.into_iter().filter(|(_, added)| *added > 0).map(|(show, _)| show).collect();
@@ -282,10 +284,10 @@ pub fn remove(rows: &[Row], hidden: usize, window: &mut Window, cx: &mut App) {
         return pc::remove(rows, cx);
     }
     let bytes = rows.iter().map(|row| row.bytes_on_disk).sum();
-    let (title, yes) = pick_bar(count, hidden, bytes, "the PC", true);
+    let (title, yes) = pick_bar(count, hidden, bytes, the_pc(), true);
     let question = Question {
         title: title.into(),
-        words: "The files are deleted from the drive.".into(),
+        words: format!("{}.", files_go()).into(),
         yes: yes.into(),
         no: "Cancel".into(),
         red: true,

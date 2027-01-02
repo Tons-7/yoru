@@ -2,6 +2,7 @@ package deps
 
 import (
 	"fmt"
+	"os/exec"
 	"runtime"
 )
 
@@ -64,9 +65,20 @@ func manualCommandFor(name, goos string) string {
 		}
 		return "brew install " + name
 	case "linux":
-		return "sudo apt install " + name
+		for _, manager := range packageManagers {
+			if _, err := lookPath(manager.program); err == nil {
+				return "sudo " + manager.program + " " + manager.install + " " + name
+			}
+		}
+		return "Install " + name + " with your package manager"
 	}
 	return ""
+}
+
+var lookPath = exec.LookPath
+
+var packageManagers = []struct{ program, install string }{
+	{"apt", "install"}, {"dnf", "install"}, {"pacman", "-S"}, {"zypper", "install"},
 }
 
 func manualInstall(name string) error {

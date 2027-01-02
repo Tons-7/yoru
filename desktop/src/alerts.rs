@@ -14,7 +14,7 @@ use crate::server::schedule::{Note, Which};
 use crate::server::settings::{Account, Tracker};
 use crate::server::shows::ListStatus;
 use crate::server::{Client, Place, Reply};
-use crate::state::{store, undo};
+use crate::state::{pc, store, undo};
 use crate::system::link::Link;
 use crate::system::notify::{Alert, Button, Click, Notice, Notices, fresh, keep_picture};
 use crate::system::{News, post, shell};
@@ -24,6 +24,8 @@ const TEST: &str = "yoru-test";
 const NOTE: &str = "note=";
 #[cfg(target_os = "android")]
 const SEEN: &str = "alerts-seen";
+#[cfg(target_os = "android")]
+const PUSHED: &str = "alerts-pushed";
 #[cfg(target_os = "android")]
 const LOOKS: usize = 24;
 #[cfg(target_os = "android")]
@@ -94,7 +96,7 @@ fn press(button: Button, show: i64, episode: i64, yoru: &Client) -> Reply<String
     match button {
         Button::Download => yoru.download(show, episode, 0).map(|()| format!("Episode {episode} is in your downloads")),
         Button::UpNext => yoru.add_up_next(show, episode).map(|_| format!("Episode {episode} is in Up next")),
-        Button::Follow => yoru.set_alerts(show, true).map(|_| "Following: new episodes will alert you".into()),
+        Button::Follow => yoru.set_alerts(show, true).map(|_| "New episodes will alert you".into()),
         Button::Plan => yoru.set_status(show, ListStatus::Planning, None, true).map(|told| {
             let new = told.status == ListStatus::Planning;
             if new { "Added to Plan to watch" } else { "Already on your list" }.into()
@@ -115,7 +117,7 @@ fn refused(button: Button, why: &str) -> String {
     let what = match button {
         Button::Download => "Couldn't download",
         Button::UpNext => "Couldn't add it to Up next",
-        Button::Follow => "Couldn't follow",
+        Button::Follow => "Couldn't turn on alerts",
         Button::Plan => "Couldn't add it to Plan to watch",
     };
     if why.is_empty() { format!("{what}. Try again in a minute.") } else { format!("{what}: {why}") }
@@ -161,10 +163,11 @@ pub fn show_without_window(place: &Place, ids: &[i64]) -> bool {
 }
 
 #[cfg(any(target_os = "android", test))]
-fn since(notes: &[Note], seen: Option<i64>) -> (Vec<i64>, i64) {
+fn since(notes: &[Note], seen: Option<i64>, pushed: &[i64]) -> (Vec<i64>, i64) {
     let newest = notes.iter().map(|note| note.id).max().or(seen).unwrap_or_default();
     let after = seen.unwrap_or(i64::MAX);
-    (notes.iter().filter(|note| note.id > after && !note.read).map(|note| note.id).collect(), newest)
+    let new = |note: &&Note| note.id > after && !note.read && !pushed.contains(&note.id);
+    (notes.iter().filter(new).map(|note| note.id).collect(), newest)
 }
 
 #[cfg(target_os = "android")]
@@ -181,7 +184,7 @@ fn newest(yoru: &Client, wait: bool) -> crate::server::Reply<Vec<Note>> {
 
 #[cfg(target_os = "android")]
 pub fn check(place: &Place, show: bool) -> bool {
-    let Some(file) = crate::state::folder(SEEN) else { return false };
+    let (Some(file), Some(told)) = (crate::state::folder(SEEN), crate::state::folder(PUSHED)) else { return false };
     let notes = match newest(&Client::new(place.clone()), show) {
         Ok(notes) => notes,
         Err(fault) => {
@@ -190,11 +193,17 @@ pub fn check(place: &Place, show: bool) -> bool {
         }
     };
     let seen = std::fs::read_to_string(&file).ok().and_then(|seen| seen.trim().parse().ok());
-    let (ids, newest) = since(&notes, seen);
+    let pushed = std::fs::read_to_string(&told).unwrap_or_default();
+    let pushed: Vec<i64> = pushed.lines().filter_map(|id| id.trim().parse().ok()).collect();
+    let (ids, newest) = since(&notes, seen, &pushed);
     if show && !ids.is_empty() && own::alerts_kept() && !(allowed() && show_without_window(place, &ids)) {
         return false;
     }
-    seen == Some(newest) || std::fs::write(&file, newest.to_string()).is_ok()
+    let kept = seen == Some(newest) || std::fs::write(&file, newest.to_string()).is_ok();
+    if kept && !pushed.is_empty() && pushed.iter().all(|id| *id <= newest) {
+        let _ = std::fs::remove_file(&told);
+    }
+    kept
 }
 
 fn marked(link: &str, read: &[i64]) -> String {
@@ -223,7 +232,7 @@ fn sign_in_words(account: &Account, why: &str) -> Option<Result<String, String>>
     let stands = account.connected && !account.reconnect;
     match why {
         "" if stands => Some(Ok(format!("Signed in to {}", account.name))),
-        "declined" | "expired" | "refused" if !stands => {
+        "declined" | "expired" | "refused" | "away" if !stands => {
             Some(Err(pages::settings::sign_in_trouble(why, &account.name)))
         }
         _ => None,
@@ -256,8 +265,12 @@ fn tell_sign_in(tracker: Tracker, why: String, cx: &mut App) {
 
 pub fn open(link: &str, window: &mut Window, cx: &mut App) {
     if let Some((tracker, why)) = signed_in(link) {
+        pages::settings::sign_in_answered(cx);
         store::make_old(Stale::everything(), cx);
         return tell_sign_in(tracker, why.into(), cx);
+    }
+    if let Some(query) = pc::scanned(link).filter(|_| parts::on_phone()) {
+        return pages::settings::pc::open_scanned(query, window, cx);
     }
     let (link, id) = unmarked(link);
     if let Some(id) = id {
@@ -552,7 +565,7 @@ mod tests {
         assert_eq!(sign_in_words(&account(true, true), ""), None);
         assert_eq!(sign_in_words(&account(true, false), ""), Some(Ok("Signed in to AniList".into())));
         assert_eq!(sign_in_words(&account(true, false), "declined"), None);
-        for why in ["declined", "expired", "refused"] {
+        for why in ["declined", "expired", "refused", "away"] {
             assert!(matches!(sign_in_words(&account(false, false), why), Some(Err(_))));
             assert!(matches!(sign_in_words(&account(true, true), why), Some(Err(_))));
         }
@@ -577,11 +590,12 @@ mod tests {
     #[test]
     fn only_what_is_new_since_the_last_look_is_told() {
         let notes = [Note { read: true, ..note(9) }, note(8), note(7)];
-        assert_eq!(since(&notes, None), (vec![], 9));
-        assert_eq!(since(&notes, Some(6)), (vec![8, 7], 9));
-        assert_eq!(since(&notes, Some(9)), (vec![], 9));
-        assert_eq!(since(&notes, Some(40)), (vec![], 9));
-        assert_eq!((since(&[], None), since(&[], Some(4))), ((vec![], 0), (vec![], 4)));
+        assert_eq!(since(&notes, None, &[]), (vec![], 9));
+        assert_eq!(since(&notes, Some(6), &[]), (vec![8, 7], 9));
+        assert_eq!(since(&notes, Some(6), &[8]), (vec![7], 9));
+        assert_eq!(since(&notes, Some(9), &[]), (vec![], 9));
+        assert_eq!(since(&notes, Some(40), &[]), (vec![], 9));
+        assert_eq!((since(&[], None, &[]), since(&[], Some(4), &[])), ((vec![], 0), (vec![], 4)));
     }
 
     #[test]

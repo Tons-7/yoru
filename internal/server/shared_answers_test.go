@@ -47,9 +47,9 @@ func TestTheAppWatchesAVideoWithTwoEpisodes(t *testing.T) {
 	}
 	states := func(want string) {
 		t.Helper()
-		_, out := h.call(t, "GET", "/api/episodes/states?of=1:2,1:3,1:4", "")
-		if got := fmt.Sprint(out["states"]); got != want {
-			t.Fatalf("states %s, want %s", got, want)
+		out, err := h.store.EpisodeStates(ctx, [][2]int{{1, 2}, {1, 3}, {1, 4}})
+		if got := fmt.Sprint(out); err != nil || got != want {
+			t.Fatalf("states %s %v, want %s", got, err, want)
 		}
 	}
 
@@ -64,7 +64,7 @@ func TestTheAppWatchesAVideoWithTwoEpisodes(t *testing.T) {
 	if code, out := h.call(t, "GET", "/api/stream/"+id+"/loaded", ""); code != http.StatusOK || fmt.Sprint(out["ranges"]) != "[[0 1500]]" {
 		t.Errorf("loaded %d %v", code, out)
 	}
-	states("map[1:2:coming 1:3:coming 1:4:none]")
+	states("map[[1 2]:coming [1 3]:coming [1 4]:none]")
 	h.call(t, "DELETE", "/api/stream/"+id, "")
 	if h.pinned(t, "held") {
 		t.Error("the file stays pinned after the second episode closed")
@@ -86,18 +86,16 @@ func TestTheAppWatchesAVideoWithTwoEpisodes(t *testing.T) {
 			t.Errorf("episode %d on disk opened as %v", n, out)
 		}
 	}
-	states("map[1:2:pc 1:3:pc 1:4:none]")
+	states("map[[1 2]:pc [1 3]:pc [1 4]:none]")
 	if _, out := h.call(t, "GET", "/api/library/all", ""); out["items"].([]any)[0].(map[string]any)["onPc"] != 2.0 {
 		t.Errorf("library %v, want 2 episodes on this PC", out)
 	}
 
-	many := func(body map[string]any) map[string]any {
+	comes := func(after, want int) {
 		t.Helper()
-		res, out := h.postJSON(t, "/api/library/many", body)
-		if res.StatusCode != http.StatusOK || out["changed"] != 1.0 {
-			t.Fatalf("many %v: %d %v", body, res.StatusCode, out)
+		if next, err := h.store.NextEpisode(ctx, 1, after); err != nil || next != want {
+			t.Errorf("after %d comes %d %v, want %d", after, next, err, want)
 		}
-		return out
 	}
 	queued := func() (out []int) {
 		items, err := h.store.UpNext(ctx)
@@ -109,11 +107,7 @@ func TestTheAppWatchesAVideoWithTwoEpisodes(t *testing.T) {
 		}
 		return out
 	}
-	undo := many(map[string]any{"animeIds": []int{1}, "action": "upNext"})["undo"]
-	if got := fmt.Sprint(queued()); got != "[2]" {
-		t.Fatalf("up next %s, want the shared video", got)
-	}
-	many(map[string]any{"undo": undo})
+	comes(1, 2)
 	for _, n := range []int{3, 4} {
 		if _, err := h.store.AddUpNext(ctx, 1, n); err != nil {
 			t.Fatal(err)
@@ -151,13 +145,7 @@ func TestTheAppWatchesAVideoWithTwoEpisodes(t *testing.T) {
 	if got := fmt.Sprint(queued()); got != "[4]" {
 		t.Errorf("up next %s, want only 4", got)
 	}
-	if err := h.store.ClearUpNext(ctx); err != nil {
-		t.Fatal(err)
-	}
-	many(map[string]any{"animeIds": []int{1}, "action": "upNext"})
-	if got := fmt.Sprint(queued()); got != "[4]" {
-		t.Errorf("the next episode is %s, want 4", got)
-	}
+	comes(3, 4)
 }
 
 func TestChangesSayWhenAShowsDetailsArrive(t *testing.T) {

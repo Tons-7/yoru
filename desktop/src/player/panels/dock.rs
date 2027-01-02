@@ -13,9 +13,12 @@ use crate::nav;
 use crate::pages::episodes::Episodes;
 use crate::parts::button::icon_button;
 use crate::parts::controls::segments;
+use crate::parts::{keyboard_open, on_phone};
 use crate::server::library::Pick;
 use crate::server::room_board::Status;
 use crate::state::tabs::Shape;
+
+const ROOMY: f32 = 350.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -39,6 +42,8 @@ pub struct Dock {
     must: bool,
     fold: bool,
     stays: bool,
+    away: bool,
+    above: f32,
 }
 
 fn tab_after(tab: Tab, was_inside: bool, inside: bool, wants_chat: bool) -> Tab {
@@ -99,6 +104,8 @@ impl Dock {
             must: false,
             fold: false,
             stays: false,
+            away: false,
+            above: 0.,
         };
         dock.follow(window, cx);
         dock.look(cx);
@@ -116,6 +123,16 @@ impl Dock {
         }
         cx.defer_in(window, |dock, window, cx| dock.follow(window, cx));
         self.tell(cx);
+        cx.notify();
+    }
+
+    pub fn put_away(&mut self, away: bool, cx: &mut Context<Self>) {
+        self.away = away;
+        self.tell(cx);
+    }
+
+    pub fn starts_at(&mut self, above: f32, cx: &mut Context<Self>) {
+        self.above = above;
         cx.notify();
     }
 
@@ -191,7 +208,7 @@ impl Dock {
     fn tell(&self, cx: &mut Context<Self>) {
         let shape = nav::known(cx).and_then(|yoru| yoru.read(cx).desk.video().map(|video| video.shape));
         let in_sight = shape.is_none_or(|shape| shape == Shape::Full);
-        let seeing = in_sight && self.chatting();
+        let seeing = in_sight && self.chatting() && !self.away;
         let session = self.session.clone();
         cx.defer(move |cx| {
             session.update(cx, |session, cx| {
@@ -293,7 +310,7 @@ impl Dock {
         self.chatting() && self.chat.update(cx, |chat, cx| chat.escape(window, cx))
     }
 
-    fn with_chat(&self, look: &Look, cx: &mut Context<Self>) -> Div {
+    fn with_chat(&self, low: bool, look: &Look, cx: &mut Context<Self>) -> Div {
         let dock = cx.weak_entity();
         let fold = more("dock-fold", "Episodes", self.fold).does(move |window, cx| {
             dock.update(cx, |dock, cx| {
@@ -310,7 +327,7 @@ impl Dock {
             })
             .ok();
         });
-        let more = !self.lone(cx);
+        let more = !self.lone(cx) && !low;
         let list = self.list.as_ref().filter(|_| self.fold && more).map(|(_, list)| {
             div().h(relative(0.45)).flex_none().border_t_1().border_color(look.line).child(list.clone())
         });
@@ -331,12 +348,17 @@ impl Dock {
 }
 
 impl Render for Dock {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look::of(cx).clone();
         let unread = unread_words(self.session.read(cx));
         let chat = unread.map_or("Chat".to_string(), |new| format!("Chat ({new})"));
         let dock = cx.weak_entity();
         let (tab, lone, this) = (self.shown(cx), self.lone(cx), this_one(self.desk.read(cx).playing.film));
+        let writes = keyboard_open() && self.chatting() && self.chat.read(cx).typing(window, cx);
+        let (low, bare) = super::cramped(super::window_height(window) - self.above, writes);
+        self.chat.update(cx, |chat, cx| chat.fits(low, bare, cx));
+        let narrow = on_phone() && !self.stays && super::dock_width(window) < ROOMY;
+        let last = if narrow { "Info" } else { this };
         let named = lone && !self.inside;
         self.about.update(cx, |about, _| about.name_above(named || self.stays));
         let over_tabs = (self.stays && !named)
@@ -347,7 +369,7 @@ impl Render for Dock {
             let tabs = segments("dock-tabs", "Panel", tab).wide();
             let tabs = if self.inside { tabs.part(Tab::Chat, chat) } else { tabs };
             let tabs = if lone { tabs } else { tabs.part(Tab::Episodes, "Episodes") };
-            tabs.part(Tab::About, this)
+            tabs.part(Tab::About, last)
                 .on_change(move |tab, window, cx| {
                     dock.update(cx, |dock, cx| dock.choose(tab, window, cx)).ok();
                 })
@@ -355,7 +377,7 @@ impl Render for Dock {
         };
         let close = cx.listener(|dock, _: &gpui::ClickEvent, window, cx| dock.hide(window, cx));
         let body = match tab {
-            Tab::Chat => self.with_chat(&look, cx).into_any_element(),
+            Tab::Chat => self.with_chat(low, &look, cx).into_any_element(),
             Tab::About => self.about.clone().into_any_element(),
             Tab::Episodes => match &self.list {
                 Some((_, list)) => div().size_full().px(u(8.)).child(list.clone()).into_any_element(),
@@ -371,8 +393,8 @@ impl Render for Dock {
             .size_full()
             .flex()
             .flex_col()
-            .children(over_tabs.map(|name| div().flex_none().px(u(8.)).pt(u(4.)).child(name)))
-            .child(
+            .children(over_tabs.filter(|_| !writes).map(|name| div().flex_none().px(u(8.)).pt(u(4.)).child(name)))
+            .children((!writes).then(|| {
                 div()
                     .flex()
                     .flex_none()
@@ -384,8 +406,8 @@ impl Render for Dock {
                     .child(div().flex_1().min_w_0().child(head))
                     .when(!self.stays, |all| {
                         all.child(icon_button("dock-close", "x", "Close the panel").plain().on_click(close))
-                    }),
-            )
+                    })
+            }))
             .child(div().flex_1().min_h_0().child(body))
     }
 }

@@ -1,6 +1,13 @@
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use super::News;
 
 pub use platform::Follower;
+#[cfg(target_os = "android")]
+pub use platform::tell;
+
+static TEXT: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Comfort {
@@ -9,16 +16,39 @@ pub struct Comfort {
     pub text: f32,
     pub day_clock: bool,
     pub colours: Option<[u32; 8]>,
+    pub wallpaper: Option<[u32; 7]>,
 }
 
 impl Default for Comfort {
     fn default() -> Self {
-        Self { still: false, contrast: false, text: 1., day_clock: true, colours: None }
+        Self { still: false, contrast: false, text: 1., day_clock: true, colours: None, wallpaper: None }
     }
 }
 
 pub fn now() -> Comfort {
     platform::now()
+}
+
+pub fn keep_text(text: f32) {
+    TEXT.store(text.to_bits(), Ordering::Relaxed);
+}
+
+pub fn text() -> f32 {
+    if cfg!(any(test, target_os = "android")) {
+        return 1.;
+    }
+    let kept = f32::from_bits(TEXT.load(Ordering::Relaxed));
+    if kept > 0. {
+        return kept;
+    }
+    let text = now().text;
+    keep_text(text);
+    text
+}
+
+pub fn day_clock() -> bool {
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    if cfg!(target_os = "android") { now().day_clock } else { *KEPT.get_or_init(|| now().day_clock) }
 }
 
 pub fn minimised(window: isize) -> bool {
@@ -123,6 +153,7 @@ mod platform {
             } else {
                 counts_to_24(&String::from_utf16_lossy(pattern))
             },
+            ..usual
         }
     }
 

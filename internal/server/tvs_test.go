@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"yoru/internal/library"
+	"yoru/internal/transcode"
 	"yoru/internal/tv"
 )
 
@@ -49,11 +51,16 @@ func (f *stubTV) note(format string, args ...any) error {
 	return nil
 }
 
-func (f *stubTV) SetPlaying(_ context.Context, playing bool) error { return f.note("playing %v", playing) }
-func (f *stubTV) Seek(_ context.Context, to float64) error         { return f.note("seek %v", to) }
-func (f *stubTV) SetVolume(_ context.Context, to float64) error    { return f.note("volume %v", to) }
-func (f *stubTV) Stop(context.Context) error                       { f.Leave(); return f.note("stop") }
-func (f *stubTV) Done() <-chan struct{}                            { return f.over }
+func (f *stubTV) SetPlaying(_ context.Context, playing bool) error {
+	return f.note("playing %v", playing)
+}
+func (f *stubTV) Seek(_ context.Context, to float64) error      { return f.note("seek %v", to) }
+func (f *stubTV) SetVolume(_ context.Context, to float64) error { return f.note("volume %v", to) }
+func (f *stubTV) Stop(context.Context) error                    { f.Leave(); return f.note("stop") }
+func (f *stubTV) Done() <-chan struct{}                         { return f.over }
+func (f *stubTV) RenewTrack(_ context.Context, key, url string) error {
+	return f.note("renew %s %v", key, strings.HasSuffix(url, "/sub-auto.vtt?v=2"))
+}
 func (f *stubTV) Leave() {
 	state := f.State()
 	state.Phase = tv.Left
@@ -188,6 +195,100 @@ func TestTVsAreListedAndPlayAnEpisode(t *testing.T) {
 	}
 }
 
+func TestATVGetsTheRestOfTheSubtitlesOnce(t *testing.T) {
+	h, plays := tvHarness(t)
+	var whole atomic.Bool
+	h.server.tvs.grow = func(context.Context, string, string) bool { return !whole.Load() }
+	if code, _ := h.call(t, "POST", "/api/tv/cast-1/play", `{"animeId":1,"episode":1,"sub":"eng"}`); code != http.StatusOK {
+		t.Fatalf("play answered %d", code)
+	}
+	remote := started(t, plays)
+	remote.set(tv.State{Phase: tv.Playing, Key: "1-1", At: 30, Length: 1400})
+	renewed := func() string {
+		remote.mu.Lock()
+		defer remote.mu.Unlock()
+		return strings.Join(remote.did, ", ")
+	}
+	soon(t, "the card says more is coming", func() bool {
+		_, now := h.call(t, "GET", "/api/tv/cast-1", "")
+		return now["growing"] == true
+	})
+	if did := renewed(); did != "" {
+		t.Errorf("before it was all here the TV did %s", did)
+	}
+	whole.Store(true)
+	soon(t, "the rest is sent", func() bool { return renewed() != "" })
+	soon(t, "the card is quiet again", func() bool {
+		_, now := h.call(t, "GET", "/api/tv/cast-1", "")
+		return now["growing"] == nil
+	})
+	time.Sleep(5 * tvSavesEvery)
+	if did := renewed(); did != "renew 1-1 true" {
+		t.Errorf("the TV did %s", did)
+	}
+}
+
+func TestTheTVKeepsWhatWasPickedByHand(t *testing.T) {
+	one, two := 1, 7
+	pick := tvPick{Lang: "eng", Track: &two, Sound: &one, Delay: -1.5}
+	if got := readTVPick(pick.String()); got.Lang != "eng" || *got.Track != 7 || *got.Sound != 1 || got.Delay != -1.5 {
+		t.Errorf("read back %+v from %q", got, pick)
+	}
+	if plain := (tvPick{Lang: "eng"}).String(); plain != "eng" {
+		t.Errorf("a plain language became %q", plain)
+	}
+	tracks := []transcode.Stream{{Index: 3, Language: "eng"}, {Index: 7, Language: "eng"}, {Index: 9, Language: "fre"}}
+	for _, c := range []struct {
+		lang  string
+		track int
+		ok    bool
+	}{{"eng", 7, true}, {"auto", 9, true}, {"eng", 9, false}, {"eng", 40, false}} {
+		if got, ok := (tvPick{Lang: c.lang, Track: &c.track}).in(tracks); ok != c.ok || ok && got != c.track {
+			t.Errorf("track %d as %s: %d, %v", c.track, c.lang, got, ok)
+		}
+	}
+
+	h, plays := tvHarness(t)
+	h.store.SetSetting(t.Context(), "playback.autonext", "true")
+	h.call(t, "POST", "/api/tv/cast-1/play", `{"animeId":1,"episode":1,"sub":"eng","sound":1,"delay":2.5,"next":true}`)
+	remote := started(t, plays)
+	_, path, _ := strings.Cut(strings.TrimPrefix(remote.items[0].Track.URL, "http://"), "/")
+	code, _, late := h.fetch(t, "GET", "/"+path+"?v=2")
+	_, _, onTime := h.fetch(t, "GET", "/"+path+"?delay=0")
+	if code != http.StatusOK || !strings.Contains(string(late), "-->") || string(late) == string(onTime) {
+		t.Errorf("the timing was lost: %d\n%s\n%s", code, late, onTime)
+	}
+	if remote.items[0].Track.Language != "eng" || strings.Contains(remote.items[1].Track.URL, "~") {
+		t.Errorf("track %+v", remote.items[0].Track)
+	}
+	opened := h.server.tvOpens[tvKey(1, 1, "eng~delay=2.5&sound=1", "")]
+	session, live := h.server.streams.Get(opened.id)
+	if !live || session.AudioTrack() != 1 {
+		t.Error("the picked sound was lost")
+	}
+	_, now := h.call(t, "GET", "/api/tv/cast-1", "")
+	sounds, _ := now["sounds"].([]any)
+	words, _ := now["words"].([]any)
+	if len(sounds) != 2 || now["sound"] != sounds[1].(map[string]any)["index"] || len(words) != 1 || now["word"] != words[0].(map[string]any)["index"] || now["delay"] != 2.5 {
+		t.Errorf("the card knows %v", now)
+	}
+}
+
+func TestATVThatNeedsTheConverterSaysSo(t *testing.T) {
+	h, _ := tvHarness(t)
+	h.server.streams = transcode.NewManager("no-ffmpeg", "no-ffprobe", t.TempDir(), "", slog.New(slog.DiscardHandler))
+	_, list := h.call(t, "GET", "/api/tv", "")
+	for _, one := range list["tvs"].([]any) {
+		shown := one.(map[string]any)
+		if (shown["cannot"] != nil) != (shown["kind"] == string(tv.Cast)) {
+			t.Errorf("shown %v", shown)
+		}
+	}
+	if code, _ := h.call(t, "POST", "/api/tv/cast-1/play", `{"animeId":1,"episode":1}`); code != http.StatusConflict {
+		t.Errorf("play answered %d", code)
+	}
+}
+
 func TestATVWithoutCastGetsTheFileItself(t *testing.T) {
 	h, plays := tvHarness(t)
 	if code, _ := h.call(t, "POST", "/api/tv/dlna-1/play", `{"animeId":1,"episode":1,"at":2}`); code != http.StatusOK {
@@ -195,6 +296,9 @@ func TestATVWithoutCastGetsTheFileItself(t *testing.T) {
 	}
 	remote := started(t, plays)
 	item := remote.items[0]
+	if item.Length < 19 || item.Length > 21 {
+		t.Errorf("length = %v", item.Length)
+	}
 	if item.Type != "video/x-matroska" || !strings.HasSuffix(item.URL, "/Show%20-%2001.mkv") || item.At != 2 || item.Track != nil {
 		t.Fatalf("item = %+v", item)
 	}
@@ -225,6 +329,22 @@ func TestAirPlayRunsInTheAppOnThisMac(t *testing.T) {
 	if code != http.StatusOK || !strings.HasSuffix(path, "/master.m3u8") || !strings.Contains(string(body), "playlist.m3u8") {
 		t.Errorf("%s answered %d: %s", path, code, body)
 	}
+	h.server.tvMu.Lock()
+	h.server.tvOpens[tvKey(1, 1, "off", "")] = &tvOpen{done: make(chan struct{})}
+	h.server.tvMu.Unlock()
+	h.call(t, "POST", "/api/tv/airplay/play", `{"animeId":1,"episode":1,"at":2,"sub":"off"}`)
+	if _, orders := h.call(t, "POST", "/api/tv/airplay/told", `{}`); orders["url"] != "" || orders["over"] == true {
+		t.Errorf("while the new choice opens: %v", orders)
+	}
+	h.server.tvMu.Lock()
+	close(h.server.tvOpens[tvKey(1, 1, "off", "")].done)
+	delete(h.server.tvOpens, tvKey(1, 1, "off", ""))
+	h.server.tvMu.Unlock()
+	h.call(t, "POST", "/api/tv/airplay/play", `{"animeId":1,"episode":1,"at":2,"sub":"auto"}`)
+	soon(t, "the address once it is open again", func() bool {
+		_, orders := h.call(t, "POST", "/api/tv/airplay/told", `{}`)
+		return orders["url"] != ""
+	})
 	told := fmt.Sprintf(`{"key":%q,"phase":"playing","at":200,"length":1400,"volume":0.5}`, sessionID(1, 1))
 	h.call(t, "POST", "/api/tv/airplay/told", told)
 	if _, now := h.call(t, "GET", "/api/tv/airplay", ""); now["phase"] != "playing" || now["length"] != 1400.0 || now["name"] != "your TV" {
@@ -250,6 +370,104 @@ func TestANewEpisodeOnTheSameTVTakesOver(t *testing.T) {
 	if first.State().Phase != tv.Left || second.State().Phase.Over() {
 		t.Errorf("first %v, second %v", first.State().Phase, second.State().Phase)
 	}
+}
+
+func (f *stubTV) done() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.did, ", ")
+}
+
+func TestStopReachesTheTVWhileTheNextEpisodeOpens(t *testing.T) {
+	h, plays := tvHarness(t)
+	h.call(t, "POST", "/api/tv/cast-1/play", `{"animeId":1,"episode":1}`)
+	first := started(t, plays)
+	first.set(tv.State{Phase: tv.Playing, Key: "1-1", At: 300, Length: 1400})
+	h.server.tvMu.Lock()
+	h.server.tvOpens[tvKey(1, 2, "", "")] = &tvOpen{done: make(chan struct{})}
+	h.server.tvMu.Unlock()
+	for range 2 {
+		if _, now := h.call(t, "POST", "/api/tv/cast-1/play", `{"animeId":1,"episode":2}`); now["phase"] != "connecting" || now["episode"] != 2.0 {
+			t.Fatalf("while it opens: %v", now)
+		}
+	}
+	first.set(tv.State{Phase: tv.Playing, Key: "1-1", At: 420, Length: 1400})
+	soon(t, "the place in the first is still saved", func() bool { return h.resumes(t, 1) == 420 })
+	if first.done() != "" || first.State().Phase.Over() {
+		t.Fatalf("the first was let go too early: %s", first.done())
+	}
+	if code, _ := h.call(t, "POST", "/api/tv/cast-1/do", `{"what":"stop"}`); code != http.StatusOK || first.done() != "stop" {
+		t.Errorf("stop answered %d and the TV did %q", code, first.done())
+	}
+	if _, now := h.call(t, "GET", "/api/tv/cast-1", ""); now["phase"] != "left" {
+		t.Errorf("after the stop: %v", now)
+	}
+	select {
+	case <-plays:
+		t.Error("the next episode still reached the TV")
+	case <-time.After(5 * tvSavesEvery):
+	}
+}
+
+func TestAnEpisodeThatCannotOpenStopsTheOneBefore(t *testing.T) {
+	h, plays := tvHarness(t)
+	h.call(t, "POST", "/api/tv/cast-1/play", `{"animeId":1,"episode":1}`)
+	first := started(t, plays)
+	first.set(tv.State{Phase: tv.Playing, Key: "1-1", At: 300, Length: 1400})
+	h.server.tvs.find = func(context.Context) []tv.Device {
+		return []tv.Device{{ID: "cast-1", Name: "Living room", Kind: tv.Cast, Address: "1:2:3"}}
+	}
+	h.call(t, "GET", "/api/tv", "")
+	h.call(t, "POST", "/api/tv/cast-1/play", `{"animeId":1,"episode":2}`)
+	soon(t, "the TV is stopped", func() bool { return first.done() == "stop" })
+	if _, now := h.call(t, "GET", "/api/tv/cast-1", ""); now["phase"] != "failed" {
+		t.Errorf("after the failure: %v", now)
+	}
+}
+
+func TestTheFirstSoundComesBackOnATV(t *testing.T) {
+	h, plays := tvHarness(t)
+	heard := func(sound int) any {
+		t.Helper()
+		h.call(t, "POST", "/api/tv/cast-1/play", fmt.Sprintf(`{"animeId":1,"episode":1,"sub":"eng","sound":%d}`, sound))
+		started(t, plays)
+		_, now := h.call(t, "GET", "/api/tv/cast-1", "")
+		sounds, _ := now["sounds"].([]any)
+		if len(sounds) != 2 {
+			t.Fatalf("the card knows %v", now)
+		}
+		for at, one := range sounds {
+			if one.(map[string]any)["index"] == now["sound"] {
+				return at
+			}
+		}
+		return nil
+	}
+	for _, sound := range []int{0, 1, 0, 1} {
+		if got := heard(sound); got != sound {
+			t.Errorf("asked for sound %d, the TV plays %v", sound, got)
+		}
+	}
+}
+
+func TestTheNextEpisodesSubtitlesAreCheckedOnceItPlays(t *testing.T) {
+	h, plays := tvHarness(t)
+	h.store.SetSetting(t.Context(), "playback.autonext", "true")
+	var whole atomic.Bool
+	h.server.tvs.grow = func(_ context.Context, key, _ string) bool { return key == "1-2" && !whole.Load() }
+	h.call(t, "POST", "/api/tv/cast-1/play", `{"animeId":1,"episode":1,"sub":"eng","next":true}`)
+	remote := started(t, plays)
+	remote.set(tv.State{Phase: tv.Playing, Key: "1-1", At: 30, Length: 1400})
+	time.Sleep(3 * tvSavesEvery)
+	remote.set(tv.State{Phase: tv.Loading, Key: "1-2", Length: 1400})
+	time.Sleep(5 * tvSavesEvery)
+	remote.set(tv.State{Phase: tv.Playing, Key: "1-2", At: 3, Length: 1400})
+	soon(t, "the card says more is coming", func() bool {
+		_, now := h.call(t, "GET", "/api/tv/cast-1", "")
+		return now["growing"] == true
+	})
+	whole.Store(true)
+	soon(t, "the rest is sent", func() bool { return remote.done() == "renew 1-2 true" })
 }
 
 func TestAnEpisodeThatCannotOpenSaysWhy(t *testing.T) {

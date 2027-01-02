@@ -41,10 +41,13 @@ type DB struct {
 func Open(path string) (*DB, error) {
 	dsn := path + "?" + pragmas
 
-	write, err := sql.Open("sqlite", dsn)
+	plain, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
+	d := &DB{dsn: dsn, path: path}
+	write := sql.OpenDB(telling{plain.Driver(), dsn, &d.writes})
+	plain.Close()
 	write.SetMaxOpenConns(1)
 	write.SetMaxIdleConns(1)
 	if err := write.Ping(); err != nil {
@@ -72,12 +75,7 @@ func Open(path string) (*DB, error) {
 		return nil, fmt.Errorf("open %s for reading: %w", path, err)
 	}
 
-	d := &DB{W: write, R: read, dsn: dsn, path: path}
-	if err := d.tellWrites(); err != nil {
-		write.Close()
-		read.Close()
-		return nil, fmt.Errorf("listen to %s: %w", path, err)
-	}
+	d.W, d.R = write, read
 	return d, nil
 }
 

@@ -4,7 +4,8 @@ use gpui::prelude::*;
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, DispatchPhase, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ResizeEdge, Role, Subscription, Task, WeakEntity,
-    Window, WindowBounds, WindowKind, WindowOptions, black, canvas, deferred, div, point, px, size, white,
+    Window, WindowBounds, WindowDecorations, WindowKind, WindowOptions, black, canvas, deferred, div, point, px, size,
+    white,
 };
 use gpui_kit::TestSupportExt as _;
 
@@ -16,18 +17,22 @@ use super::ending::STAYED;
 use super::float::{self, EDGES, GLIDES, Grab, NARROW};
 use super::hands::JUMP;
 use super::media::number_of;
+use super::panels::over::Over;
 use super::rate::{self, Rate};
 use super::small::{End, eased};
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::button::{button, spinner};
 use crate::parts::on_phone;
-use crate::rules::keys::Action;
+use crate::rules::keys::{Action, Heard};
 use crate::rules::watching::By;
 use crate::state::tabs::Shape;
 use crate::system::afloat::{self, Spot};
 use crate::system::shell;
 
+const ON_TOP: &str = "To keep this on top, press Alt+F3 and choose Keep above others, if your desktop has it.";
+const ON_TOP_TOLD: &str = "yoru.player.window.told";
+const ON_TOP_FOR: Duration = Duration::from_secs(12);
 const WIDTH: f32 = 480.;
 const EDGE: f32 = 12.;
 const LOWEST: f32 = 112.;
@@ -39,6 +44,7 @@ const RATE: f32 = 156.;
 const BUTTON: f32 = 44.;
 const PLAY: f32 = 52.;
 const ROOMY: f32 = 440.;
+const LOW: f32 = 240.;
 const APART: f32 = 1100.;
 const NOTE: f32 = 48.;
 const SIDE: f32 = 8.;
@@ -122,13 +128,17 @@ struct OwnView {
     leaves: bool,
     settled: bool,
     rate: Option<Entity<Rate>>,
-    _seen: [Subscription; 3],
+    says: Entity<Over>,
+    _seen: [Subscription; 4],
 }
 
 impl Player {
     pub fn own_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shape(cx) == Shape::Own {
             return self.from_own(true, cx);
+        }
+        if self.core.read(cx).tv().is_some() {
+            return self.say(super::wires::NOT_ON_A_TV, cx);
         }
         if on_phone() {
             shell::float();
@@ -161,6 +171,7 @@ impl Player {
             show: !hidden,
             focus: !hidden,
             app_id: Some(crate::system::APP_ID.into()),
+            window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
             ..WindowOptions::default()
         };
         let (player, core) = (cx.weak_entity(), self.core.clone());
@@ -209,6 +220,9 @@ impl Player {
         let main = self.window;
         if full && !crate::hidden() {
             cx.defer(move |cx| {
+                if cfg!(target_os = "macos") {
+                    cx.activate(true);
+                }
                 main.update(cx, |_, window, _| window.activate_window()).ok();
             });
         }
@@ -245,6 +259,13 @@ impl OwnView {
             Some(player) => cx.observe_release_in(&player, window, |_, _, window, _| window.remove_window()),
             None => cx.on_release(|_, _| {}),
         };
+        let lost = cx.on_focus_lost(window, |view, window, cx| view.focus.focus(window, cx));
+        cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.act(|player, cx| player.lets_go(cx), cx);
+            }
+        })
+        .detach();
         cx.on_release(|view, cx| {
             if !view.leaves {
                 let player = view.player.clone();
@@ -271,7 +292,8 @@ impl OwnView {
             leaves: false,
             settled: cfg!(windows),
             rate: None,
-            _seen: [seen, moved, gone],
+            says: cx.new(Over::new),
+            _seen: [seen, moved, gone, lost],
         };
         view.wake(cx);
         view
@@ -279,7 +301,10 @@ impl OwnView {
 
     fn settle(&mut self, kept: Option<[f32; 3]>, window: &mut Window, cx: &mut Context<Self>) {
         self.settled = true;
-        let Some((number, spot)) = here(window) else { return };
+        if let Some(number) = number_of(window) {
+            afloat::stay(number);
+        }
+        let Some((number, spot)) = here(window) else { return self.tell_on_top(cx) };
         let wish = kept.map_or(spot, |[left, top, wide]| Spot { left, top, wide, tall: wide / self.shape });
         let Some(room) = afloat::room(wish.middle()) else { return };
         let one = scale(window);
@@ -289,6 +314,14 @@ impl OwnView {
         }
     }
 
+    fn tell_on_top(&mut self, cx: &mut Context<Self>) {
+        if cfg!(not(target_os = "linux")) || crate::hidden() || device::of(cx).word(ON_TOP_TOLD) == "true" {
+            return;
+        }
+        device::keep(ON_TOP_TOLD, true, cx);
+        self.act(|player, cx| player.say_for(ON_TOP, ON_TOP_FOR, cx), cx);
+    }
+
     fn wake(&mut self, cx: &mut Context<Self>) {
         if !self.shown {
             self.shown = true;
@@ -296,15 +329,21 @@ impl OwnView {
         }
         self.core.update(cx, |core, _| core.set_lively(true));
         self.hiding = cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(SHOWN_FOR).await;
-            view.update(cx, |view, cx| {
-                if view.core.read(cx).status().playing && view.grab.is_none() {
-                    view.shown = false;
-                    view.core.update(cx, |core, _| core.set_lively(false));
-                    cx.notify();
+            loop {
+                cx.background_executor().timer(SHOWN_FOR).await;
+                let hides = |view: &mut Self, cx: &mut Context<Self>| {
+                    let hides = view.core.read(cx).status().playing && view.grab.is_none();
+                    if hides {
+                        view.shown = false;
+                        view.core.update(cx, |core, _| core.set_lively(false));
+                        cx.notify();
+                    }
+                    hides
+                };
+                if view.update(cx, hides).unwrap_or(true) {
+                    return;
                 }
-            })
-            .ok();
+            }
         });
     }
 
@@ -326,24 +365,32 @@ impl OwnView {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.wake(cx);
-        let press = super::hands::press_of(event);
-        if matches!(press.key.as_str(), " " | "Enter") && !self.focus.is_focused(window) {
+        let mut press = super::hands::press_of(event);
+        if press.key.chars().count() == 1 {
+            press.key = press.key.to_lowercase();
+        }
+        let on_the_bar = press.key == " "
+            && self.player.upgrade().is_some_and(|it| it.read(cx).seek.focus_handle(cx).is_focused(window));
+        if matches!(press.key.as_str(), " " | "Enter") && !self.focus.is_focused(window) && !on_the_bar {
             return;
         }
         match press.key.as_str() {
             "Escape" if self.rate.is_some() => return self.core.update(cx, |core, cx| core.rated(cx)),
-            "Escape" | "w" | "f" if !press.command => return self.back(cx),
+            "Escape" if !press.command => return self.back(cx),
             _ => {}
         }
         if press.command && self.place_by_key(&press.key, window, cx) {
             return cx.stop_propagation();
         }
-        if let Some(crate::rules::keys::Heard::Do(action)) = panels_keymap(cx).hear(&press)
-            && reaches(action)
-        {
-            self.player.update(cx, |player, cx| player.act(action, window, cx)).ok();
-            cx.stop_propagation();
+        match panels_keymap(cx).hear(&press) {
+            Some(Heard::Do(Action::FullScreen)) => return self.back(cx),
+            Some(Heard::Do(action)) if reaches(action) => self.act(|player, cx| player.act(action, window, cx), cx),
+            Some(Heard::Tenth(tenth)) => self.act(|player, cx| player.tenth(tenth, cx), cx),
+            Some(Heard::HoldFast) => self.act(|player, cx| player.fast(true, cx), cx),
+            None if !press.command && press.letter() == "w" => return self.back(cx),
+            _ => return,
         }
+        cx.stop_propagation();
     }
 
     fn place_by_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -638,6 +685,9 @@ impl OwnView {
             });
             return Some(
                 div()
+                    .id("own-end")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .p(u(12.))
                     .rounded(u(12.))
                     .bg(look.float)
@@ -756,12 +806,20 @@ impl Render for OwnView {
             false => 0.,
         };
         let covered = covered * one;
+        self.says.update(cx, |says, cx| {
+            says.quiet(carded, cx);
+            says.fit(if wide < ROOMY { 0.85 } else { 1. }, if tall < LOW { 1 } else { 2 }, cx);
+        });
+        let from_top = if shown { TOP } else { 12. };
+        let says = div().absolute().top(u(from_top)).left(u(12.)).right(u(12.)).flex().justify_end();
+        let says = says.child(self.says.clone());
         let (core, moving) = (self.core.clone(), self.player.clone());
         let notice = self.player.upgrade().and_then(|player| player.read(cx).told_words(cx));
         div()
             .key_context("PlayerWindow")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .on_key_up(cx.listener(|view, _, _, cx| view.act(|player, cx| player.lets_go(cx), cx)))
             .relative()
             .size_full()
             .bg(black())
@@ -823,10 +881,11 @@ impl Render for OwnView {
                         cx.listener(|view, event: &MouseDownEvent, window, cx| view.hold(None, event, window, cx)),
                     )
                     .on_click(cx.listener(|view, event: &gpui::ClickEvent, _, cx| {
+                        if !view.core.read(cx).ended() {
+                            view.act(|player, cx| player.play_pause(cx), cx);
+                        }
                         if event.click_count() == 2 {
                             view.back(cx);
-                        } else {
-                            view.act(|player, cx| player.play_pause(cx), cx);
                         }
                     }))
                     .flex()
@@ -837,6 +896,7 @@ impl Render for OwnView {
                     .children(middle)
                     .when(shown && !bare, |it| it.child(self.top(cx)))
                     .children(corner)
+                    .child(says)
                     .children(self.edges(shown, cx))
                     .test_support()
                     .children(notice.map(|words| {

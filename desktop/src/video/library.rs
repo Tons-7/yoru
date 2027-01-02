@@ -12,6 +12,7 @@ mod loading {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
 
+    use windows::Win32::Foundation::FreeLibrary;
     use windows::Win32::System::LibraryLoader::{
         LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
     };
@@ -33,15 +34,33 @@ mod loading {
 
     fn load() -> Result<(), String> {
         let app = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
-        let folder = places(app, parts_folders(), std::env::var_os("PATH").as_deref())
-            .into_iter()
-            .find(|folder| complete(folder))
-            .ok_or(MISSING)?;
+        let mut why = MISSING.to_string();
+        for folder in places(app, parts_folders(), std::env::var_os("PATH").as_deref()) {
+            if !complete(&folder) {
+                continue;
+            }
+            match load_from(&folder) {
+                Ok(()) => return Ok(()),
+                Err(error) => why = error,
+            }
+        }
+        Err(why)
+    }
+
+    fn load_from(folder: &Path) -> Result<(), String> {
+        let how = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
+        let mut loaded = Vec::new();
         for file in FILES.split(';') {
             let whole = HSTRING::from(folder.join(file).as_path());
-            let how = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
-            unsafe { LoadLibraryExW(&whole, None, how) }
-                .map_err(|error| format!("{file} didn't load: {}", error.message()))?;
+            match unsafe { LoadLibraryExW(&whole, None, how) } {
+                Ok(library) => loaded.push(library),
+                Err(error) => {
+                    for library in loaded.into_iter().rev() {
+                        let _ = unsafe { FreeLibrary(library) };
+                    }
+                    return Err(format!("{file} didn't load: {}", error.message()));
+                }
+            }
         }
         Ok(())
     }

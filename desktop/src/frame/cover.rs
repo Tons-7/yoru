@@ -1,12 +1,13 @@
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, FocusHandle, Role, SharedString, Window, div, relative};
+use gpui::{AnyElement, App, Context, FocusHandle, Role, SharedString, Window, deferred, div, relative};
 use gpui_kit::TestSupportExt as _;
 
 use crate::look::{self, Class, Words, u};
 use crate::parts::button::{button, spinner};
-use crate::parts::{Space, icon, motion};
+use crate::parts::caption::{moves_window, window_buttons};
+use crate::parts::{BAR, Space, icon, layers, motion};
 use crate::rules::activity::size;
 use crate::server::system::{Update, UpdateStage};
 use crate::state::fetching::UpdateNow;
@@ -14,6 +15,7 @@ use crate::state::restart::{self, Cause, Now, Step};
 use crate::state::store::{Watch, watch};
 
 const COMES: Duration = Duration::from_millis(200);
+const ABOVE_ALL: usize = 300;
 
 pub struct Cover {
     focus: FocusHandle,
@@ -39,6 +41,7 @@ impl Cover {
             let before = cover.now.is_some();
             cover.now = from.read(cx).now();
             if cover.now.is_some() && !before {
+                layers::close_all(window, cx);
                 cover.focus.focus(window, cx);
             } else if before && cover.now.is_none() {
                 window.blur(cx);
@@ -54,7 +57,8 @@ impl Cover {
             }
             let restarts = told.is_some_and(|update| update.stage == UpdateStage::Restarting);
             let before = std::mem::replace(&mut cover.restarts, restarts);
-            if restarts && !before && cover.now.is_none() {
+            let own = crate::state::store::here(cx).read(cx).yoru().is_here();
+            if restarts && !before && own && cover.now.is_none() {
                 cx.defer(|cx| restart::begin(Cause::Update, cx));
             }
         })
@@ -119,7 +123,7 @@ impl Render for Cover {
         let look = look::of(cx);
         let release = Some(self.release.clone());
         let release = release.filter(|words| now.cause == Cause::Update && !now.late && !words.is_empty());
-        div()
+        let whole = div()
             .id("cover")
             .role(Role::Alert)
             .aria_label(format!("{title}. {about}"))
@@ -133,6 +137,23 @@ impl Render for Cover {
             .items_center()
             .justify_center()
             .p(u(space.class.side()))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(u(BAR))
+                    .flex()
+                    .child(moves_window(div().h_full().flex_1()))
+                    .child(window_buttons(
+                        look.body,
+                        look.control,
+                        |window, _| crate::turn_full_screen(window),
+                        window,
+                        cx,
+                    )),
+            )
             .child(
                 div()
                     .w_full()
@@ -153,8 +174,8 @@ impl Render for Cover {
                         all.child(div().pt(u(24.)).child(exit))
                     }),
             )
-            .test_support()
-            .into_any_element()
+            .test_support();
+        deferred(whole).with_priority(ABOVE_ALL).into_any_element()
     }
 }
 

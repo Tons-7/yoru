@@ -2,11 +2,19 @@ name: Native app
 
 on:
   push:
-    branches: [gpui]
+    branches: [main, gpui]
     paths:
       - desktop/**
       - cmd/**
       - internal/**
+      - web/**
+      - go.mod
+      - go.sum
+      - LICENSE.md
+      - scripts/THIRD-PARTY.txt
+      - scripts/app-licenses.ps1
+      - scripts/install-mac.sh
+      - scripts/server-licenses.ps1
       - scripts/movecheck/**
       - scripts/mover/**
       - .github/workflows/native.yml
@@ -32,7 +40,7 @@ env:
 
 jobs:
   draft:
-    if: github.ref == 'refs/heads/gpui'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/gpui'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -44,7 +52,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if ! gh release view "$DRAFT" --json isDraft --jq .isDraft; then
-            gh release create "$DRAFT" --draft --target gpui --title 'Yoru native test' --notes 'Test builds of the native app. Not a release.'
+            gh release create "$DRAFT" --draft --target "$GITHUB_SHA" --title 'Yoru native test' --notes 'Test builds of the native app. Not a release.'
           fi
 
   build:
@@ -90,7 +98,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build nasm pkg-config zlib1g-dev libva-dev libasound2-dev libfontconfig1-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
-            xvfb xauth libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri
+            xvfb xauth dbus libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri
 
       - name: Install Mac tools
         if: runner.os == 'macOS'
@@ -155,7 +163,10 @@ jobs:
       - name: Test on Linux
         if: matrix.work == 'test' && runner.os == 'Linux'
         working-directory: desktop
-        run: xvfb-run -a cargo test --locked --features driver
+        env:
+          YORU_TEST_SCREEN: '1'
+          YORU_TEST_BUS: '1'
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1920x1080x24" cargo test --locked --features driver
 
       - name: Test on Mac
         if: matrix.work == 'test' && runner.os == 'macOS'
@@ -170,7 +181,15 @@ jobs:
       - name: Collect licenses
         if: matrix.work == 'app'
         shell: pwsh
-        run: scripts/app-licenses.ps1 -Out "$env:RUNNER_TEMP/THIRD-PARTY-APP.txt" -Target ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          go mod download
+          pnpm -C web install --frozen-lockfile
+          $system = '${{ runner.os }}' -eq 'macOS' ? 'darwin' : 'linux'
+          $chip = '${{ matrix.target }}' -like 'aarch64*' ? 'arm64' : 'amd64'
+          scripts/server-licenses.ps1 -Out "$env:RUNNER_TEMP/THIRD-PARTY.txt" -Target "$system/$chip"
+          scripts/app-licenses.ps1 -Out "$env:RUNNER_TEMP/THIRD-PARTY-APP.txt" -Target ${{ matrix.target }}
 
       - name: Build and pack
         if: matrix.work == 'app'
@@ -180,7 +199,8 @@ jobs:
         run: |
           version="${WANTED:-$(date -u +%Y.%m.%d)}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          APP_LICENSES="$RUNNER_TEMP/THIRD-PARTY-APP.txt" bash "desktop/pack/$PACK" "$version" "$RUNNER_TEMP/out"
+          export SERVER_LICENSES="$RUNNER_TEMP/THIRD-PARTY.txt" APP_LICENSES="$RUNNER_TEMP/THIRD-PARTY-APP.txt"
+          bash "desktop/pack/$PACK" "$version" "$RUNNER_TEMP/out"
           ls -l "$RUNNER_TEMP/out"
 
       - name: Update an older Yoru into it
@@ -192,9 +212,49 @@ jobs:
         if: matrix.work == 'app' && runner.os == 'Linux'
         run: |
           tar -xzf "$RUNNER_TEMP/out/yoru-native-linux-x86_64.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/yoru/install.sh"
+          mkdir "$RUNNER_TEMP/older"
+          echo 'tls_cert = "mine.crt"' > "$RUNNER_TEMP/older/config.toml"
+          older="$(cd "$RUNNER_TEMP/older" && pwd -P)"
+          mkdir -p "$HOME/.config/autostart"
+          printf '[Desktop Entry]\nType=Application\nName=Yoru\nExec="%s" --tray\nX-GNOME-Autostart-enabled=true\n' "$older/yoru" > "$HOME/.config/autostart/yoru.desktop"
+          "$RUNNER_TEMP/yoru/install.sh" "$RUNNER_TEMP/older"
+          grep -F "$HOME/.local/share/yoru/yoru" "$HOME/.config/autostart/yoru.desktop"
           "$HOME/.local/share/yoru/yoru-desktop" --version
+          grep -F "tls_cert = \"$RUNNER_TEMP/older/mine.crt\"" "$HOME/.local/share/yoru/config.toml"
+          grep -F "cache_dir = \"$RUNNER_TEMP/older/cache\"" "$HOME/.local/share/yoru/config.toml"
+          mkdir -p "$HOME/.config/autostart"
+          printf '[Desktop Entry]\nExec="%s" --tray\n' "$HOME/.local/share/yoru/yoru" > "$HOME/.config/autostart/yoru.desktop"
           "$HOME/.local/share/yoru/uninstall.sh"
+          [ ! -e "$HOME/.config/autostart/yoru.desktop" ]
+          [ ! -e "$HOME/.local/share/yoru/yoru" ]
+
+      - name: Run the Mac install script
+        if: matrix.work == 'app' && runner.os == 'macOS'
+        timeout-minutes: 10
+        run: |
+          mkdir "$RUNNER_TEMP/site"
+          cp "$RUNNER_TEMP"/out/*.zip "$RUNNER_TEMP/site"
+          cd "$RUNNER_TEMP/site"
+          sed -e "s/__VERSION__/$VERSION/" -e "s#^base=.*#base=\"file://$PWD\"#" "$GITHUB_WORKSPACE/scripts/install-mac.sh" > install-mac.sh
+          opened() {
+            for _ in $(seq 30); do
+              if pgrep -x yoru-desktop; then return; fi
+              sleep 1
+            done
+            return 1
+          }
+          app=/Applications/Yoru.app
+          for zip in *.zip; do echo "0000  $zip"; done > SHA256SUMS.txt
+          if sh install-mac.sh; then exit 1; fi
+          [ ! -e "$app" ]
+          shasum -a 256 *.zip > SHA256SUMS.txt
+          sh install-mac.sh
+          opened
+          sh install-mac.sh
+          opened
+          "$app/Contents/MacOS/yoru-desktop" --version | grep -F "$VERSION"
+          codesign --verify --deep --strict "$app"
+          [ ! -e /Applications/.Yoru.old ]
 
       - name: Put it on the draft
         if: matrix.work == 'app'
@@ -203,4 +263,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           [ "$(gh release view "$DRAFT" --json isDraft --jq .isDraft)" = true ]
+          for package in "$RUNNER_TEMP"/out/*; do
+            echo "$GITHUB_SHA $VERSION" > "$package.commit"
+          done
           gh release upload "$DRAFT" "$RUNNER_TEMP"/out/* --clobber

@@ -51,7 +51,8 @@ pub struct Mine<'a> {
 }
 
 fn of_card(card: &mut Card) -> Mine<'_> {
-    Mine { status: &mut card.list_status, progress: &mut card.progress, score: None, favourite: None }
+    let favourite = card.favourite.as_mut();
+    Mine { status: &mut card.list_status, progress: &mut card.progress, score: None, favourite }
 }
 
 fn of_shelved(item: &mut Shelved) -> Mine<'_> {
@@ -154,7 +155,7 @@ pub fn status_change(id: i64, to: ListStatus) -> Change<Listed> {
 pub(super) fn status_back(show: &Show) -> Change<Listed> {
     let (id, before, progress, alert) = (show.id, show.status, show.progress, show.alert);
     let run = move |yoru: &Client| {
-        let Some(before) = before else { return yoru.remove_from_list(id) };
+        let Some(before) = before else { return yoru.undo_add_to_list(id, alert == Some(true)) };
         let mut told = yoru.set_status(id, before, None, false)?;
         if alert == Some(true) && told.notify.as_ref().is_some_and(|follow| !follow.on) {
             told.notify = Some(yoru.set_alerts(id, true)?);
@@ -172,22 +173,26 @@ pub fn status_words(title: &str, to: ListStatus) -> String {
     format!("{title} is on {}", status_label(Some(to)))
 }
 
+pub fn keep_listed(id: i64, cx: &mut App) {
+    undo::bring_back(&format!("library:{id}"), cx);
+    if let Some(removal) = cx.default_global::<Last>().0.remove("library") {
+        undo::dismiss(removal, cx);
+    }
+}
+
 pub fn set_status(show: &Show, to: ListStatus, cx: &mut App) {
+    keep_listed(show.id, cx);
     let show = show.now(cx);
     if show.status == Some(to) {
         return;
     }
     let (id, words, key) = (show.id, status_words(&show.title, to), format!("status:{}", show.id));
     let again = show.clone();
-    undo::bring_back(&format!("library:{id}"), cx);
-    if let Some(removal) = cx.default_global::<Last>().0.remove("library") {
-        undo::dismiss(removal, cx);
-    }
     status_change(id, to)
         .then(move |told, cx| {
             remember_alert(id, told.notify.as_ref(), cx);
             let (words, back) = (words.clone(), show.clone());
-            let safe = show.status != Some(ListStatus::Repeating) && to != ListStatus::Repeating;
+            let safe = show.list_known && ![show.status, Some(to)].contains(&Some(ListStatus::Repeating));
             let say = |cx: &mut App| {
                 if safe {
                     undo::offer(words, &format!("status:{id}"), move |cx| status_back(&back).send(cx), cx)
@@ -339,18 +344,20 @@ pub fn favourite_change(id: i64, on: bool) -> Change<bool> {
 }
 
 pub fn set_favourite(show: &Show, on: bool, cx: &mut App) {
-    let (id, title) = (show.id, show.title.clone());
+    let (id, title, known) = (show.id, show.title.clone(), show.favourite.is_some());
+    keep_listed(id, cx);
     favourite_change(id, on)
         .then(move |_, cx| {
             let words = if on { format!("{title} is a favourite") } else { format!("Removed {title} from favourites") };
             let back = move |cx: &mut App| favourite_change(id, !on).send(cx);
             let key = format!("favourite:{id}");
-            instead(&key, |cx| undo::offer(words, &key, back, cx), cx);
+            instead(&key, |cx| if known { undo::offer(words, &key, back, cx) } else { undo::say(words, cx) }, cx);
         })
         .send(cx);
 }
 
 pub fn set_score(show: &Show, score: i64, cx: &mut App) {
+    keep_listed(show.id, cx);
     let show = show.now(cx);
     let (id, title, before) = (show.id, show.title.clone(), show.score.unwrap_or(0));
     score_change(id, score)
@@ -396,6 +403,9 @@ pub fn switch_alert(show: &Show, on: bool, cx: &mut App) {
 fn alert(id: i64, title: String, on: bool, undoable: bool, cx: &mut App) {
     let (key, name) = (format!("alert:{id}"), title.clone());
     let failed = key.clone();
+    if on {
+        keep_listed(id, cx);
+    }
     alert_change(id, on)
         .then(move |follow, cx| {
             store::alert_switched(cx);
@@ -449,8 +459,9 @@ pub fn progress_change(show: &Show, to: i64) -> Change<Marked> {
 }
 
 pub fn mark(show: &Show, episode: i64, cx: &mut App) {
+    keep_listed(show.id, cx);
     let show = show.now(cx);
-    let (id, title) = (show.id, show.title.clone());
+    let (id, title, film) = (show.id, show.title.clone(), show.film());
     let run = move |yoru: &Client| yoru.mark_watched(id, episode, true);
     let again = show.clone();
     let name = title.clone();
@@ -461,7 +472,7 @@ pub fn mark(show: &Show, episode: i64, cx: &mut App) {
         })
         .then(move |told, cx| {
             let Some(before) = told.undo.clone() else { return };
-            let words = marked_words(before.progress, episode, &title);
+            let words = marked_words(before.progress, episode, &title, film);
             let what = words.trim_start_matches("Marked ").trim_end_matches(" watched").to_string();
             let back = move |cx: &mut App| {
                 Change::new(move |yoru: &Client| yoru.undo_watched(id, episode, &before))
@@ -473,7 +484,8 @@ pub fn mark(show: &Show, episode: i64, cx: &mut App) {
             undo::offer(words, &format!("watched:{id}-{episode}"), back, cx);
         })
         .otherwise(move |fault, cx| {
-            let words = format!("Couldn't mark episode {episode} of {name} watched: {}", fault.words);
+            let what = if film { name.clone() } else { format!("episode {episode} of {name}") };
+            let words = format!("Couldn't mark {what} watched: {}", fault.words);
             let again = again.clone();
             undo::warn(words, Some(Box::new(move |cx| mark(&again, episode, cx))), cx);
         })
@@ -481,21 +493,20 @@ pub fn mark(show: &Show, episode: i64, cx: &mut App) {
 }
 
 pub fn unmark(show: &Show, episode: i64, cx: &mut App) {
+    keep_listed(show.id, cx);
     let show = show.now(cx);
-    let (id, title, last) = (show.id, show.title.clone(), show.progress);
-    let run = move |yoru: &Client| yoru.mark_unwatched(id, episode, 0);
-    let again = show.clone();
+    let (id, title, last, film) = (show.id, show.title.clone(), show.progress, show.film());
+    let run = move |yoru: &Client| yoru.unmark(id, episode);
     let name = title.clone();
     seen_until(Change::new(run), &show, (episode - 1).min(show.progress))
-        .then(move |_, cx| {
+        .then(move |told, cx| {
             let last = last.max(episode);
-            let span = match last > episode {
-                true => format!("episodes {episode} to {last}"),
-                false => format!("episode {episode}"),
+            let what = match last > episode {
+                _ if film => title.clone(),
+                true => format!("episodes {episode} to {last} of {title}"),
+                false => format!("episode {episode} of {title}"),
             };
-            let back = again.clone();
-            let words = format!("Marked {span} of {title} not watched");
-            undo::offer(words, &format!("watched:{id}-{episode}"), move |cx| quiet_mark(&back, last, cx), cx);
+            offer_unmarked(id, episode, &told.kept, format!("Marked {what} not watched"), cx);
         })
         .otherwise(move |fault, cx| {
             let words = format!("Couldn't change {name}: {}", fault.words);
@@ -504,12 +515,20 @@ pub fn unmark(show: &Show, episode: i64, cx: &mut App) {
         .send(cx);
 }
 
-fn quiet_mark(show: &Show, episode: i64, cx: &mut App) {
-    let id = show.id;
-    let before = Show { progress: 0, ..show.clone() };
-    seen_until(Change::new(move |yoru: &Client| yoru.mark_watched(id, episode, false)), &before, episode)
-        .failing(format!("Couldn't change {}", show.title))
-        .send(cx);
+pub fn offer_unmarked(id: i64, episode: i64, kept: &str, words: String, cx: &mut App) {
+    if kept.is_empty() {
+        undo::say(words, cx);
+        return;
+    }
+    let kept = kept.to_string();
+    let back = move |cx: &mut App| {
+        Change::new(move |yoru: &Client| yoru.undo_unmark(id, episode, &kept))
+            .in_line(LIST)
+            .makes_old(Stale::after_list_change())
+            .failing("Couldn't undo it")
+            .send(cx);
+    };
+    undo::offer(words, &format!("watched:{id}-{episode}"), back, cx);
 }
 
 fn queued(show: &Show, episode: i64) -> Next {
@@ -537,21 +556,27 @@ pub(super) fn add_change(show: &Show, episodes: Vec<i64>) -> Change<i64> {
         .failing(format!("Couldn't add {} to Up next", show.title))
 }
 
+fn not_waiting(waiting: &[Next], id: i64, episodes: &[i64]) -> Vec<i64> {
+    let waits = |episode: &i64| waiting.iter().any(|it| it.anime_id == id && it.episode == *episode);
+    episodes.iter().copied().filter(|episode| !waits(episode)).collect()
+}
+
 pub fn line_up(show: &Show, episodes: Vec<i64>, cx: &mut App) {
     if episodes.is_empty() {
         return;
     }
     let (title, count, of) = (show.title.clone(), episodes.len(), show.clone());
-    let numbers = episodes.clone();
+    let waiting = store::known(&UpNext, cx).map(|items| items.to_vec()).unwrap_or_default();
+    let numbers = not_waiting(&waiting, show.id, &episodes);
     add_change(show, episodes)
         .then(move |added, cx| {
             let words = match count {
                 _ if *added == 0 => added_words(0),
-                1 => lined_up_words(true, &numbers, &title),
+                1 => lined_up_words(true, &numbers, &title, of.film()),
                 _ => format!("{} from {title}", added_words(*added)),
             };
             let (show, numbers) = (of.clone(), numbers.clone());
-            if *added == 0 {
+            if *added != numbers.len() as i64 || numbers.is_empty() {
                 undo::say(words, cx);
             } else {
                 let back = move |cx: &mut App| drop_change(show.id, numbers).send(cx);
@@ -571,13 +596,13 @@ pub(super) fn drop_change(id: i64, episodes: Vec<i64>) -> Change<()> {
 pub fn unline(show: &Show, episodes: Option<Vec<i64>>, cx: &mut App) {
     let items = store::known(&UpNext, cx).map(|items| items.to_vec()).unwrap_or_default();
     let one = episodes.as_deref().filter(|some| some.len() == 1).map(|some| some[0]);
-    let told = removal(&items, show.id, one, &show.title);
+    let told = removal(&items, show.id, one, &show.title, show.film());
     let gone = episodes.unwrap_or_else(|| told.episodes.clone());
     if gone.is_empty() {
         return;
     }
     let all = items.iter().filter(|it| it.anime_id == show.id).all(|it| gone.contains(&it.episode));
-    let words = if one.is_some() || all { told.words } else { lined_up_words(false, &gone, &show.title) };
+    let words = if one.is_some() || all { told.words } else { lined_up_words(false, &gone, &show.title, show.film()) };
     let place = told.back_to.or_else(|| {
         let mut order: Vec<i64> = items.iter().map(|it| it.anime_id).collect();
         order.dedup();
@@ -622,10 +647,11 @@ fn hide_change(id: i64, episode: i64, undone: bool) -> Change<bool> {
 }
 
 pub fn hide_from_up_next(show: &Show, episode: i64, cx: &mut App) {
-    let (id, title) = (show.id, show.title.clone());
+    let id = show.id;
+    let what = if show.film() { show.title.clone() } else { format!("Episode {episode} of {}", show.title) };
     hide_change(id, episode, false)
         .then(move |_, cx| {
-            let words = format!("Episode {episode} of {title} hidden from Up next");
+            let words = format!("{what} hidden from Up next");
             undo::offer(words, &format!("hidden:{id}"), move |cx| hide_change(id, episode, true).send(cx), cx);
         })
         .send(cx);
@@ -660,44 +686,56 @@ pub fn not_interested(show: &Show, cx: &mut App) {
         .send(cx);
 }
 
+fn queued_one(name: &str, film: bool, episode: i64, paused: bool) -> String {
+    let after = if paused { ". Downloads are paused." } else { "" };
+    if film { format!("Queued {name}{after}") } else { format!("Queued episode {episode} of {name}{after}") }
+}
+
 pub fn download(show: &Show, season: i64, episodes: Vec<i64>, cx: &mut App) {
+    let id = show.id;
+    let back = move |gone: Vec<i64>, cx: &mut App| {
+        Change::new(move |yoru: &Client| yoru.cancel_queued(id, &gone))
+            .in_line(LINE)
+            .makes_old(Stale::after_download_change())
+            .failing("Couldn't take it out of the queue")
+            .send(cx);
+    };
+    download_then(show, season, episodes, |_| {}, back, cx);
+}
+
+pub(super) fn download_then(
+    show: &Show,
+    season: i64,
+    episodes: Vec<i64>,
+    done: impl Fn(&mut App) + 'static,
+    back: impl Fn(Vec<i64>, &mut App) + Clone + 'static,
+    cx: &mut App,
+) {
     if episodes.is_empty() {
         return;
     }
-    let (id, asked) = (show.id, episodes.len());
+    let (id, asked, film) = (show.id, episodes.len(), show.film());
     let title = show.title.clone();
     let numbers = episodes.clone();
-    let run = move |yoru: &Client| match numbers[..] {
-        [only] => yoru.download(id, only, season).map(|()| 1),
-        _ => yoru.download_episodes(id, season, &numbers),
-    };
+    let run = move |yoru: &Client| yoru.queue_episodes(id, season, &numbers);
     let name = title.clone();
     Change::new(run)
         .in_line(LINE)
         .makes_old(Stale::after_download_change())
         .failing(format!("Couldn't download {title}"))
-        .then(move |queued, cx| {
+        .then(move |told, cx| {
+            done(cx);
             let paused = store::known(&DownloadsNow, cx).is_some_and(|now| now.queue.paused);
             let words = match episodes[..] {
-                [only] if *queued > 0 => {
-                    let after = if paused { ". Downloads are paused." } else { "" };
-                    format!("Queued episode {only} of {name}{after}")
-                }
-                _ => queued_words(*queued, asked, paused),
+                [only] if told.queued > 0 => queued_one(&name, film, only, paused),
+                _ => queued_words(told.queued, asked, paused),
             };
-            let gone = episodes.clone();
-            if *queued == 0 {
+            let (gone, back) = (told.added.clone(), back.clone());
+            if gone.is_empty() {
                 undo::say(words, cx);
                 return;
             }
-            let back = move |cx: &mut App| {
-                Change::new(move |yoru: &Client| yoru.cancel_queued(id, &gone))
-                    .in_line(LINE)
-                    .makes_old(Stale::after_download_change())
-                    .failing("Couldn't take it out of the queue")
-                    .send(cx);
-            };
-            undo::offer(words, &format!("queued:{id}"), back, cx);
+            undo::offer(words, &format!("queued:{id}"), move |cx| back(gone, cx), cx);
         })
         .send(cx);
 }
@@ -712,6 +750,7 @@ pub fn queued_change(id: i64, key: String, shift: Shift) -> Change<bool> {
 pub fn forget_seen(show: &Show, episode: Option<(i64, String)>, cx: &mut App) {
     let id = show.id;
     let (key, what) = match &episode {
+        Some((_, key)) if show.film() => (format!("history:{id}-{key}"), show.title.clone()),
         Some((number, key)) => (format!("history:{id}-{key}"), format!("episode {number} of {}", show.title)),
         None => (format!("history:{id}-*"), show.title.clone()),
     };
@@ -763,6 +802,13 @@ pub fn pref_change(id: i64, key: &str, value: &str, cx: &App) -> Change<()> {
         .failing("Couldn't save that")
 }
 
+pub fn switch_downloads(id: i64, on: bool, cx: &mut App) {
+    if on {
+        keep_listed(id, cx);
+    }
+    pref_change(id, "autodownload.enabled", if on { "true" } else { "false" }, cx).send(cx);
+}
+
 pub fn note_change(id: i64, note: String) -> Change<bool> {
     let shown = note.clone();
     Change::new(move |yoru: &Client| {
@@ -812,6 +858,20 @@ mod tests {
     }
 
     #[test]
+    fn undo_takes_back_only_what_was_added() {
+        let next = |anime_id: i64, episode: i64| Next { anime_id, episode, ..Next::default() };
+        let waiting = [next(7, 2), next(8, 3)];
+        assert_eq!(not_waiting(&waiting, 7, &[1, 2, 3]), [1, 3]);
+        assert!(not_waiting(&waiting, 7, &[2]).is_empty());
+    }
+
+    #[test]
+    fn a_film_is_queued_by_its_name() {
+        assert_eq!(queued_one("Your Name", true, 1, false), "Queued Your Name");
+        assert_eq!(queued_one("Frieren", false, 3, true), "Queued episode 3 of Frieren. Downloads are paused.");
+    }
+
+    #[test]
     fn a_general_choice_leaves_a_shows_own_one() {
         let mut prefs = Prefs::default();
         write_pref(&mut prefs, 7, "audio", "dub", None);
@@ -826,6 +886,10 @@ mod tests {
         cards(&mut all, 4, &edit);
         assert_eq!((all[0].on_list, all[1].on_list), (false, true));
         assert_eq!(all[1].list_status, Some(ListStatus::Dropped));
+        let like = |mine: Mine| mine.favourite.into_iter().for_each(|own| *own = true);
+        let mut liked = Card { id: 5, favourite: Some(false), ..Card::default() };
+        cards(std::slice::from_mut(&mut liked), 5, &like);
+        assert_eq!(Show::from(&liked).favourite, Some(true));
         let mut page = Page { score: 70, ..Page::default() };
         of_page(&mut page).score.into_iter().for_each(|score| *score = 90);
         assert_eq!(page.score, 90);

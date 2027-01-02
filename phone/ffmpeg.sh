@@ -148,4 +148,4 @@ cd "$here"
 rm -rf "$build"
 
 echo "FFmpeg $version for $processor is in $target"
-echo "Next: build.ps1 -Film -For $processor"
+echo "Next: build.ps1 -For $processor"

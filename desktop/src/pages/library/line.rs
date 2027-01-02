@@ -216,6 +216,12 @@ impl Library {
     pub(super) fn lines(&self, space: Space, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let row = || div().w_full().flex().flex_wrap().items_center().gap(u(8.));
         let tabs = div().flex_1().min_w_0().child(self.statuses(cx));
+        if self.tuck.on && space.flat() {
+            return settle("tools", 2u64, div());
+        }
+        if self.tuck.on {
+            return settle("tools", true, div().w_full().flex().pb(u(8.)).child(tabs));
+        }
         let ends = self.sort_and_layout(space.narrow(), cx);
         let all = div().w_full().flex().flex_col().gap(u(8.));
         let all = if roomy(space) {
@@ -227,7 +233,7 @@ impl Library {
         let clear = self.any_set().then(|| self.clear_all(cx));
         let count = under.len() as u64;
         let under = (count > 0).then(|| row().pt(u(8.)).children(under).children(clear));
-        all.beneath(settle("set", count, div().children(under))).pb(u(8.))
+        settle("tools", false, all.beneath(settle("set", count, div().children(under))).pb(u(8.)))
     }
 
     pub(super) fn finds(&self, space: Space, cx: &mut Context<Self>) -> [AnyElement; 2] {

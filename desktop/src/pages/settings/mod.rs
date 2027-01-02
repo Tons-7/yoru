@@ -4,6 +4,8 @@ mod about;
 mod account;
 mod act;
 mod bits;
+pub mod carried;
+pub mod carry;
 mod colour;
 mod devices;
 mod draw;
@@ -26,11 +28,11 @@ use gpui::{App, Entity, Window};
 
 #[allow(unused_imports)]
 pub use self::{
-    account::sign_in_trouble,
-    act::put,
-    bits::save_as,
+    account::{sign_in_answered, sign_in_trouble},
+    act::{put, window_mode},
+    bits::{chosen, save_as, saved},
     facts::{Entry, Ground, Shown},
-    live::{fit, follow as start, grow, here, size, test_alert_with},
+    live::{fit, follow as start, follow_comfort, grow, here, keep_readable, size, test_alert_with},
     page::Settings,
 };
 use crate::state::places::Tab;

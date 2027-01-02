@@ -57,7 +57,7 @@ fn wants_opengl() -> bool {
     value.get(..length.max(0) as usize) == Some(b"gl")
 }
 
-fn context(glass: &Glass, pixels: (u32, u32), backends: Backends) -> Result<(WgpuContext, String)> {
+fn context(glass: &Glass, pixels: (u32, u32), backends: Backends) -> Result<WgpuContext> {
     let instance = Instance::new(InstanceDescriptor {
         backends,
         flags: InstanceFlags::empty(),
@@ -83,25 +83,23 @@ fn context(glass: &Glass, pixels: (u32, u32), backends: Backends) -> Result<(Wgp
     if !seen_through(info.backend, &offered) {
         bail!("the film would not show through this surface");
     }
-    Ok((context, format!("{:?}", info.backend)))
+    Ok(context)
 }
 
 pub struct Opened {
     pub context: GpuContext,
     pub renderer: WgpuRenderer,
-    pub words: String,
     pub solid: bool,
 }
 
 fn open_with(glass: &Glass, pixels: (u32, u32), backends: Backends) -> Result<Opened> {
-    let (context, words) = context(glass, pixels, backends)?;
-    let context: GpuContext = Rc::new(RefCell::new(Some(context)));
+    let context: GpuContext = Rc::new(RefCell::new(Some(context(glass, pixels, backends)?)));
     let renderer = WgpuRenderer::new(context.clone(), glass, config(pixels), None)?;
     let solid = is_solid(glass);
     if solid {
-        log::warn!("controls: {:?} hides the film, the whole layer fades instead", glass.0.format());
+        log::warn!("controls: {:?} would hide the film, so it can't lie under the page", glass.0.format());
     }
-    Ok(Opened { context, renderer, words, solid })
+    Ok(Opened { context, renderer, solid })
 }
 
 pub fn open(glass: &Glass, pixels: (u32, u32)) -> Result<Opened> {

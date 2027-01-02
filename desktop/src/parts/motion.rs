@@ -21,6 +21,19 @@ pub fn here(id: impl Into<ElementId>, here: bool, time: Duration, window: &mut W
     Presence::new(id.into(), here).transition(settling(time)).sample(window, cx).progress
 }
 
+pub fn come(id: impl Into<ElementId>, time: Duration, window: &mut Window, cx: &mut App) -> f32 {
+    let id = id.into();
+    let born = window.use_keyed_state(part_of(&id, "born"), cx, |_, _| false);
+    if !*born.read(cx) {
+        born.update(cx, |born, _| *born = true);
+        if !cx.reduce_motion() {
+            window.request_animation_frame();
+            return here(id, false, time, window, cx);
+        }
+    }
+    here(id, true, time, window, cx)
+}
+
 pub fn part_of(id: &ElementId, name: &'static str) -> ElementId {
     ElementId::NamedChild(id.clone().into(), name.into())
 }

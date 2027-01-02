@@ -37,6 +37,27 @@ if [ ! -w "$apps" ]; then
   apps="$HOME/Applications"
   mkdir -p "$apps"
 fi
+settings="$HOME/Library/Application Support/Yoru"
+
+plain_copy() {
+  for pid in $(pgrep -x yoru 2>/dev/null); do
+    program="$(lsof -a -p "$pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)"
+    case "$program" in
+      *.app/Contents/MacOS/*) ;;
+      */yoru)
+        if [ -f "${program%/*}/config.toml" ]; then
+          printf '%s\n' "${program%/*}"
+          return
+        fi
+        ;;
+    esac
+  done
+}
+
+older=""
+if [ ! -f "$settings/config.toml" ]; then
+  older="$(plain_copy || true)"
+fi
 
 runs() {
   pgrep -x yoru-desktop >/dev/null 2>&1 || pgrep -x yoru >/dev/null 2>&1
@@ -70,4 +91,18 @@ if ! mv "$apps/.Yoru.new" "$apps/Yoru.app"; then
 fi
 rm -rf "$apps/.Yoru.old"
 echo "Installed $apps/Yoru.app. Its files go in ~/Library/Application Support/Yoru."
+if [ -n "$older" ]; then
+  if "$apps/Yoru.app/Contents/MacOS/yoru" --carry "$older" "$settings"; then
+    echo "Your settings came along. Downloaded episodes stay in $older, so keep that folder."
+  else
+    echo "Yoru: the settings in $older/config.toml couldn't be read, so Yoru starts with its usual ones." >&2
+  fi
+fi
+if [ "$apps" != /Applications ] && [ -e /Applications/Yoru.app ]; then
+  echo "An older Yoru is still in /Applications. Ask an administrator to delete it, or your Dock keeps opening it." >&2
+  entry="$HOME/Library/LaunchAgents/app.yoru.plist"
+  if [ -f "$entry" ] && grep -qF '>/Applications/Yoru.app/' "$entry"; then
+    sed -i '' "s|>/Applications/Yoru.app/|>$apps/Yoru.app/|" "$entry"
+  fi
+fi
 open "$apps/Yoru.app"

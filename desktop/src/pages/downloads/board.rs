@@ -8,11 +8,11 @@ use super::face::Face;
 use super::log::Finished;
 use crate::parts::glide::Glide;
 use crate::parts::moves::{Moves, Places};
-use crate::rules::activity::capital;
+use crate::rules::activity::{capital, episode_count};
 use crate::rules::downloads::{
     Block, Entry, Folds, Group, GroupKind, Item, Row, Run, Sections, Show, line_id, offer_key,
 };
-use crate::server::downloads::{Better, QueueState, Queued};
+use crate::server::downloads::{Better, Later, QueueState, Queued};
 use crate::server::schedule::Held;
 
 pub const ROW: f32 = 88.;
@@ -51,6 +51,13 @@ pub struct Head {
     pub pace: bool,
     pub retry: bool,
     pub change: bool,
+    pub clear: bool,
+}
+
+impl Head {
+    pub fn under(&self) -> impl Iterator<Item = &String> {
+        [&self.meta, &self.note].into_iter().filter(|words| !words.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +81,7 @@ pub enum Body {
     Show(Show, bool),
     Hold(Held),
     Offer(Better),
+    Later(Later),
     End,
 }
 
@@ -190,6 +198,7 @@ fn head(group: &Group, why: &str) -> Head {
         pace: group.pace,
         retry: group.retry,
         change: group.change,
+        clear: false,
     }
 }
 
@@ -285,6 +294,7 @@ pub struct Plan<'a> {
     pub folds: &'a Folds,
     pub open: &'a BTreeSet<String>,
     pub done: &'a [Finished],
+    pub later: &'a [Later],
     pub why: &'a str,
 }
 
@@ -330,7 +340,27 @@ impl Plan<'_> {
         if groups.len() == failed {
             self.finished(&mut busy);
         }
+        self.planned(&mut busy);
         (busy, shelf)
+    }
+
+    fn planned(&self, lines: &mut Vec<Line>) {
+        if self.later.is_empty() {
+            return;
+        }
+        let count: usize = self.later.iter().map(|later| later.episodes.len()).sum();
+        let head = Head {
+            kind: None,
+            title: "Scheduled".into(),
+            meta: episode_count(count),
+            note: "These start by themselves on their day.".into(),
+            pace: false,
+            retry: false,
+            change: false,
+            clear: false,
+        };
+        lines.push(Line::new("group-later", Body::Group(head)));
+        lines.extend(self.later.iter().map(|later| Line::new(later_key(later), Body::Later(later.clone()))));
     }
 
     fn finished(&self, lines: &mut Vec<Line>) {
@@ -345,10 +375,20 @@ impl Plan<'_> {
             pace: false,
             retry: false,
             change: false,
+            clear: true,
         };
         lines.push(Line::new("group-done", Body::Group(head)));
         lines.extend(self.done.iter().map(|one| Line::new(format!("done-{}", one.key), Body::Done(one.clone()))));
     }
+}
+
+fn later_key(later: &Later) -> String {
+    format!("later-{}-{}", later.anime_id, later.episodes.first().copied().unwrap_or_default())
+}
+
+pub fn planned(all: &[Later], search: &str) -> Vec<Later> {
+    let words = search.trim().to_lowercase();
+    all.iter().filter(|later| later.title.to_lowercase().contains(&words)).cloned().collect()
 }
 
 pub fn why_waiting(sections: &Sections, at_once: usize, noticed: bool) -> String {
@@ -376,6 +416,9 @@ fn spot(wish: &Queued) -> (i64, &str) {
 }
 
 pub fn went(line: &Line, sections: &Sections) -> Option<&'static str> {
+    if matches!(line.body, Body::Later(_)) {
+        return None;
+    }
     let Some(item) = line.item() else { return Some("") };
     let mut own: Vec<(i64, &str)> = item.wish().map(spot).into_iter().collect();
     own.extend(item.row().into_iter().flat_map(|row| row.episodes.iter().map(|key| (row.anime_id, key.as_str()))));
@@ -514,6 +557,12 @@ impl Column {
         -f32::from(self.scroll.base_handle().offset().y)
     }
 
+    pub fn gone_down(&self, unit: f32) -> (f32, f32) {
+        let room = f32::from(self.scroll.base_handle().bounds().size.height) / unit;
+        let last = self.tops.last().copied().unwrap_or_default() - room;
+        ((self.scrolled() / unit).max(0.), last.max(0.))
+    }
+
     pub fn fill(&mut self, lines: Vec<Line>, heights: &[f32], unit: f32, pressed: Option<&str>, under: Option<&str>) {
         let tops = tops(heights);
         let (old, new) = ((&self.lines[..], &self.tops[..]), (&lines[..], &tops[..]));
@@ -622,7 +671,28 @@ mod tests {
             tidy: Tidy::default(),
         };
         let open = open.iter().map(|key| key.to_string()).collect();
-        Plan { blocks: &view.blocks(), folds: &Folds::default(), open: &open, done, why: "why" }.lines()
+        Plan { blocks: &view.blocks(), folds: &Folds::default(), open: &open, done, later: &[], why: "why" }.lines()
+    }
+
+    #[test]
+    fn planned_episodes_come_last_and_can_be_searched() {
+        let one = |id: i64, title: &str, episodes: &[i64]| Later {
+            anime_id: id,
+            title: title.into(),
+            episodes: episodes.to_vec(),
+            ..Later::default()
+        };
+        let all = [one(1, "Frieren", &[1, 2, 3]), one(2, "Conan", &[9])];
+        let plan = |later: &[Later]| {
+            let (folds, open) = (Folds::default(), BTreeSet::new());
+            Plan { blocks: &[], folds: &folds, open: &open, done: &[], later, why: "" }.lines().0
+        };
+        let lines = plan(&all);
+        assert_eq!(keys(&lines), ["group-later", "later-1-1", "later-2-9"]);
+        let Body::Group(head) = &lines[0].body else { panic!() };
+        assert!(head.meta == "4 episodes" && !head.clear);
+        assert_eq!(keys(&plan(&planned(&all, " conan"))), ["group-later", "later-2-9"]);
+        assert!(plan(&planned(&all, "naruto")).is_empty());
     }
 
     fn keys(lines: &[Line]) -> Vec<&str> {
@@ -641,7 +711,7 @@ mod tests {
         );
         assert_eq!(keys(&shelf), ["tools", "group-Not kept", "b"]);
         let Body::Group(on_disk) = &shelf[1].body else { panic!() };
-        assert!(on_disk.note.is_empty() && on_disk.meta.ends_with(" · Cleared when the budget is full"));
+        assert!(on_disk.note.is_empty() && on_disk.meta.ends_with(" · Cleared when the room is full"));
         assert_eq!(
             one_line("1 episode", "They stay until you remove them."),
             "1 episode · They stay until you remove them"

@@ -8,7 +8,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, Corners, Entity, FocusHandle, Focusable, HitboxBehavior, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Role, ScrollDelta,
-    ScrollEvent, SharedString, Subscription, Window, canvas, div, point, px, size,
+    ScrollEvent, ScrollSource, SharedString, Subscription, Window, canvas, div, point, px, size,
 };
 use gpui_kit::TestSupportExt as _;
 use image::codecs::jpeg::JpegEncoder;
@@ -25,6 +25,7 @@ use crate::parts::button::button;
 use crate::parts::card::Tone;
 use crate::parts::controls::slider;
 use crate::parts::settle::{Beneath as _, under};
+use crate::parts::touch::{Touch, Toucher};
 use crate::parts::{icon, layers, ring_inside};
 use crate::server::settings::Profile;
 use crate::state::fetching::MyProfile;
@@ -158,7 +159,13 @@ pub struct Editor {
     problem: Option<SharedString>,
     framed: Framed,
     pulled: Rc<Cell<Option<Point<Pixels>>>>,
+    wide: Rc<Cell<Pixels>>,
+    toucher: Toucher,
     focus: FocusHandle,
+}
+
+fn part(wide: Pixels) -> f32 {
+    if wide > px(0.) { f32::from(wide) / STAGE.0 } else { 1. }
 }
 
 impl Focusable for Editor {
@@ -188,6 +195,8 @@ impl Editor {
                 problem: None,
                 framed: Framed::new(1, 1),
                 pulled: Rc::default(),
+                wide: Rc::default(),
+                toucher: Toucher::default(),
                 focus: cx.focus_handle(),
             }
         });
@@ -233,10 +242,30 @@ impl Editor {
         let shown = self.opened.as_ref().map(|opened| opened.shown.clone());
         let ready = shown.is_some();
         let lit = self.focus.is_focused(window) && window.last_input_was_keyboard();
+        let (wide, touched, fingered) = (self.wide.clone(), cx.entity(), self.pulled.clone());
+        let touches = self.toucher.area({
+            let wide = wide.clone();
+            move |touch, _, cx| match touch {
+                Touch::Down(at) => fingered.set(Some(at)),
+                Touch::Move(at) => {
+                    let by = at - fingered.replace(Some(at)).unwrap_or(at);
+                    let one = part(wide.get());
+                    touched.update(cx, |editor, cx| {
+                        let next = editor.framed.moved(f32::from(by.x) / one, f32::from(by.y) / one);
+                        editor.turn(next, cx);
+                    });
+                }
+                Touch::Up(_) | Touch::Lost => fingered.set(None),
+            }
+        });
         let painted = canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-            move |bounds: Bounds<Pixels>, hitbox, window, _| {
-                let one = f32::from(bounds.size.width) / STAGE.0;
+            move |bounds: Bounds<Pixels>, hitbox, window, cx| {
+                let one = part(bounds.size.width);
+                if wide.replace(bounds.size.width) != bounds.size.width {
+                    let whole = view.entity_id();
+                    window.defer(cx, move |_, cx| cx.notify(whole));
+                }
                 if let Some(shown) = shown {
                     let scale = framed.scale() * one;
                     let whole = size(px(framed.wide * scale), px(framed.tall * scale));
@@ -275,7 +304,8 @@ impl Editor {
         .absolute()
         .inset_0();
         let shade = gpui::black().opacity(0.6);
-        let circle = Framed::circle();
+        let one = part(self.wide.get());
+        let circle = Framed::circle() * one * 16. / f32::from(window.rem_size());
         div()
             .id("picture-stage")
             .role(Role::Group)
@@ -298,7 +328,7 @@ impl Editor {
                     ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
                 };
                 cx.stop_propagation();
-                if down != 0. {
+                if down != 0. && event.source != ScrollSource::Touch {
                     let by = if down > 0. { 1.1 } else { 1. / 1.1 };
                     editor.turn(editor.framed.zoomed(editor.framed.zoom * by), cx);
                 }
@@ -316,6 +346,7 @@ impl Editor {
                 ),
             )
             .child(div().absolute().inset_0().rounded(u(10.)).when(lit, |all| all.shadow(ring)))
+            .child(touches)
     }
 }
 

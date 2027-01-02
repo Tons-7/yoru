@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Role, SharedString, Window, black, canvas, deferred, div, relative, white};
 use gpui_kit::TestSupportExt as _;
@@ -9,13 +11,13 @@ use super::core::Step;
 use super::small::{End, viewport};
 use crate::look::{self, Words, u};
 use crate::parts::button::{button, icon_button, spinner};
-use crate::parts::{DOCK_ROOM, docked, rail, toast};
+use crate::parts::{DOCK_ROOM, docked, keyboard_open, rail, toast};
 use crate::player::panels::{Did, Which};
 use crate::rules::watching::By;
 use crate::state::tabs::Shape;
 use crate::system::shell::{self, Scene, Turn};
 
-pub const BARS: f32 = 84.;
+pub const BARS: f32 = 88.;
 pub const BESIDE_FULL: f32 = 56.;
 pub const OVER_SEEK: f32 = 40.;
 pub const CLOSE: f32 = 12.;
@@ -28,12 +30,30 @@ const WIDEST: f32 = 520.;
 const ANSWERS: f32 = 52.;
 const CARD: f32 = 340.;
 const MOST: f32 = 0.6;
-const ROW: f32 = 40.;
+const CARD_ON_TV: f32 = 480.;
+const MOST_ON_TV: f32 = 0.72;
+const ROW: f32 = 44.;
 const LAYER: usize = 5;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Held {
+    wide: f32,
+    sideways: bool,
+}
+
+impl Held {
+    fn now(self, wide: f32, tall: f32, keyboard: bool) -> Self {
+        let same = keyboard && self.wide == wide;
+        Self { wide, sideways: if same { self.sideways } else { wide > tall } }
+    }
+}
+
 pub fn sideways(window: &Window) -> bool {
+    thread_local!(static HELD: Cell<Held> = Cell::default());
     let size = window.viewport_size();
-    size.width > size.height
+    let held = HELD.get().now(size.width.into(), size.height.into(), keyboard_open());
+    HELD.set(held);
+    held.sideways
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,10 +70,20 @@ fn goes_back(asked: Option<Asked>, sideways: bool, turns: bool) -> bool {
     fills(asked, sideways) && (turns || !sideways)
 }
 
-pub fn picture_tall(wide: f32, tall: f32, card: bool) -> f32 {
-    let shape = wide * 9. / 16.;
-    let asked = if card { shape.max(CARD) } else { shape };
-    asked.min(tall * MOST).round()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Card {
+    None,
+    Usual,
+    Tv,
+}
+
+pub fn picture_tall(wide: f32, tall: f32, card: Card) -> f32 {
+    let (least, most) = match card {
+        Card::None => (0., MOST),
+        Card::Usual => (CARD, MOST),
+        Card::Tv => (CARD_ON_TV, MOST_ON_TV),
+    };
+    (wide * 9. / 16.).max(least).min(tall * most).round()
 }
 
 pub fn back(window: &mut Window, cx: &mut App) -> bool {
@@ -77,6 +107,14 @@ pub fn left(cx: &mut App) {
     }
 }
 
+pub fn television(cx: &App) -> Option<(String, String)> {
+    let now = super::here(cx).and_then(|player| {
+        let core = player.read(cx).core.read(cx);
+        core.tv().filter(|tv| tv.phase.lives()).map(|tv| (tv.id.clone(), tv.name.clone()))
+    });
+    now.or_else(|| super::core::still_on(cx))
+}
+
 pub fn returned(cx: &mut App) {
     let Some(player) = super::here(cx) else { return };
     player.update(cx, |player, cx| {
@@ -88,6 +126,9 @@ pub fn returned(cx: &mut App) {
 
 impl Player {
     pub fn app_hides(&mut self, cx: &mut Context<Self>) {
+        if self.core.read(cx).tv().is_some() {
+            return;
+        }
         if self.core.read(cx).room().on {
             self.set_playing(false, cx);
             self.did(Did::SteppedOut, cx);
@@ -123,10 +164,13 @@ impl Player {
         goes_back(self.asked, sideways(window), shell::turns())
     }
 
-    pub fn has_card(&self, cx: &Context<Self>) -> bool {
+    pub fn card_kind(&self, cx: &Context<Self>) -> Card {
         let core = self.core.read(cx);
-        let troubled = core.step().has_card();
-        core.ended() || troubled || self.shows_steps(cx)
+        match core.step() {
+            Step::Tv(tv) if !core.ended() && !tv.phase.over() => Card::Tv,
+            step if core.ended() || step.has_card() || self.shows_steps(cx) => Card::Usual,
+            _ => Card::None,
+        }
     }
 
     pub fn grow_small(&mut self, small: bool, window: &Window, cx: &mut Context<Self>) {
@@ -144,11 +188,12 @@ impl Player {
         &self,
         room: Room,
         clear: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let look = look::of(cx).clone();
         let wide = self.fills(window);
+        let chat = if wide { self.chat_button(1., window, cx) } else { None };
         let side = if wide { 20. } else { 4. };
         let core = self.core.read(cx);
         let barred = *core.step() == Step::Ready || core.switching();
@@ -261,14 +306,15 @@ impl Player {
             }))
             .child(div().text_color(white()).child(at))
             .child(div().text_color(glass(0.7)).child(format!("/ {right}")));
-        let episodes = (live && wide).then(|| {
+        let episodes = (live && wide && !docked).then(|| {
             let (sign, name) = facts.panel();
             control("episodes", sign, name)
                 .words(Some(SharedString::from(name)))
-                .opens(docked)
+                .opens(false)
                 .on_click(cx.listener(|player, _, window, cx| player.toggle_dock(window, cx)))
         });
-        let full = control("full-screen", if wide { "minimize" } else { "maximize" }, "Full screen")
+        let (sign, name) = if wide { ("minimize", "Leave full screen") } else { ("maximize", "Full screen") };
+        let full = control("full-screen", sign, name)
             .on_click(cx.listener(|player, _, window, cx| player.turn_phone(window, cx)));
         let bottom = barred.then(|| {
             div()
@@ -287,6 +333,7 @@ impl Player {
                         .h(u(ROW))
                         .child(time)
                         .child(div().flex_1())
+                        .children(chat)
                         .children(episodes)
                         .child(full),
                 )
@@ -374,8 +421,11 @@ impl Player {
             .flex()
             .items_center()
             .child(words)
-            .child(icon_button("small-play", sign, name).on_click(cx.listener(|player, _, _, cx| {
-                player.play_pause(cx);
+            .child(icon_button("small-play", sign, name).on_click(cx.listener(|player, _, window, cx| {
+                match player.core.read(cx).tv().is_some_and(|tv| tv.phase.over()) {
+                    true => player.enlarge(window, cx),
+                    false => player.play_pause(cx),
+                }
             })))
             .child(
                 icon_button("small-close", "x", "Stop the episode")
@@ -430,6 +480,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_keyboard_never_counts_as_turning_the_phone() {
+        let upright = Held::default().now(480., 1000., false);
+        let typing = upright.now(480., 470., true);
+        assert!(!upright.sideways && !typing.sideways && !typing.now(480., 490., true).sideways);
+        assert!(typing.now(1000., 200., true).sideways);
+        assert!(upright.now(480., 400., false).sideways);
+    }
+
+    #[test]
     fn full_screen_works_on_a_screen_that_does_not_turn() {
         let asked = |sideways, fills| Some(Asked { sideways, fills });
         assert_eq!((fills(None, true), fills(None, false)), (true, false));
@@ -445,8 +504,9 @@ mod tests {
 
     #[test]
     fn the_picture_leaves_room_for_the_episodes() {
-        assert_eq!(picture_tall(393., 805., false), 221.);
-        assert_eq!(picture_tall(393., 805., true), 340.);
-        assert_eq!(picture_tall(700., 500., false), 300.);
+        assert_eq!(picture_tall(393., 805., Card::None), 221.);
+        assert_eq!(picture_tall(393., 805., Card::Usual), 340.);
+        assert_eq!(picture_tall(393., 805., Card::Tv), 480.);
+        assert_eq!(picture_tall(700., 500., Card::None), 300.);
     }
 }

@@ -15,7 +15,7 @@ use gpui_kit::component::scroll::Scrollbar;
 use super::assign::Assign;
 use super::keys::{ask_to_forget, open_folders, plays, scan};
 use super::list::{
-    Line, ROW, State, Under, episode_words, forget_words, heading, kind_of, picked_words, quality, under_name,
+    Line, State, Under, episode_words, forget_words, heading, kind_of, picked_words, quality, under_name,
 };
 use super::{LocalFiles, PICKING};
 use crate::frame::CloseTop;
@@ -29,15 +29,14 @@ use crate::parts::empty::{BROKEN, empty};
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::rows::episode::tick_box;
-use crate::parts::settle::{arrives, slot};
-use crate::parts::{BAR, NARROW, Space, icon, ring_inside, tip, toast};
+use crate::parts::settle::{arrives, settle, slot};
+use crate::parts::{BAR, NARROW, Space, icon, on_phone, ring_inside, tip, toast};
 use crate::rules::activity::size;
 use crate::rules::storage::{file_row, no_files_words};
 use crate::server::library::{LocalFile, LocalKind};
 use crate::state::places::Place;
 use crate::state::store::Look;
 
-const ASIDE: f32 = 16.;
 const GAP: f32 = 16.;
 const RISES: f32 = 12.;
 const HEADER: f32 = 36.;
@@ -63,9 +62,9 @@ fn measured(seat: &Seat) -> impl IntoElement + use<> {
     canvas(move |bounds, _, _| seat.set(bounds), |_, _, _, _| {}).absolute().inset_0()
 }
 
-fn mark(state: State, look: &Colours) -> AnyElement {
+fn mark(state: State, look: &Colours, worded: bool) -> AnyElement {
     let ink = match state {
-        State::Matched => look.muted,
+        State::Matched | State::Waiting => look.muted,
         State::NoNumber | State::Unmatched => look.wait,
         State::Missing => look.bad,
     };
@@ -76,7 +75,7 @@ fn mark(state: State, look: &Colours) -> AnyElement {
         .small_words()
         .text_color(ink)
         .child(icon(state.icon()).size(u(16.)).text_color(ink))
-        .child(div().min_w_0().truncate().child(state.words()))
+        .when(worded, |all| all.child(div().min_w_0().truncate().child(state.words())))
         .into_any_element()
 }
 
@@ -210,8 +209,9 @@ impl LocalFiles {
     fn free_under(&self, at: usize) -> Option<f32> {
         let far = |at: usize| self.roll.lines.get(at).map(|line| self.moves.at(&self.key_of(line)).0);
         let more = far(at + 1)? - far(at)?;
-        let (opens, closes) = (more < 0. && self.roll.tall(at) > ROW, more > 0. && self.left_at(at).is_some());
-        (opens || closes).then(|| (self.roll.tall(at) + more).max(ROW) - 4.)
+        let row = self.row_tall();
+        let (opens, closes) = (more < 0. && self.roll.tall(at) > row, more > 0. && self.left_at(at).is_some());
+        (opens || closes).then(|| (self.roll.tall(at) + more).max(row) - 4.)
     }
 
     fn left_at(&self, at: usize) -> Option<&Entity<Assign>> {
@@ -315,12 +315,13 @@ impl LocalFiles {
         let id = file.id;
         let told = file_row(file);
         let (apart, all) = (self.shows_apart(), self.all_apart());
-        let state = State::of(file);
+        let local = self.folders.data(cx);
+        let state = State::of(file, local.as_deref().is_some_and(|local| local.titles_pending));
         let open = self.open_for(id).cloned();
         let left = self.left.as_ref().filter(|left| left.file == id).map(|left| left.view.clone());
         let here = self.by_keys && self.at == Some(id);
         let name = SharedString::from(told.name.clone());
-        let local = self.folders.data(cx);
+        let small = self.width() < NARROW;
         let under = match (apart, all) {
             (_, true) => Under::Folder(local.as_deref().map_or(&[][..], |local| &local.roots[..])),
             (true, _) => Under::Quality,
@@ -346,7 +347,10 @@ impl LocalFiles {
             )),
         );
         let play = if open.is_some() { None } else { self.play_button(file, told.play, told.note) };
-        let act = play.unwrap_or_else(|| change.into_any_element());
+        let act = play.unwrap_or_else(|| match state {
+            State::Waiting if open.is_none() => div().into_any_element(),
+            _ => change.into_any_element(),
+        });
         let fixed = |width: f32| div().flex_none().w(u(width)).min_w_0().small_words().text_color(look.muted);
         let picked = self.picked.on.then(|| self.picked.has(&id));
         let over = look.hover_row;
@@ -358,7 +362,7 @@ impl LocalFiles {
             .when_some(picked, |row, on| row.aria_selected(on))
             .when(here, |row| row.aria_active_descendant().shadow(ring_inside(look)))
             .w_full()
-            .h(u(ROW - 4.))
+            .h(u(self.row_tall() - 4.))
             .px(u(12.))
             .flex()
             .items_center()
@@ -385,7 +389,7 @@ impl LocalFiles {
                             .id("name")
                             .label_words()
                             .text_color(look.text)
-                            .truncate()
+                            .map(|name| if small { name.line_clamp(2).text_ellipsis() } else { name.truncate() })
                             .tooltip(tip(tip_words))
                             .child(name),
                     )
@@ -397,7 +401,10 @@ impl LocalFiles {
                             .small_words()
                             .text_color(look.muted)
                             .when(state != State::Matched, |line| {
-                                line.child(div().flex_none().child(mark(state, look)))
+                                line.child(div().flex_none().child(mark(state, look, !small || under.is_empty())))
+                            })
+                            .when(!under.is_empty() && state != State::Matched && !small, |line| {
+                                line.child(div().flex_none().child("·"))
                             })
                             .when(!under.is_empty(), |line| {
                                 line.child(div().flex_1().min_w_0().truncate().child(under))
@@ -430,7 +437,7 @@ impl LocalFiles {
 
     fn asks_for_a_folder(&self, cx: &App) -> bool {
         let none = self.loaded() && self.files.is_empty() && !self.more_there();
-        none && !self.others_there(cx) && !self.scanning && self.host(cx)
+        none && !on_phone() && !self.others_there(cx) && !self.scanning && self.host(cx)
     }
 
     fn nothing(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -453,7 +460,7 @@ impl LocalFiles {
             let away = self.failed || matches!(seen, Some(Look::Away));
             if !away && !matches!(seen, Some(Look::Failed(_))) {
                 let above = if self.shows_apart() { HEADER } else { 0. };
-                let rows = skeleton("loading").rows(ROW, (0., 0.), 10);
+                let rows = skeleton("loading").rows(self.row_tall(), (0., 0.), 10);
                 return div().pt(u(above)).child(rows).into_any_element();
             }
             let line = if away { "Yoru isn't answering." } else { "Something went wrong while loading." };
@@ -528,13 +535,14 @@ impl LocalFiles {
                     .whitespace_nowrap()
                     .child(words),
             )
-            .child(button("select-all", "Select all").plain().on_click(cx.listener(|page, _, _, cx| {
-                let ids = page.ids();
-                page.picked.all(&ids);
-                page.rebuild(cx);
-            })))
+            .child(button("select-all", "Select all").plain().busy(self.taking_all).on_click(cx.listener(
+                |page, _, _, cx| {
+                    page.take_all(cx);
+                },
+            )))
             .when(count > 0, |bar| {
                 bar.child(button("clear-selection", "Clear").plain().on_click(cx.listener(|page, _, _, cx| {
+                    page.taking_all = false;
                     page.picked.clear();
                     page.rebuild(cx);
                 })))
@@ -579,7 +587,6 @@ impl Render for LocalFiles {
             self.at = self.first_file();
         }
         let space = Space::of(window);
-        let page = look::of(cx).page;
         let stale = self.not_refreshed(cx).map(|away| {
             let words = if away {
                 "Yoru can't be reached. This is how your files were the last time."
@@ -593,11 +600,16 @@ impl Render for LocalFiles {
         let waits = !self.failed && !matches!(first, Some(Look::Away | Look::Failed(_)));
         let spoken = if self.scanning { "Scanning your folders" } else { "" };
         let body = self.body(cx);
+        let listed = self.loaded() && (!self.files.is_empty() || self.more_there());
+        let edge = if listed { space.class.side() } else { 0. };
+        let folded = self.tuck.on;
+        let top = div().when(!folded, |top| {
+            top.child(self.head(window, cx)).when(self.loaded() || waits, |all| all.child(self.tools(cx)))
+        });
         div()
             .id("local-page")
             .absolute()
             .inset_0()
-            .bg(page)
             .track_focus(&self.focus)
             .on_action(cx.listener(|page, _: &CloseTop, window, cx| page.escape(window, cx)))
             .on_key_down(cx.listener(Self::key))
@@ -609,11 +621,12 @@ impl Render for LocalFiles {
                     .pr(u(space.class.side()))
                     .flex()
                     .flex_col()
-                    .child(self.head(window, cx))
-                    .when(self.loaded() || waits, |all| all.child(self.tools(cx)))
+                    .child(
+                        div().relative().flex_none().child(self.roll.glide.wheel()).child(settle("top", folded, top)),
+                    )
                     .child(div().flex_none().child(slot("stale", stale.map(|stale| div().pb(u(8.)).child(stale)))))
                     .children(self.header(cx))
-                    .child(div().flex_1().min_h_0().mr(u(-ASIDE)).child(body)),
+                    .child(div().flex_1().min_h_0().mr(u(-edge)).child(body)),
             )
             .children(self.bar(space, window, cx))
             .child(LiveRegion::new("local-spoken", spoken))

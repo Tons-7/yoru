@@ -17,8 +17,11 @@ func (s *Store) DownloadsStamp(ctx context.Context) string {
 		                         || '-' || coalesce(sum(attempts), 0)
 		                         || '-' || coalesce(sum(CASE state WHEN 'pending' THEN 1 WHEN 'active' THEN 1000
 		                                                WHEN 'paused' THEN 1000000 ELSE 1000000000 END), 0)
-		                         || '-' || coalesce(max(queued_at), 0) FROM download_queue)
-		       || '/' || (SELECT count(*) || '-' || coalesce(sum(anime_id * 1000 + episode), 0) FROM release_wait)`)
+		                         || '-' || coalesce(sum((queued_at % 1000003) * (anime_id * 1000 + episode)), 0)
+		                  FROM download_queue)
+		       || '/' || (SELECT count(*) || '-' || coalesce(sum(anime_id * 1000 + episode), 0) FROM release_wait)
+		       || '/' || (SELECT count(*) || '-' || coalesce(sum(anime_id * 1000 + episode), 0)
+		                         || '-' || coalesce(sum(start_at), 0) FROM download_later)`)
 }
 
 func (s *Store) DetailsStamp(ctx context.Context) string {

@@ -8,7 +8,7 @@ use gpui_kit::TestSupportExt as _;
 use crate::look::{self, Class, Look, Words, u};
 use crate::nav::{self, Spot, Top};
 use crate::pages::Page;
-use crate::pages::notices::strip::Track;
+use crate::pages::notices::strip::{Back, Track};
 use crate::parts::button::button;
 use crate::parts::card::Tone;
 use crate::parts::controls::{notice, skeleton};
@@ -26,7 +26,10 @@ use crate::state::tabs::{How, Scroll};
 use crate::state::undo;
 
 const REFRESH_FAILED: &str = "Couldn't refresh. You see what was loaded before.";
-const EMPTY: (&str, &str) = ("Nothing watched yet", "Your hours, genres and studios show up here as you watch.");
+const EMPTY: (&str, &str) = (
+    "Nothing watched in Yoru yet",
+    "Hours, genres and studios count what you play here, not what your list had before.",
+);
 const MONTHS: &str = "The last 12 months";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +44,7 @@ pub struct Statistics {
     stats: Watch<Ask>,
     picked: Option<usize>,
     track: Track,
-    back_to: Option<f32>,
+    back_to: Back,
     focus: FocusHandle,
 }
 
@@ -147,7 +150,7 @@ impl Statistics {
             stats: watch(Ask, cx),
             picked: None,
             track: Track::new(cx.entity_id()),
-            back_to: (back < 0.).then_some(back),
+            back_to: Back::to(back),
             focus: cx.focus_handle(),
         }
     }
@@ -268,16 +271,10 @@ impl Statistics {
             .into_any_element()
     }
 
-    fn follow_scroll(&mut self, ready: bool, cx: &mut Context<Self>) {
-        if let Some(back) = self.back_to
-            && ready
-            && self.track.reaches(back)
-        {
-            self.track.place(back);
-            self.back_to = None;
-        }
+    fn follow_scroll(&mut self, ready: bool, window: &Window, cx: &mut Context<Self>) {
+        self.track.come_back(&mut self.back_to, ready, window);
         let offset = self.track.offset();
-        let (spot, waits) = (self.spot, self.back_to.is_some());
+        let (spot, waits) = (self.spot, self.back_to.waits());
         cx.defer(move |cx| {
             spot.top(Top { stage: false, scrolled: offset < 0. }, cx);
             if !waits {
@@ -404,7 +401,7 @@ impl Render for Statistics {
         let space = Space::of(window);
         let got = self.stats.look(cx);
         let stats = got.data().cloned();
-        self.follow_scroll(stats.is_some(), cx);
+        self.follow_scroll(stats.is_some(), window, cx);
         let view = cx.entity();
         let again = || {
             let view = view.clone();

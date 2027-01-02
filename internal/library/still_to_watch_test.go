@@ -78,7 +78,7 @@ func TestAFullDriveIsNamedWhenAnEpisodeCannotLoad(t *testing.T) {
 		50 << 30: "the download drive can't be written to",
 	} {
 		if filepath.VolumeName(dir) == "" {
-			want = "the download drive can't be written to"
+			want = strings.Replace(want, "drive  on the PC", "the drive with the episodes", 1)
 		}
 		freeSpace = func(string) (int64, string, error) { return free, "", nil }
 		if err := namingDrive(notDelivered(5, false, []error{disk}, 0), dir, 5); !strings.Contains(err.Error(), want) {

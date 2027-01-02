@@ -110,7 +110,9 @@ async fn place(bus: &Connection) -> zbus::Result<Proxy<'static>> {
 async fn look(bus: &Connection) -> zbus::Result<Comfort> {
     let wanted = [LOOK, GNOME, GNOME_EASE, KDE];
     let settings: Settings = place(bus).await?.call("ReadAll", &(wanted.as_slice(),)).await?;
-    Ok(read(&settings))
+    let told = read(&settings);
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty());
+    Ok(if wayland { told } else { Comfort { text: usual().text, ..told } })
 }
 
 pub fn follow(read: fn() -> Comfort) -> io::Result<(Follower, News<Comfort>)> {

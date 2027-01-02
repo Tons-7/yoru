@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"fmt"
 	"log/slog"
 	"math"
 	"sync"
@@ -13,7 +14,10 @@ type Watching struct {
 	Cover, Link        string
 	Position, Duration float64
 	Paused             bool
+	Friends            int
 }
+
+const pausedPicture = "https://raw.githubusercontent.com/Tons-7/yoru/main/docs/discord-paused.png"
 
 var idleClear = 45 * time.Second
 
@@ -204,7 +208,7 @@ func (p *Presence) step() {
 func (p *Presence) same(c *card) bool {
 	o := p.want
 	if o == nil || o.w.Title != c.w.Title || o.w.Episode != c.w.Episode || o.w.Paused != c.w.Paused ||
-		(o.w.Duration > 0) != (c.w.Duration > 0) {
+		o.w.Friends != c.w.Friends || (o.w.Duration > 0) != (c.w.Duration > 0) {
 		return false
 	}
 	return c.w.Paused || math.Abs(o.start.Sub(c.start).Seconds()) < drift.Seconds()
@@ -224,21 +228,29 @@ func (p *Presence) resetIdle(paused bool) {
 func (c *card) activity() map[string]any {
 	w := c.w
 	state := w.Episode
+	switch {
+	case w.Friends == 1:
+		state += " · with a friend"
+	case w.Friends > 1:
+		state += fmt.Sprintf(" · with %d friends", w.Friends)
+	}
+	assets := map[string]any{"large_image": "yoru", "large_text": "Yoru"}
+	if w.Cover != "" {
+		assets = map[string]any{
+			"large_image": w.Cover, "large_text": fit(w.Title),
+			"small_image": "yoru", "small_text": "Yoru",
+		}
+	}
 	if w.Paused {
-		state = "Paused · " + w.Episode
+		state = "Paused · " + state
+		assets["small_image"], assets["small_text"] = pausedPicture, "Paused"
 	}
 	a := map[string]any{
 		"type":                3,
 		"status_display_type": 2,
 		"details":             fit(w.Title),
 		"state":               fit(state),
-		"assets": map[string]any{
-			"large_image": w.Cover, "large_text": fit(w.Title),
-			"small_image": "yoru", "small_text": "Yoru",
-		},
-	}
-	if w.Cover == "" {
-		a["assets"] = map[string]any{"large_image": "yoru", "large_text": "Yoru"}
+		"assets":              assets,
 	}
 	if !w.Paused && w.Duration > 0 {
 		a["timestamps"] = map[string]any{
@@ -247,6 +259,10 @@ func (c *card) activity() map[string]any {
 		}
 	}
 	if w.Link != "" {
+		a["details_url"] = w.Link
+		if w.Cover != "" {
+			assets["large_url"] = w.Link
+		}
 		a["buttons"] = []map[string]any{{"label": "View on AniList", "url": w.Link}}
 	}
 	return a

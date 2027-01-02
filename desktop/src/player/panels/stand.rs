@@ -1,14 +1,18 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{AnyWindowHandle, Context, Entity, FocusHandle, TestAppContext, Window, div, point, px, size};
+use gpui::{
+    AnyWindowHandle, Context, Entity, FocusHandle, InputEvent as _, MouseMoveEvent, Pixels, ScrollDelta, ScrollEvent,
+    TestAppContext, Window, div, point, px, size,
+};
 use gpui_kit::test::TestWindowExt;
 
 use super::*;
 use crate::look::Taste;
 use crate::nav;
-use crate::parts::layers::{self, Layers};
+use crate::parts::layers::{self, Layers, Question};
 use crate::server::room_board::{Event, News, Status};
 use crate::server::rooms::{Member, Room, RoomState};
 use crate::server::{Client, Place};
@@ -103,7 +107,7 @@ impl<'a> Lab<'a> {
         };
         self.desk.update(self.cx, |desk, cx| {
             desk.tell(tracks, Facts { height: 1080, fps: 23.976, ..Facts::default() }, cx);
-            desk.moves(Moment { position: 100., length: 1440., playing: true, ..Moment::default() }, cx);
+            desk.moves(Moment { position: 100., length: 1440., playing: true, ready: true, ..Moment::default() }, cx);
         });
     }
 
@@ -178,6 +182,28 @@ fn panels_open_one_at_a_time_and_close_with_escape(cx: &mut TestAppContext) {
     assert!(lab.there("panel") && !lab.there("audio-dub"));
     lab.press("escape");
     assert!(!lab.there("panel"));
+}
+
+#[gpui::test]
+fn tab_reaches_the_other_button_of_a_question(cx: &mut TestAppContext) {
+    let mut lab = Lab::new(cx);
+    let done = Rc::new(RefCell::new(false));
+    let told = done.clone();
+    lab.on(|_, window, cx| {
+        let question = Question {
+            title: "Delete?".into(),
+            words: "It is gone for good.".into(),
+            yes: "Delete".into(),
+            no: "Keep".into(),
+            red: true,
+        };
+        layers::ask(question, move |_, _| *told.borrow_mut() = true, window, cx);
+    });
+    lab.draw();
+    lab.on(|_, window, cx| layers::walk(window, cx, |window, cx| window.focus_next(cx)));
+    lab.draw();
+    lab.press("enter");
+    assert!(*done.borrow() && !lab.on(|_, window, cx| layers::any(window, cx)));
 }
 
 #[gpui::test]
@@ -342,6 +368,61 @@ fn another_episode_in_a_room_asks_first(cx: &mut TestAppContext) {
     lab.click("stray-back");
     let back = |order: &Do| matches!(order, Do::Open { pick, .. } if pick.episode == 3);
     assert!(lab.orders.borrow().iter().any(back));
+}
+
+#[gpui::test]
+fn the_emoji_picker_stands_any_hovering(cx: &mut TestAppContext) {
+    let mut lab = Lab::new(cx);
+    lab.cx.update(|cx| cx.set_reduce_motion(false));
+    lab.in_a_room(true, (7, 3));
+    let say = |lab: &mut Lab, id: i64| {
+        let said = format!(r#"{{"type":"chat","from":"Mia","member":"mia","text":"hi","id":{id}}}"#);
+        let news = News::Event(serde_json::from_str(&said).unwrap(), None);
+        lab.cx.update(|cx| room::session(cx).update(cx, |session, cx| session.hear(news, cx)));
+    };
+    let mut seed = 7_u64;
+    let mut any = move |below: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    for round in 0..12 {
+        say(&mut lab, round + 1);
+        for _ in 0..8 {
+            lab.cx.executor().advance_clock(Duration::from_millis(100));
+            lab.draw();
+        }
+        lab.click("emoji");
+        let (all, kinds) = lab.on(|_, window, _| {
+            let [first, last] = [0_usize, 7].map(|part| window.find(("emoji-part", part)).bounds());
+            (window.find("emoji-picker").bounds(), first.union(&last))
+        });
+        for _ in 0..400 {
+            let place = if any(3) > 0 { kinds } else { all };
+            let part = |from: Pixels, long: Pixels, at: u64| from + long * (at as f32 / 1000.);
+            let position = point(
+                part(place.left() - px(20.), place.size.width + px(40.), any(1000)),
+                part(place.top() - px(20.), place.size.height + px(40.), any(1000)),
+            );
+            let wheel = point(px(0.), px(any(600) as f32 - 300.));
+            let (what, part_number) = (any(20), any(8));
+            lab.on(|_, window, cx| {
+                let event = match what {
+                    0 => ScrollEvent { position, delta: ScrollDelta::Pixels(wheel), ..Default::default() }
+                        .to_platform_input(),
+                    _ => MouseMoveEvent { position, ..Default::default() }.to_platform_input(),
+                };
+                window.dispatch_event(event, cx);
+            });
+            match what {
+                1 => say(&mut lab, round + 100),
+                2 => lab.on(|_, window, cx| window.click(("emoji-part", part_number as usize), cx)),
+                _ => {}
+            }
+            lab.cx.executor().advance_clock(Duration::from_millis([4, 16, 40, 600][any(4) as usize]));
+            lab.cx.run_until_parked();
+        }
+        lab.close_top();
+    }
 }
 
 #[gpui::test]

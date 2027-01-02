@@ -31,8 +31,11 @@
 #else
 #define HARD_FORMAT AV_PIX_FMT_VAAPI
 #define HARD_DEVICE AV_HWDEVICE_TYPE_VAAPI
+#define FIRST_NODE 128
+#define MOST_NODES 4
 #endif
 
+#define MOST_FAILURES 8
 #define EXTRA_SURFACES 8
 #define KEPT 48
 #define LAST_SECOND 1e9
@@ -60,6 +63,7 @@ struct yv_decoder {
     int32_t on_chip;
     int32_t wants_key;
     int32_t proven;
+    int32_t failures;
     AVPacket *kept[KEPT];
     int kept_count;
     int kept_sent;
@@ -238,7 +242,8 @@ int yv_read(yv_media *media, yv_packet **out, int *stream, char *why, int room) 
     AVPacket *packet = av_packet_alloc();
     if (!packet) return say("out of memory", why, room);
     int code = av_read_frame(media->format, packet);
-    while (code >= 0 && media->format->streams[packet->stream_index]->discard >= AVDISCARD_ALL) {
+    while (code >= 0 && (media->format->streams[packet->stream_index]->discard >= AVDISCARD_ALL ||
+                         (packet->size <= 0 && !packet->side_data_elems))) {
         av_packet_unref(packet);
         code = av_read_frame(media->format, packet);
     }
@@ -322,8 +327,16 @@ double yv_packet_at(const yv_media *media, const yv_packet *packet) {
     return at * av_q2d(media->format->streams[packet->stream_index]->time_base) - start / (double)AV_TIME_BASE;
 }
 
+double yv_packet_lasts(const yv_media *media, const yv_packet *packet) {
+    return packet->duration > 0 ? packet->duration * av_q2d(media->format->streams[packet->stream_index]->time_base) : 0;
+}
+
 int yv_packet_size(const yv_packet *packet) {
     return packet->size;
+}
+
+int yv_packet_key(const yv_packet *packet) {
+    return (packet->flags & AV_PKT_FLAG_KEY) != 0;
 }
 
 void yv_packet_free(yv_packet *packet) {
@@ -354,7 +367,15 @@ static AVBufferRef *share_device(void *device) {
 #else
     (void)device;
     AVBufferRef *ref = NULL;
-    return av_hwdevice_ctx_create(&ref, HARD_DEVICE, NULL, NULL, 0) < 0 ? NULL : ref;
+    if (av_hwdevice_ctx_create(&ref, HARD_DEVICE, NULL, NULL, 0) >= 0) return ref;
+#if defined(__linux__) && !defined(__ANDROID__)
+    for (int node = FIRST_NODE; node < FIRST_NODE + MOST_NODES; node++) {
+        char name[32];
+        snprintf(name, sizeof name, "/dev/dri/renderD%d", node);
+        if (av_hwdevice_ctx_create(&ref, HARD_DEVICE, name, NULL, 0) >= 0) return ref;
+    }
+#endif
+    return NULL;
 #endif
 }
 
@@ -465,6 +486,7 @@ static int go_soft(yv_decoder *decoder) {
     if (fine) {
         made->pkt_timebase = decoder->codec->pkt_timebase;
         made->get_format = pick_format;
+        made->skip_frame = decoder->codec->skip_frame;
         made->thread_count = 0;
         fine = avcodec_open2(made, codec, NULL) >= 0;
     }
@@ -475,6 +497,14 @@ static int go_soft(yv_decoder *decoder) {
     }
     avcodec_free_context(&decoder->codec);
     decoder->codec = made;
+    return 1;
+}
+
+static int leave_hard(yv_decoder *decoder) {
+    if (!decoder->codec->hw_device_ctx || ++decoder->failures < MOST_FAILURES) return 0;
+    decoder->failures = 0;
+    if (!go_soft(decoder)) return 0;
+    decoder->wants_key = 1;
     return 1;
 }
 
@@ -509,6 +539,7 @@ int yv_send(yv_decoder *decoder, const yv_packet *packet) {
     int code = avcodec_send_packet(decoder->codec, packet);
     if (code < 0 && code != AVERROR(EAGAIN) && code != AVERROR_EOF && leave_chip(decoder)) return yv_send(decoder, packet);
     if (code == AVERROR(ENOSYS) && decoder->hard_only && go_soft(decoder)) code = avcodec_send_packet(decoder->codec, packet);
+    if (code < 0 && code != AVERROR(EAGAIN) && code != AVERROR_EOF && leave_hard(decoder)) return yv_send(decoder, packet);
     if (code == AVERROR(EAGAIN)) return YV_WAIT;
     if (code == AVERROR_EOF) return YV_END;
     if (blind && decoder->on_chip && code >= 0 && packet && decoder->kept_count < KEPT) {
@@ -534,7 +565,7 @@ int yv_receive(yv_decoder *decoder, yv_frame **out) {
     if (code < 0) {
         av_frame_free(&frame);
         if (code == AVERROR(EAGAIN)) return YV_WAIT;
-        if (code != AVERROR_EOF && leave_chip(decoder)) return YV_WAIT;
+        if (code != AVERROR_EOF && (leave_chip(decoder) || leave_hard(decoder))) return YV_WAIT;
         return code == AVERROR_EOF ? YV_END : YV_FAIL;
     }
     *out = frame;
@@ -544,6 +575,10 @@ int yv_receive(yv_decoder *decoder, yv_frame **out) {
 void yv_flush(yv_decoder *decoder) {
     drop_kept(decoder);
     avcodec_flush_buffers(decoder->codec);
+}
+
+void yv_hurry(yv_decoder *decoder, int hurries) {
+    decoder->codec->skip_frame = hurries ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
 }
 
 double yv_frame_at(const yv_decoder *decoder, const yv_frame *frame) {
@@ -627,14 +662,17 @@ static void look_at_light(const yv_decoder *decoder, const AVFrame *frame, yv_pi
     out->master_black = av_q2d(master->min_luminance);
 }
 
-int yv_look(const yv_decoder *decoder, yv_frame **held, yv_picture *out) {
+int yv_look(yv_decoder *decoder, yv_frame **held, yv_picture *out) {
     memset(out, 0, sizeof(*out));
     AVFrame *frame = *held;
     int ready = frame->format == HARD_FORMAT;
 #ifndef SHARED_PICTURES
     if (ready) {
         AVFrame *made = brought_home(frame);
-        if (!made) return YV_FAIL;
+        if (!made) {
+            leave_hard(decoder);
+            return YV_FAIL;
+        }
         av_frame_free(&frame);
         frame = made;
         *held = made;
@@ -642,7 +680,7 @@ int yv_look(const yv_decoder *decoder, yv_frame **held, yv_picture *out) {
     ready = frame->format == AV_PIX_FMT_NV12 || frame->format == AV_PIX_FMT_P010LE;
 #endif
     if (!ready && !plain(frame->format)) {
-        AVFrame *made = made_plain((yv_decoder *)decoder, frame);
+        AVFrame *made = made_plain(decoder, frame);
         if (!made) return YV_FAIL;
         av_frame_free(&frame);
         frame = made;
@@ -684,6 +722,7 @@ int yv_look(const yv_decoder *decoder, yv_frame **held, yv_picture *out) {
         }
     }
     look_at_light(decoder, frame, out);
+    decoder->failures = 0;
     return YV_OK;
 }
 

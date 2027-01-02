@@ -17,6 +17,9 @@ hls.js, browser playback
     License text: https://www.apache.org/licenses/LICENSE-2.0
     Source: https://github.com/video-dev/hls.js
 
+The Go libraries inside yoru and the packages inside its web page follow the torrent
+engine's license, each with its own text.
+
 More credits are in the README: https://github.com/Tons-7/yoru#readme
 
 ----------------------------------------------------------------------

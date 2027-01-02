@@ -259,7 +259,13 @@ impl RenderOnce for TogglePill {
         let ring = ring(&look);
         let off = self.off.is_some();
         let next = !self.on;
-        let Face { fill, over, ink } = face(self.on, false, &look);
+        let empty = Face { fill: transparent_black(), over: look.hover_row, ink: look.body };
+        let Face { fill, over, ink } = if self.on { face(true, false, &look) } else { empty };
+        let edge = match (look.outline > 0., self.on) {
+            (true, _) => look.text,
+            (false, true) => transparent_black(),
+            (false, false) => look.edge,
+        };
         div()
             .id(self.id)
             .group("pill")
@@ -286,19 +292,19 @@ impl RenderOnce for TogglePill {
             .child(
                 div()
                     .h(u(FACE))
-                    .px(u(14.))
+                    .px(u(if self.on { 8.5 } else { 17. }))
                     .flex()
                     .items_center()
-                    .gap(u(6.))
+                    .gap(u(3.))
                     .rounded_full()
                     .bg(fill)
                     .border_1()
-                    .border_color(if look.outline > 0. { look.text } else { transparent_black() })
+                    .border_color(edge)
                     .label_words()
                     .whitespace_nowrap()
                     .text_color(ink)
                     .when(!off, |it| it.group_hover("pill", move |it| it.bg(over)))
-                    .when(self.on, |it| it.child(icon("check").size(u(16.)).text_color(ink)))
+                    .when(self.on, |it| it.child(icon("check").flex_none().size(u(14.)).text_color(ink)))
                     .child(self.words),
             )
             .test_support()

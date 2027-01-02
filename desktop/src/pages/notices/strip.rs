@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -17,6 +18,7 @@ const AROUND: f32 = 400.;
 const ABOVE: f32 = BAR + 12.;
 const BELOW: f32 = 24.;
 const LINE: f32 = 80.;
+const GROWS_FOR: Duration = Duration::from_millis(1500);
 
 fn one(window: &Window) -> f32 {
     f32::from(window.rem_size()) / 16.
@@ -48,6 +50,21 @@ pub fn stacked(heights: impl IntoIterator<Item = f32>) -> Vec<f32> {
     tops
 }
 
+pub struct Back {
+    to: Option<f32>,
+    since: Option<Instant>,
+}
+
+impl Back {
+    pub fn to(offset: f32) -> Self {
+        Self { to: (offset < 0.).then_some(offset), since: None }
+    }
+
+    pub fn waits(&self) -> bool {
+        self.to.is_some()
+    }
+}
+
 #[derive(Clone)]
 pub struct Track {
     scroll: ScrollHandle,
@@ -74,8 +91,18 @@ impl Track {
         self.scroll.set_offset(gpui::point(px(0.), px(offset)));
     }
 
-    pub fn reaches(&self, offset: f32) -> bool {
-        -f32::from(self.scroll.max_offset().y) <= offset + 1.
+    pub fn come_back(&self, back: &mut Back, ready: bool, window: &Window) {
+        let Some(to) = back.to.filter(|_| ready) else { return };
+        let most = -f32::from(self.scroll.max_offset().y);
+        let late = back.since.get_or_insert_with(Instant::now).elapsed() >= GROWS_FOR;
+        if self.offset() < -1. {
+            back.to = None;
+        } else if most <= to + 1. || late {
+            self.place(to.max(most));
+            back.to = None;
+        } else {
+            window.request_animation_frame();
+        }
     }
 
     pub fn to_top(&self, window: &mut Window, cx: &mut App) -> bool {

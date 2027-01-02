@@ -12,6 +12,7 @@ use super::downloads::{Row, Sections, episodes_in, size_in, visible_items};
 const GIGABYTE: i64 = 1 << 30;
 const LOW_SHARE: f64 = 0.1;
 const LOW_BYTES: i64 = 10 * GIGABYTE;
+const ENOUGH_BYTES: i64 = 3 * LOW_BYTES;
 const BUDGETS: [i64; 5] = [5, 10, 20, 40, 80];
 const DAY: i64 = 86_400_000;
 const NAMED: usize = 3;
@@ -56,7 +57,7 @@ impl Space<'_> {
             return None;
         }
         let short_of = |free: i64| match total {
-            Some(total) => (free as f64 / total as f64) < LOW_SHARE,
+            Some(total) => free < ENOUGH_BYTES && (free as f64 / total as f64) < LOW_SHARE,
             None => free < LOW_BYTES,
         };
         let low = self.short.is_some() || free.is_some_and(short_of);
@@ -68,7 +69,7 @@ impl Space<'_> {
             line: if away { self.away_words().into() } else { self.line(used, on_disk.is_some(), free, low) },
             low: low || away,
             bar: free.filter(|_| whole > 0).map(|_| (share(used), share(other))),
-            can_free: !self.sections.finished.is_empty(),
+            can_free: free_rows(self.sections).iter().any(FreeRow::enabled),
         })
     }
 
@@ -89,13 +90,17 @@ impl Space<'_> {
             (true, false) => "Nothing from Yoru yet".into(),
         };
         let Some(free) = free else { return format!("{yoru} {place}") };
-        let free = format!("{} free {place}", size(free));
         if !low {
-            return joined([yoru, free], " · ");
+            return joined([yoru, format!("{} free {place}", size(free))], " · ");
         }
+        let name = match drive {
+            None => capital(the_pc()),
+            Some(path) if path.starts_with('/') => "The drive".into(),
+            Some(drive) => capital(drive),
+        };
         let clearable = size_in(self.sections.finished.iter().filter(|row| !row.kept && !row.pinned));
         let clear = when(clearable > 0, || format!(" Clear episodes you didn't keep to free {}.", size(clearable)));
-        format!("Space is running low: {free}.{clear}")
+        format!("{name} is running low on space: {} free.{clear}", size(free))
     }
 }
 
@@ -145,14 +150,11 @@ pub fn free_rows(sections: &Sections) -> Vec<FreeRow> {
         rows: passing.clone(),
     }];
     let failed = sections.failed.iter().filter_map(|item| item.row());
-    let started: Vec<&Row> = [&sections.active, &sections.held, &sections.ahead, &sections.half]
-        .into_iter()
-        .flatten()
-        .chain(failed)
-        .collect();
+    let started: Vec<&Row> =
+        [&sections.held, &sections.ahead, &sections.half].into_iter().flatten().chain(failed).collect();
     let stays = |row: &&Row| row.kept || row.pinned;
-    let staying: BTreeSet<&str> =
-        started.iter().copied().chain(finished).filter(stays).map(|row| row.info_hash.as_str()).collect();
+    let held_back = started.iter().copied().chain(finished).filter(stays).chain(&sections.active);
+    let staying: BTreeSet<&str> = held_back.map(|row| row.info_hash.as_str()).collect();
     let goes = |row: &&Row| !staying.contains(row.info_hash.as_str());
     let mut whole: Vec<Row> = started.into_iter().filter(goes).cloned().collect();
     if !whole.is_empty() {
@@ -201,7 +203,7 @@ pub fn cleared_words(cleared: &Cleared) -> Result<String, String> {
 }
 
 pub const TIDY_CHOICES: [(Remove, &str); 3] =
-    [(Remove::Never, "Off"), (Remove::Now, "Right after watching"), (Remove::KeepTwo, "Once two more are watched")];
+    [(Remove::Never, "Leave it"), (Remove::KeepTwo, "After two"), (Remove::Now, "Right away")];
 
 pub fn asks_before_tidy(from: Remove, to: Remove) -> bool {
     to != Remove::Never && (from == Remove::Never || (from == Remove::KeepTwo && to == Remove::Now))
@@ -494,13 +496,13 @@ pub fn release_row(release: &Release, current: &str, downloading: bool) -> Relea
     }
 }
 
-pub fn picker_heading(episode: i64, downloading: bool) -> String {
-    let then = if downloading {
-        "Picking one downloads it instead of the current release."
-    } else {
-        "Picking one plays it now and keeps it for this episode."
+pub fn picker_heading(episode: i64, film: bool, downloading: bool) -> String {
+    let then = match (downloading, film) {
+        (true, _) => "Picking one downloads it instead of the current release.",
+        (_, true) => "Picking one plays it now and keeps it for this film.",
+        _ => "Picking one plays it now and keeps it for this episode.",
     };
-    format!("Episode {episode} · best first. {then}")
+    if film { format!("Best first. {then}") } else { format!("Episode {episode} · best first. {then}") }
 }
 
 pub fn pick_only_closes(row: &ReleaseRow, downloading: bool) -> bool {
@@ -721,6 +723,36 @@ mod tests {
 
     fn text(value: &str) -> String {
         value.to_string()
+    }
+
+    #[test]
+    fn a_big_drive_with_room_is_not_running_low() {
+        let (hidden, sections) = (BTreeSet::new(), Sections::default());
+        let card = |free: i64, total: i64| {
+            let drive = text("C:");
+            let (free_bytes, total_bytes) = (Some(free * GIGABYTE), Some(total * GIGABYTE));
+            let cache = Cache { drive, free_bytes, total_bytes, ..Cache::default() };
+            let (hidden, sections) = (&hidden, &sections);
+            Space { cache: Some(&cache), items: None, hidden, sections, short: None, host: true }.card().unwrap()
+        };
+        assert!(!card(42, 500).low && !card(180, 2000).low && !card(20, 128).low);
+        let low = card(8, 500);
+        assert!(low.low);
+        assert_eq!(low.line, "C: is running low on space: 8.0 GB free.");
+    }
+
+    #[test]
+    fn what_downloads_now_is_not_offered_to_clear() {
+        let row = |hash: &str| Row {
+            download: Download { info_hash: text(hash), bytes_on_disk: 100, total_bytes: 200, ..Download::default() },
+            ..Row::default()
+        };
+        let running = Sections { active: vec![row("a")], ..Sections::default() };
+        assert!(free_rows(&running).iter().all(|row| row.kind != FreeKind::Unfinished));
+        let both = Sections { active: vec![row("a")], held: vec![row("a"), row("b")], ..Sections::default() };
+        let all = free_rows(&both);
+        let left = all.iter().find(|row| row.kind == FreeKind::Unfinished).unwrap();
+        assert_eq!(left.rows.iter().map(|row| row.info_hash.as_str()).collect::<Vec<_>>(), ["b"]);
     }
 
     #[test]

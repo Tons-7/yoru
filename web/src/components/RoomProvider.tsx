@@ -57,7 +57,7 @@ export function RoomProvider({ children }: { children: ReactNode }) {
   }, [together])
   const act = room.act
   const leave = useCallback(() => {
-    void act('leave').catch(() => {})
+    void act('leave').catch(() => setTimeout(() => void act('leave').catch(() => {}), 4000))
     drop()
   }, [act, drop])
   const attach = useCallback(() => {

@@ -30,8 +30,6 @@ const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Frid
 const SEASONS: [&str; 4] = ["WINTER", "SPRING", "SUMMER", "FALL"];
 const UNDATED: i64 = i64::MAX;
 
-pub const ALERTS_SHOWN: usize = 8;
-
 #[derive(Clone, Debug)]
 pub struct Clock {
     pub now_millis: i64,
@@ -60,6 +58,10 @@ fn month_day(date: Date) -> String {
 
 fn month_year(date: Date) -> String {
     format!("{} {}", &month(date)[..3], date.year())
+}
+
+pub fn month_name(date: Date) -> String {
+    format!("{} {}", month(date), date.year())
 }
 
 fn days_between(from: Date, to: Date) -> i64 {
@@ -170,6 +172,37 @@ impl Clock {
 
     pub fn when_past(&self, unix: i64) -> String {
         if self.just_now(unix) { "just now".into() } else { self.when(unix) }
+    }
+
+    pub fn moment(&self, date: Date, minute: i64) -> i64 {
+        let (hour, minute) = ((minute / 60) as i8, (minute % 60) as i8);
+        self.zone.to_timestamp(date.at(hour, minute, 0, 0)).map_or(0, |at| at.as_second())
+    }
+
+    pub fn minute(&self, unix: i64) -> i64 {
+        let at = self.local(unix);
+        i64::from(at.hour()) * 60 + i64::from(at.minute())
+    }
+
+    pub fn planned_day(&self, date: Date) -> String {
+        format!("{}, {}", weekday(date), month_day(date))
+    }
+
+    pub fn planned_on(&self, unix: i64) -> String {
+        let on = if self.days_ahead(unix) > 1 { "on " } else { "" };
+        format!("{on}{}", self.planned(unix))
+    }
+
+    pub fn planned(&self, unix: i64) -> String {
+        let day = match self.days_ahead(unix) {
+            0 => "today".into(),
+            1 => "tomorrow".into(),
+            _ => {
+                let date = self.date(unix);
+                format!("{}, {}", &weekday(date)[..3], month_day(date))
+            }
+        };
+        format!("{day} at {}", self.time(unix))
     }
 
     pub fn day_and_time(&self, unix: i64) -> String {
@@ -529,6 +562,15 @@ pub fn day_name(day: &Day, today: Option<&str>, short: bool) -> String {
     }
 }
 
+fn day_number(day: &Day) -> i64 {
+    day.date.get(8..).and_then(|text| text.parse().ok()).unwrap_or(0)
+}
+
+pub fn day_short(day: &Day, today: Option<&str>) -> String {
+    let name = day_name(day, today, true);
+    if day.today || day.missing { name } else { format!("{name} {}", day_number(day)) }
+}
+
 pub fn day_date(date: &str) -> String {
     date.parse().map_or_else(|_| date.to_string(), month_day)
 }
@@ -574,14 +616,15 @@ pub struct WeekDay {
 }
 
 pub fn week_day(day: &Day, today: Option<&str>, mine: bool, clock: &Clock) -> WeekDay {
-    let number = day.date.get(8..).and_then(|text| text.parse::<i64>().ok()).unwrap_or(0);
+    let number = day_number(day);
     let short: String = day.weekday.chars().take(3).collect();
     let empty = match (day.items.is_empty(), day.missing, mine) {
         (false, ..) => None,
         (_, true, _) => Some("Couldn't load this day."),
-        (_, _, true) => Some("Nothing from your list."),
+        (_, _, true) => None,
         _ => Some("Nothing airs."),
     };
+    let nothing_own = mine && day.items.is_empty() && !day.missing;
     let ahead = day.items.iter().position(|it| it.airing_at > clock.now()).unwrap_or(day.items.len());
     WeekDay {
         heading: if day.today {
@@ -589,9 +632,9 @@ pub fn week_day(day: &Day, today: Option<&str>, mine: bool, clock: &Clock) -> We
         } else {
             format!("{} {number}", day_name(day, today, true))
         },
-        count: day_count(day, "Couldn't load"),
+        count: if nothing_own { "Nothing".into() } else { day_count(day, "Couldn't load") },
         empty,
-        now_line: (day.today && empty.is_none()).then_some(ahead),
+        now_line: (day.today && !day.items.is_empty()).then_some(ahead),
     }
 }
 
@@ -910,6 +953,20 @@ mod tests {
         assert_eq!(clock.midnight(clock.today()), at("2026-03-28T22:00:00Z"));
         assert_eq!(clock.day(at("2026-03-28T21:59:00Z")), "Yesterday");
         assert_eq!(clock.day(at("2026-03-30T20:59:00Z")), "Tomorrow");
+    }
+
+    #[test]
+    fn two_fridays_in_the_strip_are_told_apart() {
+        let day = |date: &str, weekday: &str, today: bool| Day {
+            date: date.into(),
+            weekday: weekday.into(),
+            today,
+            ..Day::default()
+        };
+        let short = |day: Day| day_short(&day, Some("2027-01-02"));
+        assert_eq!(short(day("2027-01-01", "Friday", false)), "Fri 1");
+        assert_eq!(short(day("2027-01-08", "Friday", false)), "Fri 8");
+        assert_eq!(short(day("2027-01-02", "Saturday", true)), "Today");
     }
 
     #[test]

@@ -34,6 +34,12 @@ func LoadSites(ctx context.Context, st *store.Store, cfg config.Config) (sites [
 	return sites, false, err
 }
 
+func unreadableSites(err error) bool {
+	var syntax *json.SyntaxError
+	var shape *json.UnmarshalTypeError
+	return errors.As(err, &syntax) || errors.As(err, &shape)
+}
+
 type siteView struct {
 	indexer.Site
 	Problem string `json:"problem,omitempty"`
@@ -42,9 +48,7 @@ type siteView struct {
 func (s *Server) sitesBody(ctx context.Context) (map[string]any, error) {
 	sites, saved, err := LoadSites(ctx, s.store, s.cfg)
 	if err != nil {
-		var syntax *json.SyntaxError
-		var shape *json.UnmarshalTypeError
-		if !errors.As(err, &syntax) && !errors.As(err, &shape) {
+		if !unreadableSites(err) {
 			return nil, err
 		}
 		s.log.Warn("saved release sites unreadable, showing the config list", "err", err)
@@ -75,6 +79,15 @@ func (s *Server) sitesList(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, body)
 }
 
+func siteAddress(typed string) string {
+	address := strings.TrimRight(strings.TrimSpace(typed), "/")
+	host, _, _ := strings.Cut(address, "/")
+	if !strings.Contains(address, "://") && strings.ContainsAny(host, ".:") {
+		return "https://" + address
+	}
+	return address
+}
+
 func cleanSites(in []indexer.Site) ([]indexer.Site, error) {
 	if len(in) > maxSites {
 		return nil, fmt.Errorf("at most %d sites", maxSites)
@@ -83,7 +96,7 @@ func cleanSites(in []indexer.Site) ([]indexer.Site, error) {
 	out := make([]indexer.Site, 0, len(in))
 	for _, site := range in {
 		site.Type = strings.ToLower(strings.TrimSpace(site.Type))
-		site.URL = strings.TrimRight(strings.TrimSpace(site.URL), "/")
+		site.URL = siteAddress(site.URL)
 		if _, err := indexer.Build(site.Type, site.URL, site.Adult); err != nil {
 			return nil, err
 		}
@@ -109,10 +122,17 @@ func (s *Server) saveSites(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	raw, _ := json.Marshal(sites)
-	if err := s.store.SetSetting(r.Context(), sitesKey, string(raw)); err != nil {
+	if err := s.keepSites(r.Context(), sites); err != nil {
 		s.fail(w, "save release sites", err)
 		return
+	}
+	s.sitesList(w, r)
+}
+
+func (s *Server) keepSites(ctx context.Context, sites []indexer.Site) error {
+	raw, _ := json.Marshal(sites)
+	if err := s.store.SetSetting(ctx, sitesKey, string(raw)); err != nil {
+		return err
 	}
 	if s.sites != nil {
 		s.sites.Set(sites)
@@ -127,7 +147,7 @@ func (s *Server) saveSites(w http.ResponseWriter, r *http.Request) {
 		s.jobs.Trigger("release-watch")
 	}
 	s.log.Info("release sites saved", "sites", len(sites))
-	s.sitesList(w, r)
+	return nil
 }
 
 const siteTestTimeout = 20 * time.Second

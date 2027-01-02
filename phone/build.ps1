@@ -1,7 +1,6 @@
 param(
     [ValidateSet('arm64', 'x86_64')]
     [string[]]$For = @('arm64'),
-    [switch]$Film,
     [switch]$Ship,
     [ValidatePattern('^\d{4}\.\d{1,2}\.\d{1,2}(\.\d)?$')]
     [string]$Version = '2026.1.1',
@@ -25,8 +24,10 @@ $key = if ($Ship) { $env:YORU_ANDROID_KEY } else { Join-Path $target 'debug.keys
 if ($Ship -and -not ($key -and (Test-Path $key) -and $env:YORU_ANDROID_KEY_PASS)) {
     throw 'A release needs YORU_ANDROID_KEY (the key file) and YORU_ANDROID_KEY_PASS.'
 }
-if ($Ship -and $Film) { throw 'The film test app is never a release.' }
-$apk = Join-Path $target ($(if ($For -contains 'arm64') { 'yoru-phone.apk' } else { 'yoru-emulator.apk' }))
+if ($Ship -and $KeepServer) { throw 'A release builds its own server.' }
+if ($Ship -and -not $PSBoundParameters.ContainsKey('Version')) { throw 'A release needs -Version.' }
+if ($Ship -and ($For -join ' ') -ne 'arm64') { throw 'A release is for arm64 phones only.' }
+$apk = Join-Path $target ($(if ($Ship) { 'yoru-phone.apk' } elseif ($For -contains 'arm64') { 'yoru-phone-debug.apk' } else { 'yoru-emulator.apk' }))
 $processors = @{
     arm64  = @{ Go = 'arm64'; Rust = 'aarch64-linux-android'; Folder = 'arm64-v8a' }
     x86_64 = @{ Go = 'amd64'; Rust = 'x86_64-linux-android'; Folder = 'x86_64' }
@@ -86,7 +87,6 @@ function Build-Library([string]$Name) {
     $arguments = 'build', '--release', '--offline', '--target', $processors[$Name].Rust
     $folder = Get-Ffmpeg $Name
     if (-not (Test-Path (Join-Path $folder 'lib'))) { throw "FFmpeg for $Name is missing. Make it with ffmpeg.sh." }
-    if ($Film) { $arguments += '--no-default-features', '--features', 'film' }
     $named = $env:YORU_APP_VERSION
     $env:YORU_FFMPEG = $folder
     if ($Ship) { $env:YORU_APP_VERSION = $Version }
@@ -151,13 +151,34 @@ function Build-Classes {
         '--output', $pack, $jar)
 }
 
+function Write-Notice([string]$File, [string]$Text) {
+    [IO.File]::WriteAllText($File, ($Text -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding $false))
+}
+
+function Copy-Licenses([string]$Folder) {
+    $ffmpeg = Get-Ffmpeg $For[0]
+    Copy-Item (Join-Path $yoru 'desktop/assets/fonts/*.txt') $Folder
+    Copy-Item (Join-Path $ffmpeg 'licenses/*') $Folder
+    foreach ($name in 'ffmpeg.sh', 'ffmpeg-10-bit.patch') { Copy-Item (Join-Path $phone $name) $Folder }
+    Write-Notice (Join-Path $Folder 'LICENSE.md') ([IO.File]::ReadAllText((Join-Path $yoru 'LICENSE.md')))
+    & (Join-Path $yoru 'scripts/server-licenses.ps1') -Out (Join-Path $Folder 'THIRD-PARTY.txt') -Target "android/$($processors[$For[0]].Go)"
+    & (Join-Path $yoru 'scripts/app-licenses.ps1') -Out (Join-Path $Folder 'THIRD-PARTY-APP.txt') -Target $processors[$For[0]].Rust
+
+    $about = [IO.File]::ReadAllText((Join-Path $ffmpeg 'include/libavutil/ffversion.h'))
+    $version = [regex]::Match($about, 'FFMPEG_VERSION "([^"]+)"').Groups[1].Value
+    if (-not $version) { throw 'The FFmpeg version is unknown.' }
+    Write-Notice (Join-Path $Folder 'FFmpeg source.txt') @"
+FFmpeg $version, from https://ffmpeg.org/releases/ffmpeg-$version.tar.xz
+It is changed by ffmpeg-10-bit.patch, which is beside this file. Its license is in FFmpeg.txt.
+
+Yoru uses it as separate files: libavcodec.so, libavformat.so, libavutil.so, libswresample.so and libswscale.so.
+To use your own build, make it with ffmpeg.sh, put the files in the lib folder of this app and sign the app again.
+ffmpeg.sh applies the patch and has every option.
+"@
+}
+
 function Build-Package {
-    $assets = New-Folder (Join-Path $pack 'assets')
-    $fonts = Join-Path $yoru 'desktop/assets/fonts'
-    $licenses = New-Folder (Join-Path $assets 'licenses')
-    Copy-Item (Join-Path $fonts '*.ttf') (New-Folder (Join-Path $assets 'fonts'))
-    Copy-Item (Join-Path $fonts '*.txt') $licenses
-    Copy-Item (Join-Path (Get-Ffmpeg $For[0]) 'licenses/*') $licenses
+    Copy-Licenses (New-Folder (Join-Path $pack 'assets/licenses'))
 
     $loose = Join-Path $stage 'loose.apk'
     $aligned = Join-Path $stage 'aligned.apk'
@@ -177,7 +198,9 @@ function Test-Package {
     $names = & jar --list --file $apk
     $wrong = $names | Where-Object { $_.Contains('\') }
     if ($wrong) { throw "The app has file names with a backslash: $($wrong -join ', ')" }
-    $needed = @('classes.dex', 'assets/fonts/inter-latin.ttf')
+    $needed = @('classes.dex')
+    $needed += 'LICENSE.md', 'THIRD-PARTY.txt', 'THIRD-PARTY-APP.txt', 'FFmpeg.txt', 'FFmpeg source.txt', 'ffmpeg.sh',
+        'ffmpeg-10-bit.patch' | ForEach-Object { "assets/licenses/$_" }
     foreach ($name in $For) {
         $folder = $processors[$name].Folder
         $needed += "lib/$folder/libyoru.so", "lib/$folder/libyoruphone.so"
@@ -203,4 +226,12 @@ Build-Resources
 Build-Classes
 Build-Package
 Test-Package
+if ($Ship) {
+    Remove-Item "$apk.commit" -ErrorAction SilentlyContinue
+    if (git -C $yoru status --porcelain -- cmd internal web desktop phone scripts go.mod go.sum LICENSE.md) {
+        Write-Warning 'There are uncommitted changes, so scripts/package.ps1 -Publish will refuse this app.'
+    } else {
+        [IO.File]::WriteAllText("$apk.commit", "$(git -C $yoru rev-parse HEAD) $Version`n")
+    }
+}
 Write-Output "$apk $([math]::Round((Get-Item $apk).Length / 1MB, 1)) MB"

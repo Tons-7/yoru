@@ -2,15 +2,18 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"yoru/internal/config"
 	"yoru/internal/owner"
@@ -104,6 +107,84 @@ func TestTheAppWithItsSecretIsTheOwner(t *testing.T) {
 	}
 }
 
+func TestThePhonePlaysWhatIsStillDownloading(t *testing.T) {
+	h, eng := watchHarnessWith(t)
+	h.server.owner = owner.Read("android", func(string) (string, bool) { return appSecret, true })
+	req := httptest.NewRequest("POST", "/api/watch/open", strings.NewReader(watchBody(eng.url, "")))
+	req.Host, req.RemoteAddr = "127.0.0.1:4321", "127.0.0.1:5555"
+	req.Header.Set(owner.Header, appSecret)
+	rec := httptest.NewRecorder()
+	h.handler.ServeHTTP(rec, req)
+	var out struct{ URL string }
+	if err := json.NewDecoder(rec.Body).Decode(&out); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("open answered %d: %v", rec.Code, err)
+	}
+	link, err := url.Parse(out.URL)
+	if err != nil || link.Host != "127.0.0.1:4321" || !strings.HasPrefix(link.Path, "/x/") {
+		t.Fatalf("the phone was sent to %q, where its engine refuses it", out.URL)
+	}
+	part := h.aside("GET", link.EscapedPath(), map[string]string{"Range": "bytes=4-7", owner.Header: appSecret})
+	if part.Code != http.StatusPartialContent || part.Body.String() != "4567" {
+		t.Errorf("the film: %d, %q", part.Code, part.Body.String())
+	}
+}
+
+func TestAnotherAppOnThePhonePlaysAHandedLink(t *testing.T) {
+	h, _ := phoneHarness(t, appSecret, true)
+	h.server.OnRebind(func(string) error { return nil })
+	req := httptest.NewRequest("POST", "/api/stream/external", strings.NewReader(`{"source":"`+oneFilm(t, h)+`"}`))
+	req.Host, req.RemoteAddr = "127.0.0.1:4321", "127.0.0.1:5555"
+	req.Header.Set(owner.Header, appSecret)
+	rec := httptest.NewRecorder()
+	h.handler.ServeHTTP(rec, req)
+	var out struct{ URL string }
+	if err := json.NewDecoder(rec.Body).Decode(&out); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("the link answered %d: %v", rec.Code, err)
+	}
+	link, err := url.Parse(out.URL)
+	if err != nil || link.Host != "127.0.0.1:4321" {
+		t.Fatalf("the other app was sent to %q", out.URL)
+	}
+	mine := map[string]string{owner.Header: appSecret}
+	phase := func() string {
+		var now struct{ Phase string }
+		json.NewDecoder(h.aside("GET", "/api/stream/external", mine).Body).Decode(&now)
+		return now.Phase
+	}
+	if phase() != "over" {
+		t.Errorf("before anything reads it: %q", phase())
+	}
+	got := h.aside("GET", link.EscapedPath(), nil)
+	if phase() != "playing" {
+		t.Errorf("while the other app reads: %q", phase())
+	}
+	for _, l := range h.server.links {
+		l.open++
+		l.sentAt.Store(time.Now().Add(-time.Hour).Unix())
+	}
+	if phase() != "paused" {
+		t.Errorf("held open without reading: %q", phase())
+	}
+	for _, l := range h.server.links {
+		l.open--
+	}
+	if phase() != "over" {
+		t.Errorf("once the other app is gone: %q", phase())
+	}
+	if rec := h.aside("GET", "/api/stream/external", nil); rec.Code == http.StatusOK {
+		t.Error("another app learned what is read")
+	}
+	if got.Code != http.StatusOK || got.Body.String() != "0123456789abcdef" || got.Header().Get("Content-Type") != "video/x-matroska" {
+		t.Errorf("the other app got %d, %q as %q", got.Code, got.Body.String(), got.Header().Get("Content-Type"))
+	}
+	if rec := h.aside("GET", "/x/made-up/a.mkv", nil); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "expired") {
+		t.Errorf("a made up link answered %d", rec.Code)
+	}
+	if rec := h.aside("POST", link.EscapedPath(), nil); rec.Code == http.StatusOK {
+		t.Error("the link took something in")
+	}
+}
+
 func TestAPhoneServerWithoutASecretRefusesEverybody(t *testing.T) {
 	for name, value := range map[string]string{"none": "", "short": "abc"} {
 		h, _ := phoneHarness(t, value, name != "none")
@@ -168,8 +249,35 @@ func TestThePhonesBrowserOnlyFinishesASignIn(t *testing.T) {
 	if rec := h.aside("GET", "/callback?state=guess", inside); rec.Code != http.StatusForbidden {
 		t.Errorf("a picture on another site: %d, want 403", rec.Code)
 	}
-	if rec := h.aside("POST", "/callback?state=guess", nil); rec.Code == http.StatusFound {
-		t.Error("a callback was taken from a POST")
+	if rec := h.aside("POST", "/callback?state=guess", nil); rec.Code != http.StatusForbidden {
+		t.Errorf("a POST from another app: %d, want 403", rec.Code)
+	}
+}
+
+func TestThePhonesBrowserHandsOverAniListsAnswer(t *testing.T) {
+	h, _ := phoneHarness(t, appSecret, true)
+	h.server.OnRebind(func(string) error { return nil })
+	browser := map[string]string{"Accept": "text/html", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+	page := map[string]string{"Origin": "http://127.0.0.1:4321", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"}
+	if rec := h.aside("GET", "/api/auth/login?from=app", map[string]string{owner.Header: appSecret}); rec.Code != http.StatusFound {
+		t.Fatalf("the app's own sign-in: %d", rec.Code)
+	}
+	if rec := h.aside("GET", "/callback", browser); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "access_token") {
+		t.Errorf("the page AniList comes back to: %d", rec.Code)
+	}
+	for name, header := range map[string]map[string]string{
+		"another app":  nil,
+		"another site": {"Origin": "https://example.org", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors"},
+	} {
+		if rec := h.aside("POST", "/callback", header); rec.Code != http.StatusForbidden {
+			t.Errorf("%s handed over an answer: %d, want 403", name, rec.Code)
+		}
+	}
+	if rec := h.aside("POST", "/callback", page); rec.Code != http.StatusBadRequest {
+		t.Errorf("Yoru's own page without an answer: %d, want 400", rec.Code)
+	}
+	if rec := h.aside("POST", "/api/auth/token", page); rec.Code != http.StatusForbidden {
+		t.Errorf("the browser reached the rest: %d, want 403", rec.Code)
 	}
 }
 

@@ -4,6 +4,7 @@ use super::Episodes;
 use crate::actions;
 use crate::parts::layers::At;
 use crate::parts::rows::Stop;
+use crate::rules::keys::as_labelled_here;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -99,6 +100,7 @@ impl Episodes {
 
     fn enter(&mut self, number: i64, window: &mut Window, cx: &mut Context<Self>) {
         match self.stop {
+            Some(Stop::Unveil) => self.unveil(number, cx),
             Some(Stop::Tick) => self.tick(number, window, cx),
             Some(Stop::Download) => self.get(number, cx),
             Some(Stop::More) => self.open_menu(number, window, cx),
@@ -114,7 +116,7 @@ impl Episodes {
     }
 
     pub(super) fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let (key, held) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
+        let (key, held) = (as_labelled_here(&event.keystroke.key), event.keystroke.modifiers);
         let main = held.secondary(cx) && !held.alt;
         if main && key == "f" {
             cx.stop_propagation();
@@ -151,6 +153,7 @@ impl Episodes {
                 }
             }
             "enter" if bare => self.enter(number, window, cx),
+            "space" if bare && !picking && self.stop.is_some() => self.enter(number, window, cx),
             "space" if bare && !self.beside => self.tap(number, false, window, cx),
             "w" if bare && !held.shift && picking => self.mark_picked(window, cx),
             "u" if bare && !held.shift && picking => self.line_up_picked(window, cx),

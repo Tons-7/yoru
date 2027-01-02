@@ -33,6 +33,16 @@ func TestASavedShowFillsItsHoverCardWithoutAskingAniList(t *testing.T) {
 	if s, _ := body["studios"].([]any); len(s) != 1 || s[0].(map[string]any)["name"] != "Madhouse" {
 		t.Errorf("studios = %v", body["studios"])
 	}
+	if body["favourite"] != false {
+		t.Errorf("favourite = %v, want false", body["favourite"])
+	}
+	on := true
+	if err := h.store.PatchBookmark(t.Context(), 5, store.BookmarkPatch{Favourite: &on}); err != nil {
+		t.Fatal(err)
+	}
+	if _, body := h.call(t, "GET", "/api/anime/5/card", ""); body["favourite"] != true {
+		t.Errorf("favourite = %v, want true", body["favourite"])
+	}
 	if code, _ := h.call(t, "GET", "/api/anime/6/card", ""); code != http.StatusNotFound {
 		t.Errorf("a show with nothing saved: %d, want 404", code)
 	}

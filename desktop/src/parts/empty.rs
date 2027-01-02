@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{AnyElement, App, SharedString, Window, div};
+use gpui::{AnyElement, App, Role, SharedString, Window, div};
 
 use super::icon;
 use crate::look::{self, Words, u};
@@ -32,7 +32,14 @@ impl Empty {
 impl RenderOnce for Empty {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let look = look::of(cx);
+        let spoken = match &self.line {
+            Some(line) => format!("{}. {line}", self.title),
+            None => self.title.to_string(),
+        };
         div()
+            .id("empty")
+            .role(Role::Status)
+            .aria_label(spoken)
             .pt(u(64.))
             .w_full()
             .flex()

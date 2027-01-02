@@ -11,7 +11,7 @@ use crate::server::Fault;
 use crate::server::episodes::Audio;
 use crate::server::library::Pick;
 use crate::server::now_millis;
-use crate::server::room_board::{Board, Line, LineKind, News, Status};
+use crate::server::room_board::{Board, Line, LineKind, News, Quote, Status};
 use crate::server::room_feed::{Acts, Feed};
 use crate::server::rooms::{Act, Member, Room, RoomLink, Seat, Suggestion, Switch};
 use crate::state::undo;
@@ -41,10 +41,12 @@ struct Here {
 pub struct Session {
     here: Option<Here>,
     pub draft: String,
+    reply: Option<Quote>,
+    sits: u64,
     seen: u64,
     seeing: bool,
     let_go: Option<RoomLink>,
-    arrivals: u64,
+    came: bool,
     with_room: bool,
     in_sight: bool,
     asks_chat: bool,
@@ -66,7 +68,7 @@ pub fn session(cx: &mut App) -> Entity<Session> {
 
 pub fn saved_seat(link: &RoomLink, cx: &App) -> Option<Seat> {
     let saved: Saved = serde_json::from_str(&kept::word(SEAT, cx)).ok()?;
-    let same = RoomLink::read(&saved.link).as_ref() == Some(link);
+    let same = RoomLink::read(&saved.link).is_some_and(|kept| kept.same_room(link));
     (same && seat_still_good(saved.at, now_millis())).then_some(saved.seat)
 }
 
@@ -88,12 +90,13 @@ impl Session {
         let acts = Acts::start(link.clone(), seat.clone());
         let board = Board::new(&seat);
         (self.seen, self.let_go) = (0, None);
+        self.sits += 1;
         self.here = Some(Here { link, seat, board, acts, _feed: feed, _ear: ear });
         self.arrive(cx);
     }
 
     pub fn arrive(&mut self, cx: &mut Context<Self>) {
-        self.arrivals += 1;
+        self.came = true;
         cx.notify();
     }
 
@@ -136,16 +139,21 @@ impl Session {
         std::mem::take(&mut self.asks_chat)
     }
 
-    pub fn arrivals(&self) -> u64 {
-        self.arrivals
+    pub fn just_came(&self) -> bool {
+        self.came && self.here.is_some()
     }
 
-    fn hear(&mut self, news: News, cx: &mut Context<Self>) {
+    pub fn welcomed(&mut self) {
+        self.came = false;
+    }
+
+    pub fn hear(&mut self, news: News, cx: &mut Context<Self>) {
         let Some(here) = &mut self.here else { return };
         let tick = matches!(&news, News::Event(crate::server::room_board::Event::Tick, _));
         let before = here.board.status;
         let moved = matches!(&news, News::Event(crate::server::room_board::Event::Link(_), _));
         here.board.apply(news);
+        self.reply.take_if(|reply| here.board.said(reply.id).is_none());
         if let Some(link) = here.board.invite.clone().filter(|link| moved && *link != here.seat.invite) {
             here.seat.invite = link.clone();
             let saved = Saved { link: here.link.text(), seat: here.seat.clone(), at: now_millis() };
@@ -170,6 +178,7 @@ impl Session {
                 undo::say(UNSEATED, cx);
                 kept::keep(SEAT, "", cx);
             }
+            Status::Refused if before != Status::Refused => kept::keep(SEAT, "", cx),
             _ => {}
         }
         if !tick {
@@ -179,15 +188,32 @@ impl Session {
     }
 
     pub fn leave(&mut self, cx: &mut Context<Self>) {
-        self.act(Act::Leave, cx);
+        self.quietly(Act::Leave);
         self.drop_room(cx);
     }
 
     pub fn drop_room(&mut self, cx: &mut Context<Self>) {
         self.let_go = self.here.take().map(|here| here.link);
         self.draft.clear();
+        self.reply = None;
         kept::keep(SEAT, "", cx);
         cx.notify();
+    }
+
+    pub fn reply(&self) -> Option<&Quote> {
+        self.reply.as_ref()
+    }
+
+    pub fn answer(&mut self, line: &Line, cx: &mut Context<Self>) {
+        self.reply = reactable(line).map(|id| {
+            let Line { from, member, text, .. } = line.clone();
+            Quote { id, from, member, text }
+        });
+        cx.notify();
+    }
+
+    pub fn drop_reply(&mut self, cx: &mut Context<Self>) -> bool {
+        self.reply.take().inspect(|_| cx.notify()).is_some()
     }
 
     pub fn board(&self) -> Option<&Board> {
@@ -200,6 +226,18 @@ impl Session {
 
     pub fn link(&self) -> Option<&RoomLink> {
         self.here.as_ref().map(|here| &here.link)
+    }
+
+    pub fn sits(&self) -> u64 {
+        self.sits
+    }
+
+    pub fn follow(&mut self, link: RoomLink, cx: &mut Context<Self>) {
+        let Some(here) = &self.here else { return };
+        if here.link != link && here.board.status != Status::In && !self.hosting() {
+            let seat = here.seat.clone();
+            self.sit(link, seat, cx);
+        }
     }
 
     pub fn seated(&self) -> bool {
@@ -323,15 +361,20 @@ impl Session {
             return;
         }
         self.draft.clear();
+        let reply = self.reply.take();
+        let to = reply.as_ref().map(|reply| reply.id);
         let back = text.clone();
         let answered = self.answered(cx, move |session, arrived, cx| {
             if !arrived {
                 session.draft = give_back(&back, &session.draft);
+                let still = |reply: &Quote| session.board().is_some_and(|board| board.said(reply.id).is_some());
+                let reply = session.reply.clone().or(reply.filter(still));
+                session.reply = reply;
                 cx.notify();
             }
         });
         if let Some(here) = &self.here {
-            here.acts.chat(&text, move |reply| {
+            here.acts.chat(&text, to, move |reply| {
                 answered(reply.err().map(|fault| if fault.away() { NOT_REACHED.into() } else { fault.words }));
             });
         }
@@ -403,6 +446,9 @@ impl Session {
     pub fn pretend(&mut self, news: Vec<News>, cx: &mut Context<Self>) {
         let link = RoomLink { base: "http://127.0.0.1:9".into(), code: "ab12cd".into(), key: "k".into() };
         self.sit(link, Seat { member: "me".into(), token: "t".into(), invite: String::new() }, cx);
+        if let Some(here) = &mut self.here {
+            here.acts = Acts::unanswered();
+        }
         for one in news {
             self.hear(one, cx);
         }
@@ -412,7 +458,7 @@ impl Session {
 type Answered = Box<dyn FnOnce(Option<String>) + Send>;
 
 pub fn reactable(line: &Line) -> Option<i64> {
-    line.message.filter(|_| line.kind == LineKind::Chat)
+    line.message.filter(|_| line.kind != LineKind::Event)
 }
 
 pub fn initial(name: &str) -> String {
@@ -438,6 +484,36 @@ pub fn reaction_name(emoji: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn a_reply_waits_beside_the_draft_and_goes_with_it(cx: &mut gpui::TestAppContext) {
+        let chat = News::Event(
+            crate::server::room_board::Event::Chat(crate::server::room_board::Said {
+                id: Some(4),
+                from: "Mia".into(),
+                member: "mia".into(),
+                text: "that fight".into(),
+                ..Default::default()
+            }),
+            None,
+        );
+        cx.update(|cx| {
+            let session = session(cx);
+            session.update(cx, |session, cx| {
+                session.pretend(vec![chat], cx);
+                let line = session.board().unwrap().lines[0].clone();
+                session.answer(&line, cx);
+                assert_eq!(session.reply().map(|reply| reply.id), Some(4));
+                session.say("yes", cx);
+                assert_eq!(session.reply(), None);
+                session.answer(&line, cx);
+                assert!(session.drop_reply(cx) && !session.drop_reply(cx));
+                session.answer(&line, cx);
+                session.drop_room(cx);
+                assert_eq!(session.reply(), None);
+            });
+        });
+    }
 
     #[test]
     fn faces_without_a_picture_show_a_letter() {

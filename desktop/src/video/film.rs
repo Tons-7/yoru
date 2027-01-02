@@ -324,6 +324,14 @@ impl Film {
         self.shine.is_some() && self.screen.is_some()
     }
 
+    pub fn screen(&self) -> Option<Bright> {
+        self.screen
+    }
+
+    fn plainly(&self) -> &ID3D11PixelShader {
+        self.light.as_ref().filter(|_| self.is_bright()).map_or(&self.fit, |light| &light.wide)
+    }
+
     pub fn paper(
         &mut self,
         gpu: &Gpu,
@@ -376,8 +384,7 @@ impl Film {
     pub fn draw(&self, gpu: &Gpu, target: &ID3D11RenderTargetView, room: (u32, u32)) {
         blacken(gpu, target);
         if let Some(page) = &self.page {
-            let shader = self.light.as_ref().filter(|_| self.is_bright()).map_or(&self.fit, |light| &light.wide);
-            self.lay_out(gpu, shader, (&page.view, page.size), target, self.spread(room));
+            self.lay_out(gpu, self.plainly(), (&page.view, page.size), target, self.spread(room));
         }
     }
 
@@ -396,7 +403,7 @@ impl Film {
         room: (u32, u32),
         other: (&ID3D11ShaderResourceView, (u32, u32)),
     ) {
-        self.draw_through(gpu, &self.fit, target, room, other);
+        self.draw_through(gpu, self.plainly(), target, room, other);
     }
 
     pub fn draw_through(
@@ -414,7 +421,7 @@ impl Film {
     pub fn write(&self, gpu: &Gpu, target: &ID3D11RenderTargetView) {
         if let Some(page) = &self.page {
             let area = (0., 0., page.size.0 as f32, page.size.1 as f32);
-            self.lay_out(gpu, &self.fit, (&page.view, page.size), target, area);
+            self.lay_out(gpu, self.plainly(), (&page.view, page.size), target, area);
         }
     }
 

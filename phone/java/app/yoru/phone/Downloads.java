@@ -26,7 +26,8 @@ final class Downloads {
     }
 
     static Downloads look() {
-        return new Downloads(Main.downloads());
+        String copy = Picks.gives();
+        return new Downloads(copy == null ? Main.downloads() : "moving\n0\nanywhere\nSaving " + copy);
     }
 
     boolean over() {
@@ -41,6 +42,10 @@ final class Downloads {
         return moves() || doing.equals("looking");
     }
 
+    boolean waits() {
+        return doing.equals("waiting");
+    }
+
     Notification note(Context app) {
         return start(app, moves() ? "Downloading" : "Downloads", words, true)
                 .setProgress(100, percent, !moves())
@@ -53,6 +58,10 @@ final class Downloads {
 
     static Notification paused(Context app) {
         return start(app, "Downloads are paused", "Open Yoru to go on.", false).build();
+    }
+
+    static Notification waiting(Context app) {
+        return start(app, "Downloads wait for Wi-Fi", "They go on when this device is on Wi-Fi again.", false).build();
     }
 
     private static Notification.Builder start(Context app, String title, String text, boolean busy) {

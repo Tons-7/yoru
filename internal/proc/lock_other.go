@@ -35,20 +35,28 @@ func DiskFull(err error) bool {
 	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
 }
 
-func Alert(title, text string) {
+func Alert(title, text string) { box(title, text, "critical", "--error", "--error") }
+
+func Tell(title, text string) { box(title, text, "informational", "--info", "--msgbox") }
+
+func box(title, text, weight, zenity, kdialog string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	if runtime.GOOS == "darwin" {
 		exec.CommandContext(ctx, "osascript",
 			"-e", "on run argv",
-			"-e", "display alert (item 1 of argv) message (item 2 of argv) as critical",
+			"-e", "display alert (item 1 of argv) message (item 2 of argv) as "+weight,
 			"-e", "end run", title, text).Run()
 		return
 	}
+	urgency := "normal"
+	if weight == "critical" {
+		urgency = weight
+	}
 	for _, try := range [][]string{
-		{"zenity", "--error", "--no-markup", "--title", title, "--text", text},
-		{"kdialog", "--title", title, "--error", text},
-		{"notify-send", "--urgency=critical", title, text},
+		{"zenity", zenity, "--no-markup", "--title", title, "--text", text},
+		{"kdialog", "--title", title, kdialog, text},
+		{"notify-send", "--urgency=" + urgency, title, text},
 	} {
 		if _, err := exec.LookPath(try[0]); err != nil {
 			continue

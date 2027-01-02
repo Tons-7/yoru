@@ -40,6 +40,18 @@ func TestRescanKeepsHandAssignments(t *testing.T) {
 	if f.AnimeID != 1 || f.Episode != 7 || f.Confidence != 1 || f.Size != 2 {
 		t.Fatalf("hand-assigned file after rescan = %+v", f)
 	}
+	if err := s.PutBackLocalMatch(ctx, mystery, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	third, _ := s.NextScanStamp(ctx)
+	if _, err := s.SaveLocalFiles(ctx, third, []LocalFile{
+		{Path: `D:\lib\mystery.mkv`, Size: 2, Modified: 2, AnimeID: 2, Episode: 9, Confidence: 0.8},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := s.LocalFile(ctx, mystery); f.AnimeID != 2 || f.Episode != 9 {
+		t.Fatalf("a match taken back keeps the scanner away: %+v", f)
+	}
 	if g, _ := s.LocalEpisode(ctx, 1, 4); g.ID == 0 {
 		t.Fatal("a scanner guess should still follow the latest scan")
 	}

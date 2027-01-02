@@ -39,7 +39,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.enqueueAsked(r.Context(), body.AnimeID, body.Season, []int{body.Episode}); err != nil {
+	if _, _, err := s.enqueueAsked(r.Context(), body.AnimeID, body.Season, []int{body.Episode}); err != nil {
 		s.fail(w, "queue download", err)
 		return
 	}
@@ -50,21 +50,21 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) enqueueAsked(ctx context.Context, animeID, season int, episodes []int) (int, error) {
-	added, err := s.store.Enqueue(ctx, animeID, season, episodes)
-	if err != nil {
-		return 0, err
+func (s *Server) enqueueAsked(ctx context.Context, animeID, season int, episodes []int) (queued int, added []int, err error) {
+	if added, err = s.store.EnqueueNew(ctx, animeID, season, episodes); err != nil {
+		return 0, nil, err
 	}
+	queued = len(added)
 	for _, episode := range episodes {
 		resumed, err := s.downloader.PauseEpisode(ctx, animeID, strconv.Itoa(episode), false)
 		if err != nil {
-			return added, err
+			return queued, added, err
 		}
 		if resumed {
-			added++
+			queued++
 		}
 	}
-	return added, nil
+	return queued, added, nil
 }
 
 func (s *Server) downloadRelease(w http.ResponseWriter, r *http.Request) {
@@ -80,7 +80,7 @@ func (s *Server) downloadRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash := strings.ToLower(strings.TrimSpace(body.InfoHash))
-	if body.AnimeID == 0 || body.Episode <= 0 || len(hash) != 40 {
+	if body.AnimeID == 0 || body.Episode <= 0 || !releaseHash.MatchString(hash) {
 		send(w, http.StatusBadRequest, map[string]any{"error": "animeId, episode and infoHash are required"})
 		return
 	}
@@ -150,14 +150,14 @@ func (s *Server) downloadEpisodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	added, err := s.enqueueAsked(r.Context(), body.AnimeID, body.Season, episodes)
+	queued, added, err := s.enqueueAsked(r.Context(), body.AnimeID, body.Season, episodes)
 	if err != nil {
 		s.fail(w, "queue downloads", err)
 		return
 	}
 	s.downloader.Wake()
 
-	send(w, http.StatusAccepted, map[string]any{"queued": added, "animeId": body.AnimeID})
+	send(w, http.StatusAccepted, map[string]any{"queued": queued, "added": added, "animeId": body.AnimeID})
 }
 
 func (s *Server) cancelDownloadAll(w http.ResponseWriter, r *http.Request) {
@@ -198,7 +198,12 @@ func (s *Server) downloadQueue(w http.ResponseWriter, r *http.Request) {
 		}
 		inLine = inLine || q.State == "pending"
 	}
-	out := map[string]any{"items": items, "waiting": waiting, "paused": s.downloader.Paused(),
+	later, err := s.store.LaterDownloads(r.Context())
+	if err != nil {
+		s.fail(w, "planned downloads", err)
+		return
+	}
+	out := map[string]any{"items": items, "waiting": waiting, "later": later, "paused": s.downloader.Paused(),
 		"watching": s.downloader.Watching(), "mobile": s.downloader.Metered()}
 	if free, drive := s.downloader.Short(); free > 0 && inLine {
 		out["short"] = map[string]any{"freeBytes": free, "drive": drive, "needBytes": library.MinFree}
@@ -816,7 +821,7 @@ func (s *Server) revealDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		send(w, http.StatusNotFound, map[string]any{"error": "The files aren't on this computer any more."})
+		send(w, http.StatusNotFound, map[string]any{"error": "The files aren't on this " + config.Machine() + " any more."})
 		return
 	}
 	if err := config.Reveal(path); err != nil {

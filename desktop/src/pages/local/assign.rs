@@ -18,7 +18,7 @@ use crate::rules::library::{count_of, format_name};
 use crate::rules::storage::{can_search, first_episode_text, folder_words, read_episode};
 use crate::server::browse::Media;
 use crate::server::fault::Fault;
-use crate::server::library::{Folder, LocalFile};
+use crate::server::library::{Folder, LocalFile, MatchBefore};
 use crate::server::live::{Stale, Topic};
 use crate::server::{Answer, Client, Reply};
 use crate::state::fetching::{Ask, PrefsOf, SearchEverything};
@@ -125,10 +125,14 @@ fn matched_words(count: i64, name: &str) -> String {
     format!("Matched {} to {name}", count_of(count, "file"))
 }
 
-fn offer_undo(words: String, before: Vec<(i64, i64, i64)>, cx: &mut App) {
-    let key = format!("local files {}", before.first().map_or(0, |(id, ..)| *id));
+fn as_it_was(file: &LocalFile) -> MatchBefore {
+    MatchBefore { id: file.id, anime_id: file.anime_id, episode: file.episode, confidence: file.confidence }
+}
+
+fn offer_undo(words: String, before: Vec<MatchBefore>, cx: &mut App) {
+    let key = format!("local files {}", before.first().map_or(0, |file| file.id));
     let back = move |cx: &mut App| {
-        Change::new(move |yoru| send_all(yoru, &before))
+        Change::new(move |yoru| before.iter().try_for_each(|was| yoru.put_back_local(was)))
             .makes_old(stale())
             .failing("Couldn't put the match back")
             .send(cx);
@@ -324,7 +328,7 @@ impl Assign {
             return;
         }
         self.start(Busy::Save, cx);
-        let before: Vec<_> = self.files.iter().map(|file| (file.id, file.anime_id, file.episode)).collect();
+        let before: Vec<_> = self.files.iter().map(as_it_was).collect();
         let (own, bad) = (cx.weak_entity(), cx.weak_entity());
         Change::new(move |yoru| send_all(yoru, &to))
             .makes_old(stale())
@@ -374,8 +378,7 @@ impl Assign {
                 if done.before.is_empty() {
                     undo::say(words, cx);
                 } else {
-                    let before = done.before.iter().map(|file| (file.id, file.anime_id, file.episode)).collect();
-                    offer_undo(words, before, cx);
+                    offer_undo(words, done.before.clone(), cx);
                 }
                 let _ = own.update(cx, |_, cx| cx.emit(Over::Done));
             })
@@ -427,6 +430,14 @@ impl Assign {
         PAD * 2. + top + GAP + FIELD + many + trouble + folder
     }
 
+    fn answered(&self, cx: &App) -> bool {
+        let before = |hits: &Watch<SearchEverything>| {
+            let look = hits.look(cx);
+            look.data().is_none() || matches!(look, Look::Old(_, Why::Before))
+        };
+        self.typed.trim() == self.asked && !self.hits.as_ref().is_some_and(before)
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         if event.keystroke.modifiers.modified() {
@@ -438,6 +449,13 @@ impl Assign {
         }
         if !self.term.focus_handle(cx).is_focused(window) || self.picked.is_some() {
             return;
+        }
+        if key == "enter" && self.at.is_none() && !self.answered(cx) {
+            cx.stop_propagation();
+            self.typing = Task::ready(());
+            let text = self.typed.clone();
+            self.search(&text, cx);
+            return cx.notify();
         }
         let hits = self.found(cx);
         let Some(last) = hits.len().checked_sub(1) else { return };
@@ -478,7 +496,9 @@ impl Assign {
             .rounded(u(8.))
             .cursor_pointer()
             .hover(move |line| line.bg(over))
-            .when(self.at == Some(at), |line| line.bg(look.hover_row).shadow(ring_inside(&look)))
+            .when(self.at == Some(at), |line| {
+                line.aria_active_descendant().bg(look.hover_row).shadow(ring_inside(&look))
+            })
             .on_click(cx.listener(move |page, _, window, cx| page.pick(&own, window, cx)))
             .child(
                 div()

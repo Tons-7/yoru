@@ -67,9 +67,9 @@ const look = () =>
 await page.goto(`${BASE}/settings?tab=Language`, { waitUntil: 'domcontentloaded' })
 const group = page.getByRole('radiogroup', { name: 'Theme' })
 await group.waitFor({ timeout: 20_000 })
-check((await look()).theme === 'blurple', 'Yoru starts in blurple')
+check((await look()).theme === 'moon', 'Yoru starts in moon')
 check((await group.getByRole('radio').count()) === THEMES.length + 1, 'every theme and a custom colour are offered')
-check(await group.getByRole('radio', { name: 'Blurple' }).isChecked(), 'and the one in use is marked')
+check(await group.getByRole('radio', { name: 'Moon' }).isChecked(), 'and the one in use is marked')
 
 const accents = new Set()
 for (const [id, name] of THEMES) {

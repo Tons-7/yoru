@@ -39,6 +39,7 @@ const SHELF: u64 = 512 << 20;
 const FADE: Duration = Duration::from_millis(150);
 const QUICK_FADE: Duration = Duration::from_millis(80);
 const ASK_AGAIN: Duration = Duration::from_secs(300);
+const ASK_SOON: Duration = Duration::from_secs(15);
 const MOST_AHEAD: usize = 96;
 const MOST_KNOWN: usize = 2000;
 const AT_ONCE: usize = 24;
@@ -100,7 +101,7 @@ impl Held {
 struct Known {
     sizes: Vec<Want>,
     glimpse: Option<(Arc<RenderImage>, Colour)>,
-    failed: Option<Instant>,
+    failed: Option<(Instant, Duration)>,
     used: u64,
 }
 
@@ -180,7 +181,7 @@ impl Store {
     }
 
     fn failed(&self, url: &SharedString) -> bool {
-        self.known.get(url).and_then(|known| known.failed).is_some_and(|at| at.elapsed() < ASK_AGAIN)
+        self.known.get(url).and_then(|known| known.failed).is_some_and(|(at, wait)| at.elapsed() < wait)
     }
 
     fn stand_in(&self, want: &Want) -> Option<Arc<RenderImage>> {
@@ -265,11 +266,11 @@ impl Store {
                     }
                 }
             }
-            Answer::Missing => {
+            Answer::Missing { passing } => {
                 if let State::Ready { .. } = held.state {
                     return Vec::new();
                 }
-                known.failed = Some(Instant::now());
+                known.failed = Some((Instant::now(), if passing { ASK_SOON } else { ASK_AGAIN }));
                 match self.lose(&want).map(|held| held.state) {
                     Some(State::Waiting { asked, .. }) => asked,
                     _ => Vec::new(),
@@ -374,9 +375,24 @@ impl Pictures {
 
     fn arrived(&self, news: Vec<News>, cx: &mut App) {
         let mut store = self.0.borrow_mut();
-        let mut views: Vec<EntityId> = news.into_iter().flat_map(|news| store.arrived(news, cx)).collect();
+        let (mut views, mut soon) = (Vec::new(), Vec::new());
+        for news in news {
+            let passing = matches!(news.answer, Answer::Missing { passing: true });
+            let asked = store.arrived(news, cx);
+            if passing {
+                soon.extend_from_slice(&asked);
+            }
+            views.extend(asked);
+        }
         store.make_room(cx);
         drop(store);
+        if !soon.is_empty() {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(ASK_SOON + FADE).await;
+                cx.update(|cx| soon.into_iter().for_each(|view| cx.notify(view)));
+            })
+            .detach();
+        }
         views.sort_unstable();
         views.dedup();
         for view in views {

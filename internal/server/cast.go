@@ -32,7 +32,7 @@ func (s *Server) castLink(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.rebind != nil && !s.bound() {
 		send(w, http.StatusConflict, map[string]any{
-			"error": "the TV can't reach Yoru. Turn on access from other devices under Settings › Devices.",
+			"error": "the TV can't reach Yoru. Turn on access from other devices under Settings › Phones and TVs.",
 		})
 		return
 	}
@@ -178,7 +178,7 @@ func (s *Server) tvWaits(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) burnedSession(ctx context.Context, session *transcode.Session, track int, delay float64, want transcode.Want) (*transcode.Session, error) {
-	id := fmt.Sprintf("%s-burn%d-%d", transcode.BaseID(session.ID), track, int(math.Round(delay*10)))
+	id := fmt.Sprintf("%s-burn%d-%d-sound%d", transcode.BaseID(session.ID), track, int(math.Round(delay*10)), session.AudioTrack())
 	if want.Soften {
 		id += "-soft"
 	}
@@ -269,6 +269,11 @@ func (s *Server) castFile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	r.SetPathValue("id", id)
+	if pick := readTVPick(lang); pick.Delay != 0 && !r.URL.Query().Has("delay") {
+		q := r.URL.Query()
+		q.Set("delay", strconv.FormatFloat(pick.Delay, 'f', -1, 64))
+		r.URL.RawQuery = q.Encode()
+	}
 	file := r.PathValue("file")
 	switch {
 	case file == "playlist.m3u8":

@@ -43,7 +43,7 @@ func TestDrawnSubtitlesKeepTheChosenSound(t *testing.T) {
 	if code != http.StatusOK || link["burned"] != true {
 		t.Fatalf("cast link: %d %v", code, link)
 	}
-	id := fmt.Sprintf("%s-burn%v-0", opened["id"], index)
+	id := fmt.Sprintf("%s-burn%v-0-sound%d", opened["id"], index, other)
 	t.Cleanup(func() { h.server.streams.Close(id) })
 	burned, ok := h.server.streams.Get(id)
 	if !ok {

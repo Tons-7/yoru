@@ -24,6 +24,8 @@ type BeforeMark struct {
 	UpNext      []int  `json:"upNext,omitempty"`
 	Place       int    `json:"place,omitempty"`
 	Begun       []int  `json:"begun,omitempty"`
+
+	Later []PlannedEpisode `json:"later,omitempty"`
 }
 
 func (s *Store) BeforeMark(ctx context.Context, animeID, episode int) (BeforeMark, error) {
@@ -56,6 +58,9 @@ func (s *Store) BeforeMark(ctx context.Context, animeID, episode int) (BeforeMar
 	if b.Begun, err = s.numbers(ctx, `
 		SELECT CAST(ep_key AS INTEGER) FROM playback
 		WHERE anime_id = ? AND dismissed = 0 AND `+numberedEpisode+` AND CAST(ep_key AS INTEGER) < ?`, animeID, episode); err != nil {
+		return BeforeMark{}, err
+	}
+	if b.Later, err = s.plansSeen(ctx, animeID, b.Progress, episode); err != nil {
 		return BeforeMark{}, err
 	}
 	b.UpNext, err = s.queuedEpisodes(ctx, animeID)
@@ -133,6 +138,9 @@ func (s *Store) UndoMark(ctx context.Context, animeID, episode int, b BeforeMark
 		if err := setRewatch(ctx, tx, animeID, episode, true); err != nil {
 			return err
 		}
+	}
+	if err := planAgain(ctx, tx, animeID, b.Later); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err

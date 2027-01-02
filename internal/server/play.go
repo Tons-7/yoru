@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -23,7 +24,10 @@ type playBody struct {
 	Keep     bool   `json:"keep"`
 	Audio    string `json:"audio,omitempty"`
 	Arrival  string `json:"arrival,omitempty"`
+	Ticket   string `json:"ticket,omitempty"`
 }
+
+var releaseHash = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 
 func (s *Server) play(w http.ResponseWriter, r *http.Request) {
 	if s.playback == nil {
@@ -41,6 +45,13 @@ func (s *Server) play(w http.ResponseWriter, r *http.Request) {
 		send(w, http.StatusBadRequest, map[string]any{"error": "animeId is required"})
 		return
 	}
+	if body.InfoHash != "" && !releaseHash.MatchString(body.InfoHash) {
+		send(w, http.StatusBadRequest, map[string]any{"error": "That release can't be read. Choose another one."})
+		return
+	}
+	ctx, done := s.starts.start(r.Context(), body.Ticket)
+	defer done()
+	r = r.WithContext(ctx)
 	prefs := s.preferences(r.Context(), body.AnimeID)
 	chosen := false
 	switch body.Audio {

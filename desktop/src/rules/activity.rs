@@ -94,6 +94,15 @@ pub(super) fn joined(parts: impl IntoIterator<Item = String>, between: &str) -> 
     parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(between)
 }
 
+pub fn whole_numbers(words: &str) -> String {
+    let mut all = String::with_capacity(words.len() + 8);
+    for (at, letter) in words.char_indices() {
+        let split = letter == ' ' && words[..at].ends_with(|before: char| before.is_ascii_digit());
+        all.push(if split { '\u{a0}' } else { letter });
+    }
+    all
+}
+
 pub(super) fn when(on: bool, text: impl FnOnce() -> String) -> String {
     if on { text() } else { String::new() }
 }
@@ -418,6 +427,12 @@ mod tests {
 
     fn busy(count: usize, finished: usize) -> Activity {
         Activity { count, finished, ..Activity::default() }
+    }
+
+    #[test]
+    fn a_number_keeps_its_unit_on_its_line() {
+        assert_eq!(whole_numbers("24.4 Mbps · 24 peers"), "24.4\u{a0}Mbps · 24\u{a0}peers");
+        assert_eq!(whole_numbers("Episode 7 is out"), "Episode 7\u{a0}is out");
     }
 
     #[test]

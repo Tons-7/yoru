@@ -3,7 +3,8 @@ use gpui::{App, AppContext, Context, Entity, Global, Task};
 use gpui_kit::base::apply_system_reduce_motion;
 
 use crate::look::{self, System, Taste};
-use crate::rules::theme::{Colour, Theme};
+use crate::pages::settings::{self, own};
+use crate::rules::theme::{Colour, Theme, Wallpaper};
 use crate::server::settings::Prefs;
 use crate::state::fetching::PrefsOf;
 use crate::state::store::{Watch, watch};
@@ -39,7 +40,19 @@ pub fn taste(prefs: Option<&Prefs>, comfort: &Comfort) -> Taste {
         pure_black: word("display.black") == "true",
         strong: comfort.contrast,
         system: system(comfort),
+        wallpaper: None,
     }
+}
+
+fn on_wallpaper(taste: Taste, comfort: &Comfort, asked: bool) -> Taste {
+    match comfort.wallpaper.filter(|_| asked).map(Wallpaper::of) {
+        None => taste,
+        wallpaper => Taste { theme: Theme::Wallpaper, accent: None, wallpaper, ..taste },
+    }
+}
+
+pub fn worn(prefs: Option<&Prefs>, comfort: &Comfort, cx: &App) -> Taste {
+    on_wallpaper(taste(prefs, comfort), comfort, own::get(own::WALLPAPER, cx) == "1")
 }
 
 impl Skin {
@@ -49,8 +62,17 @@ impl Skin {
             cx.spawn(async move |skin, cx| {
                 while let Some(comfort) = news.next().await {
                     let told = skin.update(cx, |skin: &mut Self, cx| {
-                        if skin.comfort.still != comfort.still {
+                        if cfg!(target_os = "android") {
+                            settings::follow_comfort(cx);
+                            if skin.comfort.day_clock != comfort.day_clock {
+                                cx.refresh_windows();
+                            }
+                        } else if skin.comfort.still != comfort.still {
                             apply_system_reduce_motion(cx);
+                        }
+                        if !cfg!(target_os = "android") && skin.comfort.text != comfort.text {
+                            motion::keep_text(comfort.text);
+                            settings::follow_comfort(cx);
                         }
                         skin.comfort = comfort;
                         skin.wear(cx);
@@ -62,6 +84,10 @@ impl Skin {
             })
         });
         cx.observe_self(Self::wear).detach();
+        if cfg!(target_os = "android") {
+            let own = own::install(cx);
+            cx.observe(&own, |skin, _, cx| skin.wear(cx)).detach();
+        }
         let skin = Self { prefs: watch(PrefsOf(0), cx), comfort: motion::now(), _follower: follower, _news: news };
         skin.put_on(cx);
         skin
@@ -73,7 +99,7 @@ impl Skin {
 
     fn put_on(&self, cx: &mut App) {
         let prefs = self.prefs.data(cx);
-        look::apply(taste(prefs.as_deref(), &self.comfort), cx);
+        look::apply(worn(prefs.as_deref(), &self.comfort, cx), cx);
     }
 }
 
@@ -107,6 +133,18 @@ mod tests {
         let saved = prefs(&[("display.theme", "custom"), ("display.accent", "")]);
         assert_eq!(taste(Some(&saved), &Comfort::default()), Taste::default());
         assert_eq!(taste(None, &Comfort::default()), Taste::default());
+    }
+
+    #[test]
+    fn the_wallpaper_is_worn_only_when_asked_and_known() {
+        let saved = taste(Some(&prefs(&[("display.theme", "tide"), ("display.black", "true")])), &Comfort::default());
+        let colours = [0xe4f7d8, 0xcdeeb8, 0xb1d29d, 0x96b784, 0x4a683b, 0x335025, 0x2f312c];
+        let known = Comfort { wallpaper: Some(colours), ..Comfort::default() };
+        assert_eq!(on_wallpaper(saved, &Comfort::default(), true), saved);
+        assert_eq!(on_wallpaper(saved, &known, false), saved);
+        let worn = on_wallpaper(saved, &known, true);
+        assert_eq!((worn.theme, worn.pure_black), (Theme::Wallpaper, true));
+        assert_eq!(worn.wallpaper, Some(Wallpaper::of(colours)));
     }
 
     #[test]

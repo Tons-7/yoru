@@ -1,5 +1,5 @@
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, Context, SharedString, Task};
@@ -21,8 +21,7 @@ pub const COMING_MINE: &str = "schedule.mine";
 pub const AWAY: &str = "Yoru isn't answering.";
 
 pub fn clock() -> Clock {
-    static DAY_CLOCK: OnceLock<bool> = OnceLock::new();
-    let hour24 = *DAY_CLOCK.get_or_init(|| motion::now().day_clock);
+    let hour24 = motion::day_clock();
     Clock { now_millis: jiff::Timestamp::now().as_millisecond(), zone: jiff::tz::TimeZone::system(), hour24 }
 }
 
@@ -55,6 +54,7 @@ pub struct Out {
 pub struct Coming {
     pub told: Told,
     pub week: Option<Arc<Week>>,
+    pub whole: Option<Arc<Week>>,
 }
 
 #[derive(Clone)]
@@ -111,6 +111,15 @@ fn out_of(items: &[Aired], queued: &[Next], hours: i64, mine: bool, clock: &Cloc
         }));
     }
     out
+}
+
+fn only_mine(week: &Week) -> Week {
+    let mut own = week.clone();
+    own.items.retain(|item| item.on_list);
+    for day in &mut own.days {
+        day.items.retain(|item| item.on_list);
+    }
+    own
 }
 
 impl Feed {
@@ -199,7 +208,7 @@ impl Feed {
         }
         let known = !matches!(self.prefs.look(cx), Look::Loading);
         if self.coming && known {
-            let week = crate::server::schedule::Week { days: DAYS, mine: self.mine(COMING_MINE, cx), ..today };
+            let week = crate::server::schedule::Week { days: DAYS, ..today };
             let ask = WeekAhead(week, 1);
             match &mut self.ahead {
                 Some(ahead) => ahead.turn(ask, cx),
@@ -225,7 +234,8 @@ impl Feed {
         let mut coming = Coming::default();
         if let Some(look) = ahead {
             coming.told = told_of(&look);
-            coming.week = look.data().cloned();
+            coming.whole = look.data().cloned();
+            coming.week = look.data().map(|week| if mine { Arc::new(only_mine(week)) } else { week.clone() });
             coming.told.partial = coming.week.as_ref().is_some_and(|week| week.partial);
         }
         let alerts_off = self.prefs.data(cx).is_some_and(|prefs| prefs.word("notify.enabled") == "false");

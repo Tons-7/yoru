@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::{Context as _, Result, bail};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::core::{HSTRING, PCSTR};
 
@@ -17,7 +18,8 @@ use super::share::{Canvas, Fence};
 const LIBRARY: &str = "flyhigh.dll";
 const MODEL: [&str; 3] = ["graph.json", "flyhighfg.json", "flyhighfg.bin"];
 const MAJOR: u32 = 1;
-const MINOR: u32 = 11;
+const MINOR: u32 = 15;
+const DEEP_FRAMES: u32 = 1;
 const VULKAN: u32 = 1;
 const VIDEO: u32 = 1;
 const REFINED: u32 = 2;
@@ -67,6 +69,15 @@ struct SessionOptions {
     blend: u32,
     skip_pin: u32,
     contrail: u32,
+    factor: u32,
+    static_anchor: u32,
+    source_fps: f64,
+    frame_format: u32,
+    encoding: u32,
+    sdr_white: f32,
+    headroom: f32,
+    crosswind: u32,
+    vernier: u32,
 }
 
 #[repr(C)]
@@ -204,7 +215,8 @@ impl Library {
     }
 
     fn load(path: &Path) -> Result<Self> {
-        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        let beside = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_APPLICATION_DIR;
+        let flags = beside | LOAD_LIBRARY_SEARCH_SYSTEM32;
         let module = unsafe { LoadLibraryExW(&HSTRING::from(path), None, flags) }.context("opening flyhigh.dll")?;
         let version = unsafe { GetProcAddress(module, PCSTR(c"fh_abi_version".as_ptr().cast())) };
         version.context("flyhigh.dll is not the FlyHigh library")?;
@@ -326,7 +338,7 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub fn open(engine: &Rc<Engine>, size: (u32, u32), precise: bool, held: bool) -> Result<Self> {
+    pub fn open(engine: &Rc<Engine>, size: (u32, u32), precise: bool, held: bool, deep: bool) -> Result<Self> {
         let library = &engine.library;
         let mut picture = library.session_options(size_of::<SessionOptions>(), size)?;
         picture.precise_motion = precise as u32;
@@ -334,7 +346,8 @@ impl Stream {
         picture.k = if precise { 0 } else { REFINED };
         picture.nearest_source = 1;
         picture.keep_static = 0;
-        picture.fast_render = 0;
+        picture.fast_render = deep as u32;
+        picture.frame_format = if deep { DEEP_FRAMES } else { 0 };
         let mut options = library.stream_options(size_of::<StreamOptions>())?;
         options.mode = VIDEO;
         options.cadence = held as u32;
@@ -434,18 +447,19 @@ mod tests {
     #[test]
     fn the_structs_lie_as_in_the_header() {
         let sizes = [size_of::<EngineOptions>(), size_of::<SessionOptions>(), size_of::<StreamOptions>()];
-        assert_eq!(sizes, [56, 112, 56]);
+        assert_eq!(sizes, [56, 152, 56]);
         assert_eq!([size_of::<Class>(), size_of::<RawPush>()], [24, 32]);
         assert_eq!([offset_of!(EngineOptions, tune_cache), offset_of!(EngineOptions, dxc_path)], [32, 48]);
         assert_eq!([offset_of!(SessionOptions, tune), offset_of!(SessionOptions, precise_budget_ms)], [64, 80]);
+        assert_eq!([offset_of!(SessionOptions, source_fps), offset_of!(SessionOptions, frame_format)], [120, 128]);
         assert_eq!([offset_of!(StreamOptions, scene_cut), offset_of!(StreamOptions, inputs)], [16, 48]);
         assert_eq!([offset_of!(Class, motion), offset_of!(RawPush, start_pts)], [16, 16]);
     }
 
     #[test]
     fn another_generation_of_the_library_is_refused() {
-        assert!(check_version(1, 11).is_ok() && check_version(1, 14).is_ok());
-        assert!(check_version(1, 10).unwrap_err().to_string().contains("too old"));
+        assert!(check_version(1, 15).is_ok() && check_version(1, 18).is_ok());
+        assert!(check_version(1, 14).unwrap_err().to_string().contains("too old"));
         assert!(check_version(0, 40).unwrap_err().to_string().contains("too old"));
         assert!(check_version(2, 0).unwrap_err().to_string().contains("too new"));
     }
@@ -462,11 +476,11 @@ mod tests {
         let Some(files) = real() else { return };
         let library = Library::open(&files).unwrap();
         assert_eq!(library.engine_options(56).unwrap().size, 56);
-        assert_eq!(library.session_options(112, (1920, 1080)).unwrap().height, 1080);
+        assert_eq!(library.session_options(152, (1920, 1080)).unwrap().height, 1080);
         assert!((library.stream_options(56).unwrap().scene_cut - 0.06).abs() < 1e-6);
         if library.speaks == (MAJOR, MINOR) {
             assert!(library.engine_options(64).is_err());
-            assert!(library.session_options(120, (1920, 1080)).is_err());
+            assert!(library.session_options(160, (1920, 1080)).is_err());
             assert!(library.stream_options(64).is_err());
         }
     }

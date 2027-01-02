@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
 use super::browse::Card;
+use super::shows::ListStatus;
 use super::{Answer, Client, Items, Reply, Route};
 
 words! {
@@ -62,6 +63,11 @@ shapes! {
         next_airing_at: i64,
         start_date: String,
         because: String,
+        list_status: Option<ListStatus>,
+        progress: i64,
+        score: i64,
+        list_known: bool,
+        favourite: Option<bool>,
     }
 
     Alerts { enabled: bool, shows: Vec<AlertShow>, airing_due: bool }

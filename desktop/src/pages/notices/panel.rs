@@ -125,7 +125,7 @@ impl Bell {
             if two && at == new {
                 all.push(heading("Earlier"));
             }
-            all.push(row::draw(shown, lit && at == self.at, false, cx));
+            all.push(row::draw(shown, lit && at == self.at, false, false, cx));
         }
         let one = window.rem_size() / 16.;
         let asks = self.needs.is_some() || self.devices.as_ref().is_some_and(|devices| devices.read(cx).any(cx));

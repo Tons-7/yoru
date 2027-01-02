@@ -49,6 +49,10 @@ func (s *Store) MarkWatched(ctx context.Context, animeID, episode int) (bool, er
 	}
 	defer tx.Rollback()
 
+	was, _, err := listProgress(ctx, tx, animeID)
+	if err != nil {
+		return false, err
+	}
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO list_entry (id, anime_id, status, progress, started_at,
 		                        remote_updated_at, local_updated_at, dirty, added_at)
@@ -89,6 +93,9 @@ func (s *Store) MarkWatched(ctx context.Context, animeID, episode int) (bool, er
 		`DELETE FROM up_next WHERE anime_id = ? AND episode = ?`, animeID, episode); err != nil {
 		return false, err
 	}
+	if _, err := tx.ExecContext(ctx, startsNow, animeID, episode); err != nil {
+		return false, err
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE playback SET watched = 1, dismissed = 1, watched_at = ? WHERE anime_id = ? AND ep_key = ?`,
 		now, animeID, strconv.Itoa(episode)); err != nil {
@@ -100,6 +107,9 @@ func (s *Store) MarkWatched(ctx context.Context, animeID, episode int) (bool, er
 
 	n, _ := res.RowsAffected()
 	if n > 0 {
+		if _, err := tx.ExecContext(ctx, seenPlans, animeID, was.Progress, episode); err != nil {
+			return false, err
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE playback SET dismissed = 1
 			WHERE anime_id = ? AND dismissed = 0 AND `+numberedEpisode+` AND CAST(ep_key AS INTEGER) <= ?`,
@@ -138,6 +148,9 @@ func followProgress(ctx context.Context, tx *sql.Tx, animeID int, was ListedEntr
 			    played_s = CASE WHEN watched = 1 OR (SELECT yes FROM fresh) THEN 0 ELSE played_s END
 			WHERE anime_id = ?1 AND (watched = 1 OR dismissed = 1)
 			  AND `+numberedEpisode+` AND CAST(ep_key AS INTEGER) > ?2`, animeID, after)
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, seenPlans, animeID, before, after); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `
@@ -396,6 +409,9 @@ func (s *Store) SetListStatus(ctx context.Context, animeID int, status string, s
 		}
 	}
 	if status == "COMPLETED" && previous.String != "COMPLETED" {
+		if _, err := tx.ExecContext(ctx, seenPlans, animeID, seen, all); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE playback SET dismissed = 1 WHERE anime_id = ?`, animeID); err != nil {
 			return err
 		}

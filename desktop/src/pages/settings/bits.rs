@@ -1,6 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use futures::channel::oneshot::Canceled;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, PathPromptOptions, Role, SharedString, Stateful,
@@ -17,7 +18,8 @@ use crate::parts::card::Tone;
 use crate::parts::icon;
 use crate::rules::theme::Tone as Told;
 use crate::server::live::Reach;
-use crate::state::store;
+use crate::state::{store, undo};
+use crate::system::shell;
 
 pub const GONE: &str = "Yoru isn't answering";
 
@@ -136,7 +138,7 @@ pub fn item(
         .child(
             div()
                 .flex_1()
-                .min_w(u(200.))
+                .min_w(u(180.))
                 .child(div().label_words().text_color(look.text).child(title))
                 .when(!about.is_empty(), |all| all.child(div().small_words().text_color(look.muted).child(about))),
         )
@@ -180,11 +182,38 @@ pub fn pick(
     let asked = cx.prompt_for_paths(options);
     window
         .spawn(cx, async move |cx| {
-            let Ok(Ok(Some(paths))) = asked.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
-            let _ = cx.update(|window, cx| then(path, window, cx));
+            let paths = asked.await;
+            let _ = cx.update(|window, cx| {
+                if let Some(path) = chosen(paths, cx).and_then(|paths| paths.into_iter().next()) {
+                    then(path, window, cx);
+                }
+            });
         })
         .detach();
+}
+
+pub fn chosen<T>(answer: Result<anyhow::Result<Option<T>>, Canceled>, cx: &mut App) -> Option<T> {
+    match answer.ok()? {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            let portal = cfg!(target_os = "linux") && why.to_string().contains("portal");
+            let words = match portal {
+                true => "Your desktop has no file picker. Install xdg-desktop-portal-gtk and open Yoru again.".into(),
+                false => format!("No file could be chosen: {why}"),
+            };
+            undo::warn(words, None, cx);
+            None
+        }
+    }
+}
+
+pub fn saved(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if shell::save(path) {
+        format!("{name} is ready. Choose where to keep it.")
+    } else {
+        format!("Saved: {}", path.display())
+    }
 }
 
 pub fn save_as(name: &str, then: impl Fn(PathBuf, &mut Window, &mut App) + 'static, window: &mut Window, cx: &mut App) {
@@ -193,8 +222,12 @@ pub fn save_as(name: &str, then: impl Fn(PathBuf, &mut Window, &mut App) + 'stat
     let asked = cx.prompt_for_new_path(&folder, Some(name));
     window
         .spawn(cx, async move |cx| {
-            let Ok(Ok(Some(path))) = asked.await else { return };
-            let _ = cx.update(|window, cx| then(path, window, cx));
+            let path = asked.await;
+            let _ = cx.update(|window, cx| {
+                if let Some(path) = chosen(path, cx) {
+                    then(path, window, cx);
+                }
+            });
         })
         .detach();
 }

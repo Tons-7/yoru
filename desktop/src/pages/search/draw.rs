@@ -11,7 +11,7 @@ use crate::look::{self, Class, Look, Words, u};
 use crate::nav;
 use crate::parts::button::{button, icon_button, spinner};
 use crate::parts::controls::field;
-use crate::parts::layers::At;
+use crate::parts::layers::{self, At};
 use crate::parts::{Space, TARGET, icon, on_phone};
 use crate::rules::keys::as_written_here;
 
@@ -389,7 +389,22 @@ impl Render for Search {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(div().flex_none().p(u(8.)).child(field("search-words", &self.words, "Search").search().tall()))
+            .child({
+                let words = field("search-words", &self.words, "Search").search().tall();
+                let leave = on_phone().then(|| {
+                    icon_button("search-back", "arrow-left", "Back").on_click(|_, window, cx| {
+                        layers::close_search(window, cx);
+                    })
+                });
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(4.))
+                    .p(u(8.))
+                    .children(leave)
+                    .child(div().flex_1().min_w_0().child(words))
+            })
             .children(self.for_magnet(cx))
             .children(self.above(cx))
             .when(some, |all| {

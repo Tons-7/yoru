@@ -1,13 +1,20 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::prelude::*;
-use gpui::{ClickEvent, Context, Div, Window, deferred, div};
+use gpui::{
+    Bounds, ClickEvent, Context, Div, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Window, deferred, div,
+};
 use gpui_kit::TestSupportExt as _;
 
 use super::Frame;
+use super::bar::measured;
+use crate::actions::opens_menu;
 use crate::look::{self, Words, u};
 use crate::nav;
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
-use crate::parts::{BAR, DOCK_ROOM, RAIL, docked, tip};
+use crate::parts::{BAR, RAIL, docked, on_phone, tip};
 use crate::player::panels::chat::{copy, leave_item};
 use crate::player::panels::start;
 use crate::rules::room::{badge, rail_words};
@@ -97,30 +104,41 @@ impl Frame {
                 .child(count)
         });
         let press = cx.listener(|frame: &mut Self, _: &ClickEvent, window, cx| frame.to_room(window, cx));
-        let more = cx.listener(|frame: &mut Self, event: &ClickEvent, window, cx| {
-            if !event.is_middle_click() {
-                frame.room_menu(At::Point(event.position()), window, cx);
+        let more = cx.listener(|frame: &mut Self, event: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            frame.room_menu(At::Point(event.position), window, cx);
+        });
+        let place: Rc<Cell<Bounds<Pixels>>> = Rc::default();
+        let beside = place.clone();
+        let keys = cx.listener(move |frame: &mut Self, event: &KeyDownEvent, window, cx| {
+            if opens_menu(&event.keystroke) {
+                cx.stop_propagation();
+                frame.room_menu(At::Under(beside.get()), window, cx);
             }
         });
         let item = self.rail_box("Room", "users", false, stage, cx);
         Some(
-            item.aria_label(words.clone())
+            item.child(measured(&place))
+                .on_key_down(keys)
+                .aria_label(words.clone())
                 .tooltip(tip(words))
                 .when(!live, |item| item.opacity(0.5))
                 .on_click(press)
-                .on_aux_click(more)
+                .on_mouse_down(MouseButton::Right, more)
                 .children(mark.map(|mark| div().absolute().top(u(4.)).right(u(12.)).child(mark)))
                 .test_support(),
         )
     }
 
     pub fn room_says(&self, covered: bool, cx: &mut Context<Self>) -> Div {
-        let quiet = covered || !self.session.read(cx).inside();
+        let floats = nav::yoru(cx).read(cx).desk.video().is_some_and(|video| video.shape == Shape::Own);
+        let quiet = covered || floats || !self.session.read(cx).inside();
         self.says.update(cx, |says, cx| says.quiet(quiet, cx));
-        let place = if docked() {
-            div().absolute().left_0().right_0().bottom(u(DOCK_ROOM)).flex().justify_center()
+        let place = div().absolute();
+        let place = if docked() || on_phone() {
+            place.top(u(BAR + 8.)).left(u(12.)).right(u(12.)).flex().justify_end()
         } else {
-            div().absolute().left(u(RAIL + 8.)).top(u(BAR + 8. + ITEM * ABOVE as f32))
+            place.left(u(RAIL + 8.)).top(u(BAR + 8. + ITEM * ABOVE as f32)).flex().justify_start()
         };
         div().when(!quiet, |all| all.child(deferred(place.child(self.says.clone()))))
     }

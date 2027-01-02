@@ -13,6 +13,7 @@ use crate::server::watching::{At, Offline, SavedPlace};
 
 const LIST: &str = "list.json";
 const FRESH: &str = "list.new";
+const BROKEN: &str = "list.broken";
 const VIDEO: &str = ".video";
 const PART: &str = ".part";
 const WATCHED_AT: &str = "sync.progress_at";
@@ -105,6 +106,14 @@ impl Stored {
         let skip = |span: &Span| Skip { kind: span.kind.clone(), start: span.start, end: span.end, ..Skip::default() };
         self.skips.iter().map(skip).collect()
     }
+
+    pub fn set_skips(&mut self, ranges: &[Skip]) -> bool {
+        let span = |skip: &Skip| Span { kind: skip.kind.clone(), start: skip.start, end: skip.end };
+        let now: Vec<_> = ranges.iter().map(span).collect();
+        let newer = now != self.skips;
+        self.skips = now;
+        newer
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -128,11 +137,17 @@ pub struct Wish {
     pub paused: bool,
     pub failed: String,
     pub quality: String,
+    pub after: i64,
+    pub pc: String,
 }
 
 impl Wish {
     pub fn key(&self) -> Key {
         (self.show, self.episode)
+    }
+
+    pub fn planned(&self) -> bool {
+        self.after != 0
     }
 }
 
@@ -141,6 +156,7 @@ impl Wish {
 pub struct Spot {
     pub place: Offline,
     pub unsent: bool,
+    pub pc: String,
 }
 
 impl Spot {
@@ -151,11 +167,9 @@ impl Spot {
     fn kept(&self) -> Kept {
         Kept { place: self.place.clone(), unsent: self.unsent }
     }
-}
 
-impl From<Kept> for Spot {
-    fn from(kept: Kept) -> Self {
-        Self { place: kept.place, unsent: kept.unsent }
+    fn of(kept: Kept, pc: String) -> Self {
+        Self { place: kept.place, unsent: kept.unsent, pc }
     }
 }
 
@@ -172,9 +186,31 @@ pub struct List {
     pub episodes: Vec<Stored>,
     pub line: Vec<Wish>,
     pub places: Vec<Spot>,
+    #[serde(skip)]
+    pub pc: String,
 }
 
 impl List {
+    fn is_ours(&self, pc: &str) -> bool {
+        pc.is_empty() || pc == self.pc
+    }
+
+    pub fn belongs(&mut self, pc: &str) -> bool {
+        self.pc = pc.into();
+        let marks =
+            self.line.iter_mut().map(|wish| &mut wish.pc).chain(self.places.iter_mut().map(|spot| &mut spot.pc));
+        let bare = marks.filter(|mark| mark.is_empty() && !pc.is_empty());
+        bare.map(|mark| mark.push_str(pc)).count() > 0
+    }
+
+    pub fn held_for_another(&self, key: Key) -> bool {
+        self.line.iter().any(|wish| wish.key() == key && !self.is_ours(&wish.pc))
+    }
+
+    pub fn owes(&self) -> bool {
+        self.places.iter().any(|spot| spot.unsent && self.is_ours(&spot.pc))
+    }
+
     pub fn find(&self, key: Key) -> Option<&Stored> {
         self.episodes.iter().find(|one| one.key() == key)
     }
@@ -217,7 +253,13 @@ impl List {
         let key = (at.anime_id, at.episode);
         let skips = self.find(key).map(Stored::skips).unwrap_or_default();
         let before = self.spot(key).map(Spot::kept).unwrap_or_default();
-        self.set_spot(before.add(at, &skips, now).into());
+        let pc = self.pc_of_place(key);
+        self.set_spot(Spot::of(before.add(at, &skips, now), pc));
+    }
+
+    fn pc_of_place(&self, key: Key) -> String {
+        let unsent = self.spot(key).filter(|spot| spot.unsent && !spot.pc.is_empty());
+        unsent.map_or_else(|| self.pc.clone(), |spot| spot.pc.clone())
     }
 
     pub fn moved_online(&mut self, at: &At, now: i64) -> bool {
@@ -227,19 +269,21 @@ impl List {
         }
         let before = self.spot(key).map(Spot::kept).unwrap_or_default();
         let place = Offline { position: at.position, ..before.finished_online(at, now).place };
-        self.set_spot(Spot { place, unsent: before.unsent });
+        let pc = self.pc_of_place(key);
+        self.set_spot(Spot { place, unsent: before.unsent, pc });
         true
     }
 
     pub fn unsent(&self) -> Vec<Offline> {
-        self.places.iter().filter(|spot| spot.unsent).map(|spot| spot.place.clone()).collect()
+        let owed = self.places.iter().filter(|spot| spot.unsent && self.is_ours(&spot.pc));
+        owed.map(|spot| spot.place.clone()).collect()
     }
 
     pub fn sent(&mut self, items: &[Offline], failed: &[Offline]) {
         let key = |place: &Offline| (place.anime_id, place.episode);
         for item in items.iter().filter(|item| failed.iter().all(|one| key(one) != key(item))) {
             if let Some(spot) = self.places.iter_mut().find(|spot| spot.key() == key(item)) {
-                *spot = spot.kept().sent(item).into();
+                *spot = Spot::of(spot.kept().sent(item), std::mem::take(&mut spot.pc));
             }
         }
         self.tidy();
@@ -297,19 +341,36 @@ impl List {
         if self.find(key).is_some() {
             return false;
         }
-        let (title, quality) = (title.into(), quality.into());
-        let fresh = Wish { show: key.0, episode: key.1, title, quality, ..Wish::default() };
+        let (title, quality, pc) = (title.into(), quality.into(), self.pc.clone());
+        let fresh = Wish { show: key.0, episode: key.1, title, quality, pc, ..Wish::default() };
+        let held = self.held_for_another(key);
         match self.line.iter_mut().find(|wish| wish.key() == key) {
-            Some(wish) if wish.failed.is_empty() => return std::mem::take(&mut wish.paused),
+            Some(wish) if wish.failed.is_empty() && !held => {
+                let planned = std::mem::take(&mut wish.after) != 0;
+                return std::mem::take(&mut wish.paused) || planned;
+            }
             Some(wish) => *wish = fresh,
             None => self.line.push(fresh),
         }
         true
     }
 
+    pub fn plan(&mut self, key: Key, title: &str, quality: &str, after: i64) -> bool {
+        let busy = self.line.iter().any(|wish| wish.key() == key && wish.failed.is_empty() && !wish.planned());
+        if busy && !self.held_for_another(key) || self.find(key).is_some() {
+            return false;
+        }
+        self.wish(key, title, quality);
+        self.line.iter_mut().filter(|wish| wish.key() == key).for_each(|wish| wish.after = after);
+        true
+    }
+
     pub fn join(&mut self, begun: Self) {
         for wish in begun.line {
-            self.wish(wish.key(), &wish.title, &wish.quality);
+            match wish.after {
+                0 => self.wish(wish.key(), &wish.title, &wish.quality),
+                after => self.plan(wish.key(), &wish.title, &wish.quality, after),
+            };
         }
         for spot in begun.places {
             self.set_spot(spot);
@@ -422,13 +483,17 @@ impl Shelf {
             Err(error) => {
                 if error.kind() != io::ErrorKind::NotFound {
                     eprintln!("the list of saved episodes: {error}");
+                    if let Err(error) = fs::rename(self.path(LIST), self.path(BROKEN)) {
+                        eprintln!("setting the list of saved episodes aside: {error}");
+                    }
                 }
                 return List::default();
             }
         };
         let Ok(inside) = fs::read_dir(&self.folder) else { return list };
         let names: Vec<String> = inside.flatten().filter_map(|file| file.file_name().into_string().ok()).collect();
-        for name in left_over(&names, &list) {
+        let unsure = names.iter().any(|name| name == BROKEN);
+        for name in left_over(&names, &list).into_iter().filter(|_| !unsure) {
             self.remove(name);
         }
         let there = |one: &Stored| names.contains(&one.file());
@@ -453,8 +518,12 @@ impl Shelf {
 
     pub fn write(&self) -> io::Result<()> {
         let _turn = locked(&self.writing);
-        let next = locked(&self.next).take();
-        next.map_or(Ok(()), |list| write_list(&self.folder, &list))
+        let Some(list) = locked(&self.next).take() else { return Ok(()) };
+        let wrote = write_list(&self.folder, &list);
+        if wrote.is_err() {
+            locked(&self.next).get_or_insert(list);
+        }
+        wrote
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
@@ -652,6 +721,22 @@ mod tests {
         fs::write(shelf.path("7-1-5.video"), b"x").unwrap();
         assert_eq!(shelf.open(), List::default());
         assert!(shelf.path("7-1-5.video").exists());
+        shelf.keep(List::default());
+        shelf.write().unwrap();
+        shelf.open();
+        assert!(shelf.path("7-1-5.video").exists());
+    }
+
+    #[test]
+    fn a_list_that_was_not_written_is_written_later() {
+        let folder = Folder::new("unwritten");
+        let shelf = Shelf::new(folder.0.join("sub"));
+        fs::write(&shelf.folder, b"in the way").unwrap();
+        shelf.keep(holding(&[1]));
+        assert!(shelf.write().is_err());
+        fs::remove_file(&shelf.folder).unwrap();
+        shelf.write().unwrap();
+        assert_eq!(read_list(&shelf.folder).unwrap().episodes.len(), 1);
     }
 
     #[test]
@@ -692,6 +777,27 @@ mod tests {
         assert_eq!(items.len(), 1);
         list.sent(&items, &[]);
         assert!(list.places.is_empty());
+    }
+
+    #[test]
+    fn another_pc_is_not_told_what_belongs_to_the_first() {
+        let mut list = holding(&[1, 2]);
+        list.watched(&at(1, 300., 20.), 200);
+        list.wish((7, 5), "Show", "");
+        list.belongs("first");
+        list.wish((7, 6), "Show", "");
+        assert!(list.owes() && !list.held_for_another((7, 5)) && !list.held_for_another((7, 6)));
+        let text = serde_json::to_vec(&list).unwrap();
+        let mut list: List = serde_json::from_slice(&text).unwrap();
+        list.belongs("second");
+        assert!(!list.owes() && list.held_for_another((7, 5)) && list.held_for_another((7, 6)));
+        list.watched(&at(1, 400., 20.), 300);
+        list.watched(&at(2, 400., 20.), 300);
+        assert_eq!(list.unsent().iter().map(|place| place.episode).collect::<Vec<_>>(), [2]);
+        assert!(list.wish((7, 5), "Show", "") && !list.held_for_another((7, 5)));
+        list.belongs("first");
+        assert_eq!(list.unsent().iter().map(|place| (place.episode, place.played)).collect::<Vec<_>>(), [(1, 40.)]);
+        assert!(list.held_for_another((7, 5)) && !list.held_for_another((7, 6)));
     }
 
     #[test]

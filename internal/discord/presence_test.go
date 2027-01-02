@@ -294,6 +294,25 @@ func TestPresenceCardLimits(t *testing.T) {
 	}
 }
 
+func TestTheCardOpensTheShowAndTellsTheRoom(t *testing.T) {
+	c := card{w: Watching{Title: "Frieren", Episode: "Episode 5 of 28", Cover: "https://img/a.jpg",
+		Link: "https://anilist.co/anime/154587", Duration: 1440, Friends: 2}}
+	a := c.activity()
+	assets := a["assets"].(map[string]any)
+	if a["details_url"] != c.w.Link || assets["large_url"] != c.w.Link {
+		t.Errorf("title opens %v and cover %v, want the show's page", a["details_url"], assets["large_url"])
+	}
+	if a["state"] != "Episode 5 of 28 · with 2 friends" || assets["small_image"] != "yoru" {
+		t.Errorf("state %q, small picture %v", a["state"], assets["small_image"])
+	}
+	c.w.Paused, c.w.Friends = true, 1
+	a = c.activity()
+	assets = a["assets"].(map[string]any)
+	if a["state"] != "Paused · Episode 5 of 28 · with a friend" || assets["small_text"] != "Paused" {
+		t.Errorf("paused: state %q, small picture %v", a["state"], assets["small_text"])
+	}
+}
+
 func TestPresenceDelayedChangeArrives(t *testing.T) {
 	p, app, clock, _ := newTest(t)
 	p.SetEnabled(true)

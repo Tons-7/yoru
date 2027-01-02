@@ -1,12 +1,13 @@
 use std::borrow::Cow;
-use std::fs::{self, File};
+use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
 use gpui::PlatformTextSystem;
 
-const SYSTEM: [&str; 2] = ["/system/fonts/Roboto-Regular.ttf", "/system/fonts/NotoSansCJK-Regular.ttc"];
+const SYSTEM: [&str; 3] =
+    ["/system/fonts/Roboto-Regular.ttf", "/system/fonts/NotoSansCJK-Regular.ttc", "/system/fonts/NotoColorEmoji.ttf"];
 
 fn mapped(path: &Path) -> Result<Cow<'static, [u8]>> {
     let file = File::open(path)?;
@@ -18,26 +19,12 @@ fn mapped(path: &Path) -> Result<Cow<'static, [u8]>> {
     Ok(Cow::Borrowed(unsafe { std::slice::from_raw_parts(start.cast(), length) }))
 }
 
-fn ours(folder: &Path) -> Vec<PathBuf> {
-    let is_font = |path: &PathBuf| path.extension().is_some_and(|kind| kind == "ttf" || kind == "otf");
-    let mut files: Vec<_> = match fs::read_dir(folder) {
-        Ok(entries) => entries.flatten().map(|entry| entry.path()).filter(is_font).collect(),
-        Err(error) => {
-            log::warn!("controls: no fonts in {}: {error}", folder.display());
-            Vec::new()
-        }
-    };
-    files.sort();
-    files
-}
-
-pub fn load(folder: Option<&Path>, text: &dyn PlatformTextSystem) -> Result<()> {
-    let files = folder.map(ours).unwrap_or_default().into_iter().chain(SYSTEM.map(PathBuf::from));
+pub fn load(text: &dyn PlatformTextSystem) -> Result<()> {
     let mut fonts = Vec::new();
-    for path in files {
-        match mapped(&path) {
+    for path in SYSTEM {
+        match mapped(Path::new(path)) {
             Ok(font) => fonts.push(font),
-            Err(error) => log::warn!("controls: {} was left out: {error}", path.display()),
+            Err(error) => log::warn!("controls: {path} was left out: {error}"),
         }
     }
     ensure!(!fonts.is_empty(), "there is no font at all");

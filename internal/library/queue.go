@@ -948,6 +948,7 @@ func (d *Downloader) Run(ctx context.Context) {
 			d.log.Info("paused episodes had downloaded already; taken out of the line", "episodes", n)
 		}
 		d.requeueStray(ctx)
+		d.startPlanned(ctx, time.Now())
 		if !d.Stopped() && d.engineAnswers(ctx) && d.roomy() {
 			d.fill(ctx)
 		}
@@ -960,6 +961,19 @@ func (d *Downloader) Run(ctx context.Context) {
 		case <-d.wake:
 		case <-time.After(d.idle(ctx)):
 		}
+	}
+}
+
+func (d *Downloader) startPlanned(ctx context.Context, now time.Time) {
+	started, err := d.store.StartLater(ctx, now)
+	if err != nil && ctx.Err() == nil {
+		d.log.Warn("start the downloads planned for now", "err", err)
+	}
+	for _, one := range started {
+		d.unpauseWanted(ctx, one.AnimeID, one.EpKey)
+	}
+	if len(started) > 0 {
+		d.log.Info("planned downloads are in the line now", "episodes", len(started))
 	}
 }
 

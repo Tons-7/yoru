@@ -72,7 +72,7 @@ export const INSTALL_HELP: Record<Exclude<InstallState, 'ready'>, string> = {
   installed: 'Yoru is installed on this device.',
   'share-sheet': 'In Safari, tap Share, then Add to Home Screen.',
   menu: "Look in your browser's menu for Install, Add to Home screen or Add to Dock. If there is none, a bookmark works too.",
-  https: "Installing needs Yoru's secure (https) address. It's set up on the computer Yoru runs on, in Settings › Devices.",
+  https: "Installing needs Yoru's secure (https) address. It's set up on the computer Yoru runs on, in Settings › Phones and TVs.",
 }
 
 export const secureLink = (urls?: string[]) => (urls?.[0]?.startsWith('https:') ? urls[0] : undefined)

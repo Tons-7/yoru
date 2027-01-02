@@ -25,7 +25,7 @@ const (
 
 var mdnsGroup = &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
 
-func Find(ctx context.Context) []Device {
+func Find(ctx context.Context, castWorks bool) []Device {
 	ctx, cancel := context.WithTimeout(ctx, looksFor)
 	defer cancel()
 	var (
@@ -47,18 +47,22 @@ func Find(ctx context.Context) []Device {
 	for _, device := range got {
 		devices = append(devices, device)
 	}
-	return tidy(devices)
+	return tidy(devices, castWorks)
 }
 
-func tidy(devices []Device) []Device {
-	casts := map[string]bool{}
+func tidy(devices []Device, castWorks bool) []Device {
+	better, other := Cast, DLNA
+	if !castWorks {
+		better, other = DLNA, Cast
+	}
+	kept := map[string]bool{}
 	for _, device := range devices {
-		if device.Kind == Cast {
-			casts[host(device.Address)] = true
+		if device.Kind == better {
+			kept[host(device.Address)] = true
 		}
 	}
 	devices = slices.DeleteFunc(devices, func(device Device) bool {
-		return device.Kind == DLNA && casts[host(device.Address)]
+		return device.Kind == other && kept[host(device.Address)]
 	})
 	slices.SortFunc(devices, func(a, b Device) int {
 		return cmp.Or(cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)), cmp.Compare(a.ID, b.ID))

@@ -21,7 +21,7 @@ const NAP: Duration = Duration::from_secs(60);
 
 pub enum Answer {
     Ready(Ready),
-    Missing,
+    Missing { passing: bool },
 }
 
 pub struct News {
@@ -421,6 +421,7 @@ impl Board {
             return self.on(job, step, None, Some(Instant::now() + wait));
         }
         drop(jobs);
-        self.end(job, (!shown).then_some(Answer::Missing));
+        let passing = matches!(miss, Miss::Later(_));
+        self.end(job, (!shown).then_some(Answer::Missing { passing }));
     }
 }

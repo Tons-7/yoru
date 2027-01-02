@@ -1,5 +1,5 @@
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, Context, SharedString, Task};
@@ -32,8 +32,7 @@ const PICKS: i64 = 20;
 const WATCHING: i64 = 100;
 
 pub fn clock() -> Clock {
-    static DAY_CLOCK: OnceLock<bool> = OnceLock::new();
-    let hour24 = *DAY_CLOCK.get_or_init(|| motion::now().day_clock);
+    let hour24 = motion::day_clock();
     Clock { now_millis: jiff::Timestamp::now().as_millisecond(), zone: jiff::tz::TimeZone::system(), hour24 }
 }
 
@@ -327,7 +326,7 @@ impl Feed {
             view.body = match row {
                 Row::UpNext => {
                     view.empty_list = queued.is_empty();
-                    if !queued.is_empty() {
+                    if !queued.is_empty() && picked.resuming.is_empty() {
                         view.note = up_next_summary(&queued).into();
                     }
                     self.up_next(&queued, &picked.resuming, folded, clock, cx)

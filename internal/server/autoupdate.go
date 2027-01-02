@@ -39,7 +39,7 @@ func (s *Server) autoUpdates(ctx context.Context) bool {
 }
 
 func (s *Server) AutoUpdate(ctx context.Context) {
-	if s.updater == nil {
+	if s.updater == nil || s.updater.Status().ByLink {
 		return
 	}
 	tick := time.NewTicker(autoUpdateEvery)

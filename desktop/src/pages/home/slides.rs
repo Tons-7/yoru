@@ -214,6 +214,10 @@ impl Slides {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let yoru = nav::yoru(cx).read(cx);
+        if yoru.desk.video().is_some() || yoru.tabs(self.spot.window).entry().id != self.spot.entry {
+            self.over = false;
+        }
         let (left, turns) = after_tick(self.left, self.blocked(window, cx));
         self.left = left;
         if turns {

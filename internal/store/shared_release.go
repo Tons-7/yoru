@@ -83,7 +83,7 @@ func (s *Store) DropTorrentFile(ctx context.Context, infoHash string, fileIndex 
 
 func chosenEpisodes(ctx context.Context, tx *sql.Tx, only string, args ...any) ([]EpisodeRef, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT DISTINCT anime_id, ep_key FROM torrent_file
+		SELECT DISTINCT anime_id, ep_key FROM episode_file
 		WHERE lower(info_hash) = lower(?) AND selected = 1 AND anime_id IS NOT NULL AND ep_key IS NOT NULL `+only, args...)
 	if err != nil {
 		return nil, err

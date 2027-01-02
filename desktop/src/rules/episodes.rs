@@ -499,7 +499,8 @@ impl<'a> Scene<'a> {
             0 => "None out yet".into(),
             1 if done => "Watched".into(),
             _ if done => format!("All {out} watched"),
-            _ => format!("{watched} of {out}{} watched", if coming { " out" } else { "" }),
+            _ if coming => format!("{watched} watched of {out} out"),
+            _ => format!("{watched} of {out} watched"),
         };
         let whole = (total > out as i64).then(|| format!("{total} in total"));
         let here = (stored > 0).then(|| format!("{stored} downloaded"));
@@ -584,6 +585,9 @@ pub enum Fact {
     Failed,
     Downloaded,
     LocalFile,
+    OnDevice,
+    ToDevice,
+    DeviceFailed,
     Length,
     Aired,
     Score,
@@ -619,6 +623,7 @@ pub struct Row {
     pub synopsis: String,
     pub out: bool,
     pub played: f64,
+    pub watched: bool,
     pub facts: Vec<(Fact, String)>,
     pub mark: Mark,
     pub download: Option<Pulling>,
@@ -671,7 +676,23 @@ impl Row {
         let facts = facts(scene, episode, resume);
         let choices = choices(scene, episode, &mark, hidden);
         let spoken = spoken(scene, episode, &title, hidden, resume);
-        Self { number, shown, title, named, hidden, synopsis, out, played, facts, mark, download, choices, spoken }
+        let watched = episode.watched;
+        Self {
+            number,
+            shown,
+            title,
+            named,
+            hidden,
+            synopsis,
+            out,
+            played,
+            watched,
+            facts,
+            mark,
+            download,
+            choices,
+            spoken,
+        }
     }
 
     pub fn heading(&self, stills: bool) -> String {
@@ -982,7 +1003,8 @@ mod tests {
             let told = look(episodes, &Stock::default(), Remove::Never, |scene| scene.summary(total));
             (told.text, told.more, told.done)
         };
-        assert_eq!(say(&season(3, 1), 12), ("1 of 3 out watched".into(), vec!["12 in total".into()], false));
+        assert_eq!(say(&season(3, 1), 12), ("1 watched of 3 out".into(), vec!["12 in total".into()], false));
+        assert_eq!(say(&season(3, 1), 3).0, "1 of 3 watched");
         assert_eq!(say(&season(3, 3), 3), ("All 3 watched".into(), vec![], true));
         assert_eq!(say(&season(1, 1), 1).0, "Watched");
         assert_eq!(say(&[], 0), ("None out yet".into(), vec![], false));

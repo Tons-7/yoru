@@ -84,8 +84,16 @@ impl Yoru {
         self.windows.keys().any(|window| !self.away.contains(window))
     }
 
+    pub fn holds(&self, window: &Window) -> bool {
+        self.windows.contains_key(&window.window_handle().window_id())
+    }
+
     pub fn window_of(&self, window: &Window) -> u64 {
         self.windows.get(&window.window_handle().window_id()).copied().unwrap_or_else(|| self.desk.main().id)
+    }
+
+    fn tabs_in(&self, window: &Window) -> &Tabs {
+        self.tabs(self.window_of(window))
     }
 
     pub fn tabs(&self, window: u64) -> &Tabs {
@@ -123,6 +131,19 @@ pub fn how(event: &ClickEvent, cx: &App) -> How {
     }
 }
 
+fn too_many(cx: &mut App) {
+    undo::warn(format!("{MOST_TABS} tabs are open. Close one first."), None, cx);
+}
+
+pub fn one_more(window: &Window, cx: &mut App, turn: impl FnOnce(&mut Tabs) -> Option<u64>) -> bool {
+    let full = yoru(cx).read(cx).tabs_in(window).list().len() >= MOST_TABS;
+    if full {
+        too_many(cx);
+        return false;
+    }
+    tabs(window, cx, turn).flatten().is_some()
+}
+
 pub fn open(place: Place, window: &mut Window, cx: &mut App) -> Opened {
     open_as(place, How::Here, window, cx)
 }
@@ -133,9 +154,7 @@ pub fn open_as(place: Place, how: How, window: &mut Window, cx: &mut App) -> Ope
     }
     let opened = act(window, cx, |desk, id| desk.open(id, place, how));
     match opened {
-        Opened::TooMany => {
-            undo::warn(format!("{MOST_TABS} tabs are open. Close one first."), None, cx);
-        }
+        Opened::TooMany => too_many(cx),
         Opened::Tab(tab) => name_soon(tab, window, cx),
         _ => {}
     }

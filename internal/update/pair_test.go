@@ -318,5 +318,6 @@ func TestAMacWithoutTheAppIsSentToThePage(t *testing.T) {
 func TestMain(m *testing.M) {
 	install.System = "windows"
 	install.Starts = func(string, string) error { return nil }
+	install.AppRuns = install.Starts
 	os.Exit(m.Run())
 }

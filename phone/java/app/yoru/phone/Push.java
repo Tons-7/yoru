@@ -7,7 +7,11 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.util.Log;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyPair;
@@ -18,6 +22,7 @@ import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.Base64;
+import java.util.List;
 import java.util.UUID;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -35,6 +40,7 @@ public final class Push extends BroadcastReceiver {
     private static final String PRIVATE = "private";
     private static final String POINT = "point";
     private static final String AUTH = "auth";
+    private static final String PUSHED = "yoru-desktop/alerts-pushed";
 
     static void follow(Context app, String server) {
         SharedPreferences kept = kept(app);
@@ -42,6 +48,7 @@ public final class Push extends BroadcastReceiver {
             tell(kept);
             return;
         }
+        startOver(app);
         String name = "wp:" + UUID.randomUUID();
         try {
             KeyPairGenerator maker = KeyPairGenerator.getInstance("EC");
@@ -71,6 +78,7 @@ public final class Push extends BroadcastReceiver {
     }
 
     static void forget(Context app) {
+        startOver(app);
         kept(app).edit().clear().apply();
     }
 
@@ -117,11 +125,37 @@ public final class Push extends BroadcastReceiver {
             if (Main.isVisible() || Alerts.switchedOff(app) || !Alerts.allowed(app)) {
                 return;
             }
-            Alerts.show(app, note.getString("tag"), note.getString("title"), note.optString("body"),
+            String tag = note.getString("tag");
+            Alerts.show(app, tag, note.getString("title"), note.optString("body"),
                     link(note.optString("navigate")), "");
+            shown(app, tag);
         } catch (GeneralSecurityException | JSONException | IllegalArgumentException err) {
             Log.w(Main.TAG, "a push couldn't be read", err);
         }
+    }
+
+    private static void shown(Context app, String tag) {
+        if (!tag.matches("yoru-[0-9]+")) {
+            return;
+        }
+        try {
+            Files.write(pushed(app), List.of(tag.substring(tag.indexOf('-') + 1)),
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException err) {
+            Log.w(Main.TAG, "a push may be told twice", err);
+        }
+    }
+
+    private static void startOver(Context app) {
+        try {
+            Files.deleteIfExists(pushed(app));
+        } catch (IOException err) {
+            Log.w(Main.TAG, "the old pushes stay noted", err);
+        }
+    }
+
+    private static Path pushed(Context app) {
+        return app.getFilesDir().toPath().resolve(PUSHED);
     }
 
     static String link(String address) {

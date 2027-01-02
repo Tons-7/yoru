@@ -15,7 +15,7 @@ mod tidy;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -30,12 +30,13 @@ use self::face::{Face, Fit};
 use self::room::Room;
 use super::Page;
 use super::episodes::is_revealed;
+use super::library::roll::Tuck;
 use super::settings::own;
 use crate::actions::Picked;
 use crate::look::{self, Class};
 use crate::nav::Spot;
 use crate::parts::glide::Glide;
-use crate::parts::{Space, below, layers};
+use crate::parts::{NARROW, Space, below, layers};
 use crate::rules::activity::{Clock, SpeedUnit};
 use crate::rules::downloads::{
     Block, Folds, Growth, Item, Lane, Notice, Row, SavedHere, Scene, Sections, Sort, View, all_stopped, episode_rows,
@@ -55,6 +56,10 @@ use crate::state::store::{self, Change, Look, Watch, Why, watch};
 
 #[allow(unused_imports)]
 pub use now::now;
+
+pub fn keep_log(cx: &mut App) {
+    log::log(cx);
+}
 
 const SORT: &str = "yoru.downloads.sort";
 const STILL: Duration = Duration::from_millis(2500);
@@ -81,8 +86,7 @@ fn offset(at: i64) -> i64 {
 }
 
 pub fn clock() -> Clock<'static> {
-    static HALF_DAYS: OnceLock<bool> = OnceLock::new();
-    let twelve_hours = *HALF_DAYS.get_or_init(|| !crate::system::motion::now().day_clock);
+    let twelve_hours = !crate::system::motion::day_clock();
     Clock { now: now_millis(), twelve_hours, offset: &offset }
 }
 
@@ -158,6 +162,7 @@ pub struct Downloads {
     line: Vec<Item>,
     lane: Lane,
     columns: [Column; 2],
+    tuck: Tuck,
     space: Option<(Space, f32)>,
     below: f32,
     lengths: HashMap<(String, u32), usize>,
@@ -257,6 +262,7 @@ impl Downloads {
             line: Vec::new(),
             lane: Lane::new(&[], &[], &Folds::default()),
             columns: Default::default(),
+            tuck: Tuck::default(),
             space: None,
             below: 0.,
             lengths: HashMap::new(),
@@ -288,14 +294,14 @@ impl Downloads {
             _tick: tick,
             _heard: [typed, finished],
         };
-        page.placed(place);
+        page.placed(place, cx);
         page
     }
 
-    fn placed(&mut self, place: &Place) {
+    fn placed(&mut self, place: &Place, cx: &mut Context<Self>) {
         if let Place::Downloads(place) = place {
             self.free_up = place.free_up;
-            self.wanted = place.this_device.then_some(true);
+            self.wanted = self.side_kept(cx).or(place.this_device.then_some(true));
         }
     }
 
@@ -415,7 +421,9 @@ impl Downloads {
         let instant = resized || cx.reduce_motion() || window.last_input_was_keyboard();
         let done = if self.words.trim().is_empty() { log::log(cx).read(cx).list().to_vec() } else { Vec::new() };
         let why = board::why_waiting(&self.sections, self.told.at_once() as usize, self.notice().is_some());
-        let plan = Plan { blocks: &self.blocks, folds: &self.folds, open: &self.open, done: &done, why: &why };
+        let later = board::planned(self.told.queue().map_or(&[], |queue| queue.later.as_slice()), &self.words);
+        let plan =
+            Plan { blocks: &self.blocks, folds: &self.folds, open: &self.open, done: &done, later: &later, why: &why };
         let (mut busy, mut shelf) = plan.lines();
         if !self.two_columns() {
             busy.append(&mut shelf);
@@ -439,6 +447,7 @@ impl Downloads {
                 let notes = self.note_lines(line, face, wide, window, cx);
                 let more = if line.body == Body::End { self.below } else { 0. };
                 let tall = face::tall(line, &face.card, notes, Fit::of(wide));
+                let more = more + self.heading_grows(line, wide, window);
                 heights.push(line.height(tall, self.picked.on) + more);
             }
             let unit = f32::from(window.rem_size()) / 16.;
@@ -456,14 +465,29 @@ impl Downloads {
         self.keep_current(window, cx);
     }
 
+    fn heading_grows(&mut self, line: &Line, wide: f32, window: &Window) -> f32 {
+        const SMALL: (f32, f32) = (13., 18.);
+        let Body::Group(head) = &line.body else { return 0. };
+        if wide >= NARROW {
+            return 0.;
+        }
+        let words: Vec<SharedString> = head.under().map(SharedString::from).collect();
+        let lines: usize = words.iter().map(|words| self.lines_of(words, wide, SMALL.0, window)).sum();
+        let kept = if head.note.is_empty() { 0. } else { board::NOTE + 4. };
+        lines as f32 * SMALL.1 + 4. - kept
+    }
+
     fn note_lines(&mut self, line: &Line, face: &Face, wide: f32, window: &Window, cx: &App) -> usize {
-        if face.notes.is_empty() {
+        let fit = Fit::of(wide);
+        let wraps = face::wrapping(line, &face.card, fit);
+        if face.notes.is_empty() && wraps.iter().all(Option::is_none) {
             return 0;
         }
         let taps = face::taps_wide(&face::taps(line, &face.card, wide, cx));
-        let fit = Fit::of(wide);
         let wide = (wide - row::before_words(line, fit) - row::AFTER - taps).max(80.);
-        face.notes.iter().map(|note| self.lines_of(&note.text, wide, fit.under.0, window)).sum()
+        let notes: usize = face.notes.iter().map(|note| self.lines_of(&note.text, wide, fit.under.0, window)).sum();
+        let more = wraps.iter().flatten().map(|words| self.lines_of(words, wide, fit.under.0, window) - 1);
+        notes + more.sum::<usize>()
     }
 
     fn lines_of(&mut self, text: &SharedString, wide: f32, size: f32, window: &Window) -> usize {
@@ -530,7 +554,9 @@ impl Downloads {
     }
 
     fn nothing_here(&self) -> bool {
-        let empty = |traffic: &Arc<Traffic>| traffic.downloads.items.is_empty() && traffic.queue.items.is_empty();
+        let empty = |traffic: &Arc<Traffic>| {
+            traffic.downloads.items.is_empty() && traffic.queue.items.is_empty() && traffic.queue.later.is_empty()
+        };
         self.told.traffic.as_ref().is_some_and(empty)
             && self.told.holds.as_ref().is_none_or(|holds| holds.is_empty())
             && self.told.offers.as_ref().is_none_or(|offers| offers.is_empty())
@@ -590,12 +616,13 @@ impl Page for Downloads {
     }
 
     fn changed(&mut self, place: &Place, _: &mut Window, cx: &mut Context<Self>) {
-        self.placed(place);
+        self.forget_side(cx);
+        self.placed(place, cx);
         cx.notify();
     }
 
     fn shown_again(&mut self, place: &Place, _: &mut Window, cx: &mut Context<Self>) {
-        self.placed(place);
+        self.placed(place, cx);
         self.rebuild(cx);
     }
 

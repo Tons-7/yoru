@@ -14,7 +14,7 @@ use gpui::{PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSen
 use ndk::looper::{FdEvent, ThreadLooper};
 
 const TURN: Duration = Duration::from_millis(6);
-const WORKERS: usize = 2;
+const WORKERS: usize = 8;
 
 struct Bell {
     rung: AtomicBool,

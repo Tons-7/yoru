@@ -167,7 +167,13 @@ impl Line {
         let (part, last) = match pull {
             Pull::Held(part) => (part, false),
             Pull::Done(part) => (part, true),
-            Pull::Over(_) | Pull::Away => return,
+            Pull::Away => {
+                if let Some(to) = self.pulled.take() {
+                    self.tell(to, false, true, window, cx);
+                }
+                return;
+            }
+            Pull::Over(_) => return,
         };
         let to = on_step(self.set.low + part * (self.set.high - self.set.low), &self.set);
         let moved = to != self.value();

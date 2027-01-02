@@ -1,18 +1,26 @@
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{Anchor, AnyElement, App, Context, Role, SharedString, Window, anchored, deferred, div, point, px};
+use gpui::{
+    Anchor, AnyElement, App, ClickEvent, Context, Role, SharedString, Window, anchored, canvas, deferred, div, point,
+    px,
+};
 use gpui_kit::TestSupportExt as _;
 
 use super::Episodes;
 use super::doing::{self, Done, Failed};
+use crate::actions::{Plan, Show, plan_panel};
 use crate::here::the_pc;
 use crate::look::{self, Words, u};
 use crate::parts::button::{Button, button, icon_button};
+use crate::parts::layers::At;
 use crate::parts::settle::arrives;
 use crate::parts::toast;
 use crate::rules::choosing::{Bar, PICK_FIRST};
 use crate::rules::episodes::Mark;
+use crate::rules::library::count_of;
+use crate::state::fetching::ShowPage;
+use crate::state::{saved, store, undo};
 
 const EDGE: f32 = 16.;
 const RISES: f32 = 12.;
@@ -168,6 +176,26 @@ impl Episodes {
         }
     }
 
+    fn plan_picked(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = store::known(&ShowPage(self.show), cx) else { return };
+        let plan = Plan::of(&Show::from(&*page), 0, self.to_get());
+        let at = At::Point(event.position());
+        window.defer(cx, move |window, cx| plan_panel(plan, at, None, window, cx));
+    }
+
+    fn to_save(&self, cx: &App) -> Vec<i64> {
+        let known = saved::known_of(self.show, cx);
+        self.picked().into_iter().filter(|number| !known.contains(number)).collect()
+    }
+
+    fn save_picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let numbers = self.to_save(cx);
+        let title = store::known(&ShowPage(self.show), cx).map(|page| page.title.clone()).unwrap_or_default();
+        saved::save(self.show, &title, &numbers, cx);
+        undo::say(format!("Saving {} to this device", count_of(numbers.len() as i64, "episode")), cx);
+        self.done(window, cx);
+    }
+
     pub(super) fn line_up_picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.send_line_up(self.picked(), window, cx);
     }
@@ -302,6 +330,14 @@ impl Episodes {
                 .plain()
                 .on_click(cx.listener(|list, _, window, cx| list.mark_picked(window, cx)))
         });
+        let save = saved::takes_more(cx).then(|| {
+            let all_here = !none && self.to_save(cx).is_empty();
+            let why = why().or(all_here.then(|| "They are on this device already".into()));
+            button("save-picked", "Save to this device")
+                .icon("save")
+                .off(why)
+                .on_click(cx.listener(|list, _, window, cx| list.save_picked(window, cx)))
+        });
         let acts = div()
             .flex()
             .flex_1()
@@ -310,11 +346,17 @@ impl Episodes {
             .justify_end()
             .gap(u(6.))
             .children(mark)
+            .children(save)
             .child(
                 button("line-up", if busy(Sending::LineUp) { "Adding…" } else { "Add to Up next" })
                     .busy(busy(Sending::LineUp))
                     .off(why())
                     .on_click(cx.listener(|list, _, window, cx| list.line_up_picked(window, cx))),
+            )
+            .child(
+                icon_button("get-later", "calendar-clock", "Download later")
+                    .off(no_get.clone())
+                    .on_click(cx.listener(|list, event, window, cx| list.plan_picked(event, window, cx))),
             )
             .child(
                 button("get-picked", get)
@@ -389,10 +431,26 @@ impl Episodes {
         Some(bar)
     }
 
+    pub(super) fn bar_room(&self) -> f32 {
+        super::BAR_ROOM.max(self.bar_tall.get() + EDGE + RISES)
+    }
+
     fn bar(&self, part: f32, leaves: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        toast::raise(super::BAR_ROOM - 12., cx);
+        toast::raise(self.bar_room() - 12., cx);
         let look = look::of(cx).clone();
         let scale = self.scale(window);
+        let (tall, list) = (self.bar_tall.clone(), cx.entity().downgrade());
+        let measure = canvas(
+            move |bounds, window, _| {
+                let now = f32::from(bounds.size.height) / scale;
+                if (tall.replace(now) - now).abs() > 1. {
+                    window.on_next_frame(move |_, cx| {
+                        list.update(cx, |list, cx| list.redraw(cx)).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        );
         let bar = self.told.bar.clone().unwrap_or_else(|| self.picks.bar(&self.told.field));
         let under = EDGE - RISES * (1. - part);
         let place = point(self.here.left(), self.sight(window).1 - px(under * scale));
@@ -411,6 +469,8 @@ impl Episodes {
             .role(Role::Toolbar)
             .aria_label(words)
             .occlude()
+            .relative()
+            .child(measure.absolute().inset_0())
             .w_full()
             .max_w(u(860.))
             .px(u(16.))

@@ -74,7 +74,7 @@ export function MobileDataCard({
     ) : (
       <>
         <p className="mt-1 text-xs text-base-400">
-          {paused && 'Paused. '}This device streams on Wi-Fi only. Change it under <Link to="/settings?tab=Devices" className="underline">Settings › Devices</Link>.
+          {paused && 'Paused. '}This device streams on Wi-Fi only. Change it under <Link to="/settings?tab=Devices" className="underline">Settings › Phones and TVs</Link>.
           {note && ` ${note}`}
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">

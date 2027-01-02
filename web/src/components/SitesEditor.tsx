@@ -209,7 +209,7 @@ function AddSite({
       <TextInput
         value={url}
         onChange={(e) => setUrl(e.target.value)}
-        placeholder="https://…"
+        placeholder="example.org"
         aria-label="Site address"
         inputMode="url"
         className="min-w-48 flex-1"

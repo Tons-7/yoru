@@ -14,7 +14,8 @@ use crate::parts::button::button;
 use crate::parts::controls::{field, segments};
 use crate::parts::{TARGET, layers, ring_inside};
 use crate::rules::keys::{
-    Action, GROUPS, Group, Keymap, LEAD, Modifiers, PANELS, Pick, Press, RESET, as_written_here, key_text, keycaps,
+    Action, FULL_WINDOW, GROUPS, Group, Keymap, LEAD, LEAVES, Modifiers, PANELS, Pick, Press, REFRESH, RESET,
+    as_written_here, key_text, keycaps,
 };
 use crate::state::undo;
 
@@ -27,7 +28,7 @@ const NOTHING: &str = "No key does that.";
 
 type Fixed = (&'static str, &'static str);
 
-const PLAYER: [Fixed; 2] = [("Press the skip button or the end card", "Enter"), ("Leave the player", "Backspace")];
+const PLAYER: [Fixed; 2] = [("Press the skip button or the end card", "Enter"), LEAVES];
 
 const CARDS: [Fixed; 16] = [
     ("Open or play", "Enter"),
@@ -53,9 +54,9 @@ const APP: [Fixed; 12] = [
     ("Home, Library, Browse, Schedule, Downloads", "Ctrl + 1 to 5"),
     ("Settings", "Ctrl + ,"),
     ("Back and forward", "Alt + ← →"),
-    ("Refresh this page", "F5"),
+    ("Refresh this page", REFRESH),
     ("Next area: page, menu, title bar, small player", "F6"),
-    ("Full screen window", "F11"),
+    ("Full screen window", FULL_WINDOW),
     ("New tab, close tab", "Ctrl + T, W"),
     ("Open the closed tab again", "Ctrl + Shift + T"),
     ("Next and previous tab", "Ctrl + Tab, Ctrl + Shift + Tab"),
@@ -95,6 +96,11 @@ fn press_of(stroke: &Keystroke) -> Press {
 fn fits(typed: &str, does: &str, key: &str) -> bool {
     let typed = typed.trim().to_lowercase();
     typed.is_empty() || key.to_lowercase() == typed || typed.chars().count() > 1 && does.to_lowercase().contains(&typed)
+}
+
+fn left_over((does, letter): Fixed, keys: &Keymap) -> Fixed {
+    let key = if letter.len() == 1 { letter.to_lowercase() } else { letter.to_string() };
+    (does, if keys.holder(&key, None).is_some() { "None" } else { letter })
 }
 
 struct Shortcuts {
@@ -289,10 +295,7 @@ impl Render for Shortcuts {
         let keys = keymap(cx);
         let scope = serde_json::from_str::<serde_json::Value>(&keys.saved()).ok();
         let player_only = scope.is_some_and(|saved| saved["scope"] == "player");
-        let panel = |(does, letter): (&'static str, &'static str)| {
-            (does, if keys.holder(&letter.to_lowercase(), None).is_some() { "None" } else { letter })
-        };
-        let panels: Vec<Fixed> = PANELS.into_iter().map(panel).chain(PLAYER).collect();
+        let panels: Vec<Fixed> = PANELS.into_iter().chain(PLAYER).map(|one| left_over(one, &keys)).collect();
         let mut groups: Vec<Option<Div>> = GROUPS.iter().map(|group| self.group(group, &keys, &look, cx)).collect();
         let anywhere = groups.pop().flatten();
         let mut playing = [groups, Vec::new()];
@@ -386,6 +389,29 @@ mod tests {
         assert!(fits("", "Mute", "M") && fits("mut", "Mute", "M") && fits("m", "Mute", "M"));
         assert!(!fits("m", "Volume up", "↑"));
         assert!(fits("VOLUME", "Volume up", "↑"));
+    }
+
+    #[test]
+    fn a_key_given_away_is_gone_from_its_old_row() {
+        let press = |key: &str, shift: bool| {
+            let typed = (key.len() == 1).then(|| if shift { key.to_uppercase() } else { key.to_string() });
+            Press::new(key, typed.as_deref(), Modifiers { shift, ..Modifiers::default() }, false)
+        };
+        let mut keys = Keymap::default();
+        assert_eq!(left_over(LEAVES, &keys), LEAVES);
+        assert_eq!(left_over(PANELS[0], &keys), PANELS[0]);
+
+        assert!(matches!(keys.pick(Action::Mute, &press("backspace", false)), Pick::Changed(said)
+            if said.ends_with("Leave the player has no key now")));
+        assert_eq!(left_over(LEAVES, &keys).1, "None");
+
+        assert!(matches!(keys.pick(Action::Mute, &press("e", true)), Pick::Changed(said) if said == "Mute: Shift+E"));
+        assert_eq!(left_over(PANELS[0], &keys), PANELS[0]);
+        assert_eq!(left_over(LEAVES, &keys), LEAVES);
+
+        assert!(matches!(keys.pick(Action::Mute, &press("e", false)), Pick::Changed(said)
+            if said.ends_with("Episodes panel has no key now")));
+        assert_eq!(left_over(PANELS[0], &keys).1, "None");
     }
 
     #[test]

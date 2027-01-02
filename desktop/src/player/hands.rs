@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::{
     ClickEvent, Context, Focusable as _, KeyDownEvent, KeyUpEvent, MouseMoveEvent, PinchEvent, Pixels, Point,
-    ScrollEvent, ScrollSource, SharedString, Task, TouchPhase, Window,
+    ScrollDelta, ScrollEvent, ScrollSource, SharedString, Task, TouchPhase, Window,
 };
 
 use super::Player;
@@ -33,11 +33,14 @@ const MINUTE: f64 = 60.;
 const LAST: f64 = 1.;
 const LOUDER: f32 = 0.1;
 const WHEEL: f32 = 0.05;
+const ROLL: f32 = 40.;
+const ROLL_AGAIN: i64 = 250;
 const QUIET: f32 = 0.1;
 const UNMUTED: f32 = 0.5;
 const PINCH_OUT: f32 = 1.25;
 const PINCH_IN: f32 = 0.8;
 const FAST_WORDS: &str = "2× while held";
+const NO_SUBTITLES: &str = "This release has no subtitles";
 
 type Spot = (f32, f32);
 
@@ -230,8 +233,11 @@ pub fn volume_after(volume: f32, muted: bool, by: f32) -> f32 {
     (((from + by) * 100.).round() / 100.).clamp(0., 1.)
 }
 
-pub fn unmuted(volume: f32, muted: bool) -> (f32, bool) {
+pub fn unmuted(volume: f32, muted: bool, before: Option<f32>) -> (f32, bool) {
     let silent = muted || volume == 0.;
+    if let Some(before) = before.filter(|_| silent) {
+        return (before, false);
+    }
     (if silent && volume < QUIET { UNMUTED } else { volume }, !silent)
 }
 
@@ -278,11 +284,15 @@ pub struct Hands {
     pub aside: bool,
     pub toucher: Toucher,
     pub room: Spot,
+    pub clear: f32,
+    pub on_picture: bool,
     pub shrinks: bool,
     pointer: Option<Point<Pixels>>,
     pinch: Option<f32>,
     slid: Option<f32>,
+    rolled: Rolled,
     swallows: bool,
+    swallowed: bool,
     fast: bool,
 }
 
@@ -366,8 +376,9 @@ impl Player {
     }
 
     pub fn mute(&mut self, cx: &mut Context<Self>) {
-        let (volume, muted) = self.core.read(cx).volume();
-        let (volume, muted) = unmuted(volume, muted);
+        let core = self.core.read(cx);
+        let (volume, muted) = core.volume();
+        let (volume, muted) = unmuted(volume, muted, core.loud_on_tv());
         self.set_volume(volume, muted, cx);
         self.say(volume_words(volume, muted), cx);
         self.wake(cx);
@@ -377,6 +388,9 @@ impl Player {
         let desk = self.desk.read(cx);
         let all = desk.all_words();
         if all.is_empty() {
+            if desk.tracks.ready {
+                self.say(NO_SUBTITLES, cx);
+            }
             return;
         }
         let next = next_words(&all, desk.tracks.shown);
@@ -386,7 +400,14 @@ impl Player {
         self.say(words, cx);
     }
 
-    fn fast(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub fn tenth(&mut self, tenth: u8, cx: &mut Context<Self>) {
+        let length = self.core.read(cx).seen().length;
+        if length > 0. {
+            self.seek_to(length * f64::from(tenth) / 10., cx);
+        }
+    }
+
+    pub fn fast(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.hands.fast == on {
             return;
         }
@@ -437,18 +458,19 @@ impl Player {
 
     fn named_key(&mut self, press: &Press, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let length = self.core.read(cx).seen().length;
+        let letter = press.letter();
         match press.key.as_str() {
             "PageUp" => self.step(MINUTE, cx),
             "PageDown" => self.step(-MINUTE, cx),
             "Home" => self.seek_to(0., cx),
-            "End" => self.seek_to((length - LAST).max(0.), cx),
+            "End" if length > 0. => self.seek_to((length - LAST).max(0.), cx),
+            "End" => {}
             "Backspace" => self.leave(window, cx),
             "Enter" if self.core.read(cx).ended() => self.answer_end(window, cx),
             "Enter" => return self.skip(cx),
             "/" => pages::search::open(window, cx),
-            "d" | "D" => self.go_to(Place::Downloads(Downloads::default()), window, cx),
-            letter if !press.command => {
-                let letter = letter.to_lowercase();
+            _ if letter == "d" => self.go_to(Place::Downloads(Downloads::default()), window, cx),
+            _ if !press.command => {
                 if letter == "w" {
                     self.own_window(window, cx);
                     return true;
@@ -477,12 +499,7 @@ impl Player {
         match keys.hear(&press) {
             Some(Heard::Do(action)) => self.act(action, window, cx),
             Some(Heard::HoldFast) => self.fast(true, cx),
-            Some(Heard::Tenth(tenth)) => {
-                let length = self.core.read(cx).seen().length;
-                if length > 0. {
-                    self.seek_to(length * f64::from(tenth) / 10., cx);
-                }
-            }
+            Some(Heard::Tenth(tenth)) => self.tenth(tenth, cx),
             None if press.held || press.command => return,
             None if self.named_key(&press, window, cx) => self.wake(cx),
             None => return,
@@ -492,6 +509,11 @@ impl Player {
 
     pub fn key_up(&mut self, _: &KeyUpEvent, cx: &mut Context<Self>) {
         self.fast(false, cx);
+    }
+
+    pub fn leaves_picture(&mut self, cx: &mut Context<Self>) {
+        self.hands.finger = None;
+        self.lets_go(cx);
     }
 
     pub fn lets_go(&mut self, cx: &mut Context<Self>) {
@@ -668,8 +690,9 @@ impl Player {
     }
 
     pub fn glass_click(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let swallowed = std::mem::take(&mut self.hands.swallows);
-        if swallowed || self.core.read(cx).ended() || !event.standard_click() {
+        let swallows = std::mem::take(&mut self.hands.swallows);
+        let partner = std::mem::replace(&mut self.hands.swallowed, swallows) && event.click_count() == 2;
+        if swallows || partner || self.core.read(cx).ended() || !event.standard_click() {
             return;
         }
         self.play_pause(cx);
@@ -678,10 +701,42 @@ impl Player {
         }
     }
 
-    pub fn wheel(&mut self, up: bool, cx: &mut Context<Self>) {
+    pub fn wheel(&mut self, by: ScrollDelta, window: &Window, cx: &mut Context<Self>) {
+        let (across, up) = match by {
+            ScrollDelta::Pixels(by) => {
+                let one = ROLL * f32::from(window.rem_size()) / 16.;
+                (f32::from(by.x) / one, f32::from(by.y) / one)
+            }
+            ScrollDelta::Lines(by) | ScrollDelta::Pages(by) => (by.x.clamp(-1., 1.), by.y.clamp(-1., 1.)),
+        };
+        let steps = self.hands.rolled.roll(across, up, clock());
+        if steps == 0. {
+            return;
+        }
         self.touched(cx);
-        self.louder(if up { WHEEL } else { -WHEEL }, cx);
+        self.louder(WHEEL * steps, cx);
         self.wake(cx);
+    }
+}
+
+#[derive(Default)]
+struct Rolled {
+    by: f32,
+    at: i64,
+}
+
+impl Rolled {
+    fn roll(&mut self, across: f32, up: f32, now: i64) -> f32 {
+        if now - std::mem::replace(&mut self.at, now) > ROLL_AGAIN || self.by * up < 0. {
+            self.by = 0.;
+        }
+        if across.abs() > up.abs() {
+            return 0.;
+        }
+        self.by += up;
+        let steps = self.by.trunc();
+        self.by -= steps;
+        steps
     }
 }
 
@@ -798,9 +853,11 @@ mod tests {
         assert_eq!(volume_after(0.8, false, 0.1), 0.9);
         assert_eq!(volume_after(0.8, true, 0.1), 0.1);
         assert_eq!(volume_after(0.02, false, -0.05), 0.);
-        assert_eq!(unmuted(0.8, false), (0.8, true));
-        assert_eq!(unmuted(0.05, true), (0.5, false));
-        assert_eq!(unmuted(0., false), (0.5, false));
+        assert_eq!(unmuted(0.8, false, None), (0.8, true));
+        assert_eq!(unmuted(0.05, true, None), (0.5, false));
+        assert_eq!(unmuted(0., false, None), (0.5, false));
+        assert_eq!(unmuted(0., true, Some(0.12)), (0.12, false));
+        assert_eq!(unmuted(0.12, false, Some(0.12)), (0.12, true));
     }
 
     #[test]

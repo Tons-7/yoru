@@ -1,4 +1,4 @@
-use gpui::{ClickEvent, Context, Focusable as _, KeyDownEvent, Window};
+use gpui::{App, ClickEvent, Context, Focusable as _, KeyDownEvent, Window};
 
 use super::board::{Body, Line};
 use super::face::{self, Press};
@@ -7,9 +7,11 @@ use super::{Downloads, acts, log};
 use crate::actions::{self, Action, Loaded, Thing};
 use crate::nav;
 use crate::pages::episodes::reveal;
+use crate::parts::layers::At;
 use crate::parts::{typing, walks_the_page};
 use crate::rules::downloads::{Act, Moment, Place as Spot};
-use crate::server::downloads::Shift;
+use crate::rules::keys::as_labelled_here;
+use crate::server::downloads::{Later, Shift};
 use crate::state::places::{Place, Watch};
 
 const BAR_ROOM: f32 = 112.;
@@ -59,6 +61,15 @@ pub fn next_stop(now: Option<usize>, count: usize, ahead: bool) -> Option<usize>
         (None, false) => None,
         (Some(at), true) => Some((at + 1).min(count - 1)),
         (Some(at), false) => at.checked_sub(1),
+    }
+}
+
+pub fn with_plan(press: Press, later: &Later, at: At, window: &mut Window, cx: &mut App) {
+    match press {
+        Press::StartPlan => actions::start_plan(later, cx),
+        Press::ChangePlan => actions::plan_panel(later.into(), at, None, window, cx),
+        Press::DropPlan => actions::drop_plan(later, cx),
+        _ => {}
     }
 }
 
@@ -360,6 +371,13 @@ impl Downloads {
                 self.rebuild(cx);
             }
             Press::FreeSpace => super::free::open(window, cx),
+            Press::StartPlan | Press::ChangePlan | Press::DropPlan => {
+                if let Body::Later(later) = &line.body {
+                    let own = self.places.borrow().get(key).copied();
+                    with_plan(press, later, At::UnderRight(own.unwrap_or_default()), window, cx);
+                }
+                self.rebuild(cx);
+            }
         }
     }
 
@@ -382,6 +400,7 @@ impl Downloads {
         match &line.body {
             Body::Show(..) | Body::Run(..) | Body::More(..) => self.fold(&line, cx),
             Body::Done(_) => self.press(key, Press::Play, window, cx),
+            Body::Later(_) => self.press(key, Press::ChangePlan, window, cx),
             _ if face.card.play.is_some() => self.press(key, Press::Do(Action::Play), window, cx),
             _ if show_of(&line) != 0 => {
                 nav::open(Place::Show(show_of(&line)), window, cx);
@@ -426,7 +445,7 @@ impl Downloads {
     }
 
     pub(super) fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let (key, held) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
+        let (key, held) = (as_labelled_here(&event.keystroke.key), event.keystroke.modifiers);
         let main = held.secondary(cx) && !held.alt;
         if main && !held.shift && key == "f" {
             cx.stop_propagation();
@@ -482,6 +501,12 @@ impl Downloads {
                 } else {
                     self.pick(&picks, cx);
                 }
+                true
+            }
+            ("delete", Some(at))
+                if bare && self.line_at(at).is_some_and(|line| matches!(line.body, Body::Later(_))) =>
+            {
+                self.press(at, Press::DropPlan, window, cx);
                 true
             }
             (_, Some(at)) if actions::opens_menu(&event.keystroke) => {

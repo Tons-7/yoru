@@ -6,7 +6,9 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11CommandList, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11RenderTargetView,
     ID3D11ShaderResourceView, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, DXGI_SHARED_RESOURCE_READ,
     DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter3, IDXGIDevice, IDXGIResource1,
@@ -30,13 +32,13 @@ unsafe impl Send for Canvas {}
 unsafe impl Sync for Canvas {}
 
 impl Canvas {
-    pub fn new(gpu: &Gpu, size: (u32, u32)) -> Result<Self> {
+    pub fn new(gpu: &Gpu, size: (u32, u32), deep: bool) -> Result<Self> {
         let about = D3D11_TEXTURE2D_DESC {
             Width: size.0,
             Height: size.1,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format: if deep { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_R8G8B8A8_UNORM },
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS).0 as u32,

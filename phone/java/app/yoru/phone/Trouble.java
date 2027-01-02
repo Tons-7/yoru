@@ -53,7 +53,7 @@ public final class Trouble extends Activity {
         shown.setPadding(points(16), points(16), points(16), points(16));
         shown.setBackground(round(CARD));
         all.addView(shown, under(20));
-        all.addView(button("Try again", TEXT, PAGE, view -> Main.again()), under(20));
+        all.addView(button("Try again", TEXT, PAGE, view -> Main.again(getApplicationContext())), under(20));
         all.addView(button("Copy details", CARD, TEXT, view -> copy(details)), under(12));
 
         LinearLayout middle = new LinearLayout(this);

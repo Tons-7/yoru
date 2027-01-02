@@ -11,6 +11,7 @@ use super::room::{self, NAME, Session, faces_of};
 use super::step::heard;
 use super::work::{ask, away};
 use super::{faces, kept};
+use crate::here::alone;
 use crate::images::picture;
 use crate::look::{self, Look, Words as _, u};
 use crate::nav;
@@ -38,6 +39,7 @@ const AT_HOME: &str = "This link works only on your home network.";
 const ABOUT_HOST: &str = "Friends with their own Yoru join from a link, and everyone plays, pauses and jumps in step.";
 const ABOUT_GUEST: &str = "You are joining a room. Everyone plays, pauses and jumps in step.";
 const NOT_YET: &str = "Watch together starts once the episode is playing.";
+const ON_A_PHONE: &str = "Rooms start on a computer running Yoru. You can join a friend's room here with its link.";
 const NOT_HERE: &str = "Rooms start on the PC running Yoru. Open this episode there, then join with its link.";
 
 fn shortened(name: &str) -> String {
@@ -231,6 +233,7 @@ impl Starter {
         let desk = self.desk.read(cx);
         let elsewhere = store::known(&AccessNow, cx).is_some_and(|access| !access.host);
         match () {
+            _ if alone() => Some(ON_A_PHONE),
             _ if desk.playing.local => Some(OWN_FILE),
             _ if desk.playing.away || elsewhere => Some(NOT_HERE),
             _ if desk.moment.length <= 0. => Some(NOT_YET),
@@ -475,11 +478,15 @@ impl Focusable for Joiner {
 
 pub fn join(link: RoomLink, window: &mut Window, cx: &mut App) {
     let session = room::session(cx);
-    if session.read(cx).link() == Some(&link)
-        && let Some(room) = session.read(cx).room()
+    let same = session.read(cx).link().is_some_and(|now| *now == link || now.same_room(&link));
+    let stays = session.read(cx).link() == Some(&link) || session.read(cx).inside();
+    if same
+        && stays
+        && let Some(room) = session.read(cx).room().cloned()
     {
-        let watch = place_of(&link, room);
-        return nav::play(watch, window, cx);
+        session.update(cx, |session, cx| session.follow(link.clone(), cx));
+        let link = session.read(cx).link().cloned().unwrap_or(link);
+        return nav::play(place_of(&link, &room), window, cx);
     }
     let view = cx.new(|cx| Joiner::new(link, window, cx));
     let id = layers::dialog("Watch together", view.clone(), WIDTH, window, cx);

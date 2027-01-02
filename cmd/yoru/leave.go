@@ -18,7 +18,9 @@ type leaving struct {
 	left   atomic.Bool
 }
 
-func (l *leaving) leave(ctx context.Context, how string) {
+func (l *leaving) leave(ctx context.Context, how string) { l.leaveBy(ctx, how, l.exit) }
+
+func (l *leaving) leaveBy(ctx context.Context, how string, exit func()) {
 	if ctx.Err() != nil || l.left.Load() {
 		return
 	}
@@ -41,5 +43,5 @@ func (l *leaving) leave(ctx context.Context, how string) {
 		return
 	}
 	l.log.Info(how + "; exiting")
-	l.exit()
+	exit()
 }

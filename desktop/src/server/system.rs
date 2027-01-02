@@ -1,10 +1,13 @@
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::json;
 
 use super::shows::Done;
 use super::{Client, Reply, Route};
+
+const BACKUP_BEGINS_WITHIN: Duration = Duration::from_secs(900);
 
 words! {
     InstallStage {
@@ -121,9 +124,12 @@ shapes! {
         auto: bool,
         busy: Vec<String>,
         fixed: bool,
+        by_link: bool,
     }
 
     Since { current: String, updated_from: String }
+
+    OldWindow { values: std::collections::BTreeMap<String, String>, problem: bool }
 
     Job {
         name: String,
@@ -200,6 +206,10 @@ impl Client {
 
     pub fn update(&self) -> Reply<Update> {
         self.within(15).get("/api/update")
+    }
+
+    pub fn old_window(&self) -> Reply<OldWindow> {
+        self.within(15).get("/api/old-window")
     }
 
     pub fn updated_since(&self) -> Reply<Since> {
@@ -281,7 +291,7 @@ impl Client {
     }
 
     pub fn back_up(&self, to: &Path, arrived: impl FnMut(u64) -> bool) -> Reply<u64> {
-        self.save("/api/backup/full", to, arrived)
+        self.quiet_for(BACKUP_BEGINS_WITHIN).save("/api/backup/full", to, arrived)
     }
 
     pub fn restore(&self, from: &Path) -> Reply<Restored> {

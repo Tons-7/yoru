@@ -8,7 +8,6 @@ use wgpu::{TextureFormat, TextureUsages};
 use super::super::gpu::{Gpu, Target, View};
 use super::super::sharp::guarded;
 
-const FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 const LOOK_AGAIN: Duration = Duration::from_micros(300);
 const LONGEST: Duration = Duration::from_secs(10);
 
@@ -19,15 +18,16 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    pub fn new(gpu: &Gpu, size: (u32, u32)) -> Result<Self> {
+    pub fn new(gpu: &Gpu, size: (u32, u32), deep: bool) -> Result<Self> {
+        let format = if deep { TextureFormat::Rgba16Float } else { TextureFormat::Rgba8Unorm };
         let usage = TextureUsages::TEXTURE_BINDING
             | TextureUsages::STORAGE_BINDING
             | TextureUsages::RENDER_ATTACHMENT
             | TextureUsages::COPY_SRC
             | TextureUsages::COPY_DST;
-        let texture = guarded(gpu, "picture memory for smooth motion", || gpu.texture(size, FORMAT, usage))?;
+        let texture = guarded(gpu, "picture memory for smooth motion", || gpu.texture(size, format, usage))?;
         let view = texture.create_view(&Default::default());
-        Ok(Self { target: Target { view: view.clone(), format: FORMAT, size }, texture, view })
+        Ok(Self { target: Target { view: view.clone(), format, size }, texture, view })
     }
 
     pub fn copy_from(&self, gpu: &Gpu, other: &Self) {
@@ -62,7 +62,7 @@ impl Fence {
     pub fn order_after(&self, _: u64) {}
 
     pub fn reached(&self) -> u64 {
-        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        let _ = self.gpu.poll(wgpu::PollType::Poll);
         self.reached.load(Ordering::Acquire)
     }
 
@@ -118,7 +118,7 @@ mod tests {
     fn a_mark_is_reached_when_the_card_is_done() {
         let Ok(gpu) = Gpu::open() else { return };
         let fence = Fence::new(&gpu).unwrap();
-        let (from, to) = (Canvas::new(&gpu, (64, 32)).unwrap(), Canvas::new(&gpu, (64, 32)).unwrap());
+        let (from, to) = (Canvas::new(&gpu, (64, 32), false).unwrap(), Canvas::new(&gpu, (64, 32), false).unwrap());
         gpu.fill(&from.texture, &[77; 64 * 32 * 4], 64 * 4);
         to.copy_from(&gpu, &from);
         assert_eq!(fence.reached(), 0);

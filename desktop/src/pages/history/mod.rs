@@ -14,13 +14,13 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use self::lay::{Key, Line, Stop};
 use self::time::Time;
 use super::Page;
-use super::library::roll::{self, Roll};
+use super::library::roll::{self, Roll, Tuck};
 use super::library::views::{self, View};
 use crate::look::Class;
 use crate::nav::{self, Spot};
 use crate::parts::glide::Glide;
 use crate::parts::moves::{Moves, Places};
-use crate::parts::{Space, below, layers};
+use crate::parts::{Space, below, layers, on_phone};
 use crate::rules::finding::Finder;
 use crate::server::library::{Page as Paged, Shelved, Watched};
 use crate::state::fetching::{HistoryPage, WholeLibrary};
@@ -53,6 +53,7 @@ pub struct History {
     time: Entity<Time>,
     all: Vec<Watched>,
     roll: Roll<Line>,
+    tuck: Tuck,
     moves: Moves,
     open: BTreeSet<Key>,
     at: Option<Stop>,
@@ -130,6 +131,7 @@ impl History {
             time: cx.new(Time::new),
             all: Vec::new(),
             roll: Roll::default(),
+            tuck: Tuck::default(),
             moves: Moves::default(),
             open: lay::read_open(&spot.note("open", cx)),
             at: None,
@@ -361,6 +363,9 @@ impl History {
 
     fn tell_scroll(&mut self, cx: &mut Context<Self>) {
         let seen = self.roll.scrolled().max(0.);
+        let last = (self.roll.end() - self.roll.room()).max(0.);
+        let folds = on_phone() && self.loaded() && !self.beside();
+        self.tuck = if folds { self.tuck.follow(seen, last) } else { Tuck::open(seen) };
         if self.restore.is_none() && self.loaded() && (self.scrolled - seen).abs() > 0.5 {
             self.scrolled = seen;
             let spot = self.spot;

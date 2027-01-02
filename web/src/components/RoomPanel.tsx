@@ -14,6 +14,7 @@ import { cx, motion } from '../lib/format'
 import { focusOpener, useDismiss, useMediaQuery, useModalFocus, walkMenu, menuItems } from '../lib/hooks'
 import { keyHint, keyScope } from '../lib/keymap'
 import {
+  focusComposer,
   isMine,
   memberState,
   memberStatus,
@@ -21,19 +22,22 @@ import {
   onlyEmoji,
   setDraft,
   setOverlay,
+  setReplying,
   UNREACHABLE,
   useDraft,
   useOverlay,
+  useReplying,
   type LineReact,
   type Room,
   type RoomLine,
   type RoomMember,
   type RoomPick,
+  type RoomQuote,
 } from '../lib/together'
 import { toast } from '../lib/toast'
 import { focusRing } from '../lib/ui'
 import { Badge, Button, inputClass, Switch } from './ui'
-import { RoomAvatar } from './Together'
+import { ReplyIcon, RoomAvatar } from './Together'
 
 const REACTIONS = ['👍', '👎', '😂', '😮', '😭', '🔥', '❤️', '👏']
 
@@ -512,8 +516,9 @@ export function RoomPanel({
 }
 
 function Faces({ room, members }: { room: Room; members: RoomMember[] }) {
-  const shown = members.slice(0, members.length > 4 ? 3 : 4)
-  const more = members.length - shown.length
+  const here = members.filter((m) => m.connected)
+  const shown = here.slice(0, here.length > 4 ? 3 : 4)
+  const more = here.length - shown.length
   return (
     <span className="flex shrink-0 -space-x-2.5">
       {shown.map((m) => (
@@ -647,8 +652,20 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
   }, [room.lines])
   const [picking, setPicking] = useState<number | null>(null)
   const pickLine = useCallback((line: RoomLine) => setPicking(line.id), [])
+  const jump = useCallback((ref: number) => {
+    const el = feed.current
+    const to = el?.querySelector<HTMLElement>(`[data-message="${ref}"]`)
+    if (!el || !to) return
+    atEnd.current = false
+    handle()
+    const past = to.getBoundingClientRect().top - el.getBoundingClientRect().top
+    el.scrollTo({ top: el.scrollTop + past - (el.clientHeight - to.clientHeight) / 2, behavior: motion() })
+    const backgroundColor = 'color-mix(in srgb, var(--color-accent-500) 30%, transparent)'
+    to.animate([{ backgroundColor }, { backgroundColor, offset: 0.4 }, {}], 1200)
+  }, [])
+  const here = new Set(room.lines.map((l) => l.ref))
   const picked = picking === null ? undefined : room.lines.find((l) => l.id === picking)
-  const lastReactable = room.lines.findLast((l) => l.kind === 'chat' && l.ref !== undefined)?.id
+  const lastReactable = room.lines.findLast((l) => l.ref !== undefined)?.id
   const heard = room.lines.findLast((l) => l.kind === 'chat' && !isMine(room, l))
   const below = leftAt === null ? 0 : room.lines.filter((l) => l.id > leftAt && l.kind !== 'event' && !isMine(room, l)).length
   const sender = (l: RoomLine) => (l.kind === 'event' ? '' : (l.member ?? l.from ?? ''))
@@ -690,7 +707,7 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
         ) : (
           room.lines.map((l, i) => {
             const before = room.lines[i - 1]
-            const cont = !!before && l.kind !== 'event' && sender(before) === sender(l)
+            const cont = !!before && l.kind !== 'event' && !l.reply && sender(before) === sender(l)
             return (
               <Line
                 key={l.id}
@@ -701,6 +718,7 @@ function Feed({ room, quiet }: { room: Room; quiet: boolean }) {
                 me={room.me?.id}
                 onReact={room.reactTo}
                 onPick={pickLine}
+                onJump={l.reply && here.has(l.reply.id) ? jump : undefined}
                 picking={picking === l.id}
                 tabbable={l.id === lastReactable}
               />
@@ -777,6 +795,81 @@ function useHold(onHold?: () => void) {
   }
 }
 
+function answer(line: RoomLine) {
+  if (line.ref === undefined) return
+  setReplying({ id: line.ref, from: line.from ?? '', member: line.member ?? '', text: line.text })
+  focusComposer()
+}
+
+function Quote({ quote, me, onJump }: { quote: RoomQuote; me?: string; onJump?: (ref: number) => void }) {
+  const whose = quote.member === me ? 'You' : quote.from
+  const said = (
+    <>
+      <ReplyIcon />
+      <span className="max-w-[40%] shrink-0 truncate font-semibold">{whose}</span>
+      <span className="min-w-0 truncate">{quote.text}</span>
+    </>
+  )
+  const shape = 'flex h-6 max-w-full min-w-0 items-center gap-1.5 rounded text-left text-xs text-base-400'
+  if (!onJump) return <span className={cx(shape, 'ml-12')}>{said}</span>
+  return (
+    <button
+      type="button"
+      onClick={() => onJump(quote.id)}
+      aria-label={`Go to the message from ${whose}: ${quote.text}`}
+      className={cx('tap ml-12 transition-colors hover:text-base-100', shape, focusRing)}
+    >
+      {said}
+    </button>
+  )
+}
+
+function Replying({
+  me,
+  dark = false,
+  className,
+  onDrop = focusComposer,
+}: {
+  me?: string
+  dark?: boolean
+  className?: string
+  onDrop?: () => void
+}) {
+  const quote = useReplying()
+  if (!quote) return null
+  return (
+    <div
+      data-grow="row"
+      role="status"
+      className={cx(
+        'flex min-h-11 items-center gap-2 rounded-lg pl-3 text-sm',
+        dark ? 'bg-base-950/90 text-white ring-1 ring-white/15 backdrop-blur-md' : 'bg-base-850 text-base-100',
+        className,
+      )}
+    >
+      <ReplyIcon className="size-4 text-accent-300" />
+      <span className="max-w-[50%] shrink-0 truncate">Replying to {quote.member === me ? 'yourself' : quote.from}</span>
+      <span className={cx('min-w-0 flex-1 truncate', dark ? 'text-white/65' : 'text-base-400')}>{quote.text}</span>
+      <button
+        type="button"
+        onClick={() => {
+          setReplying(null)
+          onDrop()
+        }}
+        aria-label="Don't reply"
+        title="Don't reply"
+        className={cx(
+          'grid size-11 shrink-0 place-items-center rounded-lg transition-colors',
+          dark ? 'text-white/70 hover:bg-white/10 hover:text-white' : 'text-base-300 hover:bg-base-800 hover:text-white',
+          focusRing,
+        )}
+      >
+        <HideGlyph icon="x" />
+      </button>
+    </div>
+  )
+}
+
 const reactorNames = (r: LineReact, me?: string) => r.by.map((b) => (b.member === me ? 'you' : b.name)).join(', ')
 
 function Pills({ reacts, me, onReact }: { reacts: LineReact[]; me?: string; onReact: (emoji: string) => void }) {
@@ -812,14 +905,18 @@ function Pills({ reacts, me, onReact }: { reacts: LineReact[]; me?: string; onRe
 
 function HoverBar({
   label,
+  replyLabel,
   onReact,
   onPick,
+  onReply,
   shown,
   tabbable,
 }: {
   label: string
+  replyLabel: string
   onReact: (emoji: string) => void
   onPick: () => void
+  onReply: () => void
   shown: boolean
   tabbable: boolean
 }) {
@@ -855,6 +952,16 @@ function HoverBar({
       >
         <SmileIcon />
       </button>
+      <button
+        type="button"
+        tabIndex={tabbable ? 0 : -1}
+        onClick={onReply}
+        aria-label={replyLabel}
+        title="Reply"
+        className={cx('grid size-8 place-items-center rounded-md text-base-300 transition-colors hover:bg-base-750 hover:text-white', focusRing)}
+      >
+        <ReplyIcon className="size-[1.125rem]" />
+      </button>
     </span>
   )
 }
@@ -867,6 +974,7 @@ const Line = memo(function Line({
   me,
   onReact,
   onPick,
+  onJump,
   picking,
   tabbable,
 }: {
@@ -877,10 +985,11 @@ const Line = memo(function Line({
   me?: string
   onReact: (line: RoomLine, emoji: string) => void
   onPick: (line: RoomLine) => void
+  onJump?: (ref: number) => void
   picking: boolean
   tabbable: boolean
 }) {
-  const reactable = line.kind === 'chat' && line.ref !== undefined
+  const reactable = line.ref !== undefined
   const react = (emoji: string) => onReact(line, emoji)
   const pick = () => onPick(line)
   const hold = useHold(reactable ? pick : undefined)
@@ -899,28 +1008,44 @@ const Line = memo(function Line({
   const pills = reactable && line.reacts?.length ? <Pills reacts={line.reacts} me={me} onReact={react} /> : null
   const said = line.text.length > 60 ? `${line.text.slice(0, 60)}…` : line.text
   const bar = reactable ? (
-    <HoverBar label={`React to ${line.from ?? 'this message'}: ${said}`} onReact={react} onPick={pick} shown={picking} tabbable={tabbable} />
+    <HoverBar
+      label={`React to ${line.from ?? 'this message'}: ${said}`}
+      replyLabel={`Reply to ${line.from ?? 'this message'}: ${said}`}
+      onReact={react}
+      onPick={pick}
+      onReply={() => answer(line)}
+      shown={picking}
+      tabbable={tabbable}
+    />
   ) : null
+  const toMe = !mine && !!me && line.reply?.member === me
   const shell = cx(
     'group relative -mx-1.5 rounded-lg px-1.5',
-    reactable && 'hover:bg-white/[0.03] pointer-coarse:select-none [-webkit-touch-callout:none]',
-    picking && 'bg-white/[0.06]',
+    reactable && 'pointer-coarse:select-none [-webkit-touch-callout:none]',
+    toMe
+      ? 'bg-accent-500/10 shadow-[inset_3px_0_0_var(--color-accent-500)] hover:bg-accent-500/15'
+      : picking
+        ? 'bg-white/[0.06]'
+        : reactable && 'hover:bg-white/[0.03]',
   )
   if (cont)
     return (
-      <li data-grow="row" className={cx(shell, 'pl-14')} {...hold}>
+      <li data-grow="row" data-message={line.ref} className={cx(shell, 'pl-14')} {...hold}>
         <span className="block min-w-0">{body}</span>
         {pills}
         {bar}
       </li>
     )
   return (
-    <li data-grow="row" className={cx(shell, 'flex items-start gap-2.5 pt-2')} {...hold}>
-      <RoomAvatar name={line.from ?? '?'} src={src} big />
-      <span className="min-w-0 flex-1">
-        <span className={cx('block text-sm font-semibold', mine ? 'text-accent-300' : 'text-base-300')}>{line.from}</span>
-        {body}
-        {pills}
+    <li data-grow="row" data-message={line.ref} className={cx(shell, 'pt-2')} {...hold}>
+      {line.reply && <Quote quote={line.reply} me={me} onJump={onJump} />}
+      <span className="flex items-start gap-2.5">
+        <RoomAvatar name={line.from ?? '?'} src={src} big />
+        <span className="min-w-0 flex-1">
+          <span className={cx('block text-sm font-semibold', mine ? 'text-accent-300' : 'text-base-300')}>{line.from}</span>
+          {body}
+          {pills}
+        </span>
       </span>
       {bar}
     </li>
@@ -1001,7 +1126,17 @@ function ReactSheet({
           ))}
         </ul>
       )}
-      <div className="flex justify-end gap-2">
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button
+          size="sm"
+          variant="primary"
+          onClick={() => {
+            onClose()
+            answer(line)
+          }}
+        >
+          Reply
+        </Button>
         <Button
           size="sm"
           onClick={() => {
@@ -1080,13 +1215,16 @@ function EmojiButton({ onPick, disabled = false, dark = false }: { onPick: (emoj
 
 function Composer({ room, away = false, reactions = true }: { room: Room; away?: boolean; reactions?: boolean }) {
   const text = useDraft()
+  const replying = useReplying()
   const box = useRef<HTMLInputElement>(null)
   const say = () => {
     const t = text.trim()
     if (!t || away) return
     setDraft('')
-    void room.act('chat', { text: t }).catch(() => {
+    setReplying(null)
+    void room.act('chat', { text: t, reply: replying?.id }).catch(() => {
       toast(NOT_REACHED)
+      setReplying((now) => now ?? replying)
       setDraft((now) => {
         const both = now ? `${t} ${now}` : t
         return both.length <= 500 ? both : now
@@ -1111,6 +1249,7 @@ function Composer({ room, away = false, reactions = true }: { room: Room; away?:
           ))}
         </div>
       )}
+      <Replying me={room.me?.id} />
       <form
         className="flex items-center gap-2"
         onSubmit={(e) => {
@@ -1123,6 +1262,12 @@ function Composer({ room, away = false, reactions = true }: { room: Room; away?:
           ref={box}
           value={text}
           onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== 'Escape' || !replying) return
+            e.preventDefault()
+            e.stopPropagation()
+            setReplying(null)
+          }}
           placeholder={away ? "You can send once you're back" : 'Message the room'}
           aria-label="Message"
           data-composer
@@ -1243,6 +1388,7 @@ function useKeyboardHeight() {
 
 export function QuickSay({ room, onDone }: { room: Room; onDone: () => void }) {
   const [text, setText] = useState('')
+  const replying = useReplying()
   const ref = useDismiss<HTMLFormElement>(onDone)
   const box = useRef<HTMLInputElement>(null)
   const [sending, setSending] = useState(false)
@@ -1256,7 +1402,7 @@ export function QuickSay({ room, onDone }: { room: Room; onDone: () => void }) {
   }, [ref])
   const send = (kind: 'chat' | 'react', t: string, more = false) => {
     if (!t.trim() || sending) return
-    const sent = room.act(kind, { text: t.trim() })
+    const sent = room.act(kind, { text: t.trim(), ...(kind === 'chat' && { reply: replying?.id }) })
     if (kind === 'react') {
       void sent.catch(() => toast("That didn't reach the room."))
       if (more) box.current?.focus({ preventScroll: true })
@@ -1264,10 +1410,16 @@ export function QuickSay({ room, onDone }: { room: Room; onDone: () => void }) {
       return
     }
     setSending(true)
-    sent.then(onDone, () => {
-      setSending(false)
-      toast("That didn't reach the room.")
-    })
+    sent.then(
+      () => {
+        setReplying((now) => (now === replying ? null : now))
+        onDone()
+      },
+      () => {
+        setSending(false)
+        toast("That didn't reach the room.")
+      },
+    )
   }
   return (
     <form
@@ -1280,6 +1432,7 @@ export function QuickSay({ room, onDone }: { room: Room; onDone: () => void }) {
       style={{ bottom: `calc(${keyboard}px + max(0.75rem, env(safe-area-inset-bottom)))` }}
       className="pointer-events-auto absolute left-1/2 z-20 flex w-[min(46rem,calc(100%-2rem))] -translate-x-1/2 animate-rise items-center gap-1.5 rounded-full bg-base-950/90 p-1.5 ring-1 ring-white/15 backdrop-blur-md"
     >
+      <Replying me={room.me?.id} dark className="absolute inset-x-4 bottom-full mb-2" onDrop={() => box.current?.focus({ preventScroll: true })} />
       {REACTIONS.map((r) => (
         <button
           key={r}

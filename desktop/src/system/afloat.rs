@@ -34,6 +34,13 @@ pub fn put(window: isize, spot: Spot) {
     platform::put(window, spot);
 }
 
+pub fn stay(window: isize) {
+    #[cfg(target_os = "macos")]
+    platform::stay(window);
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
+
 pub fn take_keys(window: isize) {
     #[cfg(target_os = "linux")]
     platform::take_keys(window);

@@ -6,6 +6,7 @@ use crate::rules::storage::file_row;
 use crate::server::library::{Local, LocalFile, LocalKind};
 
 pub const ROW: f32 = 64.;
+pub const TWO_LINES: f32 = 84.;
 pub const LAST: f32 = 32.;
 pub const MORE: f32 = 64.;
 
@@ -21,13 +22,15 @@ pub enum State {
     Matched,
     NoNumber,
     Unmatched,
+    Waiting,
     Missing,
 }
 
 impl State {
-    pub fn of(file: &LocalFile) -> Self {
+    pub fn of(file: &LocalFile, titles_pending: bool) -> Self {
         match (file.missing, file.anime_id != 0, file.episode != 0) {
             (true, ..) => Self::Missing,
+            (_, false, _) if titles_pending => Self::Waiting,
             (_, false, _) => Self::Unmatched,
             (_, true, false) => Self::NoNumber,
             _ => Self::Matched,
@@ -39,6 +42,7 @@ impl State {
             Self::Matched => "Matched",
             Self::NoNumber => "No episode number",
             Self::Unmatched => "Needs a match",
+            Self::Waiting => "Waiting to be matched",
             Self::Missing => "Missing",
         }
     }
@@ -48,6 +52,7 @@ impl State {
             Self::Matched => "check",
             Self::NoNumber => "hash",
             Self::Unmatched => "circle-question-mark",
+            Self::Waiting => "hourglass",
             Self::Missing => "triangle-alert",
         }
     }
@@ -157,10 +162,11 @@ mod tests {
 
     #[test]
     fn a_file_says_its_state() {
-        assert_eq!(State::of(&file(1, 5, 2, false)), State::Matched);
-        assert_eq!(State::of(&file(1, 5, 0, false)), State::NoNumber);
-        assert_eq!(State::of(&file(1, 0, 2, false)), State::Unmatched);
-        assert_eq!(State::of(&file(1, 5, 2, true)), State::Missing);
+        assert_eq!(State::of(&file(1, 5, 2, false), true), State::Matched);
+        assert_eq!(State::of(&file(1, 5, 0, false), false), State::NoNumber);
+        assert_eq!(State::of(&file(1, 0, 2, false), false), State::Unmatched);
+        assert_eq!(State::of(&file(1, 0, 2, false), true), State::Waiting);
+        assert_eq!(State::of(&file(1, 5, 2, true), false), State::Missing);
     }
 
     #[test]

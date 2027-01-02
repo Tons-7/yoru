@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use flyhigh_engine::stream::{self, Generated, HeldFrames, IntervalKind, Mode, StreamOptions};
-use flyhigh_engine::{EngineOptions, Model, PreciseMotion, SessionOptions};
+use flyhigh_engine::{EngineOptions, FrameFormat, Frames, Model, PreciseMotion, SessionOptions};
 
 use super::super::gpu::Gpu;
 use super::super::sharp::guarded;
@@ -117,14 +117,16 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub fn open(engine: &Rc<Engine>, size: (u32, u32), precise: bool, held: bool) -> Result<Self> {
+    pub fn open(engine: &Rc<Engine>, size: (u32, u32), precise: bool, held: bool, deep: bool) -> Result<Self> {
+        let format = if deep { FrameFormat::Rgba16Float } else { FrameFormat::Rgba8 };
         let picture = SessionOptions {
             precise_motion: if precise { PreciseMotion::On } else { PreciseMotion::Off },
             precise_iterations: REFINED,
             k: if precise { 0 } else { REFINED },
             nearest_source: true,
             static_protection: None,
-            fast_render: false,
+            fast_render: deep,
+            frames: Frames { format, ..Default::default() },
             ..SessionOptions::new(size.0, size.1)
         };
         let options = StreamOptions {

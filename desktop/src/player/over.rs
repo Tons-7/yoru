@@ -24,6 +24,7 @@ use crate::rules::watching::{
 use crate::state::places::{Downloads, Place, Settings, Tab};
 use crate::video::NO_PLAYER;
 
+const NEEDS_PLAYER: &str = "Yoru's player has to be downloaded once before anything can play.";
 const STEPS_AFTER: i64 = 1000;
 const CLOCK_AFTER: i64 = 10;
 const CREEP: std::time::Duration = std::time::Duration::from_millis(1600);
@@ -278,10 +279,8 @@ impl Player {
         let live = core.place().is_some();
         let lost = cause.contains(NO_PLAYER);
         let choose = live && !lost && self.can_choose_release(cx);
-        let get = button("get-player", "Get Yoru's player").main().tall().on_click(|_, window, cx| {
-            let about = Settings { tab: Some(Tab::About), ..Settings::default() };
-            nav::open(Place::Settings(about), window, cx);
-        });
+        let (get, getting) = if lost { Some(self.get_player(cx)).unzip() } else { (None, None) };
+        let cause = if lost { NEEDS_PLAYER.into() } else { cause };
         let again = button("try-again", "Try again").tall().focus(&self.keep);
         let again = if lost { again } else { again.main() };
         self.card("broken", words.clone())
@@ -297,12 +296,13 @@ impl Player {
                     .flex_wrap()
                     .justify_center()
                     .gap(u(8.))
-                    .children(lost.then_some(get))
+                    .children(get)
                     .child(again.on_click(
                         cx.listener(|player, _, _, cx| player.core.update(cx, |core, cx| core.try_again(cx))),
                     ))
                     .children(choose.then(|| self.release_button("Try another release", cx).tall())),
             )
+            .children(getting.flatten())
             .child(
                 div()
                     .flex()
@@ -472,7 +472,7 @@ impl Player {
             .child(words)
     }
 
-    pub fn corner(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn corner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let sharing = self.core.read(cx).shares_skips(cx);
         let offered = self.core.read(cx).skip_offered(cx);
         let look = look::of(cx).clone();

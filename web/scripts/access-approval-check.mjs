@@ -108,6 +108,8 @@ check(await tvPage.locator('#root').waitFor({ state: 'attached', timeout: 20000 
   'and its page opens Yoru by itself')
 
 await phonePage.goto(`${PHONE}/?token=${access.token}`, { waitUntil: 'domcontentloaded' })
+check(await phonePage.getByRole('link', { name: 'Open in the Yoru app' }).isVisible(), 'an accepted phone is offered the app')
+await phonePage.getByRole('link', { name: 'Use the browser' }).click()
 const schedule = phonePage.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Schedule', exact: true })
 await schedule.waitFor({ timeout: 20_000 })
 await host('/api/access/rotate', 'POST')

@@ -24,6 +24,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"yoru/internal/config"
 	"yoru/internal/film"
 	"yoru/internal/indexer"
 	"yoru/internal/parse"
@@ -123,7 +124,7 @@ func NewFinder(s *store.Store, idx indexer.Source, log *slog.Logger) *Finder {
 
 var ErrNoSearchTitle = errors.New("this show has no title in Latin letters to search by: choose a release by hand, by typing its name or pasting a magnet link")
 
-var ErrNoIndexers = errors.New("no release sites yet: add one under Settings › Downloads › Release sites")
+var ErrNoIndexers = errors.New("no release sites yet: add one in Settings, under Release sites")
 
 func (f *Finder) WithHardwareTranscode(ok bool) *Finder {
 	f.hwTranscode.Store(ok)
@@ -533,7 +534,7 @@ func SiteProblem(err error) string {
 		return site + " is unreachable"
 	}
 	if invalid, ok := errors.AsType[x509.CertificateInvalidError](err); ok && invalid.Reason == x509.Expired {
-		return site + "'s certificate is not valid on today's date; check this PC's clock"
+		return site + "'s certificate is not valid on today's date; check this " + config.Machine() + "'s clock"
 	}
 	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 		return site + " answered with a certificate that isn't its own; your network may be blocking it"

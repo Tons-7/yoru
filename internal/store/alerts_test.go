@@ -24,6 +24,7 @@ func TestAlertShowsFollowTheReleaseWatch(t *testing.T) {
 	must(s.SetAnimePref(ctx, 4, "autodownload.enabled", "true"))
 	must(s.SetFollow(ctx, 5, true))
 	must(s.SetNotify(ctx, 5, false))
+	must(s.SetBookmark(ctx, 2, Bookmark{Favourite: true}))
 
 	shows, err := s.AlertShows(ctx)
 	must(err)
@@ -38,6 +39,18 @@ func TestAlertShowsFollowTheReleaseWatch(t *testing.T) {
 	for id, because := range want {
 		if got[id] != because {
 			t.Errorf("show %d: because %q, want %q", id, got[id], because)
+		}
+	}
+	for _, a := range shows {
+		status, progress := "", 0
+		if a.AnimeID == 2 {
+			status, progress = "CURRENT", 3
+		}
+		if a.Favourite != (a.AnimeID == 2) {
+			t.Errorf("show %d: favourite %v", a.AnimeID, a.Favourite)
+		}
+		if !a.ListKnown || a.ListStatus != status || a.Progress != progress {
+			t.Errorf("show %d is on the list as %q at %d, want %q at %d", a.AnimeID, a.ListStatus, a.Progress, status, progress)
 		}
 	}
 	if shows[0].Title != "Show" {

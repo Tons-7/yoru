@@ -4,6 +4,12 @@ import { useAccess } from '../lib/queries'
 import { onlyEmoji, useRoomToasts, type Room, type ToastLine } from '../lib/together'
 import { Button, TextInput } from './ui'
 
+export const ReplyIcon = ({ className = 'size-3.5' }: { className?: string }) => (
+  <svg viewBox="0 0 24 24" className={cx('shrink-0', className)} fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d="M20 18v-2a4 4 0 0 0-4-4H4M9 17l-5-5 5-5" />
+  </svg>
+)
+
 export function RoomAvatar({
   name,
   src,
@@ -222,6 +228,14 @@ export function RoomToast({ room, line, big = false }: { room: Room; line: Toast
     >
       <RoomAvatar name={line.from ?? '?'} src={room.avatarOf(line.member)} big={big} />
       <span className="min-w-0">
+        {line.reply && (
+          <span className={cx('flex items-center gap-1 text-xs text-white/65', big && 'lg:text-sm')}>
+            <ReplyIcon />
+            <span className="min-w-0 truncate">
+              {line.reply.member === room.me?.id ? 'You' : line.reply.from}: {line.reply.text}
+            </span>
+          </span>
+        )}
         <span className={cx('block truncate text-xs font-semibold text-accent-300', big && 'lg:text-sm')}>{line.from}</span>
         {line.kind === 'react' || onlyEmoji(line.text) ? (
           <span className={cx('line-clamp-4 text-2xl leading-tight break-words', big && 'lg:text-4xl')}>{line.text}</span>

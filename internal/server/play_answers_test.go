@@ -73,6 +73,11 @@ func TestBackToAutomaticLetsGoOfThePick(t *testing.T) {
 	if _, out := h.call(t, "POST", "/api/play", `{"animeId":1,"episode":2}`); out["infoHash"] != strings.Repeat("d", 40) || out["picked"] != true {
 		t.Fatalf("%v, want the picked release, said to be picked", out)
 	}
+	for _, bad := range []string{"short", strings.Repeat("d", 40) + "&xs=http://192.168.1.1/page", strings.Repeat("g", 40)} {
+		if code, _ := h.call(t, "POST", "/api/play", `{"animeId":1,"episode":2,"infoHash":"`+bad+`"}`); code != http.StatusBadRequest {
+			t.Errorf("%q was played: %d", bad, code)
+		}
+	}
 	if code, _ := h.call(t, "POST", "/api/play/automatic", `{"animeId":1}`); code != http.StatusBadRequest {
 		t.Errorf("%d without an episode, want 400", code)
 	}

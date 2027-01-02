@@ -1,10 +1,12 @@
-use super::{own, pc};
+use super::{carry, own, pc};
+use crate::here::alone;
 use crate::parts::on_phone;
 use crate::rules::options::Kind;
+pub use crate::rules::options::NEXT;
 use crate::state::places::Tab;
+use crate::system::motion;
 
-pub const NEXT: &str = "2026.12.30";
-const HOW_PHONES_PLAY: &str = if cfg!(target_os = "android") { "How this phone plays" } else { "How phones play" };
+const HOW_PHONES_PLAY: &str = if cfg!(target_os = "android") { "How this device plays" } else { "How phones play" };
 
 pub struct Group {
     pub tab: Tab,
@@ -34,6 +36,16 @@ pub struct OwnRow {
 }
 
 impl OwnRow {
+    pub fn usual(&self) -> &'static str {
+        if self.key == own::SIZE { self.nearest(motion::text()) } else { self.default }
+    }
+
+    fn nearest(&self, wanted: f32) -> &'static str {
+        let far = |value: &str| value.parse().map_or(f32::MAX, |value: f32| (value - wanted).abs());
+        let values = self.choices.iter().map(|(value, _)| *value);
+        values.min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(self.default)
+    }
+
     pub fn takes(&self, value: &str) -> bool {
         match self.kind {
             Kind::Switch => matches!(value, "true" | "false"),
@@ -128,9 +140,24 @@ pub const OWN: [OwnRow; 8] = [
         key: own::SIZE,
         kind: Kind::Choice,
         default: "1",
-        choices: &[("0.8", "80%"), ("0.9", "90%"), ("1", "100%"), ("1.1", "110%"), ("1.25", "125%"), ("1.5", "150%")],
+        choices: &[
+            ("0.8", "80%"),
+            ("0.9", "90%"),
+            ("1", "100%"),
+            ("1.1", "110%"),
+            ("1.25", "125%"),
+            ("1.5", "150%"),
+            ("1.75", "175%"),
+            ("2", "200%"),
+        ],
         title: "Size of everything",
-        about: if cfg!(target_os = "android") { "" } else { "Also with Ctrl and plus, minus or 0." },
+        about: if cfg!(target_os = "android") {
+            ""
+        } else if cfg!(target_os = "macos") {
+            "Also with \u{2318} and plus, minus or 0."
+        } else {
+            "Also with Ctrl and plus, minus or 0."
+        },
         words: "zoom scale text bigger smaller font large",
     },
     OwnRow {
@@ -161,6 +188,10 @@ pub const OWN: [OwnRow; 8] = [
     ),
 ];
 
+const SHARPER_HERE: &str = "Sharpens the picture with Anime4K. Uses more battery.";
+const SHARPER_THERE: &str =
+    "Sharpens the picture on computers. This device has its own switch in the player, under Sharper picture.";
+
 pub const SAID: [(&str, &str); 23] = [
     ("Starts as soon as the page opens.", "Starts as soon as the episode opens."),
     ("untouched, Auto next stops and asks.", "untouched, Yoru stops and asks."),
@@ -173,27 +204,31 @@ pub const SAID: [(&str, &str); 23] = [
     (
         "Sharpens the picture. Needs mpv or a browser with WebGPU; phones keep it off unless turned on there.",
         if cfg!(target_os = "android") {
-            "Sharpens the picture with Anime4K. Uses more battery."
+            SHARPER_HERE
         } else {
             "Sharpens the picture with Anime4K, in Yoru and mpv. Phones keep it off unless turned on there."
+        },
+    ),
+    (
+        "Adds frames for smoother motion. Phones stay off unless turned on there.",
+        if cfg!(target_os = "android") {
+            "Adds frames for smoother motion, on computers."
+        } else {
+            "Adds frames for smoother motion. Phones don't have it yet."
         },
     ),
     (
         "Dims sudden bright flashes, on every device, and in mpv from the next episode. Not in VLC, and not in \
          episodes already saved on a device: save those again. Not a guarantee against photosensitive epilepsy. \
          Episodes are converted while it's on.",
-        "Dims sudden bright flashes, except in VLC and in episodes already saved on a device. No guarantee against \
-         photosensitive epilepsy.",
-    ),
-    ("Nothing alerts you until New episode alerts is on.", "Needs New episode alerts."),
-    (
-        "A new episode shows on this device, even with Yoru closed.",
         if cfg!(target_os = "android") {
-            "Also with Yoru closed."
+            "Dims sudden bright flashes, except in VLC. No guarantee against photosensitive epilepsy."
         } else {
-            "Also with the window closed, while Yoru keeps running."
+            "Dims sudden bright flashes, except in VLC and in episodes saved in a phone's browser. No guarantee \
+             against photosensitive epilepsy."
         },
     ),
+    ("Nothing alerts you until New episode alerts is on.", "Needs New episode alerts."),
     (
         "Your profile shows the show, episode and time left. Needs the Discord desktop app here; adult titles and \
          shows marked private on AniList never show.",
@@ -202,19 +237,19 @@ pub const SAID: [(&str, &str); 23] = [
     ("On every device. Reorder them with Edit Home, at the top of Home.", "Reorder them with Edit Home."),
     ("Yoru ships with no torrent sites. Add one below: its feed type and address.", ""),
     ("No release sites yet. Add one on the computer Yoru runs on.", ""),
-    ("Watched episodes stay until the budget is full.", ""),
+    ("Watched episodes stay until the budget is full.", "They stay until the room is full."),
     ("Episodes you keep go too, once watched.", ""),
     ("Yoru starts when you open it.", ""),
     ("This computer stays awake until downloads finish.", ""),
     ("Development build: updates aren't checked.", ""),
     ("From the next start. F11 switches either way.", "Changes at once. F11 switches either way."),
     ("From the next start.", "Changes at once."),
-    ("A DuckDNS name below avoids that.", "A DuckDNS name avoids that, under Install as an app on a phone."),
+    ("A DuckDNS name below avoids that.", "In a browser, a DuckDNS name avoids that."),
     ("Use mpv or the browser.", "Use Yoru's own player or mpv."),
     ("Until then the QR code uses the plain link.", "Until then the code uses the plain link."),
 ];
 
-pub static GROUPS: [Group; 45] = [
+pub static GROUPS: [Group; 46] = [
     group(
         Tab::Playback,
         "When an episode ends",
@@ -230,7 +265,11 @@ pub static GROUPS: [Group; 45] = [
         Tab::Playback,
         "Player",
         "",
-        &[it("playback.player"), it("playback.autoplay"), called("own.player_left", "", "full screen remember window")],
+        &[
+            it("playback.player"),
+            called("playback.autoplay", "Start playing when opened", "auto play autoplay"),
+            called("own.player_left", "", "full screen remember window"),
+        ],
     ),
     group(
         Tab::Playback,
@@ -254,17 +293,17 @@ pub static GROUPS: [Group; 45] = [
         "",
         &[it("keyboard-shortcuts"), called("own.letters", "", "shortcuts hotkeys keyboard accessibility")],
     ),
-    group(
-        Tab::Playback,
-        "Casting",
-        "To a TV at home, from the player's menu.",
-        &[it("cast.burn_subtitles")],
-    ),
+    group(Tab::Playback, "Casting", "To a TV at home, from the player's menu.", &[it("cast.burn_subtitles")]),
     group(
         Tab::Language,
         "Languages",
         "",
-        &[it("audio.prefer"), it("subtitle.languages"), it("subtitle.with_dub"), it("jimaku")],
+        &[
+            called("audio.prefer", "Audio", "sound voices audio preference"),
+            it("subtitle.languages"),
+            it("subtitle.with_dub"),
+            it("jimaku"),
+        ],
     ),
     group(Tab::Language, "Subtitle style", "", &[it("subtitle.look"), it("subtitle.raise")]),
     Group {
@@ -286,7 +325,7 @@ pub static GROUPS: [Group; 45] = [
     group(
         Tab::Sound,
         "Sound",
-        "Also in the player's sound menu.",
+        "Also in the player, under Settings, Sound.",
         &[
             it("playback.voice"),
             it("playback.night"),
@@ -397,17 +436,18 @@ pub static GROUPS: [Group; 45] = [
         "Space",
         "",
         &[
-            helped(
-                "cache.budget_bytes",
-                "For watched episodes. When it's full, the oldest go first. Episodes you keep don't count.",
-            ),
-            it("cache.autodelete"),
+            Named {
+                about: "When it's full, the oldest go first. Episodes you keep don't count.",
+                ..called("cache.budget_bytes", "Room for watched episodes", "budget")
+            },
+            called("cache.autodelete", "After you finish an episode", "auto-delete watched"),
             it("cache.autodelete_downloads"),
         ],
     ),
     group(Tab::Storage, "Clean up", "", &[it("in-use"), it("orphaned-files")]),
     group(Tab::Storage, "Where things go", "", &[it("folders")]),
     group(Tab::Devices, "Your PC", "", &[it(pc::ROW)]),
+    group(Tab::Devices, "Your other devices", "", &[it(carry::ROW)]),
     group(
         Tab::Devices,
         "Watch on your phone or TV",
@@ -481,7 +521,12 @@ pub const NEVER_ON_A_PHONE: [&str; 16] = [
     "power.awake_downloading",
 ];
 
-pub const NOT_ON_A_PHONE: [&str; 16] = [
+pub const NOT_ON_A_PHONE: [&str; 21] = [
+    "playback.smooth",
+    "playback.smooth_rate",
+    "playback.smooth_held",
+    "update.auto",
+    "local-folders",
     "playback.anime4k_size",
     "skip-finder",
     "discord.enabled",
@@ -509,7 +554,7 @@ pub fn said(words: &str) -> String {
             words = words.replace(old, new);
         }
     }
-    words
+    if on_phone() && !alone() && words == SHARPER_HERE { SHARPER_THERE.into() } else { words }
 }
 
 pub fn own_row(id: &str) -> Option<&'static OwnRow> {
@@ -602,6 +647,15 @@ mod tests {
             assert!(known, "{}", row.id);
             assert!(ids().contains(&row.id), "{}", row.id);
         }
+    }
+
+    #[test]
+    fn the_systems_text_size_starts_at_a_size_yoru_offers() {
+        let size = own_row("own.size").unwrap();
+        for (text, wanted) in [(1., "1"), (0.5, "0.8"), (1.02, "1"), (1.15, "1.1"), (1.3, "1.25"), (2.25, "2")] {
+            assert_eq!(size.nearest(text), wanted, "{text}");
+        }
+        assert!(OWN.iter().all(|row| row.usual() == row.default));
     }
 
     #[test]

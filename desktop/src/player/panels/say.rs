@@ -5,18 +5,19 @@ use gpui_kit::TestSupportExt as _;
 use super::compose::{Composer, Told};
 use crate::look::{self, u};
 use crate::parts::button::icon_button;
+use crate::parts::on_phone;
 
 const WIDEST: f32 = 820.;
 const AROUND: f32 = 32.;
 const INSIDE: f32 = 74.;
 
-fn say_room(window: f32, dock: f32) -> f32 {
-    let room = if window >= super::BESIDE_FROM { window - dock } else { window };
+fn say_room(window: f32, dock: f32, phone: bool) -> f32 {
+    let room = if super::beside_fits(window, phone) { window - dock } else { window };
     (room - AROUND).min(WIDEST) - INSIDE
 }
 
 fn wide_say(window: &Window) -> f32 {
-    say_room(super::window_width(window), super::dock_width(window))
+    say_room(super::window_width(window), super::dock_width(window), on_phone())
 }
 
 pub struct Finished;
@@ -93,9 +94,11 @@ mod tests {
 
     #[test]
     fn the_box_keeps_eight_reactions_in_one_row_beside_the_panel() {
-        assert_eq!(say_room(1707., 400.), WIDEST - INSIDE);
-        assert!(say_room(1100., 400.) >= TRAY);
-        assert_eq!((across(say_room(1100., 400.), 12), across(say_room(1707., 400.), 12)), (12, 12));
-        assert_eq!(tray_across(say_room(400., 400.)), 4);
+        let pc = |window| say_room(window, 400., false);
+        assert_eq!(pc(1707.), WIDEST - INSIDE);
+        assert!(pc(1100.) >= TRAY);
+        assert_eq!((across(pc(1100.), 12), across(pc(1707.), 12)), (12, 12));
+        assert_eq!(tray_across(pc(400.)), 4);
+        assert_eq!(say_room(805., 362., true), 805. - 362. - AROUND - INSIDE);
     }
 }

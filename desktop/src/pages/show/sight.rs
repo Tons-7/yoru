@@ -8,7 +8,7 @@ use super::Show;
 use super::follow::{Follow, one};
 use super::jump::{Part, Seen, Sight as View, TALL};
 use crate::nav;
-use crate::parts::BAR;
+use crate::parts::{BAR, EDGE};
 
 const LINE: f32 = BAR + TALL + 40.;
 pub const MOVED: f32 = 8.;
@@ -75,7 +75,7 @@ impl Sight {
         let view = View {
             line: LINE,
             bottom: f32::from(window.viewport_size().height) / one,
-            at_end: offset >= most - 2.,
+            at_end: offset > most - EDGE,
             stuck: offset > after - BAR - TALL,
         };
         (Seen::of(&tops, view), offset)

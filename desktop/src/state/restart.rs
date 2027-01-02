@@ -3,8 +3,10 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, Global, Task};
 
+use super::fetching::UpdateNow;
 use super::store;
 use crate::server::live::Stale;
+use crate::server::system::UpdateStage;
 
 const FIRST_LOOK: Duration = Duration::from_millis(200);
 const BETWEEN: Duration = Duration::from_millis(300);
@@ -92,10 +94,10 @@ pub fn here(cx: &mut App) -> Entity<Restart> {
     made
 }
 
-fn back(up: Option<Option<f64>>, was_gone: bool, waited: Duration) -> bool {
+fn back(up: Option<Option<f64>>, was_gone: bool, installs: bool, waited: Duration) -> bool {
     let Some(up) = up else { return false };
     let new = up.is_some_and(|up| up < waited.as_secs_f64() + YOUNG);
-    new || was_gone || waited >= SURELY_BACK
+    new || was_gone || waited >= SURELY_BACK && !installs
 }
 
 pub fn begin(cause: Cause, cx: &mut App) {
@@ -131,12 +133,23 @@ impl Restart {
                 let yoru = yoru.clone();
                 let up = cx.background_spawn(async move { yoru.health().ok().map(|health| health.up) }).await;
                 let waited = since.elapsed();
-                if back(up, gone, waited) {
+                let stage = cx.update(|cx| store::known(&UpdateNow, cx).map(|update| update.stage));
+                let stage = stage.filter(|_| cause == Cause::Update && !gone && up.is_some());
+                if stage == Some(UpdateStage::Failed) {
+                    let _ = restart.update(cx, |restart, cx| {
+                        restart.now = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+                let installs = stage == Some(UpdateStage::Restarting);
+                if back(up, gone, installs, waited) {
                     break;
                 }
                 gone |= up.is_none();
                 let step = if gone { Step::Starts } else { Step::Works };
-                if restart.update(cx, |restart, cx| restart.goes(step, waited >= LATE, cx)).is_err() {
+                let late = waited >= LATE && !installs;
+                if restart.update(cx, |restart, cx| restart.goes(step, late, cx)).is_err() {
                     return;
                 }
                 cx.background_executor().timer(BETWEEN).await;
@@ -162,17 +175,24 @@ mod tests {
     #[test]
     fn it_is_back_only_after_it_was_gone() {
         let soon = Duration::from_secs(1);
-        assert!(!back(Some(None), false, soon));
-        assert!(!back(None, true, soon));
-        assert!(back(Some(None), true, soon));
-        assert!(back(Some(None), false, SURELY_BACK));
+        assert!(!back(Some(None), false, false, soon));
+        assert!(!back(None, true, false, soon));
+        assert!(back(Some(None), true, false, soon));
+        assert!(back(Some(None), false, false, SURELY_BACK));
+    }
+
+    #[test]
+    fn a_slow_install_is_not_taken_for_the_new_one() {
+        assert!(!back(Some(Some(900.)), false, true, SURELY_BACK));
+        assert!(!back(Some(None), false, true, LATE));
+        assert!(back(Some(Some(0.3)), false, true, SURELY_BACK));
     }
 
     #[test]
     fn a_yoru_that_only_just_started_is_the_new_one() {
         let soon = Duration::from_secs(1);
-        assert!(back(Some(Some(0.3)), false, soon));
-        assert!(!back(Some(Some(900.)), false, soon));
+        assert!(back(Some(Some(0.3)), false, false, soon));
+        assert!(!back(Some(Some(900.)), false, false, soon));
     }
 
     #[test]

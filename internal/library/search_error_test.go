@@ -74,7 +74,7 @@ func TestSecureConnectionFailuresSayWhy(t *testing.T) {
 		want   string
 	}{
 		"another certificate": {plain, secure.URL, "nyaa answered with a certificate that isn't its own; your network may be blocking it"},
-		"wrong clock":         {late, secure.URL, "nyaa's certificate is not valid on today's date; check this PC's clock"},
+		"wrong clock":         {late, secure.URL, "nyaa's certificate is not valid on today's date; check this computer's clock"},
 		"cut off":             {plain, "https://" + closing.Addr().String(), "nyaa closed the connection"},
 	} {
 		_, err := c.client.Get(c.addr + "/?c=1_2&f=0&o=desc&q=Sousou+no+Frieren+05&s=seeders")

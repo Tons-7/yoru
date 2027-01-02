@@ -2,13 +2,16 @@ use gpui::prelude::*;
 use gpui::{App, Axis, Context, Div, Entity, FocusHandle, Focusable, ScrollHandle, SharedString, Task, Window, div};
 
 use super::bits::{EPISODE, Line, PC, SHOW, go, heading, line, note, pick, plain, segments, switch};
-use super::desk::{Desk, Do, Own, QUALITY, SHARPER_HERE, SMOOTH_HERE, SPEEDS, Tune, forced};
+use super::desk::{
+    Desk, Do, HELD_HERE, MODE_HERE, Own, QUALITY, RATE_HERE, SHARPER_HERE, SMOOTH_HERE, SPEEDS, Tune, forced, shares,
+};
 use super::kept;
 use super::room::{self, Session};
 use super::skips::Skips;
 use crate::look::{self, Look, Words as _, u};
 use crate::parts::button::button;
 use crate::parts::glide::Glide;
+use crate::parts::on_phone;
 use crate::player::wires::saved_copy;
 use crate::rules::room::NORMAL_SPEED;
 use crate::rules::skipping::{Choice, HOST_DECIDES, Mode, Part};
@@ -22,9 +25,11 @@ use crate::video::motion_missing;
 const TAB: &str = "yoru.player.settingsTab";
 const CREDIT: &str = "Frame generation by FlyHigh Engine (Apache 2.0); model under CC BY-NC 4.0.";
 const MOTION: &str = if cfg!(windows) { "motion" } else { "flyhigh" };
+const GET_MOTION: &str = "Get smooth motion";
 const NO_MOTION: &str = concat!("Not on ", here!(), " yet.");
 const MOTION_ELSEWHERE: &str = concat!("Not on ", here!(), ". It needs Yoru installed here.");
 const MOTION_READY: &str = "Ready. It starts when an episode opens.";
+const OFF_ON_PHONES: &str = "Off on this device until you turn it on here. It doesn't follow the PC's switch.";
 const SAVED_COPY: &str = "This plays the copy saved on this device, as it is.";
 const STOPPED: &str = "Off for this episode: this device fell behind.";
 const SKIP_HINT: &str = "Button shows Skip while it plays. Auto skips by itself, with Undo.";
@@ -124,6 +129,16 @@ fn always(here: &str, about: &SharedString, options: &str) -> Option<SharedStrin
     })
 }
 
+fn kept_level(on: bool, here: &str, moded: bool) -> &'static str {
+    match (on, here) {
+        (false, _) => "auto",
+        (true, "full") => "full",
+        (true, "balanced") => "balanced",
+        (true, _) if moded => "balanced",
+        (true, _) => "light",
+    }
+}
+
 fn sharper_words(here: &str, mode: &str) -> String {
     let name = |here: &str| HERE.iter().find(|(value, ..)| *value == here).map(|(_, name, _)| *name);
     match here {
@@ -146,6 +161,9 @@ fn smooth_words(here: &str) -> &'static str {
 }
 
 fn hint(list: &[(&str, &str, &'static str)], chosen: &str) -> &'static str {
+    if chosen == "auto" && !shares() {
+        return OFF_ON_PHONES;
+    }
     list.iter().find(|(value, ..)| *value == chosen).map_or("", |(.., hint)| hint)
 }
 
@@ -165,13 +183,13 @@ fn rate_facts(fps: f64, screen: f64) -> Option<String> {
 }
 
 #[derive(Debug, PartialEq)]
-struct Getting {
-    label: String,
-    under: String,
-    runs: bool,
+pub struct Getting {
+    pub label: String,
+    pub under: String,
+    pub runs: bool,
 }
 
-fn getting(size: &str, part: Option<&Install>) -> Getting {
+pub fn getting(what: &str, size: &str, part: Option<&Install>) -> Getting {
     let runs = |label: String| Getting { label, under: String::new(), runs: true };
     match part.map(|part| (part.stage, part)) {
         Some((InstallStage::Failed, part)) => {
@@ -187,7 +205,7 @@ fn getting(size: &str, part: Option<&Install>) -> Getting {
         }
         Some((InstallStage::Done, _)) | None => {
             let size = if size.is_empty() { String::new() } else { format!(" ({size})") };
-            Getting { label: format!("Get smooth motion{size}"), under: String::new(), runs: false }
+            Getting { label: format!("{what}{size}"), under: String::new(), runs: false }
         }
     }
 }
@@ -217,7 +235,7 @@ impl TunePanel {
         let tab = kept::word(TAB, cx);
         let known = TABS.iter().any(|(value, _)| *value == tab);
         let no_motion = motion_missing();
-        let gets = no_motion && !desk.read(cx).playing.away;
+        let gets = no_motion && !on_phone() && !desk.read(cx).playing.away;
         Self {
             desk,
             session,
@@ -272,10 +290,11 @@ impl TunePanel {
     fn sharper(&self, tune: &Tune, cx: &mut Context<Self>) -> Div {
         let desk = self.desk.read(cx);
         let off = desk.cannot.sharper.clone();
-        let differs = desk.own.sharper_differs(&desk.prefs(cx));
+        let differs = desk.own.sharper_differs(&desk.prefs(cx), |key| kept::word(key, cx));
         let on = tune.sharpens();
         let default = self.desk.clone();
         let (as_default, mode) = (tune.sharper, tune.mode.clone());
+        let (level, moded) = (tune.sharper_here.clone(), desk.own.mode.is_some());
         let running = desk.facts.sharper.clone();
         let about = if on && !running.is_empty() { running } else { "Clearer lines, with Anime4K.".into() };
         let kept = always(&tune.sharper_here, &about, "Sharper");
@@ -294,8 +313,13 @@ impl TunePanel {
             .when(differs, |all| {
                 all.child(plain("sharper-default", "Save as my default", Some("save")).does(move |_, cx| {
                     default.update(cx, |desk, cx| {
-                        desk.save("playback.anime4k", as_default.to_string(), cx);
-                        desk.save("playback.anime4k_mode", mode.clone(), cx);
+                        if shares() {
+                            desk.save("playback.anime4k", as_default.to_string(), cx);
+                            desk.save("playback.anime4k_mode", mode.clone(), cx);
+                        } else {
+                            desk.device(SHARPER_HERE, kept_level(as_default, &level, moded), cx);
+                            desk.device(MODE_HERE, &mode, cx);
+                        }
                         desk.own(|own| (own.sharper, own.mode) = (None, None), cx);
                     });
                 }))
@@ -304,10 +328,12 @@ impl TunePanel {
 
     fn sharper_options(&self, tune: &Tune, look: &Look, cx: &mut Context<Self>) -> Div {
         let light = tune.sharper_here == "light" || self.desk.read(cx).facts.sharper.contains("light");
+        let never = tune.sharper_here == "off";
         let chosen = mode_key(&tune.mode);
         let rows = MODES.map(|(value, name, about)| {
             pick(("mode", value.len() * 10 + usize::from(value.as_bytes()[0])), name, chosen == value)
                 .under(about)
+                .off(never.then(SharedString::default))
                 .does(self.owns(move |own| (own.sharper, own.mode) = (Some(true), Some(value.into()))))
         });
         div()
@@ -324,6 +350,7 @@ impl TunePanel {
             .child(line(look))
             .child(heading("Mode", EPISODE, look))
             .when(light, |all| all.child(note("Modes need Balanced or Full.", look)))
+            .when(never, |all| all.child(note(concat!("Sharper is off on ", here!(), "."), look)))
             .children(rows)
     }
 
@@ -368,7 +395,8 @@ impl TunePanel {
             )
             .child(line(look))
             .when(both, |all| {
-                let words = format!("Anime4K ({}) runs too, before the frames are added.", mode_key(&tune.mode));
+                let words =
+                    format!("Anime4K ({}) sharpens the added frames too. That is a lot of work.", mode_key(&tune.mode));
                 all.child(note(words, look))
             })
             .children(rate_facts(facts.fps, facts.screen).map(|facts| note(facts, look)))
@@ -402,9 +430,9 @@ impl TunePanel {
         }
         if !known.manual.is_empty() {
             let words = known.manual.clone();
-            return Some(plain("get-motion", "Get smooth motion", Some("download")).off(Some(words.into())));
+            return Some(plain("get-motion", GET_MOTION, Some("download")).off(Some(words.into())));
         }
-        let Getting { label, under, runs } = getting(known.size.trim(), part);
+        let Getting { label, under, runs } = getting(GET_MOTION, known.size.trim(), part);
         let sign = if runs { "loader-circle" } else { "download" };
         let panel = cx.weak_entity();
         let line = plain("get-motion", label, Some(sign)).under(under).does(move |_, cx| {
@@ -415,7 +443,8 @@ impl TunePanel {
 
     fn start_motion(&self, tune: &Tune, cx: &mut Context<Self>) -> Option<Line> {
         let desk = self.desk.clone();
-        let waits = tune.smooths() && !self.no_motion && self.motion_waits(cx);
+        let stuck = self.desk.read(cx).facts.smooth_stopped && forced(&tune.smooth_here) == Some(true);
+        let waits = tune.smooths() && !self.no_motion && (stuck || self.motion_waits(cx));
         waits.then(|| {
             plain("start-motion", "Open this episode again", Some("refresh-cw"))
                 .under("Smooth motion starts then. You stay at the same place.")
@@ -432,11 +461,12 @@ impl TunePanel {
         let start = self.start_motion(tune, cx);
         let waits = self.motion_waits(cx);
         let desk = self.desk.read(cx);
-        let off = desk.cannot.smooth.clone();
         let facts = &desk.facts;
-        let held_back = held_back(facts.screen, facts.best_screen).filter(|_| tune.smooths());
-        let differs = desk.own.smooth_differs(&desk.prefs(cx));
-        let on = tune.smooths();
+        let never =
+            self.no_motion && get.is_none() && !self.setup.as_ref().is_some_and(|setup| setup.data(cx).is_none());
+        let on = tune.smooths() && !never;
+        let held_back = held_back(facts.screen, facts.best_screen).filter(|_| on);
+        let differs = desk.own.smooth_differs(&desk.prefs(cx), |key| kept::word(key, cx)) && !never;
         let about: SharedString = match on {
             _ if self.no_motion && desk.playing.away && !cfg!(target_os = "android") => MOTION_ELSEWHERE.into(),
             _ if self.no_motion => NO_MOTION.into(),
@@ -445,6 +475,7 @@ impl TunePanel {
             true if !facts.smooth.is_empty() => facts.smooth.clone(),
             _ => concat!("More frames, made on ", here!(), ".").into(),
         };
+        let off = desk.cannot.smooth.clone().or_else(|| never.then(|| about.clone()));
         let kept = always(&tune.smooth_here, &about, "Smooth");
         let default = self.desk.clone();
         let saved = (tune.smooth, tune.rate.clone(), tune.held);
@@ -473,9 +504,15 @@ impl TunePanel {
                 all.child(plain("smooth-default", "Save as my default", Some("save")).does(move |_, cx| {
                     let (on, rate, held) = saved.clone();
                     default.update(cx, |desk, cx| {
-                        desk.save("playback.smooth", on.to_string(), cx);
-                        desk.save("playback.smooth_rate", rate, cx);
-                        desk.save("playback.smooth_held", held.to_string(), cx);
+                        if shares() {
+                            desk.save("playback.smooth", on.to_string(), cx);
+                            desk.save("playback.smooth_rate", rate, cx);
+                            desk.save("playback.smooth_held", held.to_string(), cx);
+                        } else {
+                            desk.device(SMOOTH_HERE, if on { "on" } else { "auto" }, cx);
+                            desk.device(RATE_HERE, &rate, cx);
+                            desk.device(HELD_HERE, if held { "true" } else { "false" }, cx);
+                        }
                         desk.own(|own| (own.smooth, own.rate, own.held) = (None, None, None), cx);
                     });
                 }))
@@ -492,6 +529,20 @@ impl TunePanel {
         };
         let (no_soften, no_fill, away) = (desk.cannot.soften.clone(), desk.cannot.fill.clone(), desk.playing.away);
         div()
+            .when(away && saved, |all| {
+                all.child(heading("Quality", PC, look)).child(note(copy, look)).child(line(look))
+            })
+            .when(away && !saved, |all| {
+                all.child(heading("Quality", PC, look))
+                    .child(div().px(u(12.)).child(
+                        segments("quality", "Quality", QUALITIES, tune.quality.clone(), self.here(QUALITY)).bare(),
+                    ))
+                    .child(note(
+                        "Auto changes nothing at home. Away from home, it lowers a connection that can't keep up.",
+                        look,
+                    ))
+                    .child(line(look))
+            })
             .child(self.sharper(tune, cx))
             .child(line(look))
             .child(smooth)
@@ -508,20 +559,6 @@ impl TunePanel {
                     .off(no_fill)
                     .does(self.owns(move |own| own.fill = !fill)),
             )
-            .when(away && saved, |all| {
-                all.child(line(look)).child(heading("Quality", PC, look)).child(note(copy, look))
-            })
-            .when(away && !saved, |all| {
-                all.child(line(look))
-                    .child(heading("Quality", PC, look))
-                    .child(div().px(u(12.)).child(
-                        segments("quality", "Quality", QUALITIES, tune.quality.clone(), self.here(QUALITY)).bare(),
-                    ))
-                    .child(note(
-                        "Auto changes nothing at home. Away from home, it lowers a connection that can't keep up.",
-                        look,
-                    ))
-            })
     }
 
     fn sound(&self, tune: &Tune, look: &Look, cx: &mut Context<Self>) -> Div {
@@ -715,6 +752,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saving_the_default_keeps_the_level_a_mode_needs() {
+        assert_eq!((kept_level(true, "full", true), kept_level(true, "balanced", false)), ("full", "balanced"));
+        assert_eq!((kept_level(true, "auto", true), kept_level(true, "light", true)), ("balanced", "balanced"));
+        assert_eq!((kept_level(true, "auto", false), kept_level(false, "full", true)), ("light", "auto"));
+    }
+
+    #[test]
     fn a_choice_for_this_device_says_why_the_switch_rests() {
         let running = SharedString::from("On · 120 fps");
         assert_eq!(always("auto", &running, "Smooth"), None);
@@ -728,6 +772,7 @@ mod tests {
     fn the_button_says_how_far_the_download_is_and_why_it_failed() {
         let part =
             |stage, error: &str| Install { stage, bytes: 30, total: 120, error: error.into(), ..Install::default() };
+        let getting = |size: &str, part: Option<&Install>| getting(GET_MOTION, size, part);
         let fresh = getting("30 MB", None);
         assert_eq!((fresh.label.as_str(), fresh.runs), ("Get smooth motion (30 MB)", false));
         let going = getting("30 MB", Some(&part(InstallStage::Downloading, "")));

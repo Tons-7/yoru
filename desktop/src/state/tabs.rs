@@ -387,8 +387,12 @@ impl Tabs {
         others.into_iter().rev().filter(|other| self.close(*other)).count()
     }
 
+    pub fn has_shut(&self) -> bool {
+        !self.shut.is_empty()
+    }
+
     pub fn can_reopen(&self) -> bool {
-        !self.shut.is_empty() && self.list.len() < MOST_TABS
+        self.has_shut() && self.list.len() < MOST_TABS
     }
 
     pub fn reopen(&mut self) -> Option<u64> {
@@ -575,6 +579,12 @@ impl Desk {
 
     pub fn play_next(&mut self, watch: Watch) -> bool {
         self.video.as_mut().map(|video| video.watch = watch).is_some()
+    }
+
+    pub fn forget_room(&mut self) {
+        if let Some(video) = &mut self.video {
+            video.watch.room = None;
+        }
     }
 
     pub fn shape(&mut self, shape: Shape) -> bool {

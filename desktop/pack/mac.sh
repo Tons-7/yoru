@@ -116,9 +116,14 @@ plain() {
     tr -d '\r' <"$1"
 }
 plain "$root/LICENSE.md" >"$inside/Resources/LICENSE.md"
-plain "$root/scripts/THIRD-PARTY.txt" >"$inside/Resources/THIRD-PARTY.txt"
-plain "$root/internal/bt/LICENSE" >>"$inside/Resources/THIRD-PARTY.txt"
 cp "$YORU_FFMPEG/licenses/"* "$inside/Resources/licenses/"
+if [ -n "${SERVER_LICENSES:-}" ]; then
+    plain "$SERVER_LICENSES" >"$inside/Resources/THIRD-PARTY.txt"
+else
+    plain "$root/scripts/THIRD-PARTY.txt" >"$inside/Resources/THIRD-PARTY.txt"
+    plain "$root/internal/bt/LICENSE" >>"$inside/Resources/THIRD-PARTY.txt"
+    echo "SERVER_LICENSES is not set: this copy lacks the licenses of the server's parts, so it is for testing only." >&2
+fi
 if [ -n "${APP_LICENSES:-}" ]; then
     plain "$APP_LICENSES" >"$inside/Resources/THIRD-PARTY-APP.txt"
 else

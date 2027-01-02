@@ -10,8 +10,8 @@ pub const PANEL_ROWS: usize = 8;
 pub const PAGE: i64 = 100;
 pub const MOST: i64 = 500;
 pub const NEWEST_ONLY: &str = "These are the newest 500. Mark all read and Clear reach the older ones too.";
-pub const PANEL_EMPTY: &str = "Nothing new yet. Tap Alert on a show to hear when new episodes are out.";
-pub const NO_SHOWS: &str = "None yet. Tap Alert on a show to hear when new episodes are out.";
+pub const PANEL_EMPTY: &str = "Nothing new yet. Press Alert on a show to hear when new episodes are out.";
+pub const NO_SHOWS: &str = "None yet. Press Alert on a show to hear when new episodes are out.";
 pub const WATCHING_TOO: &str = "Shows you mark Watching alert you too.";
 
 const RUNS: usize = 4;
@@ -73,7 +73,7 @@ pub fn by_day<'a>(notes: &[&'a Note], clock: &Clock) -> (Vec<Row<'a>>, Vec<Row<'
     (rows(today), rows(earlier))
 }
 
-fn runs(sorted: &[i64]) -> String {
+pub fn runs(sorted: &[i64]) -> String {
     let mut words: Vec<String> = Vec::new();
     for run in sorted.chunk_by(|a, b| *b == a + 1) {
         match run {
@@ -197,7 +197,7 @@ pub fn empty_hint(alerts_off: bool, next: bool) -> &'static str {
     match (alerts_off, next) {
         (true, _) => "Alerts are off for every show. New episodes land here once they're back on.",
         (_, true) => "New episodes of shows that alert you land here.",
-        _ => "Tap Alert on a show to hear when new episodes are out.",
+        _ => "Press Alert on a show to hear when new episodes are out.",
     }
 }
 

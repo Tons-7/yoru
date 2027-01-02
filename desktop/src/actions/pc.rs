@@ -157,7 +157,7 @@ pub fn pause(rows: Vec<Row>, stop: bool, cx: &mut App) {
     .send(cx);
 }
 
-fn hold_wish(wish: &Queued, stop: bool, cx: &mut App) {
+pub fn hold_wish(wish: &Queued, stop: bool, cx: &mut App) {
     let shown = wish.clone();
     let shift = if stop { Shift::Pause } else { Shift::Resume };
     queued_change(wish.anime_id, wish.ep_key.clone(), shift)
@@ -197,7 +197,7 @@ pub fn now(wish: &Queued, cx: &mut App) {
     change(move |yoru| yoru.queue_now(id, &key)).failing("Couldn't download it now").send(cx);
 }
 
-fn again(yoru: &Client, wish: &Queued, steps: &[PutBack]) -> Reply<()> {
+pub fn again(yoru: &Client, wish: &Queued, steps: &[PutBack]) -> Reply<()> {
     let (id, key) = (wish.anime_id, wish.ep_key.as_str());
     for step in steps {
         match step {

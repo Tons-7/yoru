@@ -15,6 +15,7 @@ use crate::parts::card::{CORNER, place_line};
 use crate::parts::layers::At;
 use crate::parts::{TARGET, icon, ring, ring_inside, tip};
 use crate::rules::episodes::{Fact, Pull, Row};
+use crate::state::saved::State;
 
 const LETTER: f32 = 8.2;
 const FACT_LETTER: f32 = 7.;
@@ -22,8 +23,10 @@ const BETWEEN_FACTS: f32 = 14.;
 const LINE: f32 = 19.;
 const ROOM_FOR_STILL: f32 = 620.;
 const SLIM: f32 = 480.;
+const TIGHT: f32 = 360.;
 const SLIM_STILL: (f32, f32) = (112., 63.);
 const CARD_WORDS: f32 = 8. + 40. + 2. + 18.;
+const EYE: f32 = 16.;
 pub const LEAST_CARD: f32 = 280.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,6 +86,7 @@ pub struct Asking {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Press {
     Row(Modifiers),
+    Unveil,
     Tick,
     Download,
     More(At),
@@ -94,6 +98,7 @@ pub enum Press {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
+    Unveil,
     Tick,
     Download,
     More,
@@ -151,7 +156,7 @@ impl EpisodeLook {
         };
         let facts: Vec<_> = row.facts.iter().map(|(fact, text)| (*fact, said(*fact, text))).collect();
         let has = |wanted: Fact| facts.iter().any(|(fact, _)| *fact == wanted);
-        let watched = row.played >= 100.;
+        let watched = row.watched;
         let secret = row.hidden && row.named;
         Self {
             number: row.number,
@@ -167,13 +172,26 @@ impl EpisodeLook {
             hidden: row.hidden,
             next: has(Fact::Next),
             playing: has(Fact::Playing),
-            place: (row.played > 0. && !watched).then_some((row.played / 100.) as f32),
+            place: (row.played > 0. && row.played < 100.).then_some((row.played / 100.) as f32),
             tick: row.out.then(|| row.mark.name.clone().into()),
             get,
             more: true,
             facts,
             ..Self::default()
         }
+    }
+
+    pub fn on_device(&mut self, state: &State) {
+        let (fact, words) = match state {
+            State::Saved => (Fact::OnDevice, "On this device"),
+            State::Saving(_) => (Fact::ToDevice, "Saving to this device"),
+            State::Failed(_) => (Fact::DeviceFailed, "Couldn't save"),
+        };
+        let after = |fact: &Fact| matches!(fact, Fact::Downloaded | Fact::LocalFile | Fact::Length);
+        let after = |fact: &Fact| after(fact) || matches!(fact, Fact::Aired | Fact::Score);
+        let at = self.facts.iter().position(|(fact, _)| after(fact)).unwrap_or(self.facts.len());
+        self.facts.insert(at, (fact, words.into()));
+        self.spoken = format!("{}, {}", self.spoken, words.to_lowercase()).into();
     }
 
     fn card(&self) -> bool {
@@ -185,7 +203,11 @@ impl EpisodeLook {
     }
 
     fn ticks(&self) -> bool {
-        self.tick.is_some() && !self.slim()
+        self.tick.is_some() && !self.slim() && !self.tight()
+    }
+
+    fn tight(&self) -> bool {
+        self.size == Size::Small && self.width > 0. && self.width < TIGHT
     }
 
     fn still_size(&self) -> (f32, f32) {
@@ -198,8 +220,18 @@ impl EpisodeLook {
 
     pub fn stops(&self) -> Vec<Stop> {
         let get = self.size != Size::Small && matches!(self.get, Get::Offer(_) | Get::Again);
-        let there = [(self.ticks(), Stop::Tick), (get, Stop::Download), (self.more, Stop::More)];
+        let there =
+            [(self.veiled(), Stop::Unveil), (self.ticks(), Stop::Tick), (get, Stop::Download), (self.more, Stop::More)];
         there.into_iter().filter(|(there, _)| *there).map(|(_, stop)| stop).collect()
+    }
+
+    fn veiled(&self) -> bool {
+        self.hidden && self.picked.is_none() && self.asks.is_none() && self.wrong.is_none()
+    }
+
+    fn veil_width(&self) -> f32 {
+        let words = self.heading.chars().count() as f32 * LETTER;
+        (words + EYE + 20.).clamp(TARGET, self.text_width().max(TARGET))
     }
 
     fn text_width(&self) -> f32 {
@@ -224,6 +256,8 @@ impl EpisodeLook {
         let (room, least): (f32, &[Fact]) = if self.card() {
             let least = &[Fact::Length, Fact::Score, Fact::Aired, Fact::Watched, Fact::LinedUp];
             (self.text_width() + BETWEEN_FACTS, least)
+        } else if self.tight() {
+            (self.text_width(), &[Fact::Length, Fact::Score, Fact::Downloaded, Fact::LocalFile])
         } else {
             (self.text_width(), &[Fact::Length, Fact::Score])
         };
@@ -242,18 +276,32 @@ impl EpisodeLook {
                 kept.retain(|(fact, _)| fact != least);
             }
         }
+        if self.slim() && !self.tile && self.lines_wanted() > self.title_lines(&kept) {
+            let undated: Vec<_> = kept.iter().filter(|(fact, _)| *fact != Fact::Aired).cloned().collect();
+            if self.title_lines(&undated) > self.title_lines(&kept) {
+                return undated;
+            }
+        }
         kept
     }
 
     fn heading_lines(&self) -> usize {
+        if self.wrong.is_some() && self.slim() { 1 } else { self.title_lines(&self.facts_that_fit()) }
+    }
+
+    fn title_lines(&self, facts: &[(Fact, SharedString)]) -> usize {
         let room = self.text_width();
-        let facts = self.facts_that_fit();
         let (lines, _) =
             facts.iter().map(fact_width).fold((1, 0.), |(lines, filled), width| match filled + width > room {
                 true if filled > 0. => (lines + 1, width),
                 _ => (lines, filled + width),
             });
-        if self.tile { 1 } else { self.lines().saturating_sub(lines).clamp(1, 2) }
+        let most = if self.slim() { 3 } else { 2 };
+        if self.tile { 1 } else { self.lines().saturating_sub(lines).clamp(1, most) }
+    }
+
+    fn lines_wanted(&self) -> usize {
+        (self.heading.chars().count() as f32 * LETTER / self.text_width().max(LETTER)).ceil() as usize
     }
 
     fn room_for_synopsis(&self) -> bool {
@@ -274,12 +322,12 @@ fn fact_ink(fact: Fact, look: &Look) -> (Hsla, bool) {
     match fact {
         Fact::ComesOut => (look.air, true),
         Fact::Playing | Fact::Resume | Fact::Next | Fact::LinedUp => (look.accent_text, true),
-        Fact::Watched | Fact::Downloaded | Fact::LocalFile => (look.good, true),
+        Fact::Watched | Fact::Downloaded | Fact::LocalFile | Fact::OnDevice => (look.good, true),
         Fact::Filler | Fact::Mixed => (look.filler, true),
         Fact::Recap => (look.recap, true),
         Fact::Pulled(Pull::Ahead) => (look.muted, false),
-        Fact::Pulled(_) | Fact::Score => (look.wait, false),
-        Fact::Failed => (look.bad, true),
+        Fact::Pulled(_) | Fact::ToDevice | Fact::Score => (look.wait, false),
+        Fact::Failed | Fact::DeviceFailed => (look.bad, true),
         Fact::NotFound | Fact::Length | Fact::Aired => (look.muted, false),
     }
 }
@@ -511,19 +559,65 @@ impl EpisodeRow {
             }))
     }
 
+    fn veil(&self, top: f32, look: &Look) -> Option<AnyElement> {
+        let own = &self.look;
+        let (on, shade) = (self.on.clone(), if look.plain { look.page } else { look.control });
+        own.veiled().then(|| {
+            let face = div()
+                .id("face")
+                .w_full()
+                .h(u(24.))
+                .rounded(u(7.))
+                .group_hover("unveil", move |face| face.bg(shade.opacity(0.6)))
+                .group_active("unveil", move |face| face.bg(shade))
+                .when(own.stop == Some(Stop::Unveil), |face| face.shadow(ring(look)));
+            div()
+                .id("unveil")
+                .group("unveil")
+                .role(Role::Button)
+                .aria_label(format!("Show what is hidden, episode {}", own.shown))
+                .absolute()
+                .left(u(-8.))
+                .top(u(top))
+                .w(u(own.veil_width()))
+                .h(u(TARGET))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .child(face)
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    on(Press::Unveil, window, cx);
+                })
+                .test_support()
+                .into_any_element()
+        })
+    }
+
+    fn veiled_heading(&self, ink: Hsla) -> Option<Div> {
+        let own = &self.look;
+        own.veiled().then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(u(6.))
+                .text_color(ink)
+                .child(div().min_w_0().truncate().child(own.heading.clone()))
+                .child(icon("eye").size(u(EYE)).flex_none().text_color(ink))
+        })
+    }
+
     fn words(&self, look: &Look, filled: bool) -> impl IntoElement + use<> {
         let own = &self.look;
         let quiet = own.hidden || !own.out || (own.watched && !own.playing);
         let over = (look.plain && filled).then_some(look.on_tint);
         let ink = over.unwrap_or(if quiet { look.muted } else { look.text });
         let small = own.size == Size::Small;
-        let heading = div()
-            .map(|it| if small { it.label_words() } else { it.strong_words() })
-            .flex_none()
-            .text_color(ink)
-            .line_clamp(own.heading_lines())
-            .text_ellipsis()
-            .child(own.heading.clone());
+        let heading = self.veiled_heading(ink).unwrap_or_else(|| {
+            div().flex_none().text_color(ink).line_clamp(own.heading_lines()).text_ellipsis().child(own.heading.clone())
+        });
+        let heading = if small { heading.label_words() } else { heading.strong_words() };
         let wrong = own.wrong.clone().map(|words| {
             div()
                 .id("wrong")
@@ -531,7 +625,7 @@ impl EpisodeRow {
                 .aria_label(words.clone())
                 .small_words()
                 .text_color(over.unwrap_or(look.bad))
-                .line_clamp(2)
+                .line_clamp(if own.slim() { 3 } else { 2 })
                 .text_ellipsis()
                 .child(words)
                 .test_support()
@@ -542,9 +636,7 @@ impl EpisodeRow {
             let most = (own.lines() - 1) as f32 * LINE;
             div().flex_none().max_h(u(most)).overflow_hidden().child(fact_line(&own.facts_that_fit(), over, look))
         });
-        div()
-            .flex_1()
-            .min_w_0()
+        let words = div()
             .max_h(u(own.height() - 8.))
             .overflow_hidden()
             .flex()
@@ -553,7 +645,8 @@ impl EpisodeRow {
             .child(heading)
             .children(wrong)
             .children(facts)
-            .children(synopsis)
+            .children(synopsis);
+        div().flex_1().min_w_0().relative().children(self.veil(-12., look)).child(words)
     }
 
     fn marks(&self, place: Backing, look: &Look) -> (Option<AnyElement>, Option<AnyElement>) {
@@ -810,6 +903,10 @@ impl EpisodeRow {
         let room = if more.is_some() { 32. } else { 0. };
         let facts = fact_line(&own.facts_that_fit(), None, look);
         let under = div().max_h(u(LINE)).overflow_hidden().child(facts);
+        let ink = if quiet { look.muted } else { look.text };
+        let heading = self
+            .veiled_heading(ink)
+            .unwrap_or_else(|| div().text_color(ink).line_clamp(2).text_ellipsis().child(own.heading.clone()));
         shell
             .group("card")
             .child(self.screen(look, cx))
@@ -817,15 +914,8 @@ impl EpisodeRow {
                 div()
                     .relative()
                     .pt(u(8.))
-                    .child(
-                        div()
-                            .pr(u(room))
-                            .label_words()
-                            .text_color(if quiet { look.muted } else { look.text })
-                            .line_clamp(2)
-                            .text_ellipsis()
-                            .child(own.heading.clone()),
-                    )
+                    .children(self.veil(-4., look))
+                    .child(heading.pr(u(room)).label_words())
                     .child(div().pt(u(2.)).child(under))
                     .children(more.map(|more| div().absolute().top(u(-4.)).right(u(-12.)).child(more))),
             )
@@ -858,7 +948,7 @@ impl RenderOnce for EpisodeRow {
             Vec::new()
         };
         let edge = if own.tile { 10. } else { 6. };
-        let still = own.asks.is_none() || own.width >= ROOM_FOR_STILL;
+        let still = own.asks.is_none() && own.wrong.is_none() || own.width >= ROOM_FOR_STILL;
         let picture = still.then(|| self.picture(&look, cx));
         let wrong = own.wrong.is_some();
         let body: AnyElement = match &own.asks {
@@ -913,6 +1003,7 @@ mod tests {
             synopsis: String::new(),
             out: true,
             played: 0.,
+            watched: false,
             facts,
             mark: Mark { episode: 3, watched: true, label: "Mark watched".into(), name: "Mark".into(), ask: None },
             download,
@@ -931,10 +1022,48 @@ mod tests {
     }
 
     #[test]
+    fn a_row_says_what_this_device_holds() {
+        let facts = vec![(Fact::Next, "Next".to_string()), (Fact::Downloaded, "Downloaded".to_string())];
+        let words = |state: State| {
+            let mut look = EpisodeLook::of(&row(facts.clone(), None), None, true, Size::Usual);
+            look.on_device(&state);
+            (look.facts.iter().map(|(_, text)| text.to_string()).collect::<Vec<_>>(), look.spoken.to_string())
+        };
+        let (shown, spoken) = words(State::Saved);
+        assert_eq!(shown, ["Next", "On this device", "On the PC"]);
+        assert_eq!(spoken, "Episode 3, on this device");
+        assert_eq!(words(State::Saving(String::new())).0[1], "Saving to this device");
+        assert_eq!(words(State::Failed("No room".into())).0[1], "Couldn't save");
+    }
+
+    #[test]
+    fn a_half_watched_episode_marked_watched_keeps_its_tick() {
+        let look =
+            |played, watched| EpisodeLook::of(&Row { played, watched, ..row(vec![], None) }, None, true, Size::Usual);
+        assert_eq!((look(20., true).watched, look(20., true).place), (true, Some(0.2)));
+        assert_eq!((look(20., false).watched, look(100., true).place), (false, None));
+    }
+
+    #[test]
     fn a_hidden_title_is_only_its_number() {
         let secret = Row { hidden: true, title: "Title hidden".into(), ..row(vec![], None) };
         assert_eq!(EpisodeLook::of(&secret, None, true, Size::Card).heading.as_ref(), "Episode 3");
         assert_eq!(EpisodeLook::of(&secret, None, false, Size::Usual).heading.as_ref(), "Episode 3");
+    }
+
+    #[test]
+    fn a_hidden_title_can_be_pressed_to_see_it() {
+        let look = |hidden: bool, width: f32| {
+            let look = EpisodeLook::of(&Row { hidden, ..row(vec![], None) }, None, true, Size::Usual);
+            EpisodeLook { width, ..look }
+        };
+        let secret = look(true, 900.);
+        assert_eq!(secret.stops(), [Stop::Unveil, Stop::Tick, Stop::More]);
+        assert_eq!(look(false, 900.).stops(), [Stop::Tick, Stop::More]);
+        assert!(!EpisodeLook { picked: Some(false), ..secret.clone() }.veiled());
+        assert!(!EpisodeLook { asks: Some(Asking::default()), ..secret.clone() }.veiled());
+        assert!(secret.veil_width() > TARGET && secret.veil_width() < 200.);
+        assert!(look(true, 300.).veil_width() <= look(true, 300.).text_width());
     }
 
     #[test]
@@ -1003,7 +1132,7 @@ mod tests {
     #[test]
     fn a_place_is_shown_only_in_the_middle_of_an_episode() {
         let at = |played: f64| {
-            let row = Row { played, ..row(vec![], None) };
+            let row = Row { played, watched: played >= 100., ..row(vec![], None) };
             EpisodeLook::of(&row, None, true, Size::Usual)
         };
         assert_eq!((at(0.).place, at(40.).place, at(100.).place), (None, Some(0.4), None));
@@ -1027,6 +1156,21 @@ mod tests {
             let look = EpisodeLook::of(&row(facts(many), None), None, true, Size::Usual);
             EpisodeLook { width, more: true, ..look }.heading_lines()
         };
-        assert_eq!((lines(1, 592.), lines(6, 420.), lines(6, 1200.)), (2, 1, 2));
+        assert_eq!((lines(1, 592.), lines(6, 300.), lines(6, 1200.)), (2, 1, 2));
+        assert_eq!(lines(6, 420.), 1);
+        let long = Row { title: "A long farewell to the town by the sea".into(), ..row(facts(6), None) };
+        let look = EpisodeLook::of(&long, None, true, Size::Usual);
+        assert_eq!(EpisodeLook { width: 420., more: true, ..look }.heading_lines(), 2);
+    }
+
+    #[test]
+    fn a_phone_list_gives_the_title_the_room_of_the_tick() {
+        let facts = vec![(Fact::Playing, "Now playing".to_string()), (Fact::Downloaded, "Saved".to_string())];
+        let look = |width: f32| {
+            let look = EpisodeLook::of(&row(facts.clone(), None), None, true, Size::Small);
+            EpisodeLook { width, ..look }
+        };
+        assert_eq!((look(320.).ticks(), look(320.).heading_lines()), (false, 2));
+        assert!(look(376.).ticks());
     }
 }

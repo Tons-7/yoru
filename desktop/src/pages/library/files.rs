@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use gpui::{App, PathPromptOptions, Window};
 
+use crate::pages::settings::{chosen, saved};
 use crate::parts::menu::Item;
 use crate::server::Fault;
 use crate::server::fault::Trouble;
@@ -33,13 +34,14 @@ fn export(plain: bool, window: &mut Window, cx: &mut App) {
     let asked = cx.prompt_for_new_path(&downloads(), Some(name));
     window
         .spawn(cx, async move |cx| {
-            let Ok(Ok(Some(path))) = asked.await else { return };
+            let path = asked.await;
             let _ = cx.update(|_, cx| {
-                let words = format!("Saved: {}", path.display());
+                let Some(path) = chosen(path, cx) else { return };
+                let kept = path.clone();
                 Change::new(move |yoru| yoru.export_library(&path, plain))
                     .failing("Couldn't save your list")
                     .then(move |_, cx| {
-                        undo::say(words.clone(), cx);
+                        undo::say(saved(&kept), cx);
                     })
                     .send(cx);
             });
@@ -75,9 +77,12 @@ fn pick(window: &mut Window, cx: &mut App) {
     let asked = cx.prompt_for_paths(options);
     window
         .spawn(cx, async move |cx| {
-            let Ok(Ok(Some(paths))) = asked.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
-            let _ = cx.update(|_, cx| import(path, cx));
+            let paths = asked.await;
+            let _ = cx.update(|_, cx| {
+                if let Some(path) = chosen(paths, cx).and_then(|paths| paths.into_iter().next()) {
+                    import(path, cx);
+                }
+            });
         })
         .detach();
 }

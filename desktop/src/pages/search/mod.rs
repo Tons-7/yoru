@@ -89,6 +89,7 @@ pub fn open_link(link: &str, window: &mut Window, cx: &mut App) {
         Meaning::Show(Site::AniList, show) => {
             nav::open(Place::Show(show), window, cx);
         }
+        Meaning::Room(link) => crate::player::panels::start::join(link, window, cx),
         _ => open_with(link, window, cx),
     }
 }

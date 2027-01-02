@@ -2,8 +2,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, Global, Role, Subscription, Window, canvas, deferred, div, px, size};
+use gpui::{App, Context, Entity, Global, Role, SharedString, Subscription, Window, canvas, deferred, div, px, size};
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::live_region::LiveRegion;
 
 use super::button::{button, icon_button};
 use super::{DOCK_ROOM, DOCK_WIDE, NARROW, docked, icon, layers, motion, on_phone, rail};
@@ -152,6 +153,15 @@ impl Render for Toasts {
             let (across, above) = (f32::from(now.width), f32::from(now.height));
             place.w(u(across)).left(u(left)).bottom(u(above)).children(list)
         };
+        let newest = self.notices.read(cx).list().iter().rev().find(|notice| !notice.leaving);
+        let bad = newest.is_some_and(|notice| notice.bad);
+        let words = newest.map(|notice| match notice.button {
+            Some(button) => SharedString::from(format!("{}. {button}", notice.words)),
+            None => notice.words.clone(),
+        });
+        let said = LiveRegion::new("toast-said", words.unwrap_or_default());
+        let said = if bad { said.assertive() } else { said };
+        let place = place.child(said.absolute().size_0().overflow_hidden());
         deferred(place).with_priority(ABOVE_LAYERS)
     }
 }

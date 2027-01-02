@@ -75,11 +75,29 @@ pub fn shuffle<T>(items: &mut [T], mut seed: u64) {
     }
 }
 
-pub fn pages(chance: f64) -> Vec<i64> {
-    let within = |most: f64| 1 + (chance.clamp(0., 0.9999) * most) as i64;
-    let mut pages = vec![within(20.), within(5.), 1];
-    pages.dedup();
-    pages
+const FIRST_PAGES: i64 = 20;
+
+#[derive(Clone, Debug, Default)]
+pub struct Pages {
+    dealt: HashSet<i64>,
+    last: Option<i64>,
+    pub others: Vec<Card>,
+}
+
+impl Pages {
+    pub fn pick(&self, seed: u64) -> Option<i64> {
+        let last = self.last.unwrap_or(FIRST_PAGES.max(self.dealt.len() as i64 + 1));
+        let left: Vec<i64> = (1..=last).filter(|page| !self.dealt.contains(page)).collect();
+        left.get((seed % left.len().max(1) as u64) as usize).copied()
+    }
+
+    pub fn note(&mut self, page: i64, empty: bool, more: bool) {
+        self.dealt.insert(page);
+        if empty || !more {
+            let ends = if empty { page - 1 } else { page };
+            self.last = Some(self.last.map_or(ends, |last| last.min(ends)));
+        }
+    }
 }
 
 fn new_to_you(card: &Card) -> bool {
@@ -90,21 +108,18 @@ fn is_out(status: Option<&str>) -> bool {
     !matches!(status, Some("NOT_YET_RELEASED" | "CANCELLED"))
 }
 
-pub fn dealt(cards: Vec<Card>, seen: &HashSet<i64>, wanted: &Wanted, seed: u64) -> Vec<Card> {
+pub fn dealt(cards: Vec<Card>, seen: &HashSet<i64>, wanted: &Wanted, seed: u64) -> (Vec<Card>, Vec<Card>) {
     let drawn = |card: &Card| card.cover.is_some() || card.cover_large.is_some();
     let out = |card: &Card| !wanted.statuses.is_empty() || is_out(card.status.as_deref());
     let show = |card: &Card| !wanted.formats.is_empty() || card.format.as_deref() != Some("MUSIC");
     let fits = |card: &Card| !seen.contains(&card.id) && drawn(card) && out(card) && show(card);
     let long = |card: &Card| card.duration.is_none_or(|minutes| minutes <= 0 || minutes >= SHORT);
-    let mut left: Vec<Card> = cards.into_iter().filter(fits).collect();
-    if left.iter().any(new_to_you) {
-        left.retain(new_to_you);
-    }
-    if wanted.formats.is_empty() && left.iter().any(long) {
-        left.retain(long);
-    }
-    shuffle(&mut left, seed);
-    left
+    let first = |card: &Card| new_to_you(card) && (!wanted.formats.is_empty() || long(card));
+    let (mut now, mut others): (Vec<Card>, Vec<Card>) = cards.into_iter().filter(fits).partition(first);
+    shuffle(&mut now, seed);
+    shuffle(&mut others, seed);
+    others.sort_by_key(|card| !new_to_you(card));
+    (now, others)
 }
 
 pub fn planned(shows: &[Shelved], seed: u64) -> Vec<i64> {
@@ -276,19 +291,23 @@ mod tests {
         let seen = HashSet::from([5]);
         let any = Wanted::default();
         let coming = Wanted { statuses: vec!["NOT_YET_RELEASED".into()], ..Wanted::default() };
-        assert_eq!(ids(&dealt(cards(), &seen, &any, 7)), [1, 4]);
-        assert_eq!(ids(&dealt(cards(), &seen, &coming, 7)), [1, 3, 4]);
+        let (now, others) = dealt(cards(), &seen, &any, 7);
+        assert_eq!((ids(&now), ids(&others)), (vec![1, 4], vec![2]));
+        assert_eq!(ids(&dealt(cards(), &seen, &coming, 7).0), [1, 3, 4]);
         let all_watched = vec![card(2, "FINISHED", Some(ListStatus::Completed))];
-        assert_eq!(ids(&dealt(all_watched, &seen, &any, 7)), [2]);
-        assert!(dealt(vec![card(3, "NOT_YET_RELEASED", None)], &seen, &any, 7).is_empty());
+        let (now, others) = dealt(all_watched, &seen, &any, 7);
+        assert_eq!((ids(&now), ids(&others)), (vec![], vec![2]));
+        let (now, others) = dealt(vec![card(3, "NOT_YET_RELEASED", None)], &seen, &any, 7);
+        assert!(now.is_empty() && others.is_empty());
     }
 
     #[test]
     fn music_videos_come_only_when_asked_for() {
         let clip = || vec![Card { format: Some("MUSIC".into()), ..card(1, "FINISHED", None) }];
         let music = Wanted { formats: vec!["MUSIC".into()], ..Wanted::default() };
-        assert!(dealt(clip(), &HashSet::new(), &Wanted::default(), 7).is_empty());
-        assert_eq!(dealt(clip(), &HashSet::new(), &music, 7).len(), 1);
+        let (now, others) = dealt(clip(), &HashSet::new(), &Wanted::default(), 7);
+        assert!(now.is_empty() && others.is_empty());
+        assert_eq!(dealt(clip(), &HashSet::new(), &music, 7).0.len(), 1);
     }
 
     #[test]
@@ -317,8 +336,8 @@ mod tests {
     fn a_minute_long_advert_is_no_surprise() {
         let long = |id, minutes| Card { duration: Some(minutes), ..card(id, "FINISHED", None) };
         let any = Wanted::default();
-        assert_eq!(ids(&dealt(vec![long(1, 1), long(2, 24), long(3, 0)], &HashSet::new(), &any, 7)), [2, 3]);
-        assert_eq!(ids(&dealt(vec![long(1, 1)], &HashSet::new(), &any, 7)), [1]);
+        let (now, others) = dealt(vec![long(1, 1), long(2, 24), long(3, 0)], &HashSet::new(), &any, 7);
+        assert_eq!((ids(&now), ids(&others)), (vec![2, 3], vec![1]));
     }
 
     #[test]
@@ -372,10 +391,17 @@ mod tests {
     }
 
     #[test]
-    fn a_page_that_may_not_exist_is_followed_by_the_first() {
-        assert_eq!(pages(0.), [1]);
-        assert_eq!(pages(0.99), [20, 5, 1]);
-        assert!(pages(5.).iter().all(|page| (1..=20).contains(page)));
+    fn every_page_is_dealt_once_before_the_deck_ends() {
+        let mut pages = Pages::default();
+        assert_eq!((pages.pick(0), pages.pick(19)), (Some(1), Some(20)));
+        pages.note(20, true, false);
+        pages.note(4, true, false);
+        let mut dealt = Vec::new();
+        while let Some(page) = pages.pick(7) {
+            pages.note(page, page > 2, page < 2);
+            dealt.push(page);
+        }
+        assert!(dealt.contains(&1) && dealt.contains(&2) && dealt.len() <= 3, "{dealt:?}");
     }
 
     #[test]

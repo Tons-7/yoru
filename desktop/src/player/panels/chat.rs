@@ -5,47 +5,50 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FollowMode,
-    KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels, Role, SharedString, Stateful, Task,
-    Toggled, Window, canvas, div, list, px, relative,
+    KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels, Point, Role, SharedString, Stateful,
+    Task, Toggled, Window, canvas, div, list, px, relative, size,
 };
 use gpui_kit::TestSupportExt as _;
 
 use super::bits::{note, switch};
 use super::compose::{Composer, Told, presses, walks};
 use super::desk::{Desk, Do};
-use super::faces::{Took, across, avatar, cells, dot, emoji_button, held, other_emoji, tray, tray_across, walked};
+use super::emoji::{self, Seat, in_sheet};
+use super::faces::{Took, avatar, dot, emoji_button, held};
 use super::kept;
 use super::room::{self, OVERLAY, Session, reactable};
 use crate::actions::opens_menu;
 use crate::look::{self, Look, Words as _, u};
 use crate::nav;
-use crate::parts::button::{button, icon_button};
+use crate::parts::button::{TIGHT, button, icon_button};
 use crate::parts::layers::{self, At, Question};
 use crate::parts::menu::Item;
 use crate::parts::settle::settle;
 use crate::parts::{TARGET, icon, motion, on_phone, ring_inside, tip};
 use crate::rules::room::{
-    NO_MESSAGES, NOT_FOUND, OWN_FILE, QUICK_REACTIONS, REACTIONS, RECONNECTING, UNSEATED, badge, groups, knock_words,
-    leave_words, more_picks_words, only_emoji, presence_words, same_sender, suggested_by, summary, take_back_words,
-    waiting_words,
+    NO_MESSAGES, NOT_FOUND, OWN_FILE, QUICK_REACTIONS, RECONNECTING, UNSEATED, badge, groups, knock_words, leave_words,
+    more_picks_words, only_emoji, presence_words, same_sender, suggested_by, summary, take_back_words, waiting_words,
 };
-use crate::server::room_board::{Line, LineKind, Reacts, Status};
+use crate::server::room_board::{Line, LineKind, Quote, Reacts, Status};
 use crate::server::rooms::{Act, Member, Presence, Suggestion};
 use crate::state::places::{Browse, Place, Watch};
 use crate::state::undo;
+use crate::system::shell;
 
 const WAITING: &str = "Waiting for the host to let you in…";
 const REFUSED: &str = "The host didn't let you in this time.";
 const CONNECTING: &str = "Connecting to the room…";
 const ENDED: &str = "The room has ended, or its Yoru can't be reached.";
 const ANYONE: &str = "Anyone with this link can join from their own Yoru.";
-const ADDS_MORE: &str = "Hold Shift to add more";
 pub const NEW_LINK: &str = "The room has a new link";
 const COPIED_FOR: Duration = Duration::from_secs(2);
 const FACE: f32 = 40.;
+const BESIDE_FACE: f32 = 10.;
+const QUOTE: f32 = 20.;
 const AROUND: f32 = 17.;
 const FRESH: Duration = Duration::from_millis(400);
-const SHEET: Duration = Duration::from_millis(200);
+const LIT: f32 = 0.5;
+const FADES: f32 = 0.7;
 const PILL: f32 = 28.;
 const WIDEST_PILL: f32 = 96.;
 const PILLS_MEET: f32 = 4.;
@@ -77,8 +80,17 @@ struct Spot {
 }
 
 fn bar_top(same: bool, above: Option<f32>) -> f32 {
-    let wanted: f32 = if same { -42. } else { -20. };
+    let wanted: f32 = if same { -32. } else { -16. };
     wanted.max(2. - above.unwrap_or(f32::MAX))
+}
+
+fn still_lit(since: Duration) -> f32 {
+    (1. - (since.as_secs_f32() - LIT) / FADES).clamp(0., 1.)
+}
+
+fn around(at: Point<Pixels>, window: &Window) -> Bounds<Pixels> {
+    let side = window.rem_size() * (TARGET / 16.);
+    Bounds::centered_at(at, size(side, side))
 }
 
 pub struct Chat {
@@ -95,12 +107,8 @@ pub struct Chat {
     lit: Option<u64>,
     over: Option<u64>,
     on_bar: Option<u64>,
-    picking: Option<u64>,
-    sheet: bool,
-    sudden: bool,
-    spot: usize,
-    picker: FocusHandle,
-    before: Option<FocusHandle>,
+    picking: Option<(u64, u64)>,
+    flash: Option<(u64, Instant)>,
     reacts: HashMap<u64, Vec<Reacts>>,
     turned: Vec<Turned>,
     fresh: HashMap<u64, Instant>,
@@ -112,6 +120,7 @@ pub struct Chat {
     invite: Option<String>,
     new_link: bool,
     copying: Task<()>,
+    bare: bool,
 }
 
 pub struct Hide;
@@ -162,7 +171,7 @@ fn turned(old: &[Reacts], new: &[Reacts]) -> (Vec<String>, Vec<(usize, Reacts)>)
     (came.collect(), gone.map(|(at, react)| (at, react.clone())).collect())
 }
 
-fn who(react: &Reacts, me: &str) -> String {
+pub fn who(react: &Reacts, me: &str) -> String {
     let mine = react.by.iter().any(|by| by.member == me).then_some("You");
     let others = react.by.iter().filter(|by| by.member != me).map(|by| by.name.as_str());
     mine.into_iter().chain(others).collect::<Vec<_>>().join(", ")
@@ -193,7 +202,16 @@ impl Chat {
             }
         })
         .detach();
-        cx.observe(&session, |chat, _, cx| chat.settle(cx)).detach();
+        cx.observe_in(&session, window, |chat, _, window, cx| {
+            chat.settle(cx);
+            let gone = chat.picking.take_if(|(line, _)| !chat.shown.contains(line));
+            if let Some((_, layer)) = gone {
+                window.defer(cx, move |window, cx| {
+                    layers::close_one(layer, window, cx);
+                });
+            }
+        })
+        .detach();
         let mut chat = Self {
             desk,
             session,
@@ -209,11 +227,7 @@ impl Chat {
             over: None,
             on_bar: None,
             picking: None,
-            sheet: false,
-            sudden: false,
-            spot: 0,
-            picker: cx.focus_handle().tab_stop(true),
-            before: None,
+            flash: None,
             reacts: HashMap::new(),
             turned: Vec::new(),
             fresh: HashMap::new(),
@@ -225,9 +239,17 @@ impl Chat {
             invite: None,
             new_link: false,
             copying: Task::ready(()),
+            bare: false,
         };
         chat.settle(cx);
         chat
+    }
+
+    pub fn fits(&mut self, low: bool, bare: bool, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| composer.fits(low, cx));
+        if std::mem::replace(&mut self.bare, bare) != bare {
+            cx.notify();
+        }
     }
 
     pub fn typing(&self, window: &Window, cx: &App) -> bool {
@@ -279,11 +301,10 @@ impl Chat {
             }
             _ => self.feed.reset(ids.len()),
         }
-        if self.left_at.is_none() && !self.feed.is_following_tail() {
+        if self.feed.is_following_tail() {
+            self.left_at = None;
+        } else if self.left_at.is_none() {
             self.left_at = self.shown.last().copied();
-        }
-        if self.picking.is_some_and(|id| !ids.contains(&id)) {
-            (self.picking, self.sheet) = (None, false);
         }
         self.at = self.at.filter(|id| ids.contains(id));
         self.shown = ids;
@@ -329,7 +350,11 @@ impl Chat {
         let Some(at) = self.at.or(all.last().copied()) else { return };
         let asks = presses(press) && (press.key == "enter" || self.at.is_some());
         if asks {
-            self.pick(Some(at), window, cx);
+            let middle = self.feed.viewport_bounds().center();
+            let from = self.spots.get(&at).map_or_else(|| around(middle, window), |spot| spot.bounds);
+            self.pick(at, from, window, cx);
+        } else if press.key == "r" {
+            self.reply(at, window, cx);
         } else if opens_menu(press) {
             let Some(line) = self.find(at, cx) else { return };
             let Some(spot) = self.spots.get(&at).copied() else { return };
@@ -480,13 +505,14 @@ impl Chat {
 
     fn header(&self, members: &[Member], look: &Look, cx: &mut Context<Self>) -> Div {
         let session = self.session.read(cx);
-        let shown = if members.len() > 4 { 3 } else { 4 };
-        let faces = members.iter().take(shown).enumerate().map(|(at, member)| {
+        let here: Vec<&Member> = members.iter().filter(|member| member.connected).collect();
+        let shown = if here.len() > 4 { 3 } else { 4 };
+        let faces = here.iter().take(shown).enumerate().map(|(at, member)| {
             let face = avatar(&member.name, session.picture(member), 28., look);
             div().rounded_full().border_2().border_color(look.float).when(at > 0, |face| face.ml(u(-8.))).child(face)
         });
         let words = summary(members, session.hosting());
-        let more = members.len().saturating_sub(shown);
+        let more = here.len().saturating_sub(shown);
         let (over, ring) = (look.control, ring_inside(look));
         let people = cx.listener(|chat, _: &gpui::ClickEvent, _, cx| chat.turn(Pop::People, cx));
         let invite = cx.listener(|chat, _: &gpui::ClickEvent, _, cx| chat.turn(Pop::Invite, cx));
@@ -653,7 +679,13 @@ impl Chat {
     fn invite(&self, look: &Look, cx: &mut Context<Self>) -> Option<Div> {
         let link = self.invite.clone()?;
         let shown = link.split_once("://").map_or(link.clone(), |(_, rest)| rest.to_string());
+        let shared = link.clone();
         let copy = cx.listener(move |chat, _: &gpui::ClickEvent, _, cx| chat.copy_link(&link, cx));
+        let share = shell::get().is_some().then(|| {
+            button("chat-share", "Share link")
+                .icon("share-2")
+                .on_click(move |_, _, _| shell::share(&shared, "Watch together"))
+        });
         Some(
             div()
                 .p(u(12.))
@@ -664,9 +696,11 @@ impl Chat {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(u(8.))
-                        .child(div().flex_1().min_w_0().truncate().small_words().text_color(look.body).child(shown))
+                        .child(div().flex_1().min_w(u(96.)).truncate().small_words().text_color(look.body).child(shown))
+                        .children(share)
                         .child(
                             button("copy-link", if self.copied { "Copied" } else { "Copy link" })
                                 .icon(if self.copied { "check" } else { "copy" })
@@ -829,51 +863,124 @@ impl Chat {
         };
         let message = reactable(&line);
         let reacts = message.and_then(|message| self.pills(&line, message, &look, window, cx));
+        let quote = line.reply.as_ref().map(|quote| self.quote(id, quote, &look, cx));
+        let answers = self.session.read(cx).board().zip(line.reply.as_ref());
+        let to_me = !mine && answers.is_some_and(|(board, to)| board.quotes_me(to));
+        let whose = if mine { "You" } else { &line.from };
+        let spoken = match answers {
+            Some((board, to)) => format!("{whose}, in reply to {}: {}", board.quoted(to), line.text),
+            None => format!("{whose}: {}", line.text),
+        };
+        let flash = self.flash.filter(|(lit, _)| *lit == id).map_or(0., |(_, since)| still_lit(since.elapsed()));
+        if flash > 0. {
+            window.request_animation_frame();
+        }
         let lit = self.lit == Some(id);
-        let chosen = self.sheet && self.picking == Some(id);
         let pointed = self.over == Some(id) || self.on_bar == Some(id);
+        let pointed = pointed || self.picking.is_some_and(|(line, _)| line == id);
         let bar = motion::here(("bar-here", id as usize), pointed && message.is_some(), motion::QUICK, window, cx);
         let bar = if lit { 1. } else { bar };
-        let tint = bar.max(if chosen { 1. } else { 0. });
+        let ground = match to_me {
+            true => look.accent.opacity(0.1 + 0.06 * bar),
+            false => look.text.opacity(0.05 * bar),
+        };
         let bar = message.filter(|_| bar > 0.).map(|message| self.bar(&line, message, same, bar, &look, cx));
         let chat = cx.weak_entity();
+        let hold_line = line.clone();
         let hold = message.map(|_| {
             held(move |window, cx| {
-                chat.update(cx, |chat, cx| chat.pick(Some(id), window, cx)).ok();
+                let at = window.mouse_position();
+                chat.update(cx, |chat, cx| match in_sheet(window) {
+                    true => chat.pick(id, around(at, window), window, cx),
+                    false => chat.line_menu(&hold_line, at, window, cx),
+                })
+                .ok();
             })
         });
         let menu_line = line.clone();
         let menu = cx.listener(move |chat, event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
+            if on_phone() && reactable(&menu_line).is_some() {
+                return chat.pick(id, around(event.position, window), window, cx);
+            }
             chat.line_menu(&menu_line, event.position, window, cx);
         });
         let over = cx.listener(move |chat, on: &bool, _, cx| chat.hovers(id, *on, false, cx));
+        let side = || div().absolute().left_0().top(u(4.)).bottom(u(4.)).w(u(3.)).rounded_full().bg(look.accent);
+        let glow = || div().absolute().inset_0().rounded(u(8.)).bg(look.accent.opacity(0.25 * flash));
+        let said = div().flex_1().min_w_0().children(name).child(words.child(line.text.clone())).children(reacts);
         let row = div()
             .id(("message", id as usize))
             .role(Role::ListItem)
-            .aria_label(format!("{}: {}", if mine { "You" } else { &line.from }, line.text))
+            .aria_label(spoken)
             .relative()
             .top(u(6. * (1. - come)))
             .opacity(come)
             .w_full()
-            .flex()
-            .items_start()
-            .gap(u(10.))
             .px(u(6.))
             .pt(u(if same { 2. } else { 8. }))
             .pb(u(2.))
             .rounded(u(8.))
-            .when(!look.plain, |row| row.bg(look.text.opacity(0.05 * tint)))
-            .when(lit, |row| row.aria_active_descendant().shadow(ring_inside(&look)))
+            .when(!look.plain, |row| row.bg(ground))
+            .when(!look.plain && flash > 0., |row| row.child(glow()))
+            .when(to_me, |row| row.child(side()))
+            .when(lit || look.plain && flash > 0., |row| row.shadow(ring_inside(&look)))
+            .when(lit, |row| row.aria_active_descendant())
             .on_mouse_down(MouseButton::Right, menu)
             .when(!on_phone(), |row| row.on_hover(over))
             .children(hold)
             .children(bar.is_some().then(|| self.measure(id, cx)))
-            .child(face)
-            .child(div().flex_1().min_w_0().children(name).child(words.child(line.text.clone())).children(reacts))
+            .children(quote)
+            .child(div().flex().items_start().gap(u(BESIDE_FACE)).child(face).child(said))
             .children(bar)
             .test_support();
         div().w_full().px(u(6.)).when(last, |all| all.pb(u(LAST_GAP))).child(row).into_any_element()
+    }
+
+    fn quote(&self, line: u64, quote: &Quote, look: &Look, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let board = self.session.read(cx).board();
+        let whose = board.map_or(quote.from.as_str(), |board| board.quoted(quote)).to_string();
+        let there = board.is_some_and(|board| board.said(quote.id).is_some());
+        let (to, ring, over) = (quote.id, ring_inside(look), look.text);
+        let go = cx.listener(move |chat, _: &gpui::ClickEvent, _, cx| chat.go_to(to, cx));
+        div()
+            .id(("quote", line as usize))
+            .aria_label(format!("Answers {whose}: {}", quote.text))
+            .h(u(TARGET))
+            .my(u((QUOTE - TARGET) / 2.))
+            .ml(u(FACE + BESIDE_FACE))
+            .flex()
+            .items_center()
+            .gap(u(5.))
+            .rounded(u(8.))
+            .small_words()
+            .text_color(look.muted)
+            .when(there, |all| {
+                all.role(Role::Button)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .hover(move |all| all.text_color(over))
+                    .focus_visible(move |all| all.shadow(ring))
+                    .on_click(go)
+            })
+            .child(icon("reply").flex_none().size(u(14.)).text_color(look.muted))
+            .child(div().flex_none().max_w(relative(0.4)).truncate().font_weight(gpui::FontWeight::MEDIUM).child(whose))
+            .child(div().flex_1().min_w_0().truncate().child(quote.text.clone()))
+            .test_support()
+    }
+
+    fn go_to(&mut self, message: i64, cx: &mut Context<Self>) {
+        let line = self.session.read(cx).board().and_then(|board| board.said(message)).map(|line| line.id);
+        let Some(place) = self.shown.iter().position(|id| Some(*id) == line) else { return };
+        self.feed.scroll_to_reveal_item(place);
+        self.flash = Some((self.shown[place], Instant::now()));
+        cx.notify();
+    }
+
+    fn reply(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(line) = self.find(id, cx) else { return };
+        self.session.update(cx, |session, cx| session.answer(&line, cx));
+        self.write(window, cx);
     }
 
     fn measure(&self, id: u64, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -913,14 +1020,29 @@ impl Chat {
         });
         let quick = QUICK_REACTIONS.map(|emoji| {
             let one = emoji_button(&format!("bar-{id}"), emoji, given(emoji), look, &took);
-            one.flex_none().w(u(TARGET)).test_support()
+            one.flex_none().size(u(TIGHT)).rounded(u(8.)).text_size(u(17.)).test_support()
         });
         let over = cx.listener(move |chat, on: &bool, _, cx| chat.hovers(id, *on, true, cx));
-        let smile = cx.listener(move |chat, _: &gpui::ClickEvent, window, cx| chat.pick(Some(id), window, cx));
-        let more = icon_button(("react-more", id as usize), "face-slightly-smiling", "More reactions")
+        let seat = Seat::default();
+        let from = seat.clone();
+        let smile = cx.listener(move |chat, _: &gpui::ClickEvent, window, cx| chat.pick(id, from.place(), window, cx));
+        let smile = icon_button(("react-more", id as usize), "face-slightly-smiling", "More reactions")
             .name(format!("React to {}", line.from))
             .plain()
+            .tight()
+            .opens(self.picking.is_some_and(|(line, _)| line == id))
             .on_click(smile);
+        let reply = icon_button(("reply", id as usize), "reply", "Reply")
+            .name(format!("Reply to {}", line.from))
+            .plain()
+            .tight()
+            .on_click(cx.listener(move |chat, _: &gpui::ClickEvent, window, cx| chat.reply(id, window, cx)));
+        let menu_line = line.clone();
+        let more = icon_button(("message-more", id as usize), "ellipsis", "More").plain().tight().on_click(
+            cx.listener(move |chat, event: &gpui::ClickEvent, window, cx| {
+                chat.line_menu(&menu_line, event.position(), window, cx);
+            }),
+        );
         div()
             .id(("message-bar", id as usize))
             .block_mouse_except_scroll()
@@ -931,13 +1053,15 @@ impl Chat {
             .p(u(2.))
             .flex()
             .items_center()
-            .rounded(u(12.))
+            .rounded(u(10.))
             .bg(look.card)
             .border_1()
             .border_color(look.line)
             .shadow(look.floating())
             .opacity(shown)
             .children(quick)
+            .child(seat.around(smile))
+            .child(reply)
             .child(more)
     }
 
@@ -1033,61 +1157,40 @@ impl Chat {
             .test_support()
     }
 
-    fn pick(&mut self, line: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
-        self.sudden = window.last_input_was_keyboard();
-        match line {
-            Some(id) => {
-                if !self.sheet {
-                    self.before = window.focused(cx);
-                }
-                (self.picking, self.sheet, self.spot) = (Some(id), true, 0);
-                (self.over, self.on_bar) = (None, None);
-                self.picker.focus(window, cx);
-            }
-            None if self.sheet => {
-                self.sheet = false;
-                self.before.take().unwrap_or_else(|| self.focus.clone()).focus(window, cx);
-            }
-            None => {}
-        }
+    fn pick(&mut self, id: u64, from: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(line) = self.find(id, cx) else { return };
+        let Some(message) = reactable(&line) else { return };
+        let (gives, answers, left) = (cx.weak_entity(), cx.weak_entity(), cx.weak_entity());
+        let took: Took = Rc::new(move |emoji, _, _, cx| {
+            gives.update(cx, |chat, cx| chat.react_to(message, emoji, cx)).ok();
+        });
+        let reply = Rc::new(move |window: &mut Window, cx: &mut App| {
+            answers.update(cx, |chat, cx| chat.reply(id, window, cx)).ok();
+        });
+        let layer = emoji::react(&line, took, reply, from, window, cx);
+        let closed = move |_: &mut Window, cx: &mut App| {
+            left.update(cx, |chat, cx| {
+                chat.picking.take_if(|(_, open)| *open == layer);
+                cx.notify();
+            })
+            .ok();
+        };
+        layers::when_closed(layer, closed, window, cx);
+        self.picking = Some((id, layer));
         cx.notify();
     }
 
-    fn give(&mut self, emoji: &str, more: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let line = self.picking.filter(|_| self.sheet).and_then(|id| self.find(id, cx));
-        let Some(message) = line.as_ref().and_then(reactable) else { return };
-        self.react_to(message, emoji, cx);
-        if !more {
-            self.pick(None, window, cx);
-        }
-    }
-
-    fn sheet_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let press = &event.keystroke;
-        if !self.picker.is_focused(window) || !walks(press) {
-            return;
-        }
-        let others = other_emoji();
-        let count = REACTIONS.len() + others.len();
-        if presses(press) {
-            let emoji = REACTIONS.iter().chain(&others).nth(self.spot).copied().unwrap_or_default();
-            self.give(emoji, press.modifiers.shift, window, cx);
-        } else {
-            let Some(to) = walked(self.spot, &press.key, count, tray_across(wide_chat(window))) else { return };
-            self.spot = to;
-        }
-        cx.stop_propagation();
-        cx.notify();
-    }
-
-    fn line_menu(&mut self, line: &Line, at: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn line_menu(&mut self, line: &Line, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let mut items = Vec::new();
         if reactable(line).is_some() {
-            let (chat, id) = (cx.weak_entity(), line.id);
-            let react = Item::run("React…", move |window, cx| {
-                chat.update(cx, |chat, cx| chat.pick(Some(id), window, cx)).ok();
+            let (answers, reacts, id) = (cx.weak_entity(), cx.weak_entity(), line.id);
+            let reply = Item::run("Reply", move |window, cx| {
+                answers.update(cx, |chat, cx| chat.reply(id, window, cx)).ok();
             });
-            items.push(react.icon("face-slightly-smiling"));
+            let react = Item::run("React…", move |window, cx| {
+                reacts.update(cx, |chat, cx| chat.pick(id, around(at, window), window, cx)).ok();
+            });
+            items.extend([reply.icon("reply"), react.icon("face-slightly-smiling")]);
         }
         let text = line.text.clone();
         items.push(
@@ -1100,150 +1203,8 @@ impl Chat {
         layers::menu("Message", items, At::Point(at), window, cx);
     }
 
-    fn picker(&self, look: &Look, window: &mut Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let part = motion::here("react-sheet-here", self.sheet, SHEET, window, cx);
-        let part = match (self.sudden, self.sheet) {
-            (true, true) => 1.,
-            (true, false) => 0.,
-            _ => part,
-        };
-        if !self.sheet && part <= 0. {
-            return None;
-        }
-        let line = self.find(self.picking?, cx)?;
-        let message = reactable(&line)?;
-        let session = self.session.read(cx);
-        let me = session.me().to_string();
-        let on = |emoji: &str| session.board().is_some_and(|board| board.reacted(message, emoji));
-        let chat = cx.weak_entity();
-        let took: Took = Rc::new(move |emoji, more, window, cx| {
-            chat.update(cx, |chat, cx| chat.give(emoji, more, window, cx)).ok();
-        });
-        let wide = wide_chat(window);
-        let spot = self.picker.is_focused(window) && window.last_input_was_keyboard();
-        let spot = Some(self.spot).filter(|_| spot);
-        let first = spot.filter(|spot| *spot < REACTIONS.len());
-        let other = spot.and_then(|spot| spot.checked_sub(REACTIONS.len()));
-        let quick = tray("pick", wide, first, on, look, &took);
-        let others = cells("pick", &other_emoji(), across(wide, REACTIONS.len()), other, on, look, &took);
-        let close = cx.listener(|chat, _: &gpui::ClickEvent, window, cx| chat.pick(None, window, cx));
-        let away = cx.listener(|chat, _: &gpui::ClickEvent, window, cx| chat.pick(None, window, cx));
-        let text = line.text.clone();
-        let copy_text = cx.listener(move |chat, _: &gpui::ClickEvent, window, cx| {
-            copy(text.clone(), cx);
-            undo::say("Message copied", cx);
-            chat.pick(None, window, cx);
-        });
-        let reacted = line.reacts.iter().enumerate().map(|(at, react)| {
-            let names = who(react, &me);
-            div()
-                .id(("reacted", at))
-                .role(Role::ListItem)
-                .aria_label(format!("{} {names}", react.emoji))
-                .flex()
-                .items_start()
-                .gap(u(8.))
-                .child(div().flex_none().w(u(24.)).text_center().text_size(u(16.)).child(react.emoji.clone()))
-                .child(div().flex_1().min_w_0().small_words().text_color(look.body).child(names))
-        });
-        let reacted: Vec<_> = reacted.collect();
-        let whose = if line.member == me { "You".to_string() } else { line.from.clone() };
-        let sheet = div()
-            .w_full()
-            .p(u(8.))
-            .flex()
-            .flex_col()
-            .gap(u(8.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(8.))
-                    .pl(u(4.))
-                    .child(div().flex_none().max_w(relative(0.4)).truncate().strong_words().child(whose))
-                    .child(div().flex_1().min_w_0().truncate().small_words().text_color(look.muted).child(line.text))
-                    .child(icon_button("react-close", "x", "Close").tip("Close (Esc)").plain().on_click(close)),
-            )
-            .child(
-                div()
-                    .id("react-cells")
-                    .role(Role::Group)
-                    .aria_label("Reactions")
-                    .track_focus(&self.picker)
-                    .on_key_down(cx.listener(Self::sheet_key))
-                    .flex()
-                    .flex_col()
-                    .gap(u(8.))
-                    .child(quick)
-                    .child(others)
-                    .test_support(),
-            )
-            .when(!reacted.is_empty(), |all| {
-                all.child(
-                    div()
-                        .id("who-reacted")
-                        .role(Role::List)
-                        .aria_label("Who reacted")
-                        .flex()
-                        .flex_col()
-                        .gap(u(6.))
-                        .px(u(4.))
-                        .pt(u(8.))
-                        .border_t_1()
-                        .border_color(look.line)
-                        .child(div().small_words().text_color(look.muted).child("Who reacted"))
-                        .children(reacted)
-                        .test_support(),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pl(u(4.))
-                    .child(div().small_words().text_color(look.quiet).when(!on_phone(), |it| it.child(ADDS_MORE)))
-                    .child(button("copy-text", "Copy text").plain().icon("copy").on_click(copy_text)),
-            );
-        let sheet = div()
-            .id("react-sheet")
-            .role(Role::Dialog)
-            .aria_label(format!("React to {}", line.from))
-            .relative()
-            .top(u(24. * (1. - part)))
-            .w_full()
-            .max_h_full()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .rounded_t(u(12.))
-            .bg(look.float)
-            .border_t_1()
-            .border_color(look.line)
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(sheet)
-            .test_support();
-        Some(
-            div()
-                .id("react-back")
-                .absolute()
-                .inset_0()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .justify_end()
-                .when(self.sheet, |back| back.occlude().on_click(away))
-                .bg(look.shade(0.5))
-                .opacity(part)
-                .child(sheet),
-        )
-    }
-
-    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.sheet {
-            self.pick(None, window, cx);
-            return true;
-        }
-        if self.composer.update(cx, |composer, cx| composer.fold_emoji(window, cx)) {
+    pub fn escape(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.composer.update(cx, |composer, cx| composer.drop_reply(cx)) {
             return true;
         }
         self.pop.take().inspect(|_| cx.notify()).is_some()
@@ -1288,7 +1249,7 @@ impl Render for Chat {
         let members = members.unwrap_or_default();
         let empty = self.shown.is_empty();
         let below = self.below(cx);
-        let header = self.header(&members, &look, cx);
+        let header = (!self.bare || self.pop.is_some()).then(|| self.header(&members, &look, cx));
         let pop = match self.pop {
             Some(Pop::People) => Some(self.people(&members, &look, cx).border_color(look.line)),
             Some(Pop::Invite) => self.invite(&look, cx).map(|all| all.border_b_1().border_color(look.line)),
@@ -1310,8 +1271,7 @@ impl Render for Chat {
         }
         let risen = motion::here("jump-here", below > 0, motion::QUICK, window, cx);
         let words = if self.newer == 1 { "1 new message".into() } else { format!("{} new messages", self.newer) };
-        let picker = self.picker(&look, window, cx);
-        all.child(header)
+        all.children(header)
             .child(div().flex_none().w_full().child(settle("chat-pop", popped, div().children(pop))))
             .child(
                 div()
@@ -1362,7 +1322,6 @@ impl Render for Chat {
                     .test_support(),
             )
             .child(div().flex_none().p(u(8.)).border_t_1().border_color(look.line).child(self.composer.clone()))
-            .children(picker)
     }
 }
 
@@ -1462,8 +1421,15 @@ mod tests {
 
     #[test]
     fn the_message_bar_stays_inside_the_list() {
-        assert_eq!((bar_top(false, None), bar_top(true, Some(300.))), (-20., -42.));
+        assert_eq!((bar_top(false, None), bar_top(true, Some(300.))), (-16., -32.));
         assert_eq!((bar_top(false, Some(0.)), bar_top(true, Some(10.)), bar_top(true, Some(-14.))), (2., -8., 16.));
+    }
+
+    #[test]
+    fn a_message_jumped_to_lights_up_for_about_a_second() {
+        let lit = |millis| still_lit(Duration::from_millis(millis));
+        assert_eq!((lit(0), lit(500), lit(1200), lit(5000)), (1., 1., 0., 0.));
+        assert!(lit(700) > lit(900) && lit(900) > 0.);
     }
 
     #[test]

@@ -20,6 +20,10 @@ use crate::state::places::Place;
 
 const CENTRED: f32 = 1240.;
 const LOGO: f32 = 24.;
+const FIELD_FROM: f32 = 900.;
+const SLIM: f32 = 380.;
+const CLOSE: f32 = 620.;
+const CLOSEST: f32 = 530.;
 
 pub type Spot = Rc<Cell<Bounds<Pixels>>>;
 
@@ -39,6 +43,7 @@ fn logo(class: Class, look: &Look, window: &Window) -> Div {
         .map(|all| match lights_room(window) {
             room if room > px(0.) => all.pl(room).pr(u(12.)),
             _ if rail() > 0. => all.w(u(RAIL)).justify_center(),
+            _ if on_phone() && Space::of(window).page < SLIM => all.pl(u(12.)).pr(u(4.)),
             _ => all.pl(u(class.side())).pr(u(12.)),
         })
         .child(div().flex().items_end().gap(u(3.)).child(name.child("Yoru")).child(dot))
@@ -68,6 +73,7 @@ impl Frame {
             .relative()
             .child(measured(&place))
             .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                cx.stop_propagation();
                 let items = steps(ahead, window, cx);
                 layers::menu("", items, At::Under(at.get()), window, cx);
             })
@@ -98,9 +104,10 @@ impl Frame {
             .tab_index(0)
             .occlude()
             .w(u(wide))
+            .min_w(u(200.))
             .h(u(44.))
             .flex()
-            .flex_none()
+            .flex_shrink(1.)
             .items_center()
             .rounded(u(12.))
             .cursor_pointer()
@@ -196,7 +203,7 @@ impl Frame {
             (tabs.list().len(), open.behind().next().is_some(), open.ahead().next().is_some())
         };
         let clear = top.stage && !top.scrolled && !look.plain;
-        let small = class == Class::S || count > 1;
+        let small = class == Class::S || count > 1 || room.page < FIELD_FROM;
         let search = if small {
             icon_button("search", "search", "Search")
                 .on_click(|_, window, cx| pages::search::open(window, cx))
@@ -204,7 +211,11 @@ impl Frame {
         } else {
             self.search_field(class, cx).into_any_element()
         };
-        let space = || moves_window(div().h_full().min_w(u(40.)));
+        let tight = on_phone() && room.narrow();
+        let slim = tight && room.page < SLIM;
+        let close = !on_phone() && room.page < CLOSE;
+        let steps = !tight && (on_phone() || room.page >= CLOSEST);
+        let space = || moves_window(div().h_full().min_w(u(if slim || close { 0. } else { 40. })));
         div()
             .absolute()
             .left_0()
@@ -229,7 +240,7 @@ impl Frame {
                         nav::open(Place::Home, window, cx);
                     }),
             )
-            .when(!room.narrow(), |bar| {
+            .when(steps, |bar| {
                 bar.child(
                     div()
                         .relative()
@@ -238,21 +249,22 @@ impl Frame {
                         .pl(u(4.))
                         .occlude()
                         .child(self.step_button(false, back, cx))
-                        .child(self.step_button(true, ahead, cx)),
+                        .when(!room.narrow(), |steps| steps.child(self.step_button(true, ahead, cx))),
                 )
             })
             .map(|bar| {
-                if room.narrow() || small && count <= 1 {
+                if tight || small && count <= 1 {
                     bar.child(space().flex_1()).child(div().relative().child(search))
                 } else if count > 1 {
                     bar.child(div().relative().flex_none().occlude().child(search))
-                        .child(self.tab_row(class, window, cx))
+                        .child(self.tab_row(class, close, window, cx))
                         .child(space().when(matches!(class, Class::S | Class::M), |space| space.flex_1()))
                 } else if room.page >= CENTRED {
                     let middle = div().absolute().inset_0().flex().items_center().justify_center();
                     bar.child(space().flex_1()).child(middle.child(search))
                 } else {
-                    bar.child(space().flex_1()).child(div().relative().child(search)).child(space().flex_1())
+                    let search = div().relative().min_w(u(200.)).flex().flex_shrink(1.).child(search);
+                    bar.child(space().flex_1()).child(search).child(space().flex_1())
                 }
             })
             .child(
@@ -261,8 +273,8 @@ impl Frame {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(u(4.))
-                    .pr(u(8.))
+                    .gap(u(if slim { 0. } else { 4. }))
+                    .pr(u(if slim { 4. } else { 8. }))
                     .child(self.attention.clone())
                     .child(self.moving.clone())
                     .child(self.bell.clone())

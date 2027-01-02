@@ -115,7 +115,9 @@ int yv_read(yv_media *media, yv_packet **out, int *stream, char *why, int room);
 int yv_seek(yv_media *media, double seconds, char *why, int room);
 
 double yv_packet_at(const yv_media *media, const yv_packet *packet);
+double yv_packet_lasts(const yv_media *media, const yv_packet *packet);
 int yv_packet_size(const yv_packet *packet);
+int yv_packet_key(const yv_packet *packet);
 void yv_packet_free(yv_packet *packet);
 
 int yv_decoder_new(yv_decoder **out, yv_media *media, int stream, void *device, char *why, int room);
@@ -123,8 +125,9 @@ void yv_decoder_free(yv_decoder *decoder);
 int yv_send(yv_decoder *decoder, const yv_packet *packet);
 int yv_receive(yv_decoder *decoder, yv_frame **out);
 void yv_flush(yv_decoder *decoder);
+void yv_hurry(yv_decoder *decoder, int hurries);
 
-int yv_look(const yv_decoder *decoder, yv_frame **frame, yv_picture *out);
+int yv_look(yv_decoder *decoder, yv_frame **frame, yv_picture *out);
 double yv_frame_at(const yv_decoder *decoder, const yv_frame *frame);
 void yv_frame_free(yv_frame *frame);
 int yv_frame_channels(const yv_frame *frame);

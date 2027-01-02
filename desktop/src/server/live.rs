@@ -221,7 +221,7 @@ pub enum Reach {
 pub enum News {
     Stale(Stale),
     Notes(Arc<Notes>),
-    Downloads(Arc<Downloads>, Arc<Queue>),
+    Downloads(Arc<Downloads>, Arc<Queue>, Instant),
     NoNotes(Fault),
     NoDownloads(Fault),
     Reach(Reach),
@@ -300,10 +300,11 @@ impl Changes {
             .collect();
         let stale = moved.iter().fold(Stale::default(), |stale, name| {
             stale.and(match *name {
-                "upNext" => Stale::after_up_next(),
+                "upNext" => Stale::of(&[UpNext, UpNextAfter, Continue, History, Show, Episodes]),
                 "settings" => Stale::of(&[Prefs]),
                 "update" => Stale::of(&[Update]),
                 "devices" => Stale::of(&[Devices]),
+                "accounts" => Stale::of(&[Accounts]),
                 _ => Stale::default(),
             })
         });
@@ -356,10 +357,6 @@ impl Drop for Live {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-fn nobody_there(fault: &Fault) -> bool {
-    fault.away() || fault.status > 500 && fault.details.error.is_empty()
 }
 
 struct Watch {
@@ -456,10 +453,11 @@ impl Watch {
     }
 
     fn downloads(&mut self) -> Reply<()> {
+        let begun = Instant::now();
         let (downloads, queue) = (self.client.downloads()?, self.client.queue()?);
         self.next_downloads = Instant::now() + freshness::downloads(&downloads, &queue, now_millis());
         let stale = self.seen.downloads(&downloads);
-        self.say(News::Downloads(Arc::new(downloads), Arc::new(queue)));
+        self.say(News::Downloads(Arc::new(downloads), Arc::new(queue), begun));
         self.stale(stale);
         Ok(())
     }
@@ -474,7 +472,7 @@ impl Watch {
 
     fn lost(&mut self, fault: Fault, notes: bool) -> Duration {
         let reach = match fault.trouble {
-            _ if nobody_there(&fault) => Reach::Away,
+            _ if fault.nobody_there() => Reach::Away,
             Trouble::NotPaired | Trouble::NotApproved => Reach::Shut(fault),
             _ => {
                 let later = Instant::now() + freshness::USUAL;
@@ -498,7 +496,7 @@ impl Watch {
     fn knock(&mut self) -> Duration {
         let answer = self.client.within(5).once().notes(1, false);
         let reach = match answer {
-            Err(fault) if nobody_there(&fault) => Reach::Away,
+            Err(fault) if fault.nobody_there() => Reach::Away,
             Err(fault) if matches!(fault.trouble, Trouble::NotPaired | Trouble::NotApproved) => Reach::Shut(fault),
             _ => Reach::Fine,
         };

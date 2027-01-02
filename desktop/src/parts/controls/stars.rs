@@ -70,8 +70,8 @@ impl Stars {
         self.set(|set| set.note = note.into())
     }
 
-    pub fn large(self) -> Self {
-        self.set(|set| set.star = 40.)
+    pub fn filling(self, width: f32) -> Self {
+        self.set(|set| set.star = (width / COUNT as f32).floor().clamp(20., 40.))
     }
 
     pub fn centred(self) -> Self {

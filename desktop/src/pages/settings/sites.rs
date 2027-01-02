@@ -13,7 +13,8 @@ use crate::parts::card::Tone;
 use crate::parts::controls::{Choice, field, select, toggle_pill};
 use crate::parts::settle::{Beneath as _, slot, under};
 use crate::server::live::Stale;
-use crate::server::settings::{KnownSite, Site, Tested};
+use crate::server::settings::{KnownSite, Site, Sites as KnownSites, Tested};
+use crate::server::{Client, Reply};
 use crate::state::fetching::SiteList;
 use crate::state::store::{self, Change};
 use crate::state::undo;
@@ -22,6 +23,8 @@ const ID: &str = "release-sites";
 const ADD: &str = "site-add";
 const TEST: &str = "site-test";
 const NYAA: &str = "nyaa";
+const KIND: &str = "Kind of site";
+const ADDRESS: &str = "Site address";
 
 fn kind_name(kind: &str) -> String {
     match kind {
@@ -56,8 +59,17 @@ fn tested_words(got: &Tested) -> String {
 }
 
 fn save(id: &str, sites: Vec<Site>, then: impl Fn(&mut App) + 'static, cx: &mut App) {
-    let change = Change::new(move |yoru| yoru.save_sites(&sites)).makes_old(Stale::everything());
-    let took = move |got: &crate::server::settings::Sites, cx: &mut App| {
+    send(id, move |yoru| yoru.save_sites(&sites), then, cx);
+}
+
+fn send(
+    id: &str,
+    run: impl Fn(&Client) -> Reply<KnownSites> + Send + Sync + 'static,
+    then: impl Fn(&mut App) + 'static,
+    cx: &mut App,
+) {
+    let change = Change::new(run).makes_old(Stale::everything());
+    let took = move |got: &KnownSites, cx: &mut App| {
         let got = got.clone();
         store::amend::<SiteList>(move |_, now| *now = got.clone(), cx);
         then(cx);
@@ -76,7 +88,7 @@ pub struct Sites {
 
 impl Sites {
     pub fn new(ground: &Entity<Ground>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let url = input("https://…", "", window, cx);
+        let url = input("example.org", "", window, cx);
         let typing = cx.subscribe_in(&url, window, |sites: &mut Self, _, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { .. } => sites.add(window, cx),
             InputEvent::Change => {
@@ -160,10 +172,14 @@ impl Sites {
             let (site, words) = (site.clone(), format!("Removed {}", site.url));
             let key = format!("site {}", site.url);
             let undone = move |cx: &mut App| {
-                let now = store::known(&SiteList, cx).map(|now| usable(&now.sites)).unwrap_or_default();
-                if let Some(next) = put_back(now, at, site) {
-                    save(ID, next, |_| {}, cx);
-                }
+                let back = move |yoru: &Client| {
+                    let now = yoru.sites()?;
+                    match put_back(usable(&now.sites), at, site.clone()) {
+                        Some(next) => yoru.save_sites(&next),
+                        None => Ok(now),
+                    }
+                };
+                send(ID, back, |_| {}, cx);
             };
             undo::offer(words, &key, undone, cx);
         };
@@ -181,22 +197,23 @@ impl Sites {
             let tone = if got.count > 0 { Tone::Good } else { Tone::Wait };
             told("site-tested", tone, tested_words(got), cx)
         });
+        let kind = select("site-kind", KIND, self.kind.clone(), choices).on_change(move |kind, _, cx| {
+            picked.update(cx, |sites, cx| {
+                if !own::busy(TEST, cx) {
+                    own::done(TEST, cx);
+                }
+                sites.kind = kind.to_string();
+                cx.notify();
+            });
+        });
+        let named = |words: &'static str| div().flex().flex_col().gap(u(4.)).child(small(words, cx));
         stack()
             .pt(u(8.))
             .child(
                 line()
-                    .child(select("site-kind", "Feed type", self.kind.clone(), choices).on_change(
-                        move |kind, _, cx| {
-                            picked.update(cx, |sites, cx| {
-                                if !own::busy(TEST, cx) {
-                                    own::done(TEST, cx);
-                                }
-                                sites.kind = kind.to_string();
-                                cx.notify();
-                            });
-                        },
-                    ))
-                    .child(div().flex_1().min_w(u(220.)).child(field("site-url", &self.url, "Site address")))
+                    .items_end()
+                    .child(named(KIND).child(div().flex().child(kind)))
+                    .child(named(ADDRESS).flex_1().min_w(u(220.)).child(field("site-url", &self.url, ADDRESS)))
                     .when(self.kind == NYAA, |all| {
                         all.child(toggle_pill("site-adult", "Adult titles only", self.adult).on_change(
                             move |adult, _, cx| {
@@ -259,15 +276,15 @@ impl Render for Sites {
                         row.child(div().small_words().text_color(look.muted).child("Adult titles only"))
                     })
                     .when(host, |row| {
+                        let up = icon_button("site-up", "arrow-up", format!("Move {} up", site.url))
+                            .off(up_off)
+                            .on_click(cx.listener(move |sites, _, _, cx| sites.raise(at, cx)));
+                        let remove = icon_button("site-remove", "trash", format!("Remove {}", site.url))
+                            .off(off.clone())
+                            .on_click(cx.listener(move |sites, _, _, cx| sites.remove(at, cx)));
+                        let gap = if many { 4. } else { 0. };
                         row.child(
-                            icon_button("site-up", "arrow-up", format!("Move {} up", site.url))
-                                .off(up_off)
-                                .on_click(cx.listener(move |sites, _, _, cx| sites.raise(at, cx))),
-                        )
-                        .child(
-                            icon_button("site-remove", "trash", format!("Remove {}", site.url))
-                                .off(off.clone())
-                                .on_click(cx.listener(move |sites, _, _, cx| sites.remove(at, cx))),
+                            div().flex().flex_none().gap(u(gap)).when(many, |tools| tools.child(up)).child(remove),
                         )
                     })
                     .children(problem.map(|words| told(("site-problem", at), Tone::Bad, words, cx)))

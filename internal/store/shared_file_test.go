@@ -111,6 +111,24 @@ func TestSharedFilesFromBeforeAreFoundAtTheStart(t *testing.T) {
 	}
 }
 
+func TestDroppingAnUnfinishedSharedFileBringsBothOlderCopiesBack(t *testing.T) {
+	s, ctx := sharedShow(t)
+	for _, ep := range []string{"212", "213"} {
+		s.take(t, "old"+ep, ep, "[Fine] Detective Conan - 0"+ep+".mkv", 0)
+		s.arrived(t, "old"+ep, 0)
+	}
+	for _, ep := range []string{"212", "213"} {
+		s.take(t, "pack", ep, twoParts, 946)
+	}
+	if err := s.DropTorrentCache(ctx, "pack"); err != nil {
+		t.Fatal(err)
+	}
+	parts, err := s.DownloadParts(ctx)
+	if err != nil || len(parts["old212"]) != 1 || len(parts["old213"]) != 1 {
+		t.Errorf("parts %+v %v, want both older copies", parts, err)
+	}
+}
+
 func TestOrdinaryFilesHoldOneEpisode(t *testing.T) {
 	for _, path := range []string{"Detective Conan - S08E20 - Mushrooms.mkv", "[SanKyuu] Detective Conan - 0213.mkv",
 		"Detective Conan - S08E01-E02 - Another.avi", "Detective Conan - 001-900.mkv", ""} {
@@ -172,6 +190,102 @@ func TestASharedFileGoesOnlyWhenEveryEpisodeHasABetterCopy(t *testing.T) {
 	}
 	if rec, ok, _ := s.TorrentForEpisode(ctx, 235, "212"); !ok || rec.InfoHash != "pack" {
 		t.Fatalf("212 is %+v; without its own copy it is back on the shared file", rec)
+	}
+}
+
+func TestASharedFileReplacedByAnotherSharedFileGoes(t *testing.T) {
+	s, ctx := sharedShow(t)
+	episodeFrom := func(ep, want string) {
+		t.Helper()
+		if rec, ok, err := s.TorrentForEpisode(ctx, 235, ep); err != nil || !ok || rec.InfoHash != want {
+			t.Fatalf("episode %s is %+v %v %v, want %s", ep, rec, ok, err, want)
+		}
+	}
+	goes := func(hash, ep string, want bool) {
+		t.Helper()
+		hashes, err := s.Superseded(ctx, 235, ep)
+		if err != nil || !slices.Equal(hashes, []string{hash}) {
+			t.Fatalf("superseded %v %v, want %s", hashes, err, hash)
+		}
+		if ready, err := s.SupersededReady(ctx, 235, ep, hash); err != nil || ready != want {
+			t.Fatalf("%s goes is %v %v, want %v", hash, ready, err, want)
+		}
+	}
+	listed := func(want ...string) {
+		t.Helper()
+		downloads, err := s.DownloadStatus(ctx)
+		if err != nil || len(downloads) != len(want) {
+			t.Fatalf("downloads %+v %v, want %v", downloads, err, want)
+		}
+		parts, err := s.DownloadParts(ctx)
+		if err != nil || len(parts) != len(want) {
+			t.Fatalf("parts %+v %v, want %v", parts, err, want)
+		}
+		for _, hash := range want {
+			if len(parts[hash]) != 1 || !slices.Equal(parts[hash][0].Also, []string{"213"}) {
+				t.Fatalf("parts %+v, want 212 and 213 in %s", parts, hash)
+			}
+		}
+	}
+
+	s.take(t, "first", "212", twoParts, 3)
+	s.take(t, "second", "212", twoParts, 0)
+	goes("first", "212", true)
+	s.arrived(t, "first", 3)
+	if _, err := s.w.Exec(`UPDATE torrent_file SET picked = 1 WHERE info_hash = 'second'`); err != nil {
+		t.Fatal(err)
+	}
+	listed("second")
+	episodeFrom("213", "second")
+	goes("first", "212", false)
+	s.arrived(t, "second", 0)
+	goes("first", "212", true)
+
+	s.take(t, "second", "213", twoParts, 0)
+	goes("first", "212", true)
+	s.take(t, "second", "212", twoParts, 0)
+
+	s.take(t, "first", "212", twoParts, 3)
+	episodeFrom("212", "first")
+	episodeFrom("213", "first")
+	listed("first")
+	goes("second", "212", true)
+}
+
+func TestASharedFileInAPackReplacedByAnotherSharedFileGoes(t *testing.T) {
+	s, ctx := sharedShow(t)
+	file := FileRef{"pack", 946}
+	s.take(t, "pack", "212", twoParts, 946)
+	s.take(t, "pack", "222", threeParts, 953)
+	s.arrived(t, "pack", 946)
+	s.take(t, "new", "212", twoParts, 0)
+	if files, err := s.SupersededFiles(ctx, 235, "212"); err != nil || !slices.Equal(files, []FileRef{file}) {
+		t.Fatalf("superseded %v %v, want the shared file", files, err)
+	}
+	if ready, err := s.SupersededFileReady(ctx, 235, "212", file); err != nil || ready {
+		t.Fatalf("ready %v %v before the new copy is here", ready, err)
+	}
+	s.arrived(t, "new", 0)
+	if ready, err := s.SupersededFileReady(ctx, 235, "212", file); err != nil || !ready {
+		t.Fatalf("ready %v %v, want the shared file to go", ready, err)
+	}
+}
+
+func TestOfTwoOverlappingVideosOnlyOneHoldsTheEpisodeBetween(t *testing.T) {
+	s, ctx := sharedShow(t)
+	s.take(t, "pack", "211", "Detective Conan - 211-213.mkv", 1)
+	s.take(t, "later", "214", "Detective Conan - 213-214.mkv", 0)
+	if _, err := s.w.Exec(`UPDATE torrent SET added_at = added_at + 60 WHERE info_hash = 'later'`); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, s, `SELECT count(*) FROM episode_file WHERE ep_key = '213' AND selected = 1`); n != 1 {
+		t.Fatalf("episode 213 counts in %d files, want 1", n)
+	}
+	if rec, ok, _ := s.TorrentForEpisode(ctx, 235, "213"); !ok || rec.InfoHash != "later" {
+		t.Fatalf("213 is %+v, want the newer release", rec)
+	}
+	if parts, err := s.DownloadParts(ctx); err != nil || !slices.Equal(parts["pack"][0].Also, []string{"212"}) {
+		t.Fatalf("parts %+v %v, want 211 and 212 in the older release", parts, err)
 	}
 }
 

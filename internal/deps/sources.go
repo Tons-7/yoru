@@ -229,6 +229,8 @@ var (
 	MotionFiles = []string{"flyhigh.dll", "dxcompiler.dll", "dxil.dll", "flyhighfg.bin", "flyhighfg.json", "graph.json"}
 )
 
+var playerAsset = regexp.MustCompile(`^ffmpeg-n` + regexp.QuoteMeta(playerVersion) + `-\S+-win64-lgpl-shared-` + regexp.QuoteMeta(playerVersion) + `\.zip$`)
+
 func AppParts() bool { return runtime.GOOS == "windows" && runtime.GOARCH == "amd64" }
 
 var errNoApp = errors.New("Yoru's own app is only for Windows on a 64-bit PC so far")
@@ -249,6 +251,17 @@ func playerBuild(ctx context.Context, m *Manager) (Release, error) {
 	for _, a := range release.Assets {
 		if a.Name == want {
 			return Release{Version: playerVersion, URL: a.URL, Archive: true, Digest: sha256Of(a.Digest)}, nil
+		}
+	}
+	var older []ghRelease
+	if err := m.getJSON(ctx, m.github+"/repos/BtbN/FFmpeg-Builds/releases?per_page=50", &older); err != nil {
+		return Release{}, err
+	}
+	for _, release := range older {
+		for _, a := range release.Assets {
+			if playerAsset.MatchString(a.Name) && sha256Of(a.Digest) != "" {
+				return Release{Version: playerVersion, URL: a.URL, Archive: true, Digest: sha256Of(a.Digest)}, nil
+			}
 		}
 	}
 	return Release{}, fmt.Errorf("no %s in %s", want, release.Tag)

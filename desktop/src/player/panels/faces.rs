@@ -7,6 +7,7 @@ use gpui::{
 };
 use gpui_kit::TestSupportExt as _;
 
+use super::emoji::name_of;
 use super::room::{initial, reaction_name};
 use crate::images::picture;
 use crate::look::{Look, u};
@@ -49,7 +50,7 @@ pub fn dot(colour: Hsla, edge: Hsla) -> Div {
 pub fn emoji_button(id: &str, emoji: &'static str, on: bool, look: &Look, took: &Took) -> Stateful<Div> {
     let (over, took) = (look.control_hover, took.clone());
     let name = match reaction_name(emoji) {
-        "Emoji" => format!("Emoji {emoji}"),
+        "Emoji" => name_of(emoji),
         name => name.to_string(),
     };
     div()
@@ -86,25 +87,16 @@ pub fn across(wide: f32, most: usize) -> usize {
     ((wide / TARGET).floor() as usize).clamp(FEWEST, most)
 }
 
-pub fn cells(
-    id: &str,
-    all: &[&'static str],
-    across: usize,
-    at: Option<usize>,
-    on: impl Fn(&str) -> bool,
-    look: &Look,
-    took: &Took,
-) -> Div {
-    let cells = all.iter().enumerate().map(|(place, emoji)| {
+pub fn tray(id: &str, wide: f32, at: Option<usize>, on: impl Fn(&str) -> bool, look: &Look, took: &Took) -> Div {
+    let cells = REACTIONS.iter().enumerate().map(|(place, emoji)| {
         emoji_button(id, emoji, on(emoji), look, took)
             .when(at == Some(place), |one| one.aria_active_descendant().shadow(ring_inside(look)))
             .test_support()
     });
-    div().grid().grid_cols(across as u16).children(cells.collect::<Vec<_>>())
-}
-
-pub fn tray(id: &str, wide: f32, at: Option<usize>, on: impl Fn(&str) -> bool, look: &Look, took: &Took) -> Div {
-    cells(id, &REACTIONS, tray_across(wide), at, on, look, took)
+    div()
+        .grid()
+        .grid_cols(tray_across(wide) as u16)
+        .children(cells.collect::<Vec<_>>())
         .rounded(u(10.))
         .bg(look.control)
         .when(look.outline > 0., |tray| tray.border_1().border_color(look.line))
@@ -150,7 +142,7 @@ mod tests {
     fn reactions_stand_in_even_rows() {
         assert_eq!([320., 352., 383., 463.].map(tray_across), [4, 8, 8, 8]);
         assert_eq!([100., 320., 383., 463.].map(|wide| across(wide, 8)), [4, 7, 8, 8]);
-        assert_eq!((across(748., 12), EMOJI.len() % 12), (12, 0));
+        assert_eq!(across(748., 12), 12);
         assert_eq!(other_emoji().len(), EMOJI.len() - REACTIONS.len());
     }
 

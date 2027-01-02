@@ -1,7 +1,9 @@
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, ClickEvent, Context, FocusHandle, KeyDownEvent, Role, SharedString, Window, div, px};
+use gpui::{
+    App, ClickEvent, Context, FocusHandle, KeyDownEvent, Role, ScrollHandle, SharedString, Window, div, point, px,
+};
 use gpui_kit::TestSupportExt as _;
 
 use super::{icon, layers, motion};
@@ -99,6 +101,11 @@ pub struct Menu {
     turned: usize,
     ahead: bool,
     focus: FocusHandle,
+    scroll: ScrollHandle,
+}
+
+fn place_in_list(items: &[Item], at: usize, heads: usize) -> usize {
+    if moved(items, None, 1) == Some(at) { 0 } else { at + heads }
 }
 
 fn tidy(items: Vec<Item>) -> Vec<Item> {
@@ -130,10 +137,11 @@ fn starting_with(items: &[Item], at: Option<usize>, letter: &str) -> Option<usiz
 impl Menu {
     pub fn new(title: SharedString, items: Vec<Item>, cx: &mut Context<Self>) -> Self {
         let levels = vec![Level { title, items: tidy(items), at: None }];
-        Self { levels, turned: 0, ahead: true, focus: cx.focus_handle() }
+        Self { levels, turned: 0, ahead: true, focus: cx.focus_handle(), scroll: ScrollHandle::new() }
     }
 
     fn turn(&mut self, ahead: bool, cx: &mut Context<Self>) {
+        self.scroll.set_offset(point(px(0.), px(0.)));
         self.turned += 1;
         self.ahead = ahead;
         cx.notify();
@@ -145,6 +153,11 @@ impl Menu {
 
     fn level(&mut self) -> &mut Level {
         self.levels.last_mut().expect("a menu always has one level")
+    }
+
+    fn can_light(&mut self, at: usize) -> bool {
+        let level = self.level();
+        level.at != Some(at) && level.items.get(at).is_some_and(Item::usable)
     }
 
     fn choose(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -208,6 +221,11 @@ impl Menu {
         cx.stop_propagation();
         if to.is_some() && !matches!(event.keystroke.key.as_str(), "enter" | "space") {
             self.level().at = to;
+            if let Some(at) = to {
+                let heads = usize::from(self.levels.len() > 1 || !self.level().title.is_empty());
+                let place = place_in_list(&self.level().items, at, heads);
+                self.scroll.scroll_to_item(place);
+            }
             cx.notify();
         }
     }
@@ -215,11 +233,14 @@ impl Menu {
     fn row(&self, at: usize, item: &Item, cx: &mut Context<Self>) -> gpui::AnyElement {
         let look = look::of(cx);
         if matches!(item.what, What::Line) {
-            return div().my(u(4.)).h(px(1.)).w_full().bg(look.line).into_any_element();
+            return div().my(u(4.)).h(px(1.)).flex_none().w_full().bg(look.line).into_any_element();
         }
         let chosen = self.levels.last().is_some_and(|level| level.at == Some(at));
-        let ink = if item.red { look.bad } else { look.text };
-        let (quiet, off) = (look.muted, item.off.is_some());
+        let (ink, quiet) = match chosen && look.plain {
+            true => (look.on_accent, look.on_accent),
+            false => (if item.red { look.bad } else { look.text }, look.muted),
+        };
+        let (turned, off) = (self.turned, item.off.is_some());
         let note = item.off.clone().filter(|why| !why.is_empty()).unwrap_or_else(|| item.note.clone());
         let sign = if item.ticked == Some(true) { Some("check") } else { item.icon };
         let deeper = matches!(item.what, What::More(_));
@@ -227,9 +248,11 @@ impl Menu {
             .id(("item", at))
             .role(if item.ticked.is_some() { Role::MenuItemCheckBox } else { Role::MenuItem })
             .aria_label(item.words.clone())
+            .when(!note.is_empty(), |row| row.aria_description(note.clone()))
             .when_some(item.ticked, |row, on| row.aria_toggled(on.into()))
             .when(chosen, |row| row.aria_active_descendant())
             .min_h(u(44.))
+            .flex_none()
             .px(u(12.))
             .py(u(6.))
             .flex()
@@ -238,18 +261,16 @@ impl Menu {
             .rounded(u(8.))
             .text_color(ink)
             .when(chosen, |row| row.bg(if look.plain { look.accent } else { look.control }))
-            .when(chosen && look.plain, |row| row.text_color(look.on_accent))
             .when(off, |row| row.opacity(0.5).aria_disabled(true))
             .when(!off, |row| row.cursor_pointer())
             .on_mouse_move(cx.listener(move |menu, _, _, cx| {
-                let level = menu.level();
-                if level.at != Some(at) && level.items[at].usable() {
-                    level.at = Some(at);
+                if menu.turned == turned && menu.can_light(at) {
+                    menu.level().at = Some(at);
                     cx.notify();
                 }
             }))
             .on_click(cx.listener(move |menu, event: &ClickEvent, window, cx| {
-                if event.click_count() < 2 {
+                if menu.turned == turned && event.click_count() < 2 {
                     menu.choose(at, window, cx);
                 }
             }))
@@ -288,6 +309,10 @@ impl Render for Menu {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|menu, event, window, cx| menu.key(event, window, cx)))
             .p(u(6.))
+            .max_h(layers::tallest_menu(window))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.scroll)
             .flex()
             .flex_col()
             .relative()
@@ -300,6 +325,7 @@ impl Render for Menu {
                         .role(Role::MenuItem)
                         .aria_label("Back")
                         .h(u(44.))
+                        .flex_none()
                         .px(u(12.))
                         .flex()
                         .items_center()
@@ -316,7 +342,15 @@ impl Render for Menu {
             })
             .when(!deeper && !title.is_empty(), |all| {
                 all.child(
-                    div().px(u(12.)).pt(u(8.)).pb(u(6.)).small_words().text_color(look.muted).truncate().child(title),
+                    div()
+                        .flex_none()
+                        .px(u(12.))
+                        .pt(u(8.))
+                        .pb(u(6.))
+                        .small_words()
+                        .text_color(look.muted)
+                        .truncate()
+                        .child(title),
                 )
             })
             .children(rows)
@@ -340,6 +374,14 @@ mod tests {
         assert_eq!(moved(&items, None, -1), Some(3));
         assert_eq!(moved(&[Item::line()], None, 1), None);
         assert_eq!(moved(&[], None, 1), None);
+    }
+
+    #[test]
+    fn the_first_item_brings_the_title_back_and_others_count_it() {
+        let items = [Item::line(), item("Play"), item("Pause")];
+        assert_eq!(place_in_list(&items, 1, 1), 0);
+        assert_eq!(place_in_list(&items, 2, 1), 3);
+        assert_eq!(place_in_list(&items, 2, 0), 2);
     }
 
     #[test]

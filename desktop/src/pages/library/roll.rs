@@ -5,6 +5,10 @@ use gpui_kit::base::VirtualListScrollHandle;
 
 use crate::parts::glide::Glide;
 
+const NEAR_TOP: f32 = 24.;
+const TURNS: f32 = 24.;
+const AHEAD: f32 = 160.;
+
 pub struct Roll<L> {
     pub lines: Vec<L>,
     pub sizes: Rc<Vec<Size<Pixels>>>,
@@ -127,9 +131,48 @@ impl<L> Roll<L> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tuck {
+    pub on: bool,
+    turned: f32,
+}
+
+impl Tuck {
+    pub fn open(seen: f32) -> Self {
+        Self { on: false, turned: seen }
+    }
+
+    pub fn follow(self, seen: f32, last: f32) -> Self {
+        let at_the_end = seen >= last - 4.;
+        match self.on {
+            _ if seen <= NEAR_TOP => Self { on: false, turned: seen },
+            true if at_the_end || seen >= self.turned => Self { on: true, turned: seen },
+            true => Self { on: self.turned - seen <= TURNS, turned: self.turned },
+            false if seen <= self.turned || last - seen < AHEAD => Self { on: false, turned: seen },
+            false if seen - self.turned > TURNS => Self { on: true, turned: seen },
+            false => self,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tools_tuck_away_on_the_way_down_and_come_back_on_the_way_up() {
+        let after =
+            |path: &[f32], last: f32| path.iter().fold(Tuck::default(), |tuck, seen| tuck.follow(*seen, last)).on;
+        assert!(!after(&[0., 20.], 5000.));
+        assert!(after(&[0., 30., 60., 90.], 5000.));
+        assert!(after(&[0., 300., 290.], 5000.));
+        assert!(!after(&[0., 300., 290., 250.], 5000.));
+        assert!(!after(&[0., 300., 0.], 5000.));
+        assert!(!after(&[0., 60., 90.], 200.));
+        let end = Tuck { on: true, turned: 900. };
+        assert!(end.follow(800., 800.).on);
+        assert!(!end.follow(800., 800.).follow(760., 800.).on);
+    }
 
     #[test]
     fn a_line_is_found_by_its_place() {

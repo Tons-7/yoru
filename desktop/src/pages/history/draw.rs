@@ -359,7 +359,7 @@ impl History {
                 .into_any_element();
         }
         if self.all.is_empty() && !self.more_there() {
-            return empty("clock", "Nothing watched yet")
+            return empty("clock", "Nothing watched in Yoru yet")
                 .line("Episodes you play show up here, with where you left off.")
                 .button(button("just-aired", "See what just aired").main().on_click(|_, window, cx| {
                     let out = Schedule { view: When::Out, ..Schedule::default() };
@@ -409,9 +409,8 @@ impl Render for History {
             self.at = self.first_stop();
         }
         let space = Space::of(window);
-        let page = look::of(cx).page;
         let beside = self.beside();
-        self.time.update(cx, |time, _| time.narrow = !beside);
+        self.time.update(cx, |time, _| (time.narrow, time.flat) = (!beside, space.flat()));
         let stale = self.not_refreshed(cx).map(|away| {
             let words = if away {
                 "Yoru can't be reached. This is how your history was the last time."
@@ -428,12 +427,26 @@ impl Render for History {
         let (over, aside) = if beside { (None, Some(time)) } else { (Some(time), None) };
         let aside = aside.filter(|_| something || waits);
         let across = if aside.is_some() { self.width() } else { space.content };
+        let shown = self.more_there() || self.roll.lines.iter().any(|line| matches!(line, Line::Show(_)));
+        let extra = match aside.is_some() {
+            _ if !self.loaded() || !shown => 0.,
+            true => ASIDE,
+            false => space.class.side(),
+        };
         let body = self.body(cx);
+        let folded = self.tuck.on;
+        let top = div().when(!folded, |top| {
+            top.child(self.head(something && beside, window, cx))
+                .when((something || waits) && !beside, |all| all.child(self.tools(cx).pb(u(8.))))
+                .children(over.map(|time| {
+                    let there = time.read(cx).there(cx);
+                    settle("time-slot", there, div().pb(u(8.)).child(time)).by_itself()
+                }))
+        });
         div()
             .id("history-page")
             .absolute()
             .inset_0()
-            .bg(page)
             .track_focus(&self.focus)
             .on_action(cx.listener(|page, _: &CloseTop, window, cx| page.escape(window, cx)))
             .on_key_down(cx.listener(Self::key))
@@ -445,20 +458,17 @@ impl Render for History {
                     .pr(u(space.class.side()))
                     .flex()
                     .flex_col()
-                    .child(self.head(something && beside, window, cx))
-                    .when((something || waits) && !beside, |all| all.child(self.tools(cx).pb(u(8.))))
-                    .children(over.map(|time| {
-                        let there = time.read(cx).there(cx);
-                        div().flex_none().child(settle("time-slot", there, div().pb(u(8.)).child(time)).by_itself())
-                    }))
+                    .child(
+                        div().relative().flex_none().child(self.roll.glide.wheel()).child(settle("top", folded, top)),
+                    )
                     .child(div().flex_none().child(slot("stale", stale.map(|stale| div().pb(u(8.)).child(stale)))))
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .flex()
-                            .gap(u(BETWEEN - ASIDE))
-                            .child(div().flex_none().h_full().w(u(across + ASIDE)).child(body))
+                            .gap(u(BETWEEN - extra))
+                            .child(div().flex_none().h_full().w(u(across + extra)).child(body))
                             .children(aside.map(|time| {
                                 div()
                                     .id("time-column")

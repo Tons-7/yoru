@@ -21,9 +21,10 @@ type FolderMatch struct {
 }
 
 type MatchBefore struct {
-	ID      int `json:"id"`
-	AnimeID int `json:"animeId"`
-	Episode int `json:"episode"`
+	ID         int     `json:"id"`
+	AnimeID    int     `json:"animeId"`
+	Episode    int     `json:"episode"`
+	Confidence float64 `json:"confidence"`
 }
 
 func MatchFolder(ctx context.Context, st *store.Store, id, animeID, episode int) (FolderMatch, error) {
@@ -52,7 +53,7 @@ func MatchFolder(ctx context.Context, st *store.Store, id, animeID, episode int)
 				continue
 			}
 		}
-		out.Before = append(out.Before, MatchBefore{ID: f.ID, AnimeID: f.AnimeID, Episode: f.Episode})
+		out.Before = append(out.Before, MatchBefore{ID: f.ID, AnimeID: f.AnimeID, Episode: f.Episode, Confidence: f.Confidence})
 		out.Episodes[f.ID] = n
 		if out.First == 0 || n < out.First {
 			out.First = n

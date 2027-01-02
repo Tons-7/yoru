@@ -31,7 +31,7 @@ export function Unpaired() {
         <p id="unpaired-title" className="text-lg font-semibold text-white">This device needs pairing again</p>
         <p id="unpaired-what" className="mt-2 text-sm text-base-300">
           The link it was using was signed out. Press Reload for a code, then type it on the computer
-          running Yoru, in Settings › Devices, under Pair a device.
+          running Yoru, in Settings › Phones and TVs, under Pair a device.
         </p>
         <button
           autoFocus

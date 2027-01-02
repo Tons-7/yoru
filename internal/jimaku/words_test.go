@@ -3,7 +3,6 @@ package jimaku
 import (
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
@@ -22,8 +21,5 @@ func TestAFailureIsSaidInPlainWords(t *testing.T) {
 		if cause := Cause(err); cause == nil || cause.Error() == err.Error() {
 			t.Errorf("the log would not say why: %v", cause)
 		}
-	}
-	if !strings.Contains(ErrKey.Error(), "Language and display") {
-		t.Errorf("the settings tab is called something else: %v", ErrKey)
 	}
 }

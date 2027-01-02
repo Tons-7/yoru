@@ -25,7 +25,8 @@ use crate::state::undo;
 
 pub type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 
-const OUT_OF_FULLSCREEN: Duration = Duration::from_millis(80);
+const OUT_OF_FULLSCREEN: Duration = Duration::from_millis(if cfg!(target_os = "macos") { 100 } else { 80 });
+const LOOKS: usize = if cfg!(target_os = "macos") { 20 } else { 1 };
 
 pub fn put(prefs: &mut Prefs, key: &str, value: &str) {
     if value.is_empty() {
@@ -102,7 +103,7 @@ fn fill_screen(window: &Window) {
     }
 }
 
-fn window_mode(full: bool, window: &mut Window, cx: &mut App) {
+pub fn window_mode(full: bool, window: &mut Window, cx: &mut App) {
     if crate::hidden() {
         return;
     }
@@ -113,9 +114,19 @@ fn window_mode(full: bool, window: &mut Window, cx: &mut App) {
     if full {
         return;
     }
-    let (handle, wait) = (window.window_handle(), cx.background_executor().timer(OUT_OF_FULLSCREEN));
+    let (handle, timer) = (window.window_handle(), cx.background_executor().clone());
     cx.spawn(async move |cx| {
-        wait.await;
+        let mut before = None;
+        for _ in 0..LOOKS {
+            timer.timer(OUT_OF_FULLSCREEN).await;
+            let look =
+                |cx: &mut App| handle.update(cx, |_, window, _| (!window.is_fullscreen()).then(|| window.bounds()));
+            let Ok(now) = cx.update(look) else { return };
+            if now.is_some() && now == before {
+                break;
+            }
+            before = now;
+        }
         cx.update(|cx| {
             let _ = handle.update(cx, |_, window, _| fill_screen(window));
         });
@@ -194,7 +205,7 @@ fn request(id: &'static str, value: &str, ground: &Entity<Ground>, cx: &mut App)
 
 pub fn commit(id: &'static str, value: &str, ground: &Entity<Ground>, cx: &mut App) {
     if let Some(row) = own_row(id) {
-        let kept = if value == row.default { "" } else { value };
+        let kept = if value == row.usual() { "" } else { value };
         match own::set(row.key, kept, cx) {
             Ok(()) => own::done(id, cx),
             Err(why) => own::blame(id, why, cx),
@@ -241,6 +252,9 @@ pub fn reset(id: &'static str, ground: &Entity<Ground>, window: &mut Window, cx:
     if id == "keyboard-shortcuts" {
         let _ = own::set(own::KEYS, "", cx);
         return;
+    }
+    if id == "display.theme" {
+        let _ = own::set(own::WALLPAPER, "", cx);
     }
     let Some(usual) = entry.default else { return };
     let Some(row) = Row::find(id) else { return set(id, &usual, ground, window, cx) };
@@ -348,7 +362,12 @@ fn ask_first(id: &'static str, value: &str, ground: &Entity<Ground>, window: &mu
                         }
                         let (words, yes) = over_budget_words(budget, going.episodes, going.bytes);
                         let buttons = vec![(yes.into(), true, save)];
-                        let asked = Ask { title: "A smaller budget", words: words.into(), note: "".into(), buttons };
+                        let asked = Ask {
+                            title: "Less room for watched episodes",
+                            words: words.into(),
+                            note: "".into(),
+                            buttons,
+                        };
                         ask(asked, window, cx);
                     });
                 })

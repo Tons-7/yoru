@@ -30,8 +30,25 @@ pub(crate) use wayland::*;
 pub(crate) use x11::*;
 
 use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use gpui::WindowingModes;
+
+const TOKEN_LASTS: Duration = Duration::from_secs(10);
+
+static GIVEN_TOKEN: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+pub fn allow_activation(token: String) {
+    if let Ok(mut given) = GIVEN_TOKEN.lock() {
+        *given = Some((token, Instant::now())).filter(|(token, _)| !token.is_empty());
+    }
+}
+
+pub fn take_activation() -> Option<String> {
+    let (token, since) = GIVEN_TOKEN.lock().ok()?.take()?;
+    (since.elapsed() < TOKEN_LASTS).then_some(token)
+}
 
 /// Returns the default platform implementation for the current OS.
 ///

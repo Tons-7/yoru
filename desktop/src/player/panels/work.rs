@@ -1,5 +1,6 @@
 use gpui::{AppContext as _, Context, Task};
 
+pub use crate::player::wires::language;
 use crate::server::{Client, Reply};
 use crate::state::store;
 
@@ -24,32 +25,6 @@ pub fn away<V: 'static, T: Send + 'static>(
     })
 }
 
-const NAMES: [(&str, &[&str]); 14] = [
-    ("English", &["en", "eng", "english"]),
-    ("Spanish", &["es", "spa", "spanish"]),
-    ("Portuguese", &["pt", "por", "portuguese"]),
-    ("French", &["fr", "fre", "fra", "french"]),
-    ("German", &["de", "ger", "deu", "german"]),
-    ("Italian", &["it", "ita", "italian"]),
-    ("Russian", &["ru", "rus", "russian"]),
-    ("Arabic", &["ar", "ara", "arabic"]),
-    ("Chinese", &["zh", "chi", "zho", "chinese"]),
-    ("Korean", &["ko", "kor", "korean"]),
-    ("Indonesian", &["id", "ind", "indonesian"]),
-    ("Vietnamese", &["vi", "vie", "vietnamese"]),
-    ("Thai", &["th", "tha", "thai"]),
-    ("Japanese", &["ja", "jpn", "jap", "japanese"]),
-];
-
-pub fn language(tag: &str) -> Option<String> {
-    let main = tag.trim().split(['-', '_']).next().unwrap_or_default().to_lowercase();
-    if main.is_empty() || main == "und" {
-        return None;
-    }
-    let known = NAMES.iter().find(|(_, tags)| tags.contains(&main.as_str()));
-    Some(known.map_or_else(|| main.to_uppercase(), |(name, _)| (*name).to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,7 +33,8 @@ mod tests {
     fn languages_have_names() {
         assert_eq!(language("pt-BR").as_deref(), Some("Portuguese"));
         assert_eq!(language("ENG").as_deref(), Some("English"));
-        assert_eq!(language("pol").as_deref(), Some("POL"));
+        assert_eq!(language("pol").as_deref(), Some("Polish"));
+        assert_eq!(language("qxx").as_deref(), Some("QXX"));
         assert_eq!((language("und"), language(" ")), (None, None));
     }
 }

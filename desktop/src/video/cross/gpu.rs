@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -162,11 +163,21 @@ pub fn paint<'a>(
     })
 }
 
+fn real_card(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'static>>) -> Option<wgpu::Adapter> {
+    let all = futures::executor::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    all.into_iter().find(|card| {
+        let real = card.get_info().device_type != wgpu::DeviceType::Cpu;
+        real && surface.is_none_or(|surface| card.is_surface_supported(surface))
+    })
+}
+
 impl Gpu {
     fn on(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'static>>) -> Result<(Self, wgpu::Adapter)> {
         let wanted = wgpu::RequestAdapterOptions { compatible_surface: surface, ..Default::default() };
         let adapter = futures::executor::block_on(instance.request_adapter(&wanted))
             .context("no graphics card can show video here")?;
+        let drawn = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        let adapter = if drawn { real_card(instance, surface).unwrap_or(adapter) } else { adapter };
         let useful = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
             | wgpu::Features::FLOAT32_FILTERABLE
             | wgpu::Features::SHADER_F16
@@ -227,6 +238,19 @@ impl Gpu {
         match self.health.refused.lock().unwrap_or_else(PoisonError::into_inner).take() {
             Some(why) => bail!("the graphics card refused an order: {why}"),
             None => Ok(()),
+        }
+    }
+
+    pub fn poll(&self, how: wgpu::PollType) -> Result<()> {
+        if let Some(why) = self.health.lost.get() {
+            bail!("the graphics card was reset: {why}");
+        }
+        match catch_unwind(AssertUnwindSafe(|| self.device.poll(how))) {
+            Ok(polled) => Ok(polled.map(drop)?),
+            Err(_) => {
+                let _ = self.health.lost.set("it stopped answering".into());
+                bail!("the graphics card was reset")
+            }
         }
     }
 
@@ -386,7 +410,7 @@ impl Reading {
         self.buffer.map_async(wgpu::MapMode::Read, .., move |read| {
             let _ = tell.send(read);
         });
-        self.gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(LONGEST_READ) })?;
+        self.gpu.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(LONGEST_READ) })?;
         done.recv_timeout(LONGEST_READ).map_err(|_| anyhow!("the picture didn't arrive"))??;
         let held = self.buffer.get_mapped_range(..)?;
         Ok(held.chunks(self.stride).flat_map(|row| &row[..self.row]).copied().collect())
@@ -430,6 +454,14 @@ fn at_once<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
+fn paced(can: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if cfg!(target_os = "linux") && can.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    }
+}
+
 impl Chain {
     fn new(gpu: &Gpu, adapter: &wgpu::Adapter, surface: wgpu::Surface<'static>, size: (u32, u32)) -> Result<Self> {
         let can = surface.get_capabilities(adapter);
@@ -440,7 +472,7 @@ impl Chain {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.0,
             height: size.1,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: paced(&can.present_modes),
             desired_maximum_frame_latency: if cfg!(windows) { 1 } else { 2 },
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: Vec::new(),

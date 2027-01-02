@@ -3,10 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::super::link::SCHEME;
-use super::{APP, NAME};
+use super::{APP, NAME, PICTURE, SIDE, largest};
 
-const PICTURE: &[u8] = include_bytes!("../../../assets/yoru.ico");
-const SIDE: usize = 256;
+const NOTIFIES: &str = "StartupNotify=true";
 
 pub fn settle(app: &Path, icon: Option<&Path>) -> io::Result<()> {
     let home = dirs::data_dir().ok_or(io::ErrorKind::NotFound)?;
@@ -33,7 +32,8 @@ fn settle_under(home: &Path, app: &Path, icon: Option<&Path>) -> io::Result<bool
     let app = app.to_str().filter(|app| !app.contains(['\n', '\r'])).ok_or(io::ErrorKind::InvalidInput)?;
     let runs = format!("Exec={} %u", quoted(app));
     let menu = home.join("applications").join(file_name());
-    if std::fs::read_to_string(&menu).is_ok_and(|entry| entry.lines().any(|line| line == runs)) {
+    let has = |entry: &str, own: &str| entry.lines().any(|line| line == own);
+    if std::fs::read_to_string(&menu).is_ok_and(|entry| has(&entry, &runs) && has(&entry, NOTIFIES)) {
         return Ok(false);
     }
     if icon.is_none() {
@@ -59,6 +59,7 @@ fn entry(runs: &str, icon: &str) -> String {
         "Terminal=false",
         "Categories=AudioVideo;Video;Player;",
         &format!("MimeType=x-scheme-handler/{SCHEME};"),
+        NOTIFIES,
         &format!("StartupWMClass={APP}"),
         "",
     ]
@@ -83,14 +84,6 @@ fn quoted(path: &str) -> String {
     }
     quoted.push('"');
     plain(&quoted)
-}
-
-fn largest(icon: &[u8]) -> Option<Vec<u8>> {
-    let count = u16::from_le_bytes(icon.get(4..6)?.try_into().ok()?);
-    let number = |at: usize| Some(u32::from_le_bytes(icon.get(at..at + 4)?.try_into().ok()?) as usize);
-    let entry = (0..usize::from(count)).map(|n| 6 + n * 16).find(|&at| icon.get(at) == Some(&((SIDE % 256) as u8)))?;
-    let (size, start) = (number(entry + 8)?, number(entry + 12)?);
-    icon.get(start..start.checked_add(size)?).filter(|bytes| bytes.starts_with(b"\x89PNG")).map(<[u8]>::to_vec)
 }
 
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {

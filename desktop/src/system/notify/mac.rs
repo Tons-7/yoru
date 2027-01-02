@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::sync_channel;
@@ -28,9 +29,18 @@ const ANSWERS_WITHIN: Duration = Duration::from_secs(3);
 
 type Known = Arc<Mutex<HashSet<String>>>;
 
+enum Way {
+    Clicks(Post<Click>),
+    Links(Post<Vec<String>>),
+}
+
 struct Ears {
-    post: Post<Click>,
+    way: Way,
     known: Known,
+}
+
+thread_local! {
+    static EARLY: RefCell<Option<Retained<Listener>>> = const { RefCell::new(None) };
 }
 
 define_class!(
@@ -76,17 +86,31 @@ impl Listener {
         }
         let request = response.notification().request();
         let tag = request.identifier().to_string();
-        if known(&self.ivars().known, |tags| tags.remove(&tag)) {
-            self.ivars().post.send(Click { tag, button: Button::read(&pressed.to_string()) });
+        if let Way::Clicks(post) = &self.ivars().way
+            && known(&self.ivars().known, |tags| tags.remove(&tag))
+        {
+            post.send(Click { tag, button: Button::read(&pressed.to_string()) });
             return;
         }
         let link = request.content().userInfo().objectForKey(&NSString::from_str(LINK));
         let link = link.and_then(|link| link.downcast::<NSString>().ok()).map(|link| link.to_string());
-        let link = link.filter(|link| link.starts_with(SCHEME));
-        if let Some(link) = link.and_then(|link| NSURL::URLWithString(&NSString::from_str(&link))) {
+        let Some(link) = link.filter(|link| link.starts_with(SCHEME)) else { return };
+        if let Way::Links(post) = &self.ivars().way {
+            post.send(vec![link]);
+        } else if let Some(link) = NSURL::URLWithString(&NSString::from_str(&link)) {
             NSWorkspace::sharedWorkspace().openURL(&link);
         }
     }
+}
+
+pub fn hear_early(links: Post<Vec<String>>) {
+    if NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return;
+    }
+    let listener = Listener::new(Ears { way: Way::Links(links), known: Known::default() });
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    center.setDelegate(Some(ProtocolObject::from_ref(&*listener)));
+    EARLY.set(Some(listener));
 }
 
 fn known<T>(known: &Known, act: impl FnOnce(&mut HashSet<String>) -> T) -> T {
@@ -109,8 +133,9 @@ impl Notices {
         let center = UNUserNotificationCenter::currentNotificationCenter();
         let known = Known::default();
         let listener = (!links).then(|| {
-            let listener = Listener::new(Ears { post, known: known.clone() });
+            let listener = Listener::new(Ears { way: Way::Clicks(post), known: known.clone() });
             center.setDelegate(Some(ProtocolObject::from_ref(&*listener)));
+            EARLY.take();
             let wanted = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound;
             let answered = RcBlock::new(|_: Bool, error: *mut NSError| {
                 if let Some(error) = unsafe { error.as_ref() } {

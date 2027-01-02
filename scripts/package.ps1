@@ -38,8 +38,17 @@ $natives = [ordered]@{
 $phoneApp = 'yoru-phone.apk'
 if (-not $Native) { $Native = Join-Path $root 'dist\native' }
 foreach ($name in @($natives.Values) + $phoneApp) {
-    if (-not (Test-Path (Join-Path $Native $name))) { throw "$name is not in $Native; the Mac and Linux apps come from the Native app run on GitHub, the phone app from phone/build.ps1 -Ship" }
+    $package = Join-Path $Native $name
+    if (-not (Test-Path $package)) { throw "$name is not in $Native; the Mac and Linux apps come from the Native app run on GitHub, the phone app from phone/build.ps1 -Ship -Version $Version" }
+    if (-not $Publish) { continue }
+    if (-not (Test-Path "$package.commit")) { throw "$name has no $name.commit beside it, so nothing says which code it was built from" }
+    $from, $made = [IO.File]::ReadAllText("$package.commit").Trim() -split ' '
+    if ($made -ne $Version) { throw "$name was built as $made, not as $Version" }
+    git -C $root diff --quiet $from HEAD -- cmd internal web desktop phone go.mod go.sum LICENSE.md scripts/THIRD-PARTY.txt scripts/app-licenses.ps1 scripts/server-licenses.ps1
+    if ($LASTEXITCODE -ne 0) { throw "$name was built from $from, which is not the code being published; build it again" }
 }
+
+& (Join-Path $PSScriptRoot 'check-phone.ps1') -Apk (Join-Path $Native $phoneApp) -Version $Version
 
 function Write-Step($message) { Write-Host "==> $message" -ForegroundColor Cyan }
 function Write-Note($message) { Write-Host "    $message" -ForegroundColor DarkGray }
@@ -66,9 +75,12 @@ Extract this zip to a folder of its own first. Run yoru.exe from there, never
 from inside the zip: Windows would put it in a temporary folder and throw away
 the programs and episodes it downloads.
 
-yoru.exe opens its own window and, on first run, asks to download ffmpeg: 72 MB,
-440 MB unpacked (the torrent engine is built in; an ffmpeg already on PATH is used).
-Programs and episodes live beside yoru.exe.
+yoru.exe opens its own window. On first run a setup guide offers what Yoru uses:
+- Yoru's player, 85 MB. The app needs it to play episodes.
+- ffmpeg, 72 MB (440 MB unpacked), for phones, TVs, previews and finding openings.
+  An ffmpeg already on PATH is used.
+- The rest is optional.
+The torrent engine is built in. Programs and episodes live beside yoru.exe.
 
 Yoru ships with no torrent sites. Add yours on the setup screen, or later
 under Settings -> Downloads -> Release sites.
@@ -81,9 +93,10 @@ To keep everything in this folder instead, pick a folder under Setup ->
 Where things go.
 
 Updates: Yoru checks for a new version on launch and every 6 hours, downloads
-it by itself, and installs it when you press Restart to update. Only yoru.exe
-and yoru-desktop.exe are replaced; the downloaded programs, the episode cache and
-your settings stay. To update by hand, replace those two, never the whole folder.
+it by itself, and installs it when you press Restart to update. Only yoru.exe,
+yoru-desktop.exe and vcruntime140.dll are replaced; the downloaded programs, the
+episode cache and your settings stay. To update by hand, replace those three, never
+the whole folder.
 
 To remove Yoru, turn off starting at sign-in in Settings, and the Start menu entry
 in the setup guide, choose Exit Yoru, then delete this folder, %LOCALAPPDATA%\yoru,
@@ -149,12 +162,21 @@ try {
     [IO.File]::WriteAllText($unixReadmeFile, ($unixReadme -replace "`r`n", "`n") + "`n")
     $license = Join-Path $root 'LICENSE.md'
     $thirdParty = Join-Path $staging 'THIRD-PARTY.txt'
-    $notices = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'THIRD-PARTY.txt')) + [IO.File]::ReadAllText((Join-Path $root 'internal\bt\LICENSE'))
-    [IO.File]::WriteAllText($thirdParty, ($notices -replace "`r`n", "`n"))
+    & (Join-Path $PSScriptRoot 'server-licenses.ps1') -Out $thirdParty -Target 'windows/amd64'
+    $armThirdParty = Join-Path $staging 'THIRD-PARTY-arm64.txt'
+    & (Join-Path $PSScriptRoot 'server-licenses.ps1') -Out $armThirdParty -Target 'linux/arm64'
+
+    $studios = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | ForEach-Object { "$_\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" }
+    $runtime = Get-ChildItem $studios -ErrorAction SilentlyContinue | Sort-Object { [Version]$_.VersionInfo.ProductVersion } | Select-Object -Last 1 -ExpandProperty FullName
+    if (-not $runtime) { throw 'vcruntime140.dll not found; it comes with the Visual Studio build tools' }
+    $signed = Get-AuthenticodeSignature $runtime
+    if ($signed.Status -ne 'Valid' -or $signed.SignerCertificate.Subject -notlike '*O=Microsoft Corporation*') {
+        throw "$runtime is not signed by Microsoft"
+    }
 
     Write-Step 'full'
     $fullZip = Join-Path $OutDir "yoru-$Version.zip"
-    New-Zip $fullZip @{ 'yoru.exe' = $exe; 'yoru-desktop.exe' = $desktop; 'README.txt' = $readmeFile; 'LICENSE.md' = $license; 'THIRD-PARTY.txt' = $thirdParty; 'THIRD-PARTY-APP.txt' = $appLicenses }
+    New-Zip $fullZip @{ 'yoru.exe' = $exe; 'yoru-desktop.exe' = $desktop; 'vcruntime140.dll' = $runtime; 'README.txt' = $readmeFile; 'LICENSE.md' = $license; 'THIRD-PARTY.txt' = $thirdParty; 'THIRD-PARTY-APP.txt' = $appLicenses }
 
     $tools = Join-Path $staging 'tools'
     New-Item -ItemType Directory -Force -Path $tools | Out-Null
@@ -189,7 +211,7 @@ try {
     & (Join-Path $PSScriptRoot 'build.ps1') -SkipWeb -Target 'linux/arm64' -Version $Version -Out $bin
     if ($LASTEXITCODE -ne 0) { throw 'build for linux/arm64 failed' }
     $zip = Join-Path $OutDir "yoru-$Version-linux-arm64.zip"
-    & (Join-Path $tools 'unixzip.exe') -out $zip -exec yoru "yoru=$bin" "README.txt=$unixReadmeFile" "LICENSE.md=$license" "THIRD-PARTY.txt=$thirdParty"
+    & (Join-Path $tools 'unixzip.exe') -out $zip -exec yoru "yoru=$bin" "README.txt=$unixReadmeFile" "LICENSE.md=$license" "THIRD-PARTY.txt=$armThirdParty"
     if ($LASTEXITCODE -ne 0) { throw 'zip for linux/arm64 failed' }
     Write-Note ("{0} ({1:N1} MB)" -f (Split-Path $zip -Leaf), ((Get-Item $zip).Length / 1MB))
     $platformZips += $zip
@@ -227,7 +249,7 @@ try {
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Write-Host ''
-$allowed = @('yoru.exe', 'yoru-desktop.exe', 'yoru', 'README.txt', 'LICENSE.md', 'THIRD-PARTY.txt', 'THIRD-PARTY-APP.txt')
+$allowed = @('yoru.exe', 'yoru-desktop.exe', 'vcruntime140.dll', 'yoru', 'README.txt', 'LICENSE.md', 'THIRD-PARTY.txt', 'THIRD-PARTY-APP.txt')
 foreach ($zip in @($fullZip, $updateZip) + $platformZips) {
     Write-Host "  $(Split-Path $zip -Leaf)" -ForegroundColor Green
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)

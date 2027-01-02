@@ -23,7 +23,7 @@ try {
     reachable: true, canSwitch: true, host: true, listening: '0.0.0.0:4410', urls: ['http://192.168.1.10:4410/?token=abc123'],
   } }))
   const asked = []
-  let answer = { status: 404, json: { error: 'No device is showing that code. Codes last 10 minutes; reload the TV\'s page for a new one.' } }
+  let answer = { status: 404, json: { error: 'No device is showing that code. Check the letters, or start again on the other device for a new one.' } }
   await page.route('**/api/pair', (route) => {
     asked.push(route.request().postDataJSON())
     return route.fulfill(answer)
@@ -33,7 +33,7 @@ try {
   const field = page.getByRole('textbox', { name: 'The code the device shows' })
   const pair = page.getByRole('button', { name: 'Pair', exact: true })
   check(await until(() => field.isVisible(), 15_000), 'Devices has a field for the code a TV shows')
-  check(await page.getByText('On a TV or console, open http://192.168.1.10:4410: it shows a code to type here.').isVisible(),
+  check(await page.getByText('Type the code the Yoru app shows. A TV or console shows one at http://192.168.1.10:4410.').isVisible(),
     'naming the address to open there, without the token')
   await field.fill('k7q')
   check(await pair.isDisabled(), 'Pair waits for all six characters')
@@ -78,7 +78,7 @@ try {
   const typed = async () => (await name.inputValue()) === 'myyoru.duckdns.org' && (await token.inputValue()) === 'made-up-token'
   const heading = (text) => page.getByRole('heading', { name: text, exact: true, level: 1 })
   await page.setViewportSize({ width: 390, height: 844 })
-  check(await until(() => heading('Devices').isVisible()) && (await typed()), 'what was typed stays when the window gets narrow')
+  check(await until(() => heading('Phones and TVs').isVisible()) && (await typed()), 'what was typed stays when the window gets narrow')
   await page.setViewportSize({ width: 1280, height: 900 })
   check(await until(() => heading('Settings').isVisible()) && (await typed()), 'and when it gets wide again')
   await save.click()
@@ -110,7 +110,7 @@ try {
     token: 'abc123', proxy: { seen: Math.floor(Date.now() / 1000), client: '', site: 'https://yoru.example' },
   } }))
   await page.reload({ waitUntil: 'domcontentloaded' })
-  check(await says('On a TV or console, open https://yoru.example: it shows a code to type here.') && (await field.isVisible()),
+  check(await says('Type the code the Yoru app shows. A TV or console shows one at https://yoru.example.') && (await field.isVisible()),
     'with other devices off, a TV that comes through a proxy can still be paired')
   check(errors.length === 0, 'no page errors', errors.join(' | '))
 } finally {

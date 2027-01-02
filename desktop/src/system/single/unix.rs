@@ -77,6 +77,10 @@ fn enter_in(folder: &Path, name: &str, args: &[String]) -> io::Result<Entry> {
     }
 }
 
+pub fn is_free(name: &str) -> bool {
+    folder(name).and_then(|folder| claim(&folder.join(format!("{name}.lock")))).is_ok_and(|lock| lock.is_some())
+}
+
 fn claim(path: &Path) -> io::Result<Option<File>> {
     let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(OWN_FILE).open(path)?;
     match lock.try_lock() {

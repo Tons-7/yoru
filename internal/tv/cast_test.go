@@ -1,11 +1,13 @@
 package tv
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +19,9 @@ type fakeCast struct {
 	conn     net.Conn
 	heard    []map[string]any
 	refuses  bool
+	idle     bool
+	deaf     bool
+	session  int
 }
 
 func newFakeCast(t *testing.T) *fakeCast {
@@ -101,8 +106,11 @@ func (f *fakeCast) serve(conn net.Conn) {
 		json.Unmarshal([]byte(got.body), &body)
 		f.mu.Lock()
 		f.heard = append(f.heard, body)
-		refuses := f.refuses
+		refuses, deaf := f.refuses, f.deaf
 		f.mu.Unlock()
+		if deaf {
+			continue
+		}
 		id := body["requestId"]
 		switch body["type"] {
 		case "PING":
@@ -116,14 +124,25 @@ func (f *fakeCast) serve(conn net.Conn) {
 				f.say(conn, receiver, spaceTV, receiverSays(id, app))
 				continue
 			}
-			f.say(conn, "app-1", spaceMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": id, "status": []any{}})
+			now := []any{media("http://yoru/1", "PLAYING", "", 60)}
+			f.mu.Lock()
+			if f.idle {
+				now = []any{}
+			}
+			f.mu.Unlock()
+			f.say(conn, "app-1", spaceMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": id, "status": now})
 		case "LOAD", "QUEUE_LOAD":
 			if refuses {
 				f.say(conn, "app-1", spaceMedia, map[string]any{"type": "LOAD_FAILED", "requestId": id})
 				continue
 			}
-			f.say(conn, "app-1", spaceMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": id,
-				"status": []any{media("http://yoru/1", "PLAYING", "", 60)}})
+			now := media("http://yoru/1", "PLAYING", "", 60)
+			f.mu.Lock()
+			if f.session > 0 {
+				now["mediaSessionId"] = f.session
+			}
+			f.mu.Unlock()
+			f.say(conn, "app-1", spaceMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": id, "status": []any{now}})
 		case "SET_VOLUME":
 			f.say(conn, receiver, spaceTV, receiverSays(id, app))
 		case "PAUSE":
@@ -215,6 +234,71 @@ func TestAChromecastGoesOnToTheNextEpisode(t *testing.T) {
 	until(t, "the end", func() bool { return remote.State().Phase == Ended })
 }
 
+func TestAChromecastGetsTheRestOfTheSubtitles(t *testing.T) {
+	f := newFakeCast(t)
+	remote := Play(f.device(), two, nil)
+	defer remote.Leave()
+	if err := remote.(Renewer).RenewTrack(t.Context(), "7-1", "http://yoru/1.vtt?v=2"); err == nil {
+		t.Error("the subtitles were renewed before the episode was there")
+	}
+	until(t, "playing", func() bool { return remote.State().Phase == Playing })
+	if err := remote.(Renewer).RenewTrack(t.Context(), "7-2", "http://yoru/2.vtt?v=2"); err == nil {
+		t.Error("the subtitles of another episode were renewed")
+	}
+	f.mu.Lock()
+	f.session = 6
+	f.mu.Unlock()
+	if err := remote.(Renewer).RenewTrack(t.Context(), "7-1", "http://yoru/1.vtt?v=2"); err != nil {
+		t.Fatal(err)
+	}
+	items := f.asked("QUEUE_LOAD")["items"].([]any)
+	first := items[0].(map[string]any)
+	track := first["media"].(map[string]any)["tracks"].([]any)[0].(map[string]any)
+	if at, _ := first["startTime"].(float64); at < 60 || len(items) != 2 || track["trackContentId"] != "http://yoru/1.vtt?v=2" || first["autoplay"] != true {
+		t.Errorf("sent again: %v", items)
+	}
+	f.tells(media("http://yoru/1", "IDLE", "INTERRUPTED", 60))
+	after := media("http://yoru/1", "PLAYING", "", 90)
+	after["mediaSessionId"] = 6
+	f.tells(after)
+	until(t, "playing on", func() bool { now := remote.State(); return now.Phase == Playing && now.At >= 90 })
+	if two[0].Track.URL != "http://yoru/1.vtt" {
+		t.Error("the asked items were changed")
+	}
+}
+
+func TestSubtitlesThatNeverArrivedLeaveTheChromecastInHand(t *testing.T) {
+	f := newFakeCast(t)
+	remote := Play(f.device(), two[:1], nil)
+	defer remote.Leave()
+	until(t, "playing", func() bool { return remote.State().Phase == Playing })
+	f.mu.Lock()
+	f.deaf = true
+	before := f.conn
+	f.mu.Unlock()
+	lost := make(chan error, 1)
+	go func() { lost <- remote.(Renewer).RenewTrack(t.Context(), "7-1", "http://yoru/1.vtt?v=2") }()
+	until(t, "sent", func() bool {
+		return f.asked("LOAD")["media"].(map[string]any)["tracks"].([]any)[0].(map[string]any)["trackContentId"] == "http://yoru/1.vtt?v=2"
+	})
+	f.cut()
+	if err := <-lost; err == nil {
+		t.Fatal("the subtitles arrived on a dead line")
+	}
+	f.mu.Lock()
+	f.deaf = false
+	f.mu.Unlock()
+	until(t, "a new line", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.conn != before
+	})
+	until(t, "obeys again", func() bool { return remote.SetPlaying(t.Context(), false) == nil })
+	until(t, "the subtitles are sent again", func() bool {
+		return remote.(Renewer).RenewTrack(t.Context(), "7-1", "http://yoru/1.vtt?v=2") == nil
+	})
+}
+
 func TestAChromecastTakenByAnotherAppIsLeft(t *testing.T) {
 	f := newFakeCast(t)
 	remote := Play(f.device(), two[:1], nil)
@@ -256,12 +340,56 @@ func TestAChromecastIsPickedUpAgainAfterTheLineDrops(t *testing.T) {
 	}
 }
 
+func TestAChromecastThatStoppedDuringADropoutIsLeft(t *testing.T) {
+	f := newFakeCast(t)
+	remote := Play(f.device(), two[:1], nil)
+	defer remote.Leave()
+	until(t, "playing", func() bool { return remote.State().Phase == Playing })
+	f.mu.Lock()
+	f.idle = true
+	f.mu.Unlock()
+	f.cut()
+	until(t, "left", func() bool { return remote.State().Phase == Left })
+	if at := remote.State().At; at != 60 {
+		t.Errorf("the place is %v, want the last one the TV told", at)
+	}
+}
+
+func TestAStopThatNeverArrivedKeepsTheEpisodeGoing(t *testing.T) {
+	f := newFakeCast(t)
+	remote := Play(f.device(), two[:1], nil)
+	defer remote.Leave()
+	until(t, "playing", func() bool { return remote.State().Phase == Playing })
+	f.mu.Lock()
+	f.deaf = true
+	f.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := remote.Stop(ctx); err == nil || remote.State().Phase.Over() {
+		t.Errorf("stop = %v, %+v", err, remote.State())
+	}
+}
+
+func TestThePlaceWaitsForASilentTV(t *testing.T) {
+	now := time.Now()
+	s := &shown{state: State{Phase: Playing, At: 300, Length: 1400}, asOf: now.Add(-time.Hour), heard: now.Add(-time.Hour)}
+	if at := s.State().At; at != 300+guessesFor.Seconds() {
+		t.Errorf("after an hour asleep the place is %v", at)
+	}
+	if at := s.State().At; at != 300+guessesFor.Seconds() {
+		t.Errorf("it went on to %v", at)
+	}
+}
+
 func TestAChromecastThatIsOffIsGone(t *testing.T) {
 	f := newFakeCast(t)
 	device := f.device()
 	f.listener.Close()
 	remote := Play(device, two[:1], nil)
 	until(t, "failed", func() bool { return remote.State().Phase == Failed })
+	if now := remote.State(); !strings.HasPrefix(now.Problem, "The TV can't be reached. ") || now.Why == "" {
+		t.Errorf("it says %q because of %q", now.Problem, now.Why)
+	}
 	if err := remote.Seek(t.Context(), 4); !errors.Is(err, errNotYet) {
 		t.Errorf("seek = %v", err)
 	}

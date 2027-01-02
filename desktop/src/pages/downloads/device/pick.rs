@@ -7,7 +7,7 @@ use crate::look::{self, Words, u};
 use crate::parts::button::{button, icon_button};
 use crate::parts::layers::{self, Question};
 use crate::parts::settle::arrives;
-use crate::parts::{Space, below, toast};
+use crate::parts::{Space, toast};
 use crate::rules::activity::size;
 use crate::rules::library::{count_of, grouped};
 use crate::state::saved::{self, Group, Key, Stored};
@@ -140,7 +140,7 @@ impl Device {
                 button("done-selecting", "Done").on_click(cx.listener(|device, _, _, cx| device.stop_picking(cx))),
             ))
             .test_support();
-        let under = 20. + below(cx) - RISES * (1. - part);
+        let under = 20. - RISES * (1. - part);
         let place = div().absolute().left_0().right_0().bottom(u(under)).opacity(part);
         Some(place.flex().justify_center().child(bar))
     }

@@ -31,6 +31,7 @@ const COUNT_FROM: f32 = 5.;
 const NEAR_THE_END: f64 = 120.;
 const ALIKE: i64 = 18;
 const RING_STEPS: usize = 48;
+const LOW: f32 = 440.;
 pub const STAYED: &str = "still-watching";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -328,7 +329,7 @@ impl Player {
                 .on_click(cx.listener(move |player, _, _, cx| player.alert(id, cx)))
                 .into_any_element()
         });
-        let alike = self.alike.as_ref().filter(|_| over.more_like_this).and_then(|alike| alike.data(cx));
+        let alike = self.alike.as_ref().filter(|_| over.more_like_this && tall >= LOW).and_then(|alike| alike.data(cx));
         let shows: Vec<_> = alike.map_or_else(Vec::new, |like| {
             new_to_you(&like.items).into_iter().take(3).map(|card| self.alike_card(card, covers, &look)).collect()
         });
@@ -346,7 +347,13 @@ impl Player {
             .child(div().small_words().text_color(look.muted).child(over.heading))
             .child(div().section_words().child(over.title))
             .children(over.note.map(|note| div().small_words().text_color(look.body).child(note)));
-        let choices = plan.is_some() || alert.is_some();
+        let again = core.tv().map(|tv| {
+            button("tv-again", format!("Play on {} again", tv.name))
+                .icon("tv")
+                .tall()
+                .on_click(self.on_core(|core, cx| core.again_on_tv(cx)))
+        });
+        let choices = plan.is_some() || alert.is_some() || again.is_some();
         self.end_box(over.heading.into(), 560., cx).child(
             div()
                 .p(u(24.))
@@ -357,7 +364,7 @@ impl Player {
                 .children(answers.words.map(|words| div().small_words().text_color(look.wait).child(words)))
                 .when(choices, |it| {
                     let row = div().pt(u(12.)).flex().flex_wrap().items_center().gap(u(8.));
-                    it.child(row.children(plan).children(alert))
+                    it.child(row.children(plan).children(alert).children(again))
                 })
                 .when(!shows.is_empty(), |it| {
                     it.child(div().pt(u(12.)).label_words().text_color(look.body).child("More like this"))

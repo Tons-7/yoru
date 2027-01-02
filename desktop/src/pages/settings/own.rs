@@ -16,6 +16,7 @@ const BROKEN: &str = concat!(
 pub const SIZE: &str = "yoru.size";
 pub const COVERS: &str = "yoru.covers";
 pub const MOTION: &str = "yoru.motion";
+pub const WALLPAPER: &str = "yoru.theme.wallpaper";
 pub const MENU: &str = "yoru.menu";
 pub const REST: &str = "yoru.info_card";
 pub const PLAYER_LEFT: &str = "yoru.player.as_left";
@@ -72,8 +73,8 @@ fn read(file: &Path) -> BTreeMap<String, String> {
 }
 
 fn set_aside(file: &Path) -> bool {
-    let whole = std::fs::read(file).ok().filter(|bytes| !bytes.is_empty());
-    let broken = whole.is_some_and(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).is_err());
+    let broken =
+        std::fs::read(file).is_ok_and(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).is_err());
     if broken && let Err(error) = std::fs::copy(file, file.with_extension("broken.json")) {
         eprintln!("the broken settings file couldn't be copied: {error}");
     }
@@ -84,9 +85,7 @@ fn write(file: &Path, kept: &BTreeMap<String, String>) -> std::io::Result<()> {
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    let part = file.with_extension("part");
-    std::fs::write(&part, serde_json::to_vec_pretty(kept)?)?;
-    std::fs::rename(&part, file)
+    crate::state::tabs::keep(file, &serde_json::to_string_pretty(kept)?)
 }
 
 pub fn install(cx: &mut App) -> Entity<Own> {
@@ -138,9 +137,7 @@ pub fn set(key: &str, value: &str, cx: &mut App) -> Result<(), SharedString> {
             return Err(concat!("There is no room for more settings on ", here!(), ".").into());
         }
         if own.file.as_deref().is_some_and(|file| write(file, &next).is_err()) {
-            return Err(
-                concat!(here!(This), "'s settings file couldn't be written. Check the drive's free space.").into()
-            );
+            return Err(concat!(here!(This), "'s settings file couldn't be written. Check its free space.").into());
         }
         own.kept = next;
         cx.notify();

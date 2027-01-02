@@ -210,9 +210,9 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for PageTabs<T> {
                             .overflow_x_scroll()
                             .restrict_scroll_to_axis()
                             .track_scroll(&scroll)
-                            .children(tabs),
+                            .children(tabs)
+                            .child(spot.mark(look.accent, 1.)),
                     )
-                    .child(spot.mark(look.accent, 1.))
                     .child(faded_ends(&scroll, look.page))
                     .child(glide.wheel())
                     .child(

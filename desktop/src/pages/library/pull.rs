@@ -91,7 +91,8 @@ impl Library {
         let at = self.inner(event.position);
         let room = self.room();
         let own = f32::from(event.position.y) - self.roll.over();
-        let inside = own >= 0. && own <= self.roll.room() * self.unit() && !(room..room + SIDE).contains(&at.0);
+        let edge = room + self.space.map_or(SIDE, |(space, _)| space.class.side());
+        let inside = own >= 0. && own <= self.roll.room() * self.unit() && !(edge - SIDE..edge).contains(&at.0);
         if !inside || self.roll.lines.is_empty() || layers::any(window, cx) {
             return;
         }

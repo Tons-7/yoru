@@ -72,7 +72,7 @@ func tunnelHarness(t *testing.T, mode string) *harness {
 func TestARoomKeepsThePlaceItWasOpenedAt(t *testing.T) {
 	h := tunnelHarness(t, "slow")
 	asked := nowMillis()
-	code, body := h.call(t, "POST", "/api/together", `{"animeId":7,"episode":1,"infoHash":"h","playing":true,"position":100}`)
+	code, body := h.call(t, "POST", "/api/together", `{"animeId":7,"episode":1,"infoHash":"`+madeHash("h")+`","playing":true,"position":100}`)
 	if code != http.StatusOK {
 		t.Fatalf("%d %v", code, body)
 	}
@@ -88,7 +88,7 @@ func TestARoomKeepsThePlaceItWasOpenedAt(t *testing.T) {
 
 func TestAFailedTunnelIsSaidInPlainWords(t *testing.T) {
 	h := tunnelHarness(t, "fail")
-	code, body := h.call(t, "POST", "/api/together", `{"animeId":7,"episode":1,"infoHash":"h"}`)
+	code, body := h.call(t, "POST", "/api/together", `{"animeId":7,"episode":1,"infoHash":"`+madeHash("h")+`"}`)
 	if code != http.StatusBadGateway || body["error"] != "Couldn't open the room to the internet. Check the connection and try again." {
 		t.Errorf("%d %v", code, body)
 	}
@@ -247,7 +247,7 @@ func TestADenialStopsCountingAfterADay(t *testing.T) {
 func TestTheWaitingPageMovesOnWithoutItsCookie(t *testing.T) {
 	h := approvalHarness(t, approvalOnce)
 	page, _ := io.ReadAll(newDevice(t, h).get("/?token=s3cret", true).Body)
-	if !strings.Contains(string(page), `if(s!=='pending')location.reload()`) {
+	if !strings.Contains(string(page), `if(!(s!=='pending'))return`) {
 		t.Errorf("the page only reloads for a known answer: %s", page[bytes.Index(page, []byte("<script>")):])
 	}
 	status := func() string {
@@ -587,8 +587,8 @@ func TestEveryDayOfTheWeekIsThereWhereClocksChangeAtMidnight(t *testing.T) {
 	}
 }
 
-func TestADayThatFailedToLoadIsMarked(t *testing.T) {
-	start := midnightIn(time.Now(), time.UTC).Unix()
+func TestDaysThatFailedToLoadAreMarked(t *testing.T) {
+	start := scheduleBlockStart()
 	const day = 24 * 3600
 	h := newHarness(t, config.Config{}, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -596,19 +596,19 @@ func TestADayThatFailedToLoadIsMarked(t *testing.T) {
 			Variables struct{ Start, End int64 } `json:"variables"`
 		}
 		json.Unmarshal(body, &q)
-		if at := start + day + day/2; strings.Contains(string(body), "airingSchedules") && q.Variables.Start < at && at < q.Variables.End {
+		if at := start + 5*day; strings.Contains(string(body), "airingSchedules") && q.Variables.Start < at && at < q.Variables.End {
 			aniListDown(w, r)
 			return
 		}
 		io.WriteString(w, `{"data":{"Page":{"pageInfo":{"hasNextPage":false},"airingSchedules":[],"media":[]}}}`)
 	})
-	code, body := h.call(t, "GET", "/api/schedule?group=day&tz=0&days=3&start="+strconv.FormatInt(start, 10), "")
+	code, body := h.call(t, "GET", "/api/schedule?group=day&tz=0&days=7&start="+strconv.FormatInt(start, 10), "")
 	days, _ := body["days"].([]any)
-	if code != http.StatusOK || len(days) != 3 {
+	if code != http.StatusOK || len(days) != 7 {
 		t.Fatalf("%d %v", code, body)
 	}
 	for i, d := range days {
-		if missing := d.(map[string]any)["missing"] == true; missing != (i == 1) {
+		if missing := d.(map[string]any)["missing"] == true; missing != (i >= 4) {
 			t.Errorf("day %d: missing %v", i, missing)
 		}
 	}

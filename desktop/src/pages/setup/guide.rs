@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use crate::parts::on_phone;
 use crate::rules::activity::size;
 use crate::rules::options::Facts;
 use crate::server::devices::Firewall;
@@ -14,6 +15,7 @@ pub const GB: i64 = 1 << 30;
 const FIRST_PICKS: &str = "player,ffmpeg,motion,flyhigh,cloudflared";
 pub const PLAYER: &str = "player";
 const ORDER: [&str; 7] = [PLAYER, "ffmpeg", "motion", "flyhigh", "cloudflared", "mpv", "anime4k"];
+const NO_USE_ON_A_PHONE: [&str; 5] = ["ffmpeg", "flyhigh", "cloudflared", "mpv", "anime4k"];
 
 pub struct Named {
     pub title: &'static str,
@@ -81,8 +83,8 @@ pub const NAMES: [Choice; 2] = [
 ];
 
 pub const AFTER: [Choice; 3] = [
-    choice("off", "Keep it", "Stays until space is needed", "It stays until space is needed."),
-    choice("keep2", "After two more", "Deleted two episodes later", "Deleted once two more are watched."),
+    choice("off", "Leave it", "Stays until space is needed", "It stays until space is needed."),
+    choice("keep2", "After two", "Deleted two episodes later", "Deleted once two more are watched."),
     choice("now", "Right away", "Deleted once watched", "Deleted right after watching."),
 ];
 
@@ -101,7 +103,24 @@ pub fn progress<'a>(setup: &'a Setup, part: &str) -> Option<&'a Install> {
 pub fn parts(setup: &Setup) -> Vec<&Component> {
     let known = ORDER.iter().filter_map(|name| setup.components.iter().find(|part| part.name == *name));
     let others = setup.components.iter().filter(|part| part.name != "engine" && !ORDER.contains(&part.name.as_str()));
-    known.chain(others).collect()
+    let fits = |part: &&Component| !cfg!(target_os = "android") || !NO_USE_ON_A_PHONE.contains(&part.name.as_str());
+    known.chain(others).filter(fits).collect()
+}
+
+fn megabytes(size: &str) -> Option<f64> {
+    let (number, unit) = size.trim().split_once(' ')?;
+    let number: f64 = number.parse().ok()?;
+    match unit {
+        "MB" => Some(number),
+        "GB" => Some(number * 1024.),
+        _ => None,
+    }
+}
+
+fn weight(setup: &Setup, names: &[String]) -> Option<String> {
+    let sizes = setup.components.iter().filter(|part| names.contains(&part.name)).map(|part| megabytes(&part.size));
+    let all = sizes.sum::<Option<f64>>()?;
+    Some(format!("about {} MB", all.round()))
 }
 
 pub fn words_of(list: &str) -> BTreeSet<String> {
@@ -183,6 +202,7 @@ pub fn name(step: Step) -> &'static str {
         Step::Account => "Your list",
         Step::Watching => "Watching",
         Step::Storage => "Storage",
+        Step::Computer if on_phone() => "Alerts",
         Step::Computer => here!(This),
         Step::Done => "Done",
     }
@@ -262,7 +282,22 @@ fn storage(facts: &Facts, passed: bool) -> Note {
     Note { done: passed, value: room, about: kept.into(), warn: None }
 }
 
+fn phone(facts: &Facts, passed: bool) -> Note {
+    let alerts = match value(facts, "notify.enabled") {
+        "false" => "No alerts for new episodes",
+        _ => "Tells you about new episodes",
+    };
+    let data = match value(facts, "downloads.on_mobile_data") {
+        "continue" => "Downloads use mobile data too",
+        _ => "Downloads wait for Wi-Fi",
+    };
+    Note { done: passed, value: alerts.into(), about: data.into(), warn: None }
+}
+
 fn computer(facts: &Facts, passed: bool) -> Note {
+    if on_phone() {
+        return phone(facts, passed);
+    }
     let here = facts.startup.is_some_and(|startup| startup.on);
     let start = if here { "Starts when you sign in" } else { "Starts when you open it" };
     let stays = value(facts, "window.on_close") == "tray";
@@ -287,6 +322,11 @@ pub fn failed(setup: &Setup) -> Vec<&Component> {
         !part.present && progress(setup, &part.name).is_some_and(|it| it.stage == InstallStage::Failed)
     };
     parts(setup).into_iter().filter(failed).collect()
+}
+
+pub fn failed_others(setup: &Setup) -> Vec<String> {
+    let names = failed(setup).into_iter().map(|part| part.name.clone());
+    names.filter(|name| name != PLAYER).collect()
 }
 
 pub fn lost_player(setup: &Setup) -> bool {
@@ -333,15 +373,18 @@ pub fn ending(facts: &Facts) -> Ending {
 
 pub fn fetching(setup: &Setup, picks: &BTreeSet<String>) -> String {
     let running = setup.progress.iter().filter(|it| moving(it.stage)).count();
-    let open = wanted(setup, picks).len();
-    match (open, running) {
+    let open = wanted(setup, picks);
+    let weight = weight(setup, &open).map(|weight| format!(" ({weight})")).unwrap_or_default();
+    match (open.len(), running) {
         (0, 0) if failed(setup).is_empty() && lost_player(setup) => {
             "Yoru's player is missing, so nothing can play yet.".into()
         }
         (0, 0) if failed(setup).is_empty() => "Yoru has the parts it needs.".into(),
         (0, 0) => "A part didn't download.".into(),
-        (0, running) => format!("Yoru is fetching {}.", many(running, "part")),
-        (open, _) => format!("Yoru fetches {} while you go on.", many(open, "part")),
+        (0, running) => format!("Yoru is downloading {}.", many(running, "part")),
+        (open, _) => {
+            format!("Yoru downloads {} for playing and sharing{weight} while you go on.", many(open, "part"))
+        }
     }
 }
 
@@ -391,13 +434,18 @@ mod tests {
         let mut setup = fresh();
         assert_eq!(names(&parts(&setup)), ["ffmpeg", "cloudflared", "mpv", "anime4k", "newer"]);
         assert_eq!(wanted(&setup, &picks("")), ["ffmpeg", "cloudflared"]);
-        assert_eq!(fetching(&setup, &picks("")), "Yoru fetches 2 parts while you go on.");
+        let words = fetching(&setup, &picks(""));
+        assert_eq!(words, "Yoru downloads 2 parts for playing and sharing while you go on.");
+        let sized = |name: &str, size: &str| Component { size: size.into(), ..part(name, false, "") };
+        let heavy = Setup { components: vec![sized("ffmpeg", "72 MB"), sized(PLAYER, "85 MB")], ..Setup::default() };
+        assert!(fetching(&heavy, &picks("")).contains("2 parts for playing and sharing (about 157 MB) while"));
         setup.progress.push(fetched("ffmpeg", InstallStage::Downloading));
         assert_eq!(wanted(&setup, &picks("")), ["cloudflared"]);
-        assert_eq!(fetching(&setup, &picks("-")), "Yoru is fetching 1 part.");
+        assert_eq!(fetching(&setup, &picks("-")), "Yoru is downloading 1 part.");
         setup.progress[0].stage = InstallStage::Failed;
         assert_eq!(wanted(&setup, &picks("")), ["ffmpeg", "cloudflared"]);
         assert_eq!(fetching(&setup, &picks("-")), "A part didn't download.");
+        assert_eq!(failed_others(&setup), ["ffmpeg"]);
     }
 
     #[test]

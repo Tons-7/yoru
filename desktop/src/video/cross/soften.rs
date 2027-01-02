@@ -187,7 +187,7 @@ impl Softener {
         into.map_async(wgpu::MapMode::Read, .., move |read| {
             let _ = tell.send(read);
         });
-        gpu.device.poll(wgpu::PollType::Wait { submission_index: sent, timeout: Some(LONGEST_READ) })?;
+        gpu.poll(wgpu::PollType::Wait { submission_index: sent, timeout: Some(LONGEST_READ) })?;
         done.recv_timeout(LONGEST_READ).context("the light of the picture didn't arrive")??;
         let held = into.get_mapped_range(..)?;
         let mut grid = [[0; 3]; CELLS];

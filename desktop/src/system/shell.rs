@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -29,6 +30,7 @@ pub enum Near {
 pub struct Playing {
     pub open: bool,
     pub playing: bool,
+    pub elsewhere: bool,
     pub at: f64,
     pub length: f64,
     pub speed: f64,
@@ -54,10 +56,12 @@ pub struct Shell {
     pub alerts: fn() -> bool,
     pub alerts_blocked: fn() -> bool,
     pub alert_settings: fn(),
+    pub app_settings: fn(),
     pub alert: fn(&Alert),
     pub unalert: fn(&str),
     pub push: fn(&str),
     pub hand_over: fn(bool, &str, &str),
+    pub save: fn(&Path),
     pub serve: fn(),
 }
 
@@ -156,6 +160,10 @@ pub fn play_elsewhere(link: &str, title: &str) {
     if let Some(shell) = get() {
         (shell.hand_over)(true, link, title);
     }
+}
+
+pub fn save(path: &Path) -> bool {
+    get().inspect(|shell| (shell.save)(path)).is_some()
 }
 
 pub fn share(link: &str, title: &str) {

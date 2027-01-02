@@ -6,6 +6,7 @@ use serde::Deserialize;
 use super::panels::desk::this_one;
 use crate::rules::downloads::span;
 use crate::rules::episodes as list;
+use crate::rules::library::clock_time;
 use crate::rules::skipping::first_or_last;
 use crate::rules::watching;
 use crate::server::episodes::Episodes;
@@ -219,6 +220,10 @@ pub fn file_of(session: &Session) -> String {
 
 pub fn trouble_words(played: bool) -> &'static str {
     if played { STARTED } else { NOT_STARTED }
+}
+
+pub fn stops_early(at: f64, length: f64) -> String {
+    format!("This file stops early, at {} of {}. It may be incomplete.", clock_time(at), clock_time(length))
 }
 
 pub fn stays_over(to: f64, length: f64) -> bool {

@@ -1,12 +1,14 @@
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, ClickEvent, Context, Hsla, Pixels, Role, SharedString, Window, div};
+use gpui::{AnyElement, Bounds, ClickEvent, Context, Hsla, MouseButton, Pixels, Role, SharedString, Window, div};
 use gpui_kit::TestSupportExt as _;
 
 use super::Frame;
 use super::bar::measured;
+use crate::actions::opens_menu;
 use crate::images::picture;
 use crate::look::{self, Class, Look, Words, u};
 use crate::nav;
@@ -25,6 +27,7 @@ const TIGHT: f32 = 190.;
 #[derive(Clone)]
 struct Dragged {
     id: u64,
+    from: usize,
     title: SharedString,
 }
 
@@ -63,8 +66,8 @@ fn tab_menu(id: u64, pinned: bool, alone: bool) -> Vec<Item> {
     };
     let mut items = vec![
         pin,
-        act("Duplicate", |tabs, id| {
-            tabs.duplicate(id);
+        Item::run("Duplicate", move |window, cx| {
+            nav::one_more(window, cx, |tabs| tabs.duplicate(id));
         })
         .icon("copy"),
         act("Move left", |tabs, id| {
@@ -115,10 +118,15 @@ impl Frame {
         let (id, pinned) = (tab.id, tab.pinned());
         let title = SharedString::from(tab.entry().title());
         let place: Rc<Cell<Bounds<Pixels>>> = Rc::default();
-        let under = place.clone();
-        let (ink, words) = if open { (look.accent_text, look.text) } else { (look.muted, look.muted) };
-        let (fill, over) = (look.control, look.hover_row);
-        let dragged = Dragged { id, title: title.clone() };
+        let (under, below) = (place.clone(), place.clone());
+        let strong = open && look.plain;
+        let (ink, words) = match open {
+            _ if strong => (look.on_accent, look.on_accent),
+            true => (look.accent_text, look.text),
+            false => (look.muted, look.muted),
+        };
+        let (fill, over) = (if strong { look.accent } else { look.control }, look.hover_row);
+        let dragged = Dragged { id, from: at, title: title.clone() };
         let edge = look.accent_text;
         let tucked = tight && !open;
         let group = SharedString::from(format!("tab-{id}"));
@@ -156,12 +164,24 @@ impl Frame {
             .on_aux_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
                 if event.is_middle_click() {
                     nav::tabs(window, cx, |tabs| tabs.close(id));
-                } else {
-                    layers::menu("", tab_menu(id, pinned, alone), At::Under(under.get()), window, cx);
                 }
             }))
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                cx.stop_propagation();
+                layers::menu("", tab_menu(id, pinned, alone), At::Under(under.get()), window, cx);
+            })
+            .on_key_down(move |event, window, cx| {
+                if opens_menu(&event.keystroke) {
+                    cx.stop_propagation();
+                    layers::menu("", tab_menu(id, pinned, alone), At::Under(below.get()), window, cx);
+                }
+            })
             .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| Ghost(dragged.title.clone())))
-            .drag_over::<Dragged>(move |it, _, _, _| it.border_l_2().border_color(edge))
+            .drag_over::<Dragged>(move |it, dragged, _, _| match dragged.from.cmp(&at) {
+                Ordering::Less => it.border_r_2().border_color(edge),
+                Ordering::Equal => it,
+                Ordering::Greater => it.border_l_2().border_color(edge),
+            })
             .on_drop(cx.listener(move |_, dragged: &Dragged, window, cx| {
                 nav::tabs(window, cx, |tabs| tabs.move_to(dragged.id, at));
             }))
@@ -196,7 +216,7 @@ impl Frame {
                                 cx.stop_propagation();
                                 nav::tabs(window, cx, |tabs| tabs.close(id));
                             }))
-                            .child(icon("x").size(u(16.)).text_color(look.muted))
+                            .child(icon("x").size(u(16.)).text_color(if strong { look.on_accent } else { look.muted }))
                             .test_support(),
                     )
             })
@@ -204,7 +224,7 @@ impl Frame {
             .into_any_element()
     }
 
-    pub fn tab_row(&self, class: Class, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub fn tab_row(&self, class: Class, close: bool, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let yoru = nav::yoru(cx);
         let (list, open) = {
             let tabs = yoru.read(cx).tabs(self.id);
@@ -213,6 +233,7 @@ impl Frame {
         let place: Rc<Cell<Bounds<Pixels>>> = Rc::default();
         let under = place.clone();
         let every = move |list: Vec<Tab>| {
+            let pinned = list.iter().any(|tab| tab.id == open && tab.pinned());
             let items: Vec<Item> = list
                 .into_iter()
                 .map(|tab| {
@@ -227,6 +248,7 @@ impl Frame {
             let several = items.len() > 1;
             let mut items = items;
             items.push(Item::line());
+            items.extend(tab_menu(open, pinned, true).into_iter().take(2));
             items.push(
                 Item::run("Close this tab", move |window, cx| {
                     nav::tabs(window, cx, |tabs| tabs.close(open));
@@ -243,11 +265,13 @@ impl Frame {
         };
         let all = list.clone();
         if matches!(class, Class::S | Class::M) {
+            let count = list.len();
+            let words = if close { count.to_string() } else { format!("{count} tabs") };
             return div()
                 .relative()
                 .occlude()
                 .child(measured(&place))
-                .child(button("tabs", format!("{} tabs", list.len())).plain().after("chevron-down").on_click(
+                .child(button("tabs", words).name(format!("{count} tabs")).plain().after("chevron-down").on_click(
                     move |_, window, cx| {
                         layers::menu("Tabs", every(all.clone()), At::Under(under.get()), window, cx);
                     },

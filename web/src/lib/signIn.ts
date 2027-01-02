@@ -9,6 +9,8 @@ export function useSignInProblem(tracker: Tracker): string | null {
       return `Yoru wasn't allowed on ${tracker.name}. Connect again and press Allow.`
     case 'expired':
       return 'That sign-in ran out before it finished. Connect again.'
+    case 'away':
+      return `${tracker.name} isn't answering right now. Connect again in a minute.`
     default:
       return `${tracker.name} refused the sign-in. Check that the keys are right, then connect again.`
   }

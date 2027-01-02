@@ -9,7 +9,7 @@ use super::moves::Stop;
 use super::{COLUMNS, Library, sift};
 use crate::actions::{self, Action, Focus, Show, Thing, about, list_panel};
 use crate::look::{self, Class, Look, Words, u};
-use crate::parts::button::button;
+use crate::parts::button::{Button, button};
 use crate::parts::layers::{self, At};
 use crate::parts::menu::Item;
 use crate::parts::rows::{Press, table_row};
@@ -22,6 +22,7 @@ use crate::state::store::Look as Seen;
 pub const HEADER: f32 = 40.;
 const COVER: f32 = 32.;
 const TICK: f32 = 24.;
+const PLUS: f32 = 52.;
 const WIDE_FROM: f32 = 1500.;
 const NONE: &str = "·";
 
@@ -55,6 +56,25 @@ impl Render for Carried {
 
 fn season_words(season: Option<&str>) -> &'static str {
     SEASONS.iter().find(|(value, _)| Some(*value) == season).map_or(NONE, |(_, words)| words)
+}
+
+fn plus_one(show: &Shelved, told: &Progress, cx: &Context<Library>) -> Option<Button> {
+    let (page, thing) = (cx.weak_entity(), Thing::Show(Show::from(show)));
+    told.plus_one_hint().map(|hint| {
+        let off = told.next.is_none().then(|| SharedString::from(hint.clone()));
+        button("plus-one", "+1").plain().name(format!("{hint}, {}", show.title)).tip(hint).off(off).on_click(
+            move |_, window, cx| {
+                cx.stop_propagation();
+                page.update(cx, |page, cx| page.hold_order(cx)).ok();
+                actions::run(Action::Watched, &thing, window, cx);
+            },
+        )
+    })
+}
+
+fn short_note(season: &str, count: &str, score: i64) -> String {
+    let score = if score > 0 { format!("★ {}", score_text(score)) } else { String::new() };
+    [season, count, &score].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 fn or_none(words: String) -> String {
@@ -154,7 +174,7 @@ impl Library {
         };
         let ink = if sorted { look.text } else { look.muted };
         let (over, line) = (look.control, look.accent);
-        let page = cx.weak_entity();
+        let (page, columns) = (cx.weak_entity(), self.own_columns());
         let grip = width.is_some().then(|| {
             div()
                 .id("width")
@@ -214,11 +234,11 @@ impl Library {
                     layers::menu(col.name(), items, At::Point(event.position), window, cx);
                 }),
             )
-            .drag_over::<Moving>(
-                move |cell, moving, _, _| {
-                    if moving.0 == col { cell } else { cell.border_l_2().border_color(line) }
-                },
-            )
+            .drag_over::<Moving>(move |cell, moving, _, _| match moving.0 {
+                own if own == col => cell,
+                own if columns.lands_after(own, col) => cell.border_r_2().border_color(line),
+                _ => cell.border_l_2().border_color(line),
+            })
             .on_drop(move |moving: &Moving, _, cx| {
                 page.update(cx, |page, cx| page.keep_columns(|own| own.put(moving.0, col), cx)).ok();
             })
@@ -348,21 +368,10 @@ impl Library {
     }
 
     fn progress_cell(&self, show: &Shelved, told: &Progress, cx: &Context<Self>) -> AnyElement {
-        let page = cx.weak_entity();
         let look = look::of(cx).clone();
         let ink = if told.done { look.good_mark } else { look.accent };
         let share = (told.percent / 100.).clamp(0., 1.) as f32;
-        let thing = Thing::Show(Show::from(show));
-        let plus = told.plus_one_hint().map(|hint| {
-            let off = told.next.is_none().then(|| SharedString::from(hint.clone()));
-            button("plus-one", "+1").plain().name(format!("{hint}, {}", show.title)).tip(hint).off(off).on_click(
-                move |_, window, cx| {
-                    cx.stop_propagation();
-                    page.update(cx, |page, cx| page.hold_order(cx)).ok();
-                    actions::run(Action::Watched, &thing, window, cx);
-                },
-            )
-        });
+        let plus = plus_one(show, told, cx);
         div()
             .w_full()
             .flex()
@@ -392,6 +401,12 @@ impl Library {
         let menu = thing.clone();
         let picked = self.picked.on.then(|| self.picked.has(&id));
         let page = cx.weak_entity();
+        let columns = self.shown_columns();
+        let season = name.season.unwrap_or_default();
+        let note = match columns.is_empty() {
+            true => short_note(&season, &told.count(show), show.score),
+            false => season.to_string(),
+        };
         let mut row = table_row(("show", id as u64), name.name, move |press, window, cx| match press {
             Press::Row(held) => {
                 page.update(cx, |page, cx| page.press(id, held, window, cx)).ok();
@@ -403,12 +418,15 @@ impl Library {
             }
             _ => {}
         })
-        .note(name.season.unwrap_or_default())
+        .note(note)
         .cover(show.cover.clone().map(SharedString::from))
         .picked(picked);
         let here = self.at == Some(Stop::Show(id)) && self.by_keys;
         let ring = here.then(|| div().absolute().inset_0().rounded(u(10.)).shadow(ring_inside(look::of(cx))));
-        for (col, width) in self.shown_columns() {
+        if let Some(plus) = plus_one(show, &told, cx).filter(|_| columns.is_empty()) {
+            row = row.cell_with(PLUS, plus.into_any_element());
+        }
+        for (col, width) in columns {
             row = row.cell_with(width, self.cell(col, show, &told, clock, cx));
         }
         let aside = move |event: &ClickEvent, window: &mut Window, cx: &mut App| {

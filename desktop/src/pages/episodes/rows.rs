@@ -24,6 +24,7 @@ use crate::rules::choosing::{Choosing, Sweep};
 use crate::rules::episodes::{Act, Choice, Mark, Row};
 use crate::server::episodes::Episode;
 use crate::state::places::Watch;
+use crate::state::saved;
 
 const SLACK: f32 = 8.;
 const EDGE: f32 = 56.;
@@ -98,7 +99,7 @@ impl Episodes {
         let head = if top < self.grid.top { 0. } else { self.grid.top + GAP };
         let over = over + px((self.stick + head) * scale);
         let covered = match () {
-            () if self.picks.on => super::BAR_ROOM,
+            () if self.picks.on => self.bar_room(),
             () if self.beside => GAP,
             () => GAP + below(cx),
         };
@@ -190,6 +191,9 @@ impl Episodes {
         let mut looks = looks.unwrap_or_default();
         for look in &mut looks {
             let number = look.number;
+            if let Some(state) = saved::state((self.show, number), cx) {
+                look.on_device(&state);
+            }
             look.width = self.grid.column();
             look.sought = self.told.sought == Some(number);
             look.next = look.out && self.told.next == Some(number);
@@ -550,6 +554,8 @@ impl Episodes {
                     self.start_playing(number, window, cx);
                 }
             }
+            Press::Unveil if std::mem::take(&mut self.pulled) => return,
+            Press::Unveil => self.unveil(number, cx),
             Press::Tick => self.tick(number, window, cx),
             Press::Download => self.get(number, cx),
             Press::More(at) => self.menu(number, at, window, cx),
@@ -571,6 +577,11 @@ impl Episodes {
         cx.notify();
     }
 
+    pub(super) fn unveil(&mut self, number: i64, cx: &mut Context<Self>) {
+        (self.at, self.stop) = (Some(number), None);
+        kept::reveal(self.show, number, true, cx);
+    }
+
     pub(super) fn failed(&self, number: i64, again: Again, cx: &Context<Self>) -> Failed {
         let list = cx.entity().downgrade();
         Rc::new(move |words, cx| {
@@ -584,6 +595,9 @@ impl Episodes {
 
     pub(super) fn tick(&mut self, number: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mark) = self.row_of(number, cx, |row, _| row.mark.clone()) else { return };
+        if mark.watched && !self.is_out(number) {
+            return;
+        }
         self.wrong.remove(&number);
         self.at = Some(number);
         match &mark.ask {
@@ -606,6 +620,7 @@ impl Episodes {
 
     fn send_mark(&mut self, number: i64, watched: bool, cx: &mut Context<Self>) {
         let failed = self.failed(number, Again::Mark(watched), cx);
+        let failed: Failed = Rc::new(move |words, cx| failed(format!("Couldn't mark: {words}"), cx));
         doing::mark(self.show, number, watched, failed, cx);
     }
 
@@ -704,7 +719,11 @@ impl Episodes {
     }
 
     pub(super) fn stops_of(&self, number: i64, cx: &App) -> Vec<Stop> {
-        let look = |row: &Row, _: &Episode| EpisodeLook::of(row, None, !self.told.tile, self.size).stops();
+        let look = |row: &Row, _: &Episode| {
+            let mut look = EpisodeLook::of(row, None, !self.told.tile, self.size);
+            look.width = self.grid.column();
+            look.stops()
+        };
         self.row_of(number, cx, look).unwrap_or_default()
     }
 }

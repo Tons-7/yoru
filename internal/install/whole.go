@@ -43,10 +43,21 @@ func askVersion(program string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), answerWithin)
 	defer cancel()
 	out, err := proc.Hide(exec.CommandContext(ctx, program, "--version")).Output()
+	if ctx.Err() != nil {
+		return "", errNoAnswer
+	}
+	if ended, ok := errors.AsType[*exec.ExitError](err); ok {
+		if said, _, _ := strings.Cut(strings.TrimSpace(string(ended.Stderr)), "\n"); said != "" {
+			err = fmt.Errorf("%s: %w", strings.TrimSpace(said), err)
+		}
+	}
 	return strings.TrimSpace(string(out)), err
 }
 
-var appVersion = askVersion
+var (
+	appVersion = askVersion
+	AppRuns    = runsHere
+)
 
 var Starts = func(server, version string) error {
 	said, err := askVersion(server)
@@ -153,7 +164,7 @@ func freshStaging(root string) (string, error) {
 	return staging, os.MkdirAll(staging, 0o755)
 }
 
-func installBundle(archive, bundle, version string) error {
+func installBundle(archive, bundle, version string, ready func() error) error {
 	staging, err := freshStaging(filepath.Dir(bundle))
 	if err != nil {
 		return err
@@ -165,10 +176,13 @@ func installBundle(archive, bundle, version string) error {
 	}
 	inside := filepath.Join(fresh, "Contents", "MacOS")
 	if err := Starts(filepath.Join(inside, config.Name), version); err != nil {
-		return Unpacking{err}
+		return judged(err)
 	}
-	if err := runsHere(filepath.Join(inside, config.DesktopName), version); err != nil {
-		return Unpacking{err}
+	if err := AppRuns(filepath.Join(inside, config.DesktopName), version); err != nil {
+		return judged(err)
+	}
+	if err := ready(); err != nil {
+		return err
 	}
 	if err := trade(bundle, fresh); err != nil {
 		return err
@@ -225,7 +239,7 @@ var tellTheMac = func(bundle string) {
 	exec.CommandContext(ctx, register, "-f", bundle).Run()
 }
 
-func installFolder(archive, exe, version string) error {
+func installFolder(archive, exe, version string, ready func() error) error {
 	dir := filepath.Dir(exe)
 	staging, err := freshStaging(dir)
 	if err != nil {
@@ -237,14 +251,15 @@ func installFolder(archive, exe, version string) error {
 	}
 	server := filepath.Join(staging, config.Name)
 	if err := Starts(server, version); err != nil {
-		return Unpacking{err}
+		return judged(err)
 	}
 	var names []string
+	os.Remove(leftOutMark(exe))
 	if fits := fitsIn(exe, staging, version); fits != nil {
 		if hasApp(exe) {
-			return Unpacking{fits}
+			return judged(fits)
 		}
-		fmt.Fprintln(os.Stderr, "yoru: only the server is updated;", fits)
+		os.WriteFile(leftOutMark(exe), []byte(fits.Error()), 0o644)
 	} else {
 		for _, name := range slices.Concat(folderParts, fileParts) {
 			if stampOf(filepath.Join(staging, name)) != "" {
@@ -264,7 +279,7 @@ func installFolder(archive, exe, version string) error {
 		dropNew(exe, names)
 		return err
 	}
-	return takeIn(exe, names)
+	return takeIn(exe, names, ready)
 }
 
 func fitsIn(exe, staging, version string) error {
@@ -278,5 +293,5 @@ func fitsIn(exe, staging, version string) error {
 			}
 		}
 	}
-	return runsHere(filepath.Join(staging, config.DesktopName), version)
+	return AppRuns(filepath.Join(staging, config.DesktopName), version)
 }

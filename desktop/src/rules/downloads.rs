@@ -8,7 +8,7 @@ use crate::server::schedule::Held as Hold;
 
 use super::activity::{
     Clock, SpeedUnit, capital, episode_count, grouped, joined, place_word, rounded, size, size_of, speed, time_left,
-    when,
+    total_speed, when,
 };
 
 const STILL_AFTER: i64 = 10_000;
@@ -862,8 +862,8 @@ impl Tidy {
     pub fn note(self) -> &'static str {
         match self.mode {
             Remove::Now => "Deleted right after watching",
-            Remove::KeepTwo => "Deleted once two more are watched, or when the budget is full",
-            _ => "Cleared when the budget is full",
+            Remove::KeepTwo => "Deleted once two more are watched, or when the room is full",
+            _ => "Cleared when the room is full",
         }
     }
 }
@@ -1381,14 +1381,6 @@ impl Scene<'_> {
         self.saved.map_or(OnDevice::No, |saved| saved.state(row))
     }
 
-    fn holds_place(&self, row: &Row) -> bool {
-        let waits = |key: &String| {
-            let pending = |wish: &&Queued| wish.state == QueueState::Pending;
-            self.queue.iter().filter(pending).any(|wish| wish.anime_id == row.anime_id && wish.ep_key == *key)
-        };
-        !row.episodes.is_empty() && row.episodes.iter().all(waits)
-    }
-
     fn changing_to(&self, row: &Row) -> String {
         let other = |wish: &&Queued| {
             wish.anime_id == row.anime_id
@@ -1415,6 +1407,7 @@ pub enum Act {
     ShowTitle,
     HideTitle,
     DownloadNow,
+    MoveToTop,
     MoveUp,
     MoveDown,
     MoveToBottom,
@@ -1496,14 +1489,14 @@ fn title_choice(look: Option<&Look>) -> Option<Choice> {
     })
 }
 
-fn line_choices(position: usize, scene: &Scene) -> Vec<Choice> {
-    let last = position >= line_length(scene.line);
-    let mut choices = Vec::new();
-    if !scene.searching {
-        choices.push(Choice::new(Act::MoveUp, "Move up").disabled(position <= 1).divider(true));
+fn line_choices(position: usize, length: usize, searching: bool) -> Vec<Choice> {
+    let (first, last) = (position <= 1, position >= length);
+    let mut choices = vec![Choice::new(Act::MoveToTop, "Move to top").disabled(first).divider(true)];
+    if !searching {
+        choices.push(Choice::new(Act::MoveUp, "Move up").disabled(first));
         choices.push(Choice::new(Act::MoveDown, "Move down").disabled(last));
     }
-    choices.push(Choice::new(Act::MoveToBottom, "Move to bottom").disabled(last).divider(scene.searching));
+    choices.push(Choice::new(Act::MoveToBottom, "Move to bottom").disabled(last));
     choices
 }
 
@@ -1562,9 +1555,12 @@ fn progress_words(row: &Row, held: bool, next: bool, readied: &str) -> String {
     if row.unanswered() {
         return said("Looking for people sharing this release");
     }
+    joined(["Downloading".into(), percent, left_words(row)], " · ")
+}
+
+fn left_words(row: &Row) -> String {
     let missing = row.total_bytes as f64 - row.bytes_on_disk as f64;
-    let left = when(row.mbps != 0., || time_left(missing / (row.mbps * 1_000_000. / 8.)));
-    joined(["Downloading".into(), percent, left], " · ")
+    when(!row.paused && row.mbps != 0., || time_left(missing / (row.mbps * 1_000_000. / 8.)))
 }
 
 fn traffic(row: &Row, unit: SpeedUnit) -> [String; 3] {
@@ -1583,11 +1579,19 @@ fn keep_choice(row: &Row, scene: &Scene) -> Choice {
     let all = format!("all {} episodes", row.episodes.len());
     if row.kept {
         let what = if many { &all } else { "it" };
-        let hint = format!("Kept until {until}. Click to stop keeping {what}.");
+        let hint = format!("Kept until {until}. Press to stop keeping {what}.");
         return Choice::new(Act::StopKeeping, "Stop keeping").hint(hint);
     }
     let what = when(many, || format!(" {all}"));
     Choice::new(Act::Keep, "Keep").hint(format!("Keep{what} until {until}."))
+}
+
+fn holds_place(queue: &[Queued], row: &Row) -> bool {
+    let waits = |key: &String| {
+        let pending = |wish: &&Queued| wish.state == QueueState::Pending;
+        queue.iter().filter(pending).any(|wish| wish.anime_id == row.anime_id && wish.ep_key == *key)
+    };
+    !row.episodes.is_empty() && row.episodes.iter().all(waits)
 }
 
 fn pause_choice(row: &Row, held: bool) -> Choice {
@@ -1630,7 +1634,7 @@ pub fn download_card(row: &Row, position: Option<usize>, next: bool, nested: Nes
     let facts = row.release_facts();
     let episode = capital(&row.episode_words());
     let unfinished = !row.finished();
-    let held = scene.holds_place(row);
+    let held = holds_place(scene.queue, row);
     let on_device = scene.on_device(row);
     let first = row.first_episode();
     let retry = retry_note(row.wish.as_ref(), scene.stopped, scene.clock);
@@ -1701,7 +1705,9 @@ pub fn download_card(row: &Row, position: Option<usize>, next: bool, nested: Nes
     menu.extend(changeable.then(|| Choice::new(Act::ChangeRelease, "Change release")));
     menu.extend(device_choice(std::slice::from_ref(row), scene));
     menu.extend(title_choice(look.as_ref()));
-    menu.extend(in_line.into_iter().flat_map(|position| line_choices(position, scene)));
+    menu.extend(
+        in_line.into_iter().flat_map(|position| line_choices(position, line_length(scene.line), scene.searching)),
+    );
     menu.push(
         Choice { hint: String::new(), ..keep_choice(row, scene) }.divider(row.wish.is_some() && position.is_some()),
     );
@@ -1768,7 +1774,9 @@ fn wish_card(wish: &Queued, got: Option<&Row>, position: Option<usize>, scene: &
     });
     let hold = if paused { Choice::new(Act::Resume, "Resume") } else { Choice::new(Act::Pause, "Pause") };
     let mut menu: Vec<Choice> = in_line.map(|_| hold).into_iter().chain(title_choice(look.as_ref())).collect();
-    menu.extend(in_line.into_iter().flat_map(|position| line_choices(position, scene)));
+    menu.extend(
+        in_line.into_iter().flat_map(|position| line_choices(position, line_length(scene.line), scene.searching)),
+    );
     Card {
         name: format!("{title} episode {}", wish.episode),
         episode: format!("Episode {}", wish.episode),
@@ -1818,7 +1826,7 @@ pub fn show_card(show: &Show, scene: &Scene) -> Card {
     let saved = show.rows.iter().all(|row| scene.on_device(row) == OnDevice::Saved);
     let removable: Vec<&Row> = show.rows.iter().filter(|row| !row.pinned).collect();
     let (act, label, hint) = if all_kept {
-        (Act::StopKeeping, "Stop keeping all", "All kept. Click to stop keeping them".to_string())
+        (Act::StopKeeping, "Stop keeping all", "All kept. Press to stop keeping them".to_string())
     } else {
         let until = if scene.kept_too { "watched" } else { "you remove it" };
         (Act::Keep, "Keep all", format!("Keep every episode until {until}"))
@@ -1969,7 +1977,7 @@ impl<'a> Picked<'a> {
 
     pub fn bar(&self, asking: bool) -> (String, String) {
         let rows = || self.rows.iter().copied();
-        pick_bar(episodes_in(rows()), self.not_shown, size_in(rows()), "the PC", asking)
+        pick_bar(episodes_in(rows()), self.not_shown, size_in(rows()), crate::here::the_pc(), asking)
     }
 }
 
@@ -2065,8 +2073,9 @@ pub fn put_back(wish: &Queued, line: &[Item]) -> Vec<PutBack> {
         }
     }];
     let wishes: Vec<&Queued> = line.iter().filter_map(Item::wish).collect();
-    let at = wishes.iter().position(|other| spot(other) == spot(wish));
-    if let Some(next) = at.and_then(|at| wishes.get(at + 1)) {
+    let after = wishes.iter().skip_while(|other| spot(other) != spot(wish)).skip(1);
+    let waits = |other: &&&Queued| matches!(other.state, QueueState::Pending | QueueState::Paused);
+    if let Some(next) = after.copied().find(|other| waits(&other)) {
         steps.push(PutBack::Before(Place { anime_id: next.anime_id, ep_key: next.ep_key.clone() }));
     }
     if wish.state == QueueState::Paused {
@@ -2185,6 +2194,7 @@ pub enum PanelLine {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelShow {
+    pub anime_id: i64,
     pub key: String,
     pub title: String,
     pub cover: Option<String>,
@@ -2229,19 +2239,20 @@ pub fn panel(sections: &Sections) -> Vec<PanelShow> {
     }
     let mut shows: Vec<PanelShow> = Vec::new();
     for line in lines {
-        let (key, title, cover) = match &line {
+        let (anime_id, key, title, cover) = match &line {
             PanelLine::Row(row) if row.anime_id == 0 || row.title.is_empty() => {
-                (format!("t-{}", row.info_hash), row.heading().to_string(), row.cover.clone())
+                (row.anime_id, format!("t-{}", row.info_hash), row.heading().to_string(), row.cover.clone())
             }
-            PanelLine::Row(row) => (format!("a-{}", row.anime_id), row.title.clone(), row.cover.clone()),
+            PanelLine::Row(row) => (row.anime_id, format!("a-{}", row.anime_id), row.title.clone(), row.cover.clone()),
             PanelLine::Wish { wish, .. } => {
-                (format!("a-{}", wish.anime_id), show_name(&wish.title, wish.anime_id), wish.cover.clone())
+                let title = show_name(&wish.title, wish.anime_id);
+                (wish.anime_id, format!("a-{}", wish.anime_id), title, wish.cover.clone())
             }
             PanelLine::Waiting(_) | PanelLine::Failed { .. } => continue,
         };
         match shows.iter_mut().find(|show| show.key == key) {
             Some(show) => show.lines.push(line),
-            None => shows.push(PanelShow { key, title, cover, lines: vec![line] }),
+            None => shows.push(PanelShow { anime_id, key, title, cover, lines: vec![line] }),
         }
     }
     shows.iter_mut().for_each(gather_waiting);
@@ -2307,13 +2318,44 @@ fn gather_waiting(show: &mut PanelShow) {
 }
 
 pub fn row_progress(row: &Row, unit: SpeedUnit, clock: Clock) -> String {
+    progress_parts(row, format!("{}%", whole_percent(row.percent)), unit, clock)
+}
+
+pub fn row_details(row: &Row, unit: SpeedUnit, clock: Clock) -> String {
+    capital(&progress_parts(row, left_words(row), unit, clock))
+}
+
+pub fn row_hold(row: &Row, queue: &[Queued]) -> Option<Choice> {
+    (!row.finished() && !row.checking).then(|| pause_choice(row, holds_place(queue, row)))
+}
+
+pub fn panel_counts(sections: &Sections, unit: SpeedUnit) -> String {
+    let some = |count: usize, what: &str| when(count > 0, || format!("{count} {what}"));
+    let in_line = |row: &&Row| row.waits_for_engine() || row.wish_state() == Some(QueueState::Pending);
+    let rows = sections.held.iter().filter(in_line).count();
+    let wishes = sections.waiting.iter().filter(|wish| wish.state != QueueState::Paused).count();
+    let paused = sections.held.len() - rows + sections.waiting.len() - wishes;
+    let mbps = total_speed(&sections.active);
+    joined(
+        [
+            some(sections.active.len() + sections.searching.len(), "downloading"),
+            some(rows + wishes, "waiting"),
+            some(paused, "paused"),
+            some(sections.failed.len(), "failed"),
+            when(mbps > 0., || speed(mbps, unit)),
+        ],
+        " · ",
+    )
+}
+
+fn progress_parts(row: &Row, lead: String, unit: SpeedUnit, clock: Clock) -> String {
     let waits = row.waits_for_engine();
     let readied = row.readied_until != 0 && row.wish.is_none() && !waits;
     let in_line = waits || row.wish_state() == Some(QueueState::Pending);
     let [bytes, rate, peers] = traffic(row, unit);
     let parts = [
         when(!row.after.is_empty(), || format!("next in this pack, after episode {}", row.after)),
-        format!("{}%", whole_percent(row.percent)),
+        lead,
         bytes,
         rate,
         peers,
@@ -2463,6 +2505,28 @@ mod tests {
     }
 
     #[test]
+    fn the_small_window_counts_what_moves_and_what_waits() {
+        let items = [
+            Download { mbps: 8., ..file("a", "1", 30.) },
+            Download { mbps: 4., ..file("b", "2", 60.) },
+            Download { paused: true, ..file("c", "3", 10.) },
+        ];
+        let queue = [
+            wish(4, QueueState::Pending),
+            wish(5, QueueState::Pending),
+            wish(6, QueueState::Paused),
+            wish(7, QueueState::Failed),
+        ];
+        let sections = sorted(&items, &queue);
+        let words = panel_counts(&sections, SpeedUnit::Bits);
+        assert_eq!(words, "2 downloading · 2 waiting · 2 paused · 1 failed · 12.0 Mbps");
+        assert_eq!(panel_counts(&Sections::default(), SpeedUnit::Bits), "");
+        let held = &sections.held[0];
+        assert_eq!(row_hold(held, &queue).map(|hold| hold.act), Some(Act::Resume));
+        assert_eq!(row_hold(&sections.active[0], &queue).map(|hold| hold.act), Some(Act::Pause));
+    }
+
+    #[test]
     fn a_drop_moves_the_line() {
         let queue = [1, 2, 3].map(|episode| Queued { anime_id: episode, ..wish(episode, QueueState::Pending) });
         let sections = sorted(&[], &queue);
@@ -2484,6 +2548,22 @@ mod tests {
         let before = PutBack::Before(Place { anime_id: 7, ep_key: "2".into() });
         assert_eq!(put_back(&queue[0], &line), [PutBack::Download, before, PutBack::Pause]);
         assert_eq!(put_back(&queue[1], &line), [PutBack::Download]);
+    }
+
+    #[test]
+    fn the_top_is_offered_while_searching_too() {
+        let acts = |searching| line_choices(2, 5, searching).iter().map(|choice| choice.act).collect::<Vec<_>>();
+        assert_eq!(acts(true), [Act::MoveToTop, Act::MoveToBottom]);
+        assert_eq!(acts(false), [Act::MoveToTop, Act::MoveUp, Act::MoveDown, Act::MoveToBottom]);
+        assert!(line_choices(1, 5, true)[0].disabled && !line_choices(2, 5, true)[0].disabled);
+    }
+
+    #[test]
+    fn put_back_passes_over_what_has_no_place_in_line() {
+        let states = [QueueState::Pending, QueueState::Active, QueueState::Failed, QueueState::Paused];
+        let line: Vec<Item> = (1..).zip(states).map(|(at, state)| Item::Wish(wish(at, state), None)).collect();
+        let before = PutBack::Before(Place { anime_id: 7, ep_key: "4".into() });
+        assert_eq!(put_back(&wish(1, QueueState::Pending), &line), [PutBack::Download, before]);
     }
 
     #[test]

@@ -90,6 +90,12 @@ pub fn watch(folder: PathBuf) {
     }));
 }
 
+#[cfg(target_os = "android")]
+pub fn comes_back(folder: &Path, message: &str) -> bool {
+    let crash = Crash::after(&read(folder), message, String::new(), now_millis());
+    write(folder, &crash).is_ok() && crash.times <= COMES_BACK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,6 +5,7 @@ import android.content.Context;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.ViewConfiguration;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 
@@ -14,22 +15,18 @@ final class Layer extends SurfaceView implements SurfaceHolder.Callback {
     private static final int MOVE = 1;
     private static final int UP = 2;
     private static final int CANCEL = 3;
-    private static final int CONTROLS = 2;
-    private static final Layer[] OWNERS = new Layer[CONTROLS + 1];
+    private static Layer owner;
 
-    private final int layer;
     private final Writing writing;
+    private boolean rightPress;
 
-    Layer(Context context, int layer) {
+    Layer(Context context) {
         super(context);
-        this.layer = layer;
         writing = new Writing(this);
         getHolder().addCallback(this);
-        if (layer == CONTROLS && Main.isApp()) {
-            setFocusable(true);
-            setFocusableInTouchMode(true);
-            setDefaultFocusHighlightEnabled(false);
-        }
+        setFocusable(true);
+        setFocusableInTouchMode(true);
+        setDefaultFocusHighlightEnabled(false);
     }
 
     Writing writing() {
@@ -51,28 +48,33 @@ final class Layer extends SurfaceView implements SurfaceHolder.Callback {
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-        OWNERS[layer] = this;
-        if (layer == CONTROLS) {
-            Under.follow(getSurfaceControl());
-        }
-        Main.surface(layer, holder.getSurface(), width, height, getResources().getDisplayMetrics().density);
+        owner = this;
+        Under.follow(getSurfaceControl());
+        Main.surface(holder.getSurface(), width, height, getResources().getDisplayMetrics().density);
     }
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
-        if (OWNERS[layer] == this) {
-            OWNERS[layer] = null;
-            Main.surfaceGone(layer);
+        if (owner == this) {
+            owner = null;
+            Main.surfaceGone();
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        if (layer != CONTROLS) {
-            return false;
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            rightPress = event.isButtonPressed(MotionEvent.BUTTON_SECONDARY);
+            if (rightPress) {
+                Main.rightPress(event.getX(), event.getY());
+            }
         }
-        switch (event.getActionMasked()) {
+        if (rightPress) {
+            return true;
+        }
+        switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN:
                 send(DOWN, event, event.getActionIndex());
@@ -90,6 +92,18 @@ final class Layer extends SurfaceView implements SurfaceHolder.Callback {
             default:
                 return false;
         }
+        return true;
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if (event.getActionMasked() != MotionEvent.ACTION_SCROLL) {
+            return super.onGenericMotionEvent(event);
+        }
+        ViewConfiguration steps = ViewConfiguration.get(getContext());
+        Main.scroll(event.getX(), event.getY(),
+                -event.getAxisValue(MotionEvent.AXIS_HSCROLL) * steps.getScaledHorizontalScrollFactor(),
+                event.getAxisValue(MotionEvent.AXIS_VSCROLL) * steps.getScaledVerticalScrollFactor());
         return true;
     }
 

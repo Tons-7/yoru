@@ -90,6 +90,31 @@ func TestWhichBuildsArePicked(t *testing.T) {
 	}
 }
 
+func TestThePlayerComesFromAnOlderBuildOnceTheNewestDropsIt(t *testing.T) {
+	kept := ""
+	m := site(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/BtbN/FFmpeg-Builds/releases" {
+			io.WriteString(w, "["+kept+"]")
+			return
+		}
+		io.WriteString(w, `{"tag_name":"latest","assets":[{"name":"ffmpeg-n9.3-latest-win64-lgpl-shared-9.3.zip","browser_download_url":"newer"}]}`)
+	})
+	if _, err := playerBuild(t.Context(), m); err == nil || !strings.Contains(err.Error(), "ffmpeg-n9.1") {
+		t.Errorf("with no build anywhere: %v", err)
+	}
+	digest := "sha256:" + strings.Repeat("a", 64)
+	kept = fmt.Sprintf(`{"tag_name":"autobuild-3","assets":[{"name":"ffmpeg-n9.3-1-gabc-win64-lgpl-shared-9.3.zip","browser_download_url":"newer","digest":%[1]q}]},
+		{"tag_name":"autobuild-2","assets":[
+			{"name":"ffmpeg-n9.1-20-gabc-win64-gpl-shared-9.1.zip","browser_download_url":"gpl","digest":%[1]q},
+			{"name":"ffmpeg-n9.1-20-gabc-winarm64-lgpl-shared-9.1.zip","browser_download_url":"arm","digest":%[1]q},
+			{"name":"ffmpeg-n9.1-20-gabc-win64-lgpl-shared-9.1.zip","browser_download_url":"right","digest":%[1]q}]},
+		{"tag_name":"autobuild-1","assets":[{"name":"ffmpeg-n9.1-10-gabc-win64-lgpl-shared-9.1.zip","browser_download_url":"old","digest":%[1]q}]}`, digest)
+	player, err := playerBuild(t.Context(), m)
+	if err != nil || player.URL != "right" || player.Version != "9.1" || player.Digest != strings.Repeat("a", 64) {
+		t.Errorf("player %+v, %v", player, err)
+	}
+}
+
 func TestCloudflaredIsPinnedForEverySystem(t *testing.T) {
 	for system, a := range cloudflaredAssets {
 		if raw, err := hex.DecodeString(a.digest); err != nil || len(raw) != 32 {

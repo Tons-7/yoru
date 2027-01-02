@@ -23,6 +23,7 @@ const MOST_RESTING: usize = 80;
 const REFRESH_TURNS: usize = 7;
 const FED_EDIT: Duration = Duration::from_secs(3);
 const LAST_CHANGES: Duration = Duration::from_secs(3);
+const CHANGES_ON_LEAVING: Duration = Duration::from_millis(800);
 const LANDING: Duration = Duration::from_secs(60);
 const SLOW: Duration = Duration::from_millis(500);
 const ONLY_IN_EVERYTHING: Topic = Topic::Accounts;
@@ -198,10 +199,10 @@ fn hear(word: News, store: &Entity<Store>, cx: &mut App) {
     }
     match word {
         News::Stale(stale) => store.update(cx, |store, cx| store.age(stale, cx)),
-        News::Notes(notes) => slot(NewestNotes, cx).update(cx, |slot, cx| slot.put(notes, cx)),
-        News::Downloads(downloads, queue) => {
+        News::Notes(notes) => slot(NewestNotes, cx).update(cx, |slot, cx| slot.put(notes, None, cx)),
+        News::Downloads(downloads, queue, begun) => {
             let traffic = Arc::new(Traffic { downloads, queue });
-            slot(DownloadsNow, cx).update(cx, |slot, cx| slot.put(traffic, cx));
+            slot(DownloadsNow, cx).update(cx, |slot, cx| slot.put(traffic, Some(begun), cx));
         }
         News::NoNotes(fault) => slot(NewestNotes, cx).update(cx, |slot, cx| slot.lose(fault, cx)),
         News::NoDownloads(fault) => slot(DownloadsNow, cx).update(cx, |slot, cx| slot.lose(fault, cx)),
@@ -235,6 +236,21 @@ pub fn set_visible(visible: bool, cx: &mut App) {
     });
 }
 
+pub fn looked_at(cx: &mut App) {
+    here(cx).update(cx, |store, cx| {
+        if !store.hidden {
+            cx.emit(Word::Visible);
+        }
+    });
+}
+
+pub fn put_away(cx: &mut App) {
+    if undo::send_waiting(cx) {
+        here(cx).read(cx).pool.finish_changes(CHANGES_ON_LEAVING);
+    }
+    set_visible(false, cx);
+}
+
 pub fn follow_changes(cx: &App) {
     let store = here(cx).read(cx);
     let tell = store.tell.clone();
@@ -264,6 +280,13 @@ pub fn alert_switched(cx: &App) {
 
 pub fn known<A: Ask>(ask: &A, cx: &App) -> Option<Arc<A::Got>> {
     here(cx).read(cx).find(ask)?.read(cx).look.data().cloned()
+}
+
+pub fn is_current<A: Ask>(ask: &A, cx: &App) -> bool {
+    here(cx).read(cx).find(ask).is_some_and(|slot| {
+        let slot = slot.read(cx);
+        !slot.stale || slot.watchers > 0
+    })
 }
 
 pub fn amend<A: Ask>(apply: impl Fn(&A, &mut A::Got) + 'static, cx: &mut App) {
@@ -365,6 +388,7 @@ pub struct Slot<A: Ask> {
     look: Look<A::Got>,
     base: Option<Arc<A::Got>>,
     at: Option<Instant>,
+    at_second: i64,
     stale: bool,
     rang: bool,
     saved: Option<i64>,
@@ -395,6 +419,7 @@ fn slot<A: Ask>(ask: A, cx: &mut App) -> Entity<Slot<A>> {
             stale: base.is_some(),
             base,
             at: None,
+            at_second: 0,
             rang: false,
             saved: None,
             turn: 0,
@@ -451,7 +476,8 @@ impl<A: Ask> Slot<A> {
 
     fn due(&self, cx: &App) -> bool {
         let Some(base) = &self.base else { return true };
-        let age = self.at.map(|at| cx.background_executor().now().saturating_duration_since(at));
+        let awake = self.at.map(|at| cx.background_executor().now().saturating_duration_since(at));
+        let age = awake.map(|awake| awake.max(Duration::from_secs((now_seconds() - self.at_second).max(0) as u64)));
         self.stale || self.rang || self.fault.is_some() || age.is_none_or(|age| age >= self.ask.fresh(base))
     }
 
@@ -520,7 +546,7 @@ impl<A: Ask> Slot<A> {
         if self.base.as_ref().is_none_or(|base| *base != data) {
             self.base = Some(data);
         }
-        self.at = Some(cx.background_executor().now());
+        (self.at, self.at_second) = (Some(cx.background_executor().now()), now_seconds());
         self.landed += 1;
         self.failed = 0;
         self.stale = false;
@@ -528,9 +554,10 @@ impl<A: Ask> Slot<A> {
         self.fault = None;
     }
 
-    fn put(&mut self, data: Arc<A::Got>, cx: &mut Context<Self>) {
+    fn put(&mut self, data: Arc<A::Got>, begun: Option<Instant>, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
-        self.lately.retain(|(at, _)| now.saturating_duration_since(*at) < FED_EDIT);
+        let newer = |at: Instant| begun.is_none_or(|begun| at >= begun);
+        self.lately.retain(|(at, _)| newer(*at) && now.saturating_duration_since(*at) < FED_EDIT);
         let edits: Vec<_> = self.lately.iter().map(|(_, edit)| edit.clone()).collect();
         self.keep(edited(&self.ask, &data, &edits), cx);
         self.redraw(cx);

@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::fetch::{News, Order, release_words};
-use super::list::{FIRST_TITLE, FONTS, Heard, Key, OWN, Stored, Title, drop_parts, part_name, side_name, steps_name};
+use super::list::{
+    FIRST_TITLE, FONTS, Heard, Key, OWN, Span, Stored, Title, drop_parts, part_name, side_name, steps_name,
+};
 use crate::player::core::{converted, titles_from};
 use crate::player::link;
 use crate::server::episodes::Audio;
@@ -38,6 +40,7 @@ pub struct Copied {
     pub titles: Vec<Title>,
     pub fonts: bool,
     pub own: String,
+    pub skips: Vec<Span>,
 }
 
 pub struct Sides<'a> {
@@ -269,6 +272,9 @@ impl Order {
             if self.left() {
                 return Err(Fault::stopped());
             }
+            if self.make_room() {
+                told(&joined);
+            }
             joined.add(&whole_piece(&self.yoru, &format!("{folder}{name}"))?).map_err(own)?;
             told(&joined);
             if no_smaller([joined.done, names.len()], joined.end, original) {
@@ -319,7 +325,8 @@ impl Order {
         fs::rename(&part, to).map_err(|error| Fault::own_file(&error))?;
         drop_parts(&self.folder, key, &[]);
         let bytes = bytes + sides.keep();
-        Ok(Way::Copy(Box::new(Copied { bytes, heard: heard(made), titles, fonts, own })))
+        let skips = self.skips(made.duration);
+        Ok(Way::Copy(Box::new(Copied { bytes, heard: heard(made), titles, fonts, own, skips })))
     }
 
     pub(super) fn smaller(&self, session: &Session, prefs: &Prefs, tell: &dyn Fn(News)) -> Reply<Way> {

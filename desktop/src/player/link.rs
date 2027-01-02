@@ -29,6 +29,7 @@ pub struct Way {
     pub asks: bool,
     pub alone: bool,
     pub arrival: &'static str,
+    pub ticket: String,
     pub media: Option<Media>,
     pub smaller: Option<Smaller>,
 }
@@ -53,6 +54,10 @@ pub fn signed(place: &Place) -> String {
     let device = place.device.as_ref().map(|device| format!("Cookie: yoru_device={device}\r\n"));
     let owner = owner::key_for(&place.base).map(|key| format!("{}: {key}\r\n", owner::HEADER));
     token.into_iter().chain(device).chain(owner).collect()
+}
+
+pub fn for_film(place: &Place, url: &str, converted: bool) -> String {
+    if converted || owner::key_for(url).is_some() { signed(place) } else { String::new() }
 }
 
 pub fn plain_sound() -> Sound {
@@ -116,9 +121,13 @@ pub fn start(yoru: &Client, way: &Way, gone: &AtomicBool) -> Started {
         allow_raw: way.raw,
         audio: way.audio,
         arrival: way.arrival.to_string(),
+        ticket: way.ticket.clone(),
         ..Play::default()
     };
-    let session = yoru.play(&play).map_err(Fail::Play)?;
+    let session = yoru.play(&play).map_err(|fault| if left() { Fail::Left } else { Fail::Play(fault) })?;
+    if left() {
+        return Err(Fail::Left);
+    }
     if way.outside && session.player != "browser" {
         return Ok((session, Opening::Outside));
     }

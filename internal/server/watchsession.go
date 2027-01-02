@@ -165,11 +165,11 @@ func (s *Server) originalAway(source string, own bool) string {
 
 func (s *Server) originalURL(r *http.Request, session *transcode.Session, asked string) string {
 	engine := s.engineSource(session.Source)
-	if fromHost(r) {
-		if engine {
-			return asked
-		}
+	switch {
+	case fromHost(r) && !engine:
 		return requestOrigin(r) + asked
+	case fromHost(r) && !s.owner.Needed():
+		return asked
 	}
 	name := filepath.Base(session.Source)
 	if engine {

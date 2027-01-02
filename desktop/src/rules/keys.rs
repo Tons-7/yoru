@@ -4,6 +4,9 @@ use serde_json::{Value, json};
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 use unicode_script::{Script, UnicodeScript};
 
+pub const REFRESH: &str = if cfg!(target_os = "macos") { "⌘R" } else { "F5" };
+pub const FULL_WINDOW: &str = if cfg!(target_os = "macos") { "⌃⌘F" } else { "F11" };
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     Play,
@@ -170,7 +173,7 @@ impl Press {
     pub fn new(key: &str, typed: Option<&str>, modifiers: Modifiers, held: bool) -> Self {
         let typed = typed.filter(|text| one(text).is_some_and(|c| !c.is_control()));
         let Modifiers { shift, ctrl, alt, win } = modifiers;
-        let alt_gr = ctrl && alt && typed.is_some();
+        let alt_gr = alt && typed.is_some() && !win && (ctrl || cfg!(target_os = "macos"));
         let named = web_name(key);
         let key_text = named.clone().unwrap_or_else(|| typed.unwrap_or(key).to_string());
         let place = one(key).filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase());
@@ -187,6 +190,11 @@ impl Press {
 
     fn blocked(&self) -> bool {
         self.command && !self.alt_gr
+    }
+
+    pub fn letter(&self) -> String {
+        let place = self.place.filter(|_| !self.alt_gr && other_alphabet(&self.key));
+        place.map_or_else(|| self.key.to_lowercase(), String::from)
     }
 
     fn tenth(&self) -> Option<u8> {
@@ -257,8 +265,11 @@ pub const PANELS: [(&str, &str); 5] = [
     ("Choose release", "R"),
 ];
 
+pub const LEAVES: (&str, &str) = ("Leave the player", "Backspace");
+
 fn panel_of(key: &str) -> Option<&'static str> {
-    PANELS.iter().find(|(_, letter)| letter.eq_ignore_ascii_case(key)).map(|(does, _)| *does)
+    let panel = PANELS.iter().find(|(_, letter)| letter.to_lowercase() == key).map(|(does, _)| *does);
+    panel.or((key == LEAVES.1).then_some(LEAVES.0))
 }
 
 fn reserved(key: &str) -> Option<&'static str> {
@@ -269,6 +280,9 @@ fn reserved(key: &str) -> Option<&'static str> {
         "Escape" => Some("closing panels"),
         "Tab" => Some("moving between controls"),
         "Enter" => Some("pressing buttons"),
+        "F5" => Some("refreshing the page"),
+        "F6" => Some("moving to the next area"),
+        "F11" => Some("the full screen window"),
         _ => one(key).filter(char::is_ascii_digit).map(|_| "jumping through the episode"),
     }
 }
@@ -295,11 +309,19 @@ pub fn key_text(key: &str) -> String {
 }
 
 fn with_signs(keys: &str) -> String {
-    let own = keys.replace("Ctrl + Shift + Tab", "⌃⇧Tab").replace("Ctrl + Tab", "⌃Tab");
+    let own = keys.replace("Ctrl + Shift + Tab", "⌃⇧Tab").replace("Ctrl + Tab", "⌃Tab").replace("Backspace", "Delete");
     let signs = [("Ctrl", "⌘"), ("Shift", "⇧"), ("Alt", "⌥")];
     signs.into_iter().fold(own, |text, (word, sign)| {
         [" + ", "+", " "].into_iter().fold(text, |text, between| text.replace(&format!("{word}{between}"), sign))
     })
+}
+
+fn on_a_mac(key: &str) -> &str {
+    if key == "backspace" { "delete" } else { key }
+}
+
+pub fn as_labelled_here(key: &str) -> &str {
+    if cfg!(target_os = "macos") { on_a_mac(key) } else { key }
 }
 
 pub fn as_written_here(keys: &str) -> String {
@@ -331,8 +353,12 @@ impl Keymap {
     pub fn read(saved: &str) -> Self {
         let saved: Value = serde_json::from_str(saved).unwrap_or_default();
         let keys = saved.get("keys").and_then(Value::as_object).into_iter().flatten();
+        let free = |(id, key): (&String, &Value)| {
+            let key = key.as_str().filter(|key| reserved(key).is_none())?;
+            Some((id.clone(), key.to_string()))
+        };
         Self {
-            own: keys.filter_map(|(id, key)| Some((id.clone(), key.as_str()?.to_string()))).collect(),
+            own: keys.filter_map(free).collect(),
             player_only: saved.get("scope").and_then(Value::as_str) == Some("player"),
         }
     }
@@ -455,6 +481,7 @@ mod tests {
         assert_eq!(["Ctrl + 1 to 5", "Alt+Home", "Shift + D"].map(with_signs), ["⌘1 to 5", "⌥Home", "⇧D"]);
         assert_eq!(with_signs("Ctrl + Tab, Ctrl + Shift + Tab"), "⌃Tab, ⌃⇧Tab");
         assert_eq!(["Shift", "Delete", "F6"].map(with_signs), ["Shift", "Delete", "F6"]);
+        assert_eq!((with_signs("Backspace").as_str(), on_a_mac("backspace"), on_a_mac("k")), ("Delete", "delete", "k"));
     }
 
     fn press(key: &str) -> Press {
@@ -531,6 +558,8 @@ mod tests {
         assert_eq!(refused(press("d")), "D is kept for Downloads; try another");
         assert_eq!(refused(press("space")), "Space is kept for play or pause; try another");
         assert_eq!(refused(press("4")), "4 is kept for jumping through the episode; try another");
+        assert_eq!(refused(press("f11")), "F11 is kept for the full screen window; try another");
+        assert_eq!(Keymap::read(r#"{"keys":{"mute":"F5"}}"#).key(Mute), "m");
         assert_eq!(refused(with("b", "b", CTRL)), "One key on its own, without Ctrl, Alt or ⌘");
         assert_eq!(refused(press("f13")), "That key can't be used here; try another");
         assert_eq!(keys.pick(Mute, &press("escape")), Pick::Kept("Mute keeps M".into()));

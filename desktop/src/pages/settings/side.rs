@@ -5,9 +5,10 @@ use gpui_kit::component::input::InputState;
 
 use super::page::{Settings, View};
 use super::table::{self, LEFT_LIST};
+use crate::here::alone;
 use crate::look::{self, Words, u};
 use crate::parts::controls::field;
-use crate::parts::{TARGET, icon, ring_inside};
+use crate::parts::{TARGET, icon, on_phone, ring_inside};
 use crate::state::places::Tab;
 
 pub const HINT: &str = "Search settings";
@@ -163,6 +164,7 @@ impl Side {
         });
         let mut groups = Vec::new();
         for (title, tabs) in LEFT_LIST {
+            let title = if title == here!(This) && on_phone() && !alone() { "Yoru" } else { title };
             let made: Vec<_> =
                 table::listed(tabs).map(|tab| self.line(Some(tab), tab.title().to_string(), false, told, cx)).collect();
             groups.push(

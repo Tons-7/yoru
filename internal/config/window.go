@@ -33,6 +33,10 @@ type Window struct {
 	opening bool
 }
 
+func WindowFolder(profile string) string {
+	return (&Window{Profile: profile}).profile()
+}
+
 func (w *Window) profile() string {
 	home, _ := os.UserHomeDir()
 	return snapProfile(findChromium(), cmp.Or(w.Profile, appProfileDir()), home)

@@ -1,12 +1,15 @@
 <div align="center">
 
+<img src="web/public/icon.svg" width="112" height="112" alt="">
+
 # Yoru
 
-**Self-hosted anime streaming.**
+**Your own anime streaming app, for Windows, Mac, Linux and Android.**
 
 [![Latest release](https://img.shields.io/github/v/release/Tons-7/yoru?label=release)](https://github.com/Tons-7/yoru/releases/latest)
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue)](LICENSE.md)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Rust](https://img.shields.io/badge/Rust-2024-B7410E?logo=rust&logoColor=white)](desktop/Cargo.toml)
 
 [Features](#features) · [Download](#download) · [Setup](#setup) · [Phones and TVs](#phones-and-tvs) · [For developers](#for-developers)
 
@@ -16,8 +19,13 @@ Search any anime, press play, and it streams from a torrent while it downloads,
 with no waiting for a complete file. Progress syncs to AniList and MyAnimeList
 as you watch.
 
-Everything runs on your own machine: one binary with a built-in torrent engine,
-a browser player and one config file.
+Everything runs on your own machine:
+
+- An app with its own player for Windows, Mac (macOS 13 or later), 64-bit Linux
+  and Android 12 or later.
+- The same Yoru as a web page, for friends, iPhones, TVs and anything else with a
+  browser.
+- A built-in torrent engine and one config file.
 
 ![Yoru home page](docs/screenshots/home.jpg)
 
@@ -32,15 +40,16 @@ a browser player and one config file.
 - **Streams while downloading.** Seeking into a part not yet downloaded jumps
   ahead of everything else queued; the rest is fetched in the background, and
   the next episode's start is loaded near the end so it begins at once.
-- **Plays anywhere.** In the browser with Anime4K upscaling, so a phone or TV on
-  your network works like the laptop; in mpv (with Anime4K) or VLC; or cast to a
-  Chromecast, Google TV or AirPlay device.
-- **Smooth motion.** Optional frame generation in the browser player, with or
-  without Anime4K, made on the watching device's graphics card; the sound is
-  held back to match.
+- **Its own player.** The app plays every episode as it is, without converting it
+  first, with Anime4K upscaling.
+- **Plays anywhere.** In the browser, also with Anime4K, so a phone or TV on your
+  network works like the laptop; in mpv (with Anime4K) or VLC; or cast to a
+  Chromecast, Google TV, DLNA TV or AirPlay device.
+- **Smooth motion.** Optional frame generation in the app and in the browser, with
+  or without Anime4K, made on the watching device's graphics card.
 - **Uses your graphics card's own upscaling** in mpv and VLC on Windows, and RTX
-  HDR on NVIDIA RTX cards.
-- **Sends each device what it can play.** HEVC, 10-bit, AV1 and E-AC-3 go as
+  HDR on NVIDIA RTX cards, also in Yoru's own player.
+- **Sends each browser what it can play.** HEVC, 10-bit, AV1 and E-AC-3 go as
   they are where the device decodes them, converted only where it can't.
 - **Sub or dub**, chosen per show, with subtitle delay and size controls, a look
   of your own (outlined, yellow or boxed), Blu-ray picture subtitles, your own
@@ -54,8 +63,8 @@ a browser player and one config file.
 - **Player comforts:** picture-in-picture, media keys, seek-bar thumbnails,
   keyboard shortcuts you can change, and clearer voices. On a phone it stays
   pinned while you scroll and swipes down into a miniplayer.
-- **Works with a keyboard and screen reader**, respects high-contrast mode, and
-  can soften sudden bright flashes (off by default; not a guarantee).
+- **Works with a keyboard and screen reader** on a PC, respects high-contrast mode,
+  and can soften sudden bright flashes (off by default; not a guarantee).
 
 ### Finding and downloading
 
@@ -70,6 +79,8 @@ a browser player and one config file.
   played, and of delays and new seasons, and can download them, waiting a few
   hours for your preferred group. Alerts reach a phone even with the app closed
   there, while Yoru runs on the PC.
+- **Downloads for a date.** Going away in four weeks? Pick the episodes and the day,
+  and Yoru has them ready by then.
 - **Plays files you already have.** Point it at a folder and matched episodes
   play instantly with no torrent involved.
 - **Downloads one at a time, or up to five at once**, and one held back by few
@@ -91,8 +102,10 @@ a browser player and one config file.
 
 - **Watch together.** Friends with their own Yoru join your room from a link,
   anywhere, with no router setup. Everyone plays, pauses and jumps in step, with
-  chat and reactions beside the picture, even in full screen; friends can
+  chat, replies and reactions beside the picture, even in full screen; friends can
   suggest what's next.
+- **Sets up a phone in one scan.** Scan the code on your PC and the phone is
+  paired; your sites, accounts and choices come along if you want.
 - **Careful with a phone's data.** On mobile data it asks first, with the
   episode's size, and offers data saver; each device can stream on Wi-Fi only,
   or at a quality of its own.
@@ -113,6 +126,12 @@ a browser player and one config file.
 | Series page | Player |
 | --- | --- |
 | ![series page](docs/screenshots/series.jpg) | ![player](docs/screenshots/player.jpg) |
+
+<p align="center">
+  <img src="docs/screenshots/phone-home.jpg" width="240" alt="Home on a phone">
+  <img src="docs/screenshots/phone-series.jpg" width="240" alt="Series page on a phone">
+  <img src="docs/screenshots/phone-browse.jpg" width="240" alt="Browse on a phone">
+</p>
 
 ## Download
 
@@ -146,18 +165,34 @@ on the release page are the same app without the installer. macOS blocks it
 because it is unsigned, and may call it damaged: move `Yoru.app` to Applications,
 then run `xattr -dr com.apple.quarantine /Applications/Yoru.app` once in Terminal.
 
-**Linux.** `yoru-native-linux-x86_64.tar.gz`, for 64-bit Intel and AMD PCs: unpack
-it and run `install.sh`, which needs no sudo and puts Yoru in your app menu. ARM
-PCs get `yoru-<version>-linux-arm64.zip`, which opens Yoru in your browser.
+**Linux.** `yoru-native-linux-x86_64.tar.gz`, for 64-bit Intel and AMD PCs:
 
-**Android.** `yoru-phone.apk`, for 64-bit phones and tablets with Android 12 or
+- Unpack it and run `./install.sh`. It needs no sudo and puts Yoru in your app
+  menu.
+- It is made on Ubuntu 22.04. The oldest systems it fits are Ubuntu 22.04 and
+  Debian 12.
+- On an older system `./yoru` in the same folder still works, in your browser.
+- Have an older Yoru in another folder? Exit it, then run
+  `./install.sh /folder/of/the/older/yoru`. It takes the settings along and keeps
+  using the episodes in that folder.
+- ARM PCs get `yoru-<version>-linux-arm64.zip`, which opens Yoru in your browser.
+
+**Android.** `yoru-phone.apk`, for 64-bit ARM phones and tablets with Android 12 or
 later. Open it on the phone and allow your browser to install apps when asked.
 It pairs with Yoru on your PC by a six-letter code, and works without a PC too.
 
-The setup guide gets ffmpeg, which playing on other devices needs: a download on
-Windows and Linux, Homebrew on a Mac (`brew install ffmpeg-full`). Finding
-openings by sound needs an ffmpeg with chromaprint; Settings → Playback says when
-yours lacks it. mpv and VLC are optional players.
+**iPhone and iPad.** There is no app. They open Yoru's web page from your PC; see
+[Phones and TVs](#phones-and-tvs).
+
+The setup guide gets what Yoru uses:
+
+- **Yoru's player** (85 MB), which the app on Windows needs to play. On a Mac, Linux
+  and Android it is already inside.
+- **ffmpeg**, for playing on other devices, previews and finding openings: a download
+  on Windows and Linux, Homebrew on a Mac (`brew install ffmpeg-full`). Finding
+  openings by sound needs an ffmpeg with chromaprint; Settings → Playback says when
+  yours lacks it.
+- mpv and VLC are optional players.
 
 On a Mac or Linux there is no tray icon. Closing Yoru's own window on Linux, or
 quitting it on a Mac, stops Yoru, unless Settings → This computer keeps it
@@ -170,18 +205,32 @@ menu also stops it. If you run Yoru as a systemd service, give the service
 under Settings → About) and **Restart to update** installs them. Only the
 program is replaced; your downloads, settings and history stay. The version you
 had is removed once the new one runs, and comes back if it doesn't. When something
-goes wrong, Settings → About copies or saves the log to send.
+goes wrong, Settings → About copies or saves the log to send. On Android, Yoru
+tells you about a new version and you install it over the old one.
 
 <details>
 <summary><b>Removing Yoru</b></summary>
 
 1. In Yoru, turn off starting at sign-in, and the Start menu entry in the setup
    guide, and choose **Exit Yoru**.
-2. Delete Yoru's folder (`Yoru.app` on a Mac) and the folders named under
-   [Setup](#setup), such as `%LOCALAPPDATA%\yoru`. That deletes your history too.
-3. On Windows, delete the inbound rules whose names start with *Yoru* in Windows
+2. Remove the program:
+   - Windows: delete Yoru's folder.
+   - Mac: delete `Yoru.app`.
+   - Linux: run `uninstall.sh` in Yoru's folder (`~/.local/share/yoru` if you used
+     `install.sh`). It leaves your episodes, settings and history, and names the
+     folders they are in.
+   - Android: uninstall Yoru like any other app.
+3. Delete what is left, if you don't want it any more. This deletes your history
+   too:
+   - Windows: `%LOCALAPPDATA%\yoru` and `%LOCALAPPDATA%\yoru-desktop`.
+   - Mac: `~/.yoru`, `~/Library/Application Support/Yoru`,
+     `~/Library/Application Support/yoru-desktop` and `~/Library/Caches/yoru-desktop`.
+   - Linux: `~/.yoru`, `~/.local/share/yoru`, `~/.local/share/yoru-desktop`,
+     `~/.config/yoru-desktop` and `~/.cache/yoru-desktop`.
+   - Any folder you picked yourself; see [Setup](#setup).
+4. On Windows, delete the inbound rules whose names start with *Yoru* in Windows
    Defender Firewall.
-4. If you connected them, remove Yoru in your AniList and MyAnimeList account
+5. If you connected them, remove Yoru in your AniList and MyAnimeList account
    settings, and delete your DuckDNS name.
 
 </details>
@@ -192,7 +241,7 @@ The first start opens a setup guide (`/setup`). It fetches ffmpeg and any
 extras, takes your torrent sites and list, and sets how Yoru runs.
 
 - **Torrent sites.** Yoru ships with none. Add them in the guide or under
-  Settings → Downloads → Release sites: the feed type the site serves (`nyaa` or
+  Settings → Quality and releases: the feed type the site serves (`nyaa` or
   `tokyotosho`), its address, and whether it is searched only for titles the
   catalogue marks adult. Test runs one search first.
 - **AniList and MyAnimeList** connect in one step from the guide or Settings →
@@ -200,7 +249,7 @@ extras, takes your torrent sites and list, and sets how Yoru runs.
   [an app of your own](https://myanimelist.net/apiconfig), with
   `http://localhost:<port>/mal/callback` as its redirect.
 - **Japanese subtitles** from Jimaku need a key from <https://jimaku.cc>,
-  pasted in Settings → Language on this machine.
+  pasted in Settings → Audio and subtitles on this machine.
 - **Peers** reach the torrent engine on port 4240 (TCP and UDP;
   `[torrent] listen_port` in `config.toml` changes it), and Yoru asks the router
   to forward it over UPnP (`upnp = false` in the same section stops that).
@@ -257,7 +306,7 @@ vlc_path = 'E:\VideoLAN\VLC'
 
 ## Phones and TVs
 
-Turn on **Settings → Devices → Allow other devices**; no restart needed.
+Turn on **Settings → Phones and TVs → Allow other devices**; no restart needed.
 Anything off this machine then needs a token, so the same page shows a QR code
 to scan. A TV or console shows a short code instead: open Yoru's address on it
 and type that code under **Pair a device**. Loopback stays open, so watching on
@@ -295,7 +344,7 @@ itself from a free [DuckDNS](https://www.duckdns.org) name; nothing is installed
 on the phone:
 
 1. Sign in at duckdns.org, add a name (say `myyoru`) and copy the token.
-2. In **Settings → Devices → Install as an app on a phone**, paste the name and
+2. In **Settings → Phones and TVs → Install as an app on a phone**, paste the name and
    the token.
 
 A minute or two later the QR code leads to `https://myyoru.duckdns.org:4321`.
@@ -329,7 +378,8 @@ leads phones to the old PC.
 
 Give Yoru a domain or subdomain of its own (a sub-path is not supported).
 Forwarded client addresses are believed only from a proxy on this machine. Open
-your domain on the device, then finish pairing on the PC under Settings → Devices.
+your domain on the device, then finish pairing on the PC under Settings → Phones and
+TVs.
 
 </details>
 
@@ -370,7 +420,22 @@ Where Yoru's anime information comes from (Yoru isn't affiliated with any of the
 - nattadasu's [animeApi](https://github.com/nattadasu/animeApi): the links between sites' ids
 - [Jimaku](https://jimaku.cc): Japanese subtitles
 
-Built into Yoru's player and pages:
+The Windows, Mac and Linux downloads come with the licenses of everything inside them,
+in `THIRD-PARTY.txt` and, where the app is in it, `THIRD-PARTY-APP.txt`.
+
+Built into the app:
+
+- [GPUI](https://github.com/zed-industries/zed), [GPUI Fast](https://github.com/longbridge/gpui-fast)
+  and [GPUI Kit](https://github.com/longbridge/gpui-kit), under the Apache License 2.0: the app's windows
+  and controls
+- [FFmpeg](https://ffmpeg.org), under the LGPL: Yoru's own player (on Windows a download)
+- [FlyHigh Engine](https://github.com/getflyhigh/flyhigh-engine), under the Apache License 2.0: smooth
+  motion on Mac and Linux (on Windows a download); its code is in the Android app too
+- [libass](https://github.com/libass/libass), under the ISC License: styled subtitles
+- [Anime4K](https://github.com/bloc97/Anime4K), under the MIT License: upscaling
+- [Lucide](https://lucide.dev), under the ISC License: icons
+
+Built into Yoru's web page:
 
 - [JASSUB](https://github.com/ThaUnknown/jassub) (libass), under the LGPL: styled subtitles
 - [hls.js](https://github.com/video-dev/hls.js), under the Apache License 2.0: playing in the browser
@@ -387,7 +452,7 @@ Programs Yoru downloads when you turn on what needs them (not bundled):
   Yoru fetches its web release, unmodified, from [a mirror](https://github.com/Tons-7/flyhigh-engine/releases)
 - [FFmpeg](https://ffmpeg.org), under the LGPL/GPL: converting and reading episodes
 - [mpv](https://mpv.io), under the GPL/LGPL, and [Anime4K](https://github.com/bloc97/Anime4K), under the
-  MIT License: the desktop player and its upscaling
+  MIT License: the optional separate player and its upscaling
 - [cloudflared](https://github.com/cloudflare/cloudflared), under the Apache License 2.0: hosting a
   watch-together room through Cloudflare's quick tunnel
 
@@ -404,16 +469,29 @@ Needs Go 1.26 and Node.js 24 with pnpm.
 ./yoru.exe
 ```
 
-It opens its own window (or go to <http://localhost:4321>); the setup guide
-fetches the tools. Builds without `-Version` are `dev` and never update
-themselves.
+That is the server with the web page. On its own it opens in a browser window (or go
+to <http://localhost:4321>); the setup guide fetches the tools. Builds without
+`-Version` are `dev` and never update themselves.
 
 On **macOS and Linux** build with `scripts/build.sh` and run `./yoru`. The
 first-run screen downloads what it can (ffmpeg on Linux) into `bin/`; what has
 no clean prebuilt binary (ffmpeg on macOS, and mpv everywhere but Windows) is a
 package-manager install Yoru then finds on `PATH` (`brew install ffmpeg-full mpv`,
-`apt install ffmpeg mpv`). mpv is only the optional desktop player; the browser
+`apt install ffmpeg mpv`). mpv is only the optional separate player; the browser
 player needs just ffmpeg.
+
+**The app** is in `desktop/` and needs Rust from <https://rustup.rs> and FFmpeg 9.1
+with its libraries:
+
+- **Windows:** Visual Studio's C++ build tools, and FFmpeg from
+  `winget install Gyan.FFmpeg.Shared` or a folder named in `YORU_FFMPEG`. Then
+  `./scripts/build-desktop.ps1` puts `yoru-desktop.exe` beside `yoru.exe`, and
+  `yoru.exe` opens it.
+- **Mac and Linux:** `desktop/pack/ffmpeg.sh` builds FFmpeg from its source. With
+  `YORU_FFMPEG` set to its folder, `desktop/pack/mac.sh <version>` or
+  `desktop/pack/linux.sh <version>` builds the app, the server and the package.
+  `desktop/pack/linux/Dockerfile` lists the libraries the app needs on Linux.
+- **Android:** `phone/ffmpeg.sh`, then `phone/build.ps1`, with the Android SDK and NDK.
 
 ### Development
 
@@ -478,12 +556,18 @@ internal/
   server          HTTP handlers
   jobs            recurring background work
   update          self-update: check, download, verify, swap
-  deps            fetching ffmpeg, mpv, FlyHigh and cloudflared
+  install         puts a whole new package in place of the old one
+  desktop         starts the app and talks to it
+  deps            fetching the player, ffmpeg, mpv, FlyHigh and cloudflared
   tunnel, certs   watch-together tunnel; DuckDNS and Let's Encrypt
   push, discord   phone alerts; Discord presence
   metadata, film  episode titles and pictures; film series
   jimaku, sound   Japanese subtitles; audio filters
   tray, proc      Windows tray and OS helpers (also power, disk, firewall, shortcut)
+desktop           the app for Windows, Mac and Linux, in Rust on GPUI
+  src/video       Yoru's own player: decoding, picture, subtitles, sound
+  pack            the Mac and Linux packages
+phone             the Android app: the same Rust code with a Java shell
 web               the single-page app, embedded into the binary
 scripts           build, release, dependency version bumps and test helpers
 ```

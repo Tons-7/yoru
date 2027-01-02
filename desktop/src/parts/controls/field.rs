@@ -7,6 +7,7 @@ use gpui_kit::component::input::{Input, InputState};
 
 use super::super::button::icon_button;
 use super::super::settle::under;
+use super::super::sight::in_sight;
 use super::super::{TARGET, icon, on_phone};
 use crate::look::{self, Words, u};
 
@@ -108,7 +109,8 @@ impl RenderOnce for Field {
             state.set_context_menu_enabled(!on_phone());
         });
         let state = self.state.read(cx);
-        let filled = !state.value().is_empty();
+        let letters = state.value().len();
+        let filled = letters > 0;
         let focused = !off && state.presentation().focus_handle().is_focused(window);
         let edge = match (&self.error, focused) {
             (Some(_), _) => look.bad,
@@ -192,6 +194,7 @@ impl RenderOnce for Field {
                                 .border_color(edge)
                                 .bg(transparent_black()),
                         )
+                        .when(focused && on_phone(), |all| all.child(in_sight(self.state.entity_id(), letters)))
                         .children(self.icon.map(|name| icon(name).size(u(18.)).text_color(look.quiet)))
                         .child(div().flex_1().min_w_0().child(input))
                         .children(tail.then(|| {

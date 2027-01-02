@@ -81,6 +81,8 @@ pub struct Play {
     pub audio: Option<Audio>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub arrival: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ticket: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -95,6 +97,7 @@ pub struct At {
     #[serde(rename = "final")]
     pub last: bool,
     pub still: bool,
+    pub friends: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -116,6 +119,10 @@ fn episode(id: i64, episode: i64) -> Value {
 impl Client {
     pub fn play(&self, play: &Play) -> Reply<Session> {
         self.within(PLAY_WAIT).post("/api/play", json!(play))
+    }
+
+    pub fn leave_play(&self, ticket: &str) -> Reply<()> {
+        self.within(10).post::<Done>("/api/play/left", json!({ "ticket": ticket })).map(|_| ())
     }
 
     pub fn play_automatic(&self, id: i64, ep: i64) -> Reply<()> {

@@ -72,6 +72,13 @@ func trackIn(session *transcode.Session, tracks []transcode.Stream, lang, withDu
 }
 
 func (s *Server) tvTrack(ctx context.Context, session *transcode.Session, tracks []transcode.Stream, animeID int, lang string) (int, bool) {
+	pick := readTVPick(lang)
+	if track, picked := pick.in(tracks); picked {
+		return track, true
+	}
+	if lang = pick.Lang; lang == "" {
+		return 0, false
+	}
 	prefs, _ := s.store.Prefs(ctx, animeID)
 	withDub := prefs.String("subtitle.with_dub")
 	if lang != languageAsSet {

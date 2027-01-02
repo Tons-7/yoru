@@ -4,13 +4,15 @@ use gpui::{App, Context, EventEmitter, SharedString};
 use serde_json::{Value, json};
 
 use super::kept;
+use crate::here::alone;
+use crate::parts::on_phone;
 use crate::rules::skipping::Mark;
 use crate::rules::watching::Sleep;
 use crate::server::library::Pick;
 use crate::server::live::{Stale, Topic};
 use crate::server::settings::Prefs;
 use crate::state::fetching::{PrefsOf, SkipTimes};
-use crate::state::store::{Change, Watch, watch};
+use crate::state::store::{Change, Look, Watch, Why, watch};
 
 pub const SCALES: [(f64, &str, &str); 6] = [
     (0.75, "XS", "Extra small"),
@@ -29,6 +31,9 @@ pub const SCALE: &str = "yoru.player.subScale";
 pub const RATE: &str = "yoru.player.rate";
 pub const SHARPER_HERE: &str = "yoru.anime4k";
 pub const SMOOTH_HERE: &str = "yoru.smooth";
+pub const MODE_HERE: &str = "yoru.anime4k.mode";
+pub const RATE_HERE: &str = "yoru.smooth.rate";
+pub const HELD_HERE: &str = "yoru.smooth.held";
 pub const QUALITY: &str = "yoru.quality";
 
 const PER_SHOW: [&str; 5] =
@@ -105,6 +110,7 @@ pub struct Moment {
     pub ahead: f64,
     pub playing: bool,
     pub waiting: bool,
+    pub ready: bool,
     pub seeking: bool,
     pub ended: bool,
 }
@@ -217,13 +223,14 @@ fn or(word: &str, usual: &str) -> String {
 impl Tune {
     pub fn of(prefs: &Prefs, own: &Own, device: impl Fn(&str) -> String) -> Self {
         let scale = device(SCALE).parse::<f64>().ok().filter(|scale| scale.is_finite());
+        let usual = |here: &str, key: &str| or(&device(here), prefs.word(key));
         Self {
-            sharper: own.sharper.unwrap_or_else(|| prefs.on("playback.anime4k")),
-            mode: own.mode.clone().unwrap_or_else(|| or(prefs.word("playback.anime4k_mode"), "A")),
+            sharper: own.sharper.unwrap_or_else(|| shares() && prefs.on("playback.anime4k")),
+            mode: own.mode.clone().unwrap_or_else(|| or(&usual(MODE_HERE, "playback.anime4k_mode"), "A")),
             sharper_here: or(&device(SHARPER_HERE), "auto"),
-            smooth: own.smooth.unwrap_or_else(|| prefs.on("playback.smooth")),
-            rate: own.rate.clone().unwrap_or_else(|| or(prefs.word("playback.smooth_rate"), "auto")),
-            held: own.held.unwrap_or_else(|| prefs.on("playback.smooth_held")),
+            smooth: own.smooth.unwrap_or_else(|| shares() && prefs.on("playback.smooth")),
+            rate: own.rate.clone().unwrap_or_else(|| or(&usual(RATE_HERE, "playback.smooth_rate"), "auto")),
+            held: own.held.unwrap_or_else(|| usual(HELD_HERE, "playback.smooth_held") == "true"),
             smooth_here: or(&device(SMOOTH_HERE), "auto"),
             soften: prefs.on("playback.soften_flashing"),
             brighter: prefs.on("playback.gpu_hdr"),
@@ -249,18 +256,22 @@ impl Tune {
     }
 }
 
+pub fn shares() -> bool {
+    !on_phone() || alone()
+}
+
 pub fn forced(here: &str) -> Option<bool> {
     (here != "auto").then_some(here != "off")
 }
 
 impl Own {
-    pub fn sharper_differs(&self, prefs: &Prefs) -> bool {
-        let usual = Tune::of(prefs, &Self::default(), |_| String::new());
+    pub fn sharper_differs(&self, prefs: &Prefs, device: impl Fn(&str) -> String) -> bool {
+        let usual = Tune::of(prefs, &Self::default(), device);
         self.sharper.is_some_and(|on| on != usual.sharper) || self.mode.as_ref().is_some_and(|mode| *mode != usual.mode)
     }
 
-    pub fn smooth_differs(&self, prefs: &Prefs) -> bool {
-        let usual = Tune::of(prefs, &Self::default(), |_| String::new());
+    pub fn smooth_differs(&self, prefs: &Prefs, device: impl Fn(&str) -> String) -> bool {
+        let usual = Tune::of(prefs, &Self::default(), device);
         self.smooth.is_some_and(|on| on != usual.smooth)
             || self.held.is_some_and(|on| on != usual.held)
             || self.rate.as_ref().is_some_and(|rate| *rate != usual.rate)
@@ -345,6 +356,7 @@ pub struct Desk {
     pub sleep: Sleep,
     pub mark: Option<Mark>,
     pub together: bool,
+    pub jumped: bool,
     prefs: Watch<PrefsOf>,
     skips: Option<Watch<SkipTimes>>,
     tuned: Tune,
@@ -373,6 +385,7 @@ impl Desk {
             sleep: Sleep::Off,
             mark: None,
             together: false,
+            jumped: false,
             prefs,
             skips: None,
             tuned: Tune::default(),
@@ -414,8 +427,8 @@ impl Desk {
         if moment.length > 0. && self.skips.is_none() && self.playing.show != 0 {
             self.skips = Some(watch(self.times(), cx));
         }
-        let state = |of: Moment| (of.playing, of.waiting, of.seeking, of.ended, of.length);
-        if state(was) != state(moment) {
+        let state = |of: Moment| (of.playing, of.waiting, of.seeking, of.ended, of.ready, of.length);
+        if std::mem::take(&mut self.jumped) || state(was) != state(moment) {
             cx.notify();
         }
     }
@@ -457,6 +470,10 @@ impl Desk {
 
     pub fn prefs(&self, cx: &App) -> Prefs {
         self.prefs.data(cx).map(|prefs| (*prefs).clone()).unwrap_or_default()
+    }
+
+    pub fn prefs_known(&self, cx: &App) -> bool {
+        !matches!(self.prefs.look(cx), Look::Loading | Look::Old(_, Why::Before))
     }
 
     pub fn tune(&self, cx: &App) -> Tune {
@@ -590,8 +607,13 @@ mod tests {
         let saved = prefs(&[("playback.anime4k", "true"), ("playback.anime4k_mode", "B")], &[]);
         let own = Own { sharper: Some(false), ..Own::default() };
         assert!(!Tune::of(&saved, &own, |_| String::new()).sharper);
-        assert!(own.sharper_differs(&saved) && !own.smooth_differs(&saved));
-        assert!(!Own { sharper: Some(true), mode: Some("B".into()), ..Own::default() }.sharper_differs(&saved));
+        let none = |_: &str| String::new();
+        assert!(own.sharper_differs(&saved, none) && !own.smooth_differs(&saved, none));
+        let same = Own { sharper: Some(true), mode: Some("B".into()), ..Own::default() };
+        assert!(!same.sharper_differs(&saved, none));
+        let here = |key: &str| if key == MODE_HERE { "C".to_string() } else { String::new() };
+        assert_eq!(Tune::of(&saved, &Own::default(), here).mode, "C");
+        assert!(same.sharper_differs(&saved, here));
     }
 
     #[test]
