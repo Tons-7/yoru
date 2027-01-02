@@ -186,6 +186,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           go mod download
           pnpm -C web install --frozen-lockfile
+          New-Item -ItemType File -Force web/dist/index.html | Out-Null
           $system = '${{ runner.os }}' -eq 'macOS' ? 'darwin' : 'linux'
           $chip = '${{ matrix.target }}' -like 'aarch64*' ? 'arm64' : 'amd64'
           scripts/server-licenses.ps1 -Out "$env:RUNNER_TEMP/THIRD-PARTY.txt" -Target "$system/$chip"
